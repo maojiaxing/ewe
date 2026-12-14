@@ -128,11 +128,18 @@
       ]
     };
 
+    const DEFAULT_GLOBAL_KEYS = {
+      "mod+k": ["frame.open", { screen: "search" }],
+      "mod+shift+p": ["frame.open", { screen: "palette" }],
+      "mod+,": ["frame.open", { screen: "settings" }],
+      "mod+b": ["layout.toggle", { id: "sidebar" }]
+    };
+
     const store = {
       state: null,
       theme: null,
       settings: null,
-      keys: { global: {} },
+      keys: { global: { ...DEFAULT_GLOBAL_KEYS } },
       effectiveLayout: null,
       authoredLayout: null,
       agent: null,
@@ -140,13 +147,17 @@
       bots: null
     };
 
+    function effectiveGlobalKeys() {
+      return { ...DEFAULT_GLOBAL_KEYS, ...(store.keys?.global || {}) };
+    }
+
     const iframePool = new Map();
     const wsPending = new Map();
     const wsOutbox = [];
     let ws = null;
     let wsSeq = 0;
     let renderScheduled = false;
-    let lastLayoutSignature = "";
+    let lastStructureSignature = "";
     let lastFrameScreen = null;
 
     function resolveColor(tokens, val) {
@@ -218,6 +229,7 @@
       if (store.settings) {
         iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.settings.changed", payload: store.settings }, "*");
       }
+      iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.keys.changed", payload: { global: effectiveGlobalKeys() } }, "*");
       if (store.agent) {
         iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.agent.changed", payload: store.agent }, "*");
       }
@@ -253,12 +265,14 @@
     }
 
     function renderNode(node, parentDir, tokens, parentPaneFrame = null) {
-      if (!node || node.hidden) return null;
+      if (!node) return null;
       const pxSize = readSizePx(node);
       if (node.type === "row" || node.type === "column") {
         const div = document.createElement("div");
         div.className = node.type === "row" ? "nsh-row" : "nsh-col";
         div.dataset.nodeId = node.id;
+        div.dataset.parentDir = parentDir;
+        if (node.hidden) div.style.display = "none";
         if (node.flex) div.style.flex = String(node.flex);
         if (pxSize) div.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
         const effGap = node.pane ? node.pane.gap : node.gap;
@@ -276,6 +290,8 @@
         const div = document.createElement("div");
         div.className = "nsh-col";
         div.dataset.nodeId = node.id;
+        div.dataset.parentDir = parentDir;
+        if (node.hidden) div.style.display = "none";
         if (node.flex) div.style.flex = String(node.flex);
         if (node.background) div.style.background = resolveColor(tokens, node.background);
         const activeChild = (node.children || []).find((c) => c.id === node.active) || node.children?.[0];
@@ -292,6 +308,8 @@
         const slot = document.createElement("div");
         slot.className = "nsh-slot";
         slot.dataset.nodeId = node.id;
+        slot.dataset.parentDir = parentDir;
+        if (node.hidden) slot.style.display = "none";
         if (node.flex) slot.style.flex = String(node.flex);
         if (pxSize) {
           slot.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
@@ -318,6 +336,37 @@
         return slot;
       }
       return null;
+    }
+
+    function structureSignatureOf(node) {
+      if (!node) return null;
+      return {
+        type: node.type,
+        id: node.id,
+        active: node.active || null,
+        mod: node.content?.mod || null,
+        hasPane: Boolean(node.pane),
+        children: (node.children || []).map(structureSignatureOf)
+      };
+    }
+
+    function syncLayoutNodesInPlace(container, node, parentDir, tokens) {
+      if (!node || !container) return;
+      const el = container.querySelector(`[data-node-id="${CSS.escape(node.id)}"]`);
+      if (el) {
+        el.style.display = node.hidden ? "none" : "flex";
+        const pxSize = readSizePx(node);
+        if (pxSize) {
+          el.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
+        }
+        if (node.background) {
+          el.style.background = resolveColor(tokens, node.background);
+        }
+      }
+      const nextDir = node.type === "row" ? "row" : "column";
+      for (const ch of node.children || []) {
+        syncLayoutNodesInPlace(container, ch, nextDir, tokens);
+      }
     }
 
     function applyThemeColorsToShell(tokens) {
@@ -353,19 +402,23 @@
       if (screen === lastFrameScreen) return;
       lastFrameScreen = screen;
 
-      const parking = document.getElementById("parking");
-      for (const ch of Array.from(box.children)) parking.appendChild(ch);
+      for (const ch of Array.from(box.children)) {
+        ch.style.display = "none";
+      }
       if (!screen) {
         overlay.classList.remove("open");
         return;
       }
       overlay.classList.add("open");
       const frame = getOrCreateFrame(`frame:${screen}`, `frame/${screen}`, {});
-      box.appendChild(frame);
+      if (frame.parentElement !== box) {
+        box.appendChild(frame);
+      }
+      frame.style.display = "block";
       setTimeout(() => {
         frame.focus();
         frame.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.frame.focus", payload: { screen } }, "*");
-      }, 30);
+      }, 20);
     }
 
     function mountLayout() {
@@ -373,18 +426,20 @@
       const tokens = store.theme.tokens;
       applyThemeColorsToShell(tokens);
 
-      const layoutSig = JSON.stringify({
-        layout: store.effectiveLayout,
+      const structSig = JSON.stringify({
+        name: store.effectiveLayout.name,
+        root: structureSignatureOf(store.effectiveLayout.root),
+        floating: (store.effectiveLayout.floating || []).map((f) => ({ id: f.id, mod: f.content?.mod })),
         focused: store.state.focused_pane_id
       });
 
-      if (layoutSig !== lastLayoutSignature) {
-        lastLayoutSignature = layoutSig;
+      const app = document.getElementById("app");
+      if (structSig !== lastStructureSignature) {
+        lastStructureSignature = structSig;
         const parking = document.getElementById("parking");
         for (const [id, entry] of iframePool.entries()) {
           if (!id.startsWith("frame:")) parking.appendChild(entry.iframe);
         }
-        const app = document.getElementById("app");
         app.innerHTML = "";
 
         const rootEl = renderNode(store.effectiveLayout.root, "column", tokens);
@@ -402,6 +457,8 @@
           wrap.appendChild(getOrCreateFrame(fl.id, fl.content.mod, fl.content.props));
           app.appendChild(wrap);
         }
+      } else {
+        syncLayoutNodesInPlace(app, store.effectiveLayout.root, "column", tokens);
       }
 
       renderFrameOverlay(tokens);
@@ -434,6 +491,7 @@
           broadcastEvent("v1.settings.changed", store.settings);
         } else if (msg.name === "v1.keys.changed" && msg.payload) {
           store.keys = msg.payload;
+          broadcastEvent("v1.keys.changed", { global: effectiveGlobalKeys() });
         } else if (msg.name === "v1.state.changed") {
           store.state = msg.payload;
           scheduleRender();
@@ -513,9 +571,43 @@
       });
     }
 
+    function isKnownIframeSource(win) {
+      for (const { iframe } of iframePool.values()) {
+        if (iframe.contentWindow === win) return true;
+      }
+      return false;
+    }
+
     window.addEventListener("message", (ev) => {
       const m = ev.data;
-      if (!m || m.type !== "nsh:host:call") return;
+      if (!m) return;
+
+      if (m.type === "nsh:host:keydown") {
+        if (!isKnownIframeSource(ev.source)) return;
+        if (m.chord === "escape" && store.state?.active_frame_screen) {
+          runCommand("frame.close");
+          return;
+        }
+        if (m.chord) dispatchGlobalChord(m.chord);
+        return;
+      }
+
+      if (m.type === "nsh:host:framekey") {
+        if (!isKnownIframeSource(ev.source)) return;
+        const screen = store.state?.active_frame_screen;
+        if (!screen) return;
+        const frameEntry = iframePool.get(`frame:${screen}`);
+        if (frameEntry?.iframe?.contentWindow) {
+          frameEntry.iframe.focus();
+          frameEntry.iframe.contentWindow.postMessage(
+            { type: "nsh:host:event", name: "v1.frame.keydown", payload: { key: m.key, code: m.code } },
+            "*"
+          );
+        }
+        return;
+      }
+
+      if (m.type !== "nsh:host:call") return;
       const entry = iframePool.get(m.instanceId);
       if (!entry || ev.source !== entry.iframe.contentWindow) return;
       const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
@@ -533,13 +625,44 @@
       sendWsFrame({ callId: wsCallId, method: m.method, data: m.data || {} });
     });
 
+    function normalizeKeyName(e) {
+      const code = e.code || "";
+      if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
+      if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
+      const codeMap = {
+        Comma: ",",
+        Period: ".",
+        Slash: "/",
+        Backslash: "\\",
+        Semicolon: ";",
+        Quote: "'",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Minus: "-",
+        Equal: "=",
+        Backquote: "`",
+        Space: "space",
+        Escape: "escape",
+        Tab: "tab",
+        Enter: "enter",
+        ArrowLeft: "arrowleft",
+        ArrowRight: "arrowright",
+        ArrowUp: "arrowup",
+        ArrowDown: "arrowdown"
+      };
+      if (codeMap[code]) return codeMap[code];
+      const key = (e.key || "").toLowerCase();
+      if (!key || ["meta", "control", "alt", "shift", "process", "dead", "unidentified"].includes(key)) return null;
+      return key;
+    }
+
     function formatKeyChord(e) {
       const parts = [];
       if (e.metaKey || e.ctrlKey) parts.push("mod");
       if (e.altKey) parts.push("alt");
       if (e.shiftKey) parts.push("shift");
-      const key = (e.key || "").toLowerCase();
-      if (!key || ["meta", "control", "alt", "shift"].includes(key)) return null;
+      const key = normalizeKeyName(e);
+      if (!key) return null;
       parts.push(key);
       return parts.join("+");
     }
@@ -552,23 +675,44 @@
       return null;
     }
 
+    function dispatchGlobalChord(chord) {
+      const globalMap = effectiveGlobalKeys();
+      const matchedKey = Object.keys(globalMap).find((k) => k.toLowerCase() === chord);
+      if (!matchedKey) return false;
+      const cmd = resolveKeyTarget(globalMap[matchedKey]);
+      if (!cmd) return false;
+      if (cmd.name === "frame.open" && cmd.args?.screen && store.state?.active_frame_screen === cmd.args.screen) {
+        runCommand("frame.close");
+      } else {
+        runCommand(cmd.name, cmd.args);
+      }
+      return true;
+    }
+
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && store.state?.active_frame_screen) {
+      const screen = store.state?.active_frame_screen;
+      if ((e.key === "Escape" || e.code === "Escape") && screen) {
         e.preventDefault();
         runCommand("frame.close");
         return;
       }
       const chord = formatKeyChord(e);
-      if (!chord) return;
-      const globalMap = store.keys?.global || {};
-      const matchedKey = Object.keys(globalMap).find((k) => k.toLowerCase() === chord);
-      if (!matchedKey) return;
-      const cmd = resolveKeyTarget(globalMap[matchedKey]);
-      if (cmd) {
+      if (chord && !e.repeat && dispatchGlobalChord(chord)) {
         e.preventDefault();
-        runCommand(cmd.name, cmd.args);
+        return;
       }
-    });
+      if (screen && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "/", "Enter"].includes(e.key)) {
+        const frameEntry = iframePool.get(`frame:${screen}`);
+        if (frameEntry?.iframe?.contentWindow) {
+          e.preventDefault();
+          frameEntry.iframe.focus();
+          frameEntry.iframe.contentWindow.postMessage(
+            { type: "nsh:host:event", name: "v1.frame.keydown", payload: { key: e.key, code: e.code } },
+            "*"
+          );
+        }
+      }
+    }, true);
 
     document.getElementById("frame-overlay").onclick = (e) => {
       if (e.target.id === "frame-overlay") runCommand("frame.close");

@@ -1202,6 +1202,58 @@
       if (s.line_height) document.documentElement.style.setProperty("--nsh-line-height", String(s.line_height));
     }
 
+    const DEFAULT_GLOBAL_KEYS = {
+      "mod+k": ["frame.open", { screen: "search" }],
+      "mod+shift+p": ["frame.open", { screen: "palette" }],
+      "mod+,": ["frame.open", { screen: "settings" }],
+      "mod+b": ["layout.toggle", { id: "sidebar" }]
+    };
+
+    let globalKeyMap = { ...DEFAULT_GLOBAL_KEYS };
+    let activeFrameScreen = null;
+
+    function normalizeKeyName(e) {
+      const code = e.code || "";
+      if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
+      if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
+      const codeMap = {
+        Comma: ",",
+        Period: ".",
+        Slash: "/",
+        Backslash: "\\",
+        Semicolon: ";",
+        Quote: "'",
+        BracketLeft: "[",
+        BracketRight: "]",
+        Minus: "-",
+        Equal: "=",
+        Backquote: "`",
+        Space: "space",
+        Escape: "escape",
+        Tab: "tab",
+        Enter: "enter",
+        ArrowLeft: "arrowleft",
+        ArrowRight: "arrowright",
+        ArrowUp: "arrowup",
+        ArrowDown: "arrowdown"
+      };
+      if (codeMap[code]) return codeMap[code];
+      const key = (e.key || "").toLowerCase();
+      if (!key || ["meta", "control", "alt", "shift", "process", "dead", "unidentified"].includes(key)) return null;
+      return key;
+    }
+
+    function formatKeyChord(e) {
+      const parts = [];
+      if (e.metaKey || e.ctrlKey) parts.push("mod");
+      if (e.altKey) parts.push("alt");
+      if (e.shiftKey) parts.push("shift");
+      const key = normalizeKeyName(e);
+      if (!key) return null;
+      parts.push(key);
+      return parts.join("+");
+    }
+
     window.addEventListener("message", (ev) => {
       const m = ev.data;
       if (!m) return;
@@ -1212,31 +1264,49 @@
       } else if (m.type === "nsh:host:event") {
         if (m.name === "v1.theme.changed") applyThemeTokens(m.payload);
         if (m.name === "v1.settings.changed") applySettingsCss(m.payload);
+        if (m.name === "v1.keys.changed" && m.payload?.global) {
+          globalKeyMap = { ...DEFAULT_GLOBAL_KEYS, ...m.payload.global };
+        }
+        if (m.name === "v1.state.changed") {
+          activeFrameScreen = m.payload?.active_frame_screen || null;
+        }
         listeners.get(m.name)?.forEach((cb) => cb(m.payload));
       }
     });
 
-    // Forward global shortcuts from inside sandboxed iframes
+    // Capture-phase global shortcut bridge from inside sandboxed iframes
     window.addEventListener("keydown", (e) => {
-      if (e.key === "Escape" && modName.startsWith("frame/")) {
+      const isEsc = e.key === "Escape" || e.code === "Escape";
+      if (isEsc && (activeFrameScreen || modName.startsWith("frame/"))) {
         e.preventDefault();
-        run("frame.close");
+        e.stopPropagation();
+        parent.postMessage({ type: "nsh:host:keydown", chord: "escape", key: "Escape", code: "Escape" }, "*");
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        run("frame.open", { screen: "search" });
-      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey && !e.altKey) {
-        e.preventDefault();
-        run("layout.toggle", { id: "sidebar" });
-      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
-        e.preventDefault();
-        run("frame.open", { screen: "settings" });
-      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "p") {
-        e.preventDefault();
-        run("frame.open", { screen: "palette" });
+
+      const chord = formatKeyChord(e);
+      if (chord) {
+        const hasMatch = Object.keys(globalKeyMap).some((k) => k.toLowerCase() === chord);
+        if (hasMatch) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (!e.repeat) {
+            parent.postMessage({ type: "nsh:host:keydown", chord, key: e.key, code: e.code }, "*");
+          }
+          return;
+        }
       }
-    });
+
+      // If a frame overlay (e.g. search) is open while focus is still in sidebar/chatbox, relay modal keys
+      if (activeFrameScreen && modName !== `frame/${activeFrameScreen}`) {
+        const relayKey = e.code === "Slash" ? "/" : e.key;
+        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "/", "Enter"].includes(relayKey)) {
+          e.preventDefault();
+          e.stopPropagation();
+          parent.postMessage({ type: "nsh:host:framekey", key: relayKey, code: e.code }, "*");
+        }
+      }
+    }, true);
 
     const run = (name, args = {}) => host.call("v1.command.run", { name, args });
     const root = document.getElementById("root");
@@ -2327,66 +2397,71 @@
         renderResults();
       });
 
-      window.addEventListener("keydown", (e) => {
-        if (e.key === "Escape") {
-          e.preventDefault();
+      function handleSearchKey(key, code, nativeEvent) {
+        if (key === "Escape" || code === "Escape") {
+          nativeEvent?.preventDefault();
           run("frame.close");
           return;
         }
-        if (e.key === "Tab") {
-          e.preventDefault();
+        if (key === "Tab" || code === "Tab") {
+          nativeEvent?.preventDefault();
           composeNew();
           return;
         }
-        if (e.key === "ArrowLeft") {
+        if (key === "ArrowLeft" || code === "ArrowLeft") {
           const atStart = inputEl.selectionStart === 0 && inputEl.selectionEnd === 0;
-          if (document.activeElement !== inputEl || query.length === 0 || atStart) {
-            e.preventDefault();
+          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0 || atStart) {
+            nativeEvent?.preventDefault();
             stepTab(-1);
           }
           return;
         }
-        if (e.key === "ArrowRight") {
+        if (key === "ArrowRight" || code === "ArrowRight") {
           const atEnd = inputEl.selectionStart === inputEl.value.length && inputEl.selectionEnd === inputEl.value.length;
-          if (document.activeElement !== inputEl || query.length === 0 || atEnd) {
-            e.preventDefault();
+          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0 || atEnd) {
+            nativeEvent?.preventDefault();
             stepTab(1);
           }
           return;
         }
-        if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
-          if (document.activeElement !== inputEl || query.length === 0) {
-            e.preventDefault();
+        if ((key === "/" || code === "Slash") && (!nativeEvent || (!nativeEvent.metaKey && !nativeEvent.ctrlKey && !nativeEvent.altKey))) {
+          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0) {
+            nativeEvent?.preventDefault();
             filtersOpen = !filtersOpen;
             renderFilters();
           }
           return;
         }
-        if (e.key === "ArrowDown") {
+        if (key === "ArrowDown" || code === "ArrowDown") {
           const items = buildResults();
           if (items.length > 0) {
-            e.preventDefault();
+            nativeEvent?.preventDefault();
             selectedIndex = (selectedIndex + 1) % items.length;
             renderResults();
           }
           return;
         }
-        if (e.key === "ArrowUp") {
+        if (key === "ArrowUp" || code === "ArrowUp") {
           const items = buildResults();
           if (items.length > 0) {
-            e.preventDefault();
+            nativeEvent?.preventDefault();
             selectedIndex = (selectedIndex - 1 + items.length) % items.length;
             renderResults();
           }
           return;
         }
-        if (e.key === "Enter") {
+        if (key === "Enter" || code === "Enter") {
           const items = buildResults();
           if (items[selectedIndex]) {
-            e.preventDefault();
+            nativeEvent?.preventDefault();
             items[selectedIndex].onSelect();
           }
         }
+      }
+
+      window.addEventListener("keydown", (e) => handleSearchKey(e.key, e.code, e));
+      host.on("v1.frame.keydown", (ev) => {
+        if (ev) handleSearchKey(ev.key, ev.code, null);
       });
 
       document.getElementById("srch-close").onclick = () => run("frame.close");
