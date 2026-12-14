@@ -10,14 +10,15 @@ export interface SelectItem {
 }
 
 export interface SelectProps {
-  items: SelectItem[] | (() => SelectItem[]);
-  value?: string | null | (() => string | null);
+  items: SelectItem[];
+  value?: string | null;
   defaultValue?: string;
   placeholder?: string;
   searchable?: boolean;
   searchPlaceholder?: string;
   cleanable?: boolean;
-  disabled?: boolean | (() => boolean);
+  disabled?: boolean;
+  class?: string;
   className?: string;
   style?: Record<string, any>;
   onChange?: (value: string | null) => void;
@@ -29,16 +30,16 @@ export interface SelectProps {
  */
 export function Select(props: SelectProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["className", "style"]);
+  const [local, rest] = split(props, ["class", "className", "style"]);
 
   return (
     <NshSelect
       {...rest}
-      className={local.className ?? "rounded-md border text-sm"}
+      class={local.class ?? local.className ?? "rounded-md border text-sm"}
       style={{
-        backgroundColor: () => colors.surface,
-        color: () => colors.foreground,
-        borderColor: () => colors.border,
+        backgroundColor: colors.surface,
+        color: colors.foreground,
+        borderColor: colors.border,
         ...local.style,
       }}
     />

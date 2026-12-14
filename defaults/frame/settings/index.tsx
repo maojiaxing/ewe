@@ -1,6 +1,6 @@
 import { host, mount, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
 import { theme } from "ewe";
+import { Button } from "ewe/ui";
 
 function SettingsFrameMod() {
   const colors = theme();
@@ -19,28 +19,28 @@ function SettingsFrameMod() {
 
   return (
     <View
-      className="flex-1 p-4 gap-3 rounded-xl border"
+      class="flex-1 p-4 gap-3 rounded-xl border"
       style={{
-        backgroundColor: () => colors.popover,
-        borderColor: () => colors.border,
+        backgroundColor: colors.popover,
+        borderColor: colors.border,
       }}
     >
-      <Text className="text-base font-semibold" style={{ color: () => colors.foreground }}>
+      <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
         Settings
       </Text>
-      <Text className="text-xs" style={{ color: () => colors.muted }}>
-        Layout: {() => state().active_layout ?? "main"} · Theme: {() => state().theme_name ?? "night"}
+      <Text class="text-xs" style={{ color: colors.muted }}>
+        Layout: {state().active_layout ?? "main"} · Theme: {state().theme_name ?? "night"}
       </Text>
       <Button
-        label={() => `Appearance: ${settings().appearance ?? "dark"}`}
+        label={`Appearance: ${settings().appearance ?? "dark"}`}
         onPress={() => run("theme.toggle", {})}
       />
       <Button
-        label={() => `Copy on select: ${settings().copy_on_select ? "On" : "Off"}`}
+        label={`Copy on select: ${settings().copy_on_select ? "On" : "Off"}`}
         onPress={() => setGlobal("copy_on_select", !settings().copy_on_select)}
       />
       <Button
-        label={() => `Line height: ${settings().line_height ?? 1.45}`}
+        label={`Line height: ${settings().line_height ?? 1.45}`}
         onPress={() =>
           setGlobal("line_height", (settings().line_height ?? 1.45) >= 1.4 ? 1.2 : 1.45)
         }

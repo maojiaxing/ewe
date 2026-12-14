@@ -6,10 +6,11 @@ export interface LinkProps {
   href?: string;
   title?: string;
   openWith?: "system" | "app";
-  disabled?: boolean | (() => boolean);
-  current?: boolean | (() => boolean);
+  disabled?: boolean;
+  current?: boolean;
   accessibilityLabel?: string;
   accessibilityHint?: string;
+  class?: string;
   className?: string;
   style?: Record<string, any>;
   onOpen?: (event: any) => void;
@@ -22,14 +23,14 @@ export interface LinkProps {
  */
 export function Link(props: LinkProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["className", "style"]);
+  const [local, rest] = split(props, ["class", "className", "style"]);
 
   return (
     <NshLink
       {...rest}
-      className={local.className ?? "text-sm"}
+      class={local.class ?? local.className ?? "text-sm"}
       style={{
-        color: () => colors.accent,
+        color: colors.accent,
         ...local.style,
       }}
     />

@@ -1,7 +1,6 @@
 import { host, mount, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
 import { theme } from "ewe";
-import { Input } from "ewe/ui";
+import { Button, Input } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
 
@@ -112,23 +111,23 @@ function SearchFrameMod() {
 
   return (
     <View
-      className="flex-1 flex-col rounded-2xl border"
+      class="flex-1 flex-col rounded-2xl border"
       style={{
-        backgroundColor: () => colors.popover,
-        borderColor: () => colors.border,
+        backgroundColor: colors.popover,
+        borderColor: colors.border,
       }}
     >
       {/* Header: Search input + close */}
-      <View className="flex-row items-center justify-between px-4 pt-3.5 pb-2 gap-2">
-        <View className="flex-1">
+      <View class="flex-row items-center justify-between px-4 pt-3.5 pb-2 gap-2">
+        <View class="flex-1">
           <Input
-            value={() => query()}
+            value={query()}
             placeholder="Search"
             onChangeText={(t: string) => query.set(t)}
             style={{
-              backgroundColor: () => colors.popover,
-              borderColor: () => colors.popover,
-              color: () => colors.foreground,
+              backgroundColor: colors.popover,
+              borderColor: colors.popover,
+              color: colors.foreground,
             }}
           />
         </View>
@@ -137,49 +136,43 @@ function SearchFrameMod() {
 
       {/* Category tabs */}
       <View
-        className="flex-row items-center px-4 pb-3 gap-1.5 border-b"
-        style={{ borderColor: () => colors.border }}
+        class="flex-row items-center px-4 pb-3 gap-1.5 border-b"
+        style={{ borderColor: colors.border }}
       >
         {TABS.map((tab) => (
-          <Button label={tab} onPress={() => activeTab.set(tab)} />
+          <Button label={tab} selected={activeTab() === tab} onPress={() => activeTab.set(tab)} />
         ))}
       </View>
 
       {/* Results body */}
-      <View className="flex-1 flex-col p-4 gap-2">
-        {() => {
-          const list = results();
-          if (list.length === 0) {
-            return (
-              <View className="flex-1 flex-col items-center justify-center gap-3">
-                <Text className="text-sm" style={{ color: () => colors.muted }}>
-                  {activeTab() === "All" ? "No results found" : `No results in ${activeTab()}`}
-                </Text>
-                {activeTab() !== "All" ? (
-                  <Button label="Search all" onPress={() => activeTab.set("All")} />
-                ) : null}
-              </View>
-            );
-          }
-          return (
-            <View className="flex-col gap-1.5">
-              {list.map((item) => (
-                <Button
-                  label={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ""}`}
-                  onPress={item.onSelect}
-                />
-              ))}
-            </View>
-          );
-        }}
+      <View class="flex-1 flex-col p-4 gap-2">
+        {results().length === 0 ? (
+          <View class="flex-1 flex-col items-center justify-center gap-3">
+            <Text class="text-sm" style={{ color: colors.muted }}>
+              {activeTab() === "All" ? "No results found" : `No results in ${activeTab()}`}
+            </Text>
+            {activeTab() !== "All" ? (
+              <Button label="Search all" onPress={() => activeTab.set("All")} />
+            ) : null}
+          </View>
+        ) : (
+          <View class="flex-col gap-1.5">
+            {results().map((item) => (
+              <Button
+                label={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ""}`}
+                onPress={item.onSelect}
+              />
+            ))}
+          </View>
+        )}
       </View>
 
       {/* Footer keyboard hints */}
       <View
-        className="flex-row items-center justify-between px-4 py-2.5 border-t"
-        style={{ borderColor: () => colors.border }}
+        class="flex-row items-center justify-between px-4 py-2.5 border-t"
+        style={{ borderColor: colors.border }}
       >
-        <Text className="text-xs" style={{ color: () => colors.dim }}>
+        <Text class="text-xs" style={{ color: colors.dim }}>
           Close [Esc] · Change type [← →] · Filters [/]
         </Text>
         <Button label="Compose [Tab]" onPress={composeNew} />

@@ -64,12 +64,26 @@ declare module "ewe" {
    */
   export function themeMeta(): ThemeMeta;
 
+  export interface ButtonProps {
+    label?: string;
+    children?: any;
+    disabled?: boolean;
+    selected?: boolean;
+    busy?: boolean;
+    class?: string;
+    className?: string;
+    style?: Record<string, any>;
+    onPress?: () => void;
+    [key: string]: any;
+  }
+
   export interface InputProps {
-    value?: string | (() => string);
+    value?: string;
     defaultValue?: string;
     placeholder?: string;
-    disabled?: boolean | (() => boolean);
+    disabled?: boolean;
     multiline?: boolean;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onChange?: (event: { value: string }) => void;
@@ -82,10 +96,11 @@ declare module "ewe" {
     href?: string;
     title?: string;
     openWith?: "system" | "app";
-    disabled?: boolean | (() => boolean);
-    current?: boolean | (() => boolean);
+    disabled?: boolean;
+    current?: boolean;
     accessibilityLabel?: string;
     accessibilityHint?: string;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onOpen?: (event: any) => void;
@@ -101,19 +116,23 @@ declare module "ewe" {
   }
 
   export interface SelectProps {
-    items: SelectItem[] | (() => SelectItem[]);
-    value?: string | null | (() => string | null);
+    items: SelectItem[];
+    value?: string | null;
     defaultValue?: string;
     placeholder?: string;
     searchable?: boolean;
     searchPlaceholder?: string;
     cleanable?: boolean;
-    disabled?: boolean | (() => boolean);
+    disabled?: boolean;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onChange?: (value: string | null) => void;
     [key: string]: any;
   }
+
+  /** Themed button wrapping `nsh/base` `<Button />`. */
+  export function Button(props: ButtonProps): any;
 
   /** Themed text input wrapping `nsh/base` `<Input />`. */
   export function Input(props: InputProps): any;
@@ -190,12 +209,26 @@ declare module "ewe/theme" {
 }
 
 declare module "ewe/ui" {
+  export interface ButtonProps {
+    label?: string;
+    children?: any;
+    disabled?: boolean;
+    selected?: boolean;
+    busy?: boolean;
+    class?: string;
+    className?: string;
+    style?: Record<string, any>;
+    onPress?: () => void;
+    [key: string]: any;
+  }
+
   export interface InputProps {
-    value?: string | (() => string);
+    value?: string;
     defaultValue?: string;
     placeholder?: string;
-    disabled?: boolean | (() => boolean);
+    disabled?: boolean;
     multiline?: boolean;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onChange?: (event: { value: string }) => void;
@@ -208,10 +241,11 @@ declare module "ewe/ui" {
     href?: string;
     title?: string;
     openWith?: "system" | "app";
-    disabled?: boolean | (() => boolean);
-    current?: boolean | (() => boolean);
+    disabled?: boolean;
+    current?: boolean;
     accessibilityLabel?: string;
     accessibilityHint?: string;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onOpen?: (event: any) => void;
@@ -227,19 +261,23 @@ declare module "ewe/ui" {
   }
 
   export interface SelectProps {
-    items: SelectItem[] | (() => SelectItem[]);
-    value?: string | null | (() => string | null);
+    items: SelectItem[];
+    value?: string | null;
     defaultValue?: string;
     placeholder?: string;
     searchable?: boolean;
     searchPlaceholder?: string;
     cleanable?: boolean;
-    disabled?: boolean | (() => boolean);
+    disabled?: boolean;
+    class?: string;
     className?: string;
     style?: Record<string, any>;
     onChange?: (value: string | null) => void;
     [key: string]: any;
   }
+
+  /** Themed button wrapping `nsh/base` `<Button />`. */
+  export function Button(props: ButtonProps): any;
 
   /** Themed text input wrapping `nsh/base` `<Input />`. */
   export function Input(props: InputProps): any;

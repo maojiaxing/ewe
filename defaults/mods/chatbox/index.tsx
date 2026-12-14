@@ -1,7 +1,6 @@
-import { host, mount, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
+import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme } from "ewe";
-import { Input, Select } from "ewe/ui";
+import { Button, Input, Select } from "ewe/ui";
 
 type ToolStep = {
   kind?: string;
@@ -257,27 +256,27 @@ function ChatboxMod() {
   const isRunning = () => sending() || conversation().turn_state === "running";
 
   const renderComposer = (docked: boolean) => (
-    <View className="flex-col w-full gap-2">
+    <View class="flex-col w-full gap-2">
       <View
-        className="flex-col rounded-2xl border p-3 gap-2"
+        class="flex-col rounded-2xl border p-3 gap-2"
         style={{
-          backgroundColor: () => colors.raised,
-          borderColor: () => colors.border,
+          backgroundColor: colors.raised,
+          borderColor: colors.border,
         }}
       >
         <Input
           multiline
-          value={() => draft()}
+          value={draft()}
           placeholder={docked ? "Type / for commands" : "How can I help you today? (@bot to mention)"}
           onChangeText={(t: string) => draft.set(t)}
           onSubmit={sendMessage}
           style={{
-            backgroundColor: () => colors.raised,
-            color: () => colors.foreground,
-            borderColor: () => colors.raised,
+            backgroundColor: colors.raised,
+            color: colors.foreground,
+            borderColor: colors.raised,
           }}
         />
-        <View className="flex-row items-center justify-between">
+        <View class="flex-row items-center justify-between">
           <Button
             label="+"
             onPress={() => {
@@ -285,37 +284,35 @@ function ChatboxMod() {
               if (!cur.startsWith("/")) draft.set(`/${cur}`);
             }}
           />
-          {() =>
-            isRunning() ? (
-              <Button label="■" onPress={cancelTurn} />
-            ) : (
-              <Button label="↑" onPress={sendMessage} />
-            )
-          }
+          {isRunning() ? (
+            <Button label="■" onPress={cancelTurn} />
+          ) : (
+            <Button label="↑" onPress={sendMessage} />
+          )}
         </View>
       </View>
 
-      <View className="flex-row items-center justify-between px-1 gap-2">
+      <View class="flex-row items-center justify-between px-1 gap-2">
         {!docked ? (
           <Select
-            items={projectOptions}
-            value={() => selectedProjectId() ?? ""}
+            items={projectOptions()}
+            value={selectedProjectId() ?? null}
             placeholder="Project or folder"
             onChange={(val: string | null) => selectedProjectId.set(val || null)}
           />
         ) : (
-          <View className="flex-1" />
+          <View class="flex-1" />
         )}
-        <View className="flex-row items-center gap-2">
+        <View class="flex-row items-center gap-2">
           <Select
-            items={modelOptions}
-            value={() => selectedBotTag() ?? ""}
+            items={modelOptions()}
+            value={selectedBotTag() ?? null}
             placeholder="Default model"
             onChange={(val: string | null) => selectedBotTag.set(val || null)}
           />
           {docked ? (
             <Button
-              label={() => (conversation().permission_mode === "auto" ? "Auto" : "Manual")}
+              label={conversation().permission_mode === "auto" ? "Auto" : "Manual"}
               onPress={togglePermissionMode}
             />
           ) : null}
@@ -328,214 +325,199 @@ function ChatboxMod() {
 
   return (
     <View
-      className="flex-1 flex-col"
-      style={{ backgroundColor: () => colors.background }}
+      class="flex-1 flex-col"
+      style={{ backgroundColor: colors.background }}
     >
       {/* Top chrome when sidebar is collapsed or session active */}
-      {() =>
-        sidebarHidden() || conversation().messages.length > 0 ? (
-          <View
-            className="flex-row items-center justify-between px-4 py-2.5 border-b"
-            style={{ borderColor: () => colors.border }}
-          >
-            <View className="flex-row items-center gap-2">
-              {() =>
-                sidebarHidden() ? (
-                  <Button
-                    label="◫"
-                    onPress={() =>
-                      host.call("v1.command.run", {
-                        name: "layout.toggle",
-                        args: { id: "sidebar" },
-                      })
-                    }
-                  />
-                ) : null
-              }
-              <Text className="text-sm font-medium" style={{ color: () => colors.foreground }}>
-                {() => conversation().title || ""}
+      {sidebarHidden() || conversation().messages.length > 0 ? (
+        <View
+          class="flex-row items-center justify-between px-4 py-2.5 border-b"
+          style={{ borderColor: colors.border }}
+        >
+          <View class="flex-row items-center gap-2">
+            {sidebarHidden() ? (
+              <Button
+                label="◫"
+                onPress={() =>
+                  host.call("v1.command.run", {
+                    name: "layout.toggle",
+                    args: { id: "sidebar" },
+                  })
+                }
+              />
+            ) : null}
+            <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+              {conversation().title || ""}
+            </Text>
+          </View>
+          {conversation().messages.length > 0 ? (
+            <Button
+              label={inspectorOpen() ? "Hide Panel" : "Show Panel"}
+              onPress={() => inspectorOpen.update((v) => !v)}
+            />
+          ) : null}
+        </View>
+      ) : null}
+
+      {conversation().messages.length === 0 ? (
+        <View class="flex-1 flex-col items-center justify-center px-6">
+          <View class="flex-col items-center w-full gap-6" style={{ maxWidth: 680 }}>
+            <View class="flex-row items-center gap-3">
+              <Text class="text-3xl font-bold" style={{ color: colors.accent }}>
+                ✳
+              </Text>
+              <Text class="text-3xl" style={{ color: colors.foreground }}>
+                {getGreeting()}
               </Text>
             </View>
-            {() =>
-              conversation().messages.length > 0 ? (
-                <Button
-                  label={() => (inspectorOpen() ? "Hide Panel" : "Show Panel")}
-                  onPress={() => inspectorOpen.update((v) => !v)}
-                />
-              ) : null
-            }
+            {renderComposer(false)}
           </View>
-        ) : null
-      }
-
-      {() =>
-        conversation().messages.length === 0 ? (
-          <View className="flex-1 flex-col items-center justify-center px-6">
-            <View className="flex-col items-center w-full gap-6" style={{ maxWidth: 680 }}>
-              <View className="flex-row items-center gap-3">
-                <Text className="text-3xl font-bold" style={{ color: () => colors.accent }}>
-                  ✳
-                </Text>
-                <Text className="text-3xl" style={{ color: () => colors.foreground }}>
-                  {getGreeting()}
-                </Text>
-              </View>
-              {renderComposer(false)}
-            </View>
-          </View>
-        ) : (
-          <View className="flex-1 flex-row">
-            {/* Left chat thread */}
-            <View className="flex-1 flex-col items-center px-6 pb-4">
-              <View className="flex-1 flex-col w-full gap-3 py-3" style={{ maxWidth: 760 }}>
-                {() =>
-                  conversation().messages.map((m) => (
-                    <View
-                      className="p-3 rounded-xl gap-1"
-                      style={{
-                        backgroundColor: () =>
-                          m.role === "user" ? colors.raised : colors.background,
-                      }}
-                    >
-                      {m.steps && m.steps.length > 0 ? (
-                        <View className="flex-col gap-1">
-                          <Text className="text-xs" style={{ color: () => colors.dim }}>
-                            {summarizeToolSteps(m.steps)} ›
+        </View>
+      ) : (
+        <View class="flex-1 flex-row">
+          {/* Left chat thread */}
+          <View class="flex-1 flex-col items-center px-6 pb-4">
+            <Scroll class="flex-1 w-full">
+              <View class="flex-col w-full gap-3 py-3" style={{ maxWidth: 760 }}>
+                {conversation().messages.map((m) => (
+                  <View
+                    class="p-3 rounded-xl gap-1"
+                    style={{
+                      backgroundColor: m.role === "user" ? colors.raised : colors.background,
+                    }}
+                  >
+                    {m.steps && m.steps.length > 0 ? (
+                      <View class="flex-col gap-1">
+                        <Text class="text-xs" style={{ color: colors.dim }}>
+                          {summarizeToolSteps(m.steps)} ›
+                        </Text>
+                        {m.steps.map((st) => (
+                          <Text class="text-xs" style={{ color: colors.muted }}>
+                            {st.label}
+                            {st.target ? ` ${st.target}` : ""}
+                            {st.meta ? (st.meta.startsWith("(") ? ` ${st.meta}` : ` · ${st.meta}`) : ""}
+                            {st.status === "failed" ? " Failed" : st.status === "blocked" ? " Blocked" : ""}
                           </Text>
-                          {m.steps.map((st) => (
-                            <Text className="text-xs" style={{ color: () => colors.muted }}>
-                              {st.label}
-                              {st.target ? ` ${st.target}` : ""}
-                              {st.meta ? (st.meta.startsWith("(") ? ` ${st.meta}` : ` · ${st.meta}`) : ""}
-                              {st.status === "failed" ? " Failed" : st.status === "blocked" ? " Blocked" : ""}
-                            </Text>
-                          ))}
-                        </View>
-                      ) : null}
-                      <Text className="text-sm" style={{ color: () => colors.foreground }}>
-                        {m.content}
-                      </Text>
-                    </View>
-                  ))
-                }
-
-                {() =>
-                  conversation().pending_permissions.map((perm) => (
-                    <View
-                      className="p-3 rounded-xl border gap-2"
-                      style={{
-                        backgroundColor: () => colors.popover,
-                        borderColor: () => colors.accent,
-                      }}
-                    >
-                      <Text className="text-xs font-semibold" style={{ color: () => colors.foreground }}>
-                        Permission required: {perm.summary}
-                      </Text>
-                      <View className="flex-row gap-2">
-                        <Button label="Allow" onPress={() => approve(perm.request_id, true)} />
-                        <Button label="Deny" onPress={() => approve(perm.request_id, false)} />
+                        ))}
                       </View>
+                    ) : null}
+                    <Text class="text-sm" style={{ color: colors.foreground }}>
+                      {m.content}
+                    </Text>
+                  </View>
+                ))}
+
+                {conversation().pending_permissions.map((perm) => (
+                  <View
+                    class="p-3 rounded-xl border gap-2"
+                    style={{
+                      backgroundColor: colors.popover,
+                      borderColor: colors.accent,
+                    }}
+                  >
+                    <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+                      Permission required: {perm.summary}
+                    </Text>
+                    <View class="flex-row gap-2">
+                      <Button label="Allow" onPress={() => approve(perm.request_id, true)} />
+                      <Button label="Deny" onPress={() => approve(perm.request_id, false)} />
                     </View>
-                  ))
-                }
+                  </View>
+                ))}
               </View>
+            </Scroll>
 
-              <View className="w-full" style={{ maxWidth: 760 }}>
-                {renderComposer(true)}
-              </View>
+            <View class="w-full" style={{ maxWidth: 760 }}>
+              {renderComposer(true)}
             </View>
+          </View>
 
-            {/* Right Environment / Context / Changes inspector panel */}
-            {() =>
-              inspectorOpen() ? (
-                <View
-                  className="flex-col p-4 gap-4 border-l"
-                  style={{
-                    width: 268,
-                    borderColor: () => colors.border,
-                    backgroundColor: () => colors.background,
+          {/* Right Environment / Context / Changes inspector panel */}
+          {inspectorOpen() ? (
+            <View
+              class="flex-col p-4 gap-4 border-l"
+              style={{
+                width: 268,
+                borderColor: colors.border,
+                backgroundColor: colors.background,
+              }}
+            >
+              <View class="flex-col gap-1.5">
+                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
+                  Environment
+                </Text>
+                <Text class="text-xs" style={{ color: colors.foreground }}>
+                  This computer
+                </Text>
+                <Text class="text-xs" style={{ color: colors.muted }}>
+                  Branch: {conversation().branch || "main"}
+                </Text>
+                <Button
+                  label="Instructions (AGENTS.md)"
+                  onPress={() => {
+                    const proj = projects().find((p) => p.id === selectedProjectId());
+                    instructionsDraft.set(proj?.instructions || "");
+                    instructionsOpen.update((v) => !v);
                   }}
-                >
-                  <View className="flex-col gap-1.5">
-                    <Text className="text-xs font-semibold" style={{ color: () => colors.dim }}>
-                      Environment
+                />
+                {instructionsOpen() ? (
+                  <View
+                    class="flex-col p-2.5 gap-2 rounded-lg border"
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+                      Instructions · AGENTS.md
                     </Text>
-                    <Text className="text-xs" style={{ color: () => colors.foreground }}>
-                      This computer
-                    </Text>
-                    <Text className="text-xs" style={{ color: () => colors.muted }}>
-                      Branch: {() => conversation().branch || "main"}
-                    </Text>
+                    <Input
+                      multiline
+                      value={instructionsDraft()}
+                      placeholder="# AGENTS.md"
+                      onChangeText={(t: string) => instructionsDraft.set(t)}
+                    />
                     <Button
-                      label="Instructions (AGENTS.md)"
-                      onPress={() => {
-                        const proj = projects().find((p) => p.id === selectedProjectId());
-                        instructionsDraft.set(proj?.instructions || "");
-                        instructionsOpen.update((v) => !v);
+                      label="Save"
+                      onPress={async () => {
+                        const existing = projects().find((p) => p.id === selectedProjectId());
+                        const id = existing ? existing.id : `proj-${Date.now()}`;
+                        await host.call("v1.projects.upsert", {
+                          id,
+                          name: existing ? existing.name : (conversation().branch || "Workspace"),
+                          description: "",
+                          instructions: instructionsDraft(),
+                          workspace_path: existing?.workspace_path ?? null,
+                          knowledge_refs: ["AGENTS.md"],
+                        });
+                        selectedProjectId.set(id);
+                        instructionsOpen.set(false);
+                        await refresh();
                       }}
                     />
-                    {() =>
-                      instructionsOpen() ? (
-                        <View
-                          className="flex-col p-2.5 gap-2 rounded-lg border"
-                          style={{
-                            backgroundColor: () => colors.surface,
-                            borderColor: () => colors.border,
-                          }}
-                        >
-                          <Text className="text-xs font-semibold" style={{ color: () => colors.foreground }}>
-                            Instructions · AGENTS.md
-                          </Text>
-                          <Input
-                            multiline
-                            value={() => instructionsDraft()}
-                            placeholder="# AGENTS.md"
-                            onChangeText={(t: string) => instructionsDraft.set(t)}
-                          />
-                          <Button
-                            label="Save"
-                            onPress={async () => {
-                              const existing = projects().find((p) => p.id === selectedProjectId());
-                              const id = existing ? existing.id : `proj-${Date.now()}`;
-                              await host.call("v1.projects.upsert", {
-                                id,
-                                name: existing ? existing.name : (conversation().branch || "Workspace"),
-                                description: "",
-                                instructions: instructionsDraft(),
-                                workspace_path: existing?.workspace_path ?? null,
-                                knowledge_refs: ["AGENTS.md"],
-                              });
-                              selectedProjectId.set(id);
-                              instructionsOpen.set(false);
-                              await refresh();
-                            }}
-                          />
-                        </View>
-                      ) : null
-                    }
                   </View>
-                  <View className="flex-col gap-1 border-t pt-3" style={{ borderColor: () => colors.border }}>
-                    <Text className="text-xs font-semibold" style={{ color: () => colors.dim }}>
-                      Context
-                    </Text>
-                    <Text className="text-xs" style={{ color: () => colors.muted }}>
-                      ~{() => conversation().context_tokens || 0} tokens · {() => conversation().messages.length} msgs
-                    </Text>
-                  </View>
-                  <View className="flex-col gap-1.5 border-t pt-3" style={{ borderColor: () => colors.border }}>
-                    <Text className="text-xs font-semibold" style={{ color: () => colors.dim }}>
-                      Changes
-                    </Text>
-                    <Text className="text-xs" style={{ color: () => colors.muted }}>
-                      +{() => conversation().diff_added || 0} / -{() => conversation().diff_removed || 0}
-                    </Text>
-                  </View>
-                </View>
-              ) : null
-            }
-          </View>
-        )
-      }
+                ) : null}
+              </View>
+              <View class="flex-col gap-1 border-t pt-3" style={{ borderColor: colors.border }}>
+                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
+                  Context
+                </Text>
+                <Text class="text-xs" style={{ color: colors.muted }}>
+                  ~{conversation().context_tokens || 0} tokens · {conversation().messages.length} msgs
+                </Text>
+              </View>
+              <View class="flex-col gap-1.5 border-t pt-3" style={{ borderColor: colors.border }}>
+                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
+                  Changes
+                </Text>
+                <Text class="text-xs" style={{ color: colors.muted }}>
+                  +{conversation().diff_added || 0} / -{conversation().diff_removed || 0}
+                </Text>
+              </View>
+            </View>
+          ) : null}
+        </View>
+      )}
     </View>
   );
 }

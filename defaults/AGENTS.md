@@ -12,11 +12,11 @@
 在任意 Mod 中直接 `import` 后同步调用主题与公共组件：
 ```tsx
 import { theme, themeMeta } from "ewe";
-import { Input, Link, Select } from "ewe/ui";
+import { Button, Input, Link, Select } from "ewe/ui";
 
 const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
 ```
-基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Input`、`Link`、`Select`）自动注入 `theme()` 语义色。
+基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Button`、`Input`、`Link`、`Select`）自动注入 `theme()` 语义色。
 
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
 - `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。

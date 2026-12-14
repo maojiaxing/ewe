@@ -3,11 +3,12 @@ import { Input as NshInput } from "nsh/base";
 import { theme } from "../theme";
 
 export interface InputProps {
-  value?: string | (() => string);
+  value?: string;
   defaultValue?: string;
   placeholder?: string;
-  disabled?: boolean | (() => boolean);
+  disabled?: boolean;
   multiline?: boolean;
+  class?: string;
   className?: string;
   style?: Record<string, any>;
   onChange?: (event: { value: string }) => void;
@@ -21,7 +22,7 @@ export interface InputProps {
  */
 export function Input(props: InputProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["className", "style", "onChange", "onChangeText"]);
+  const [local, rest] = split(props, ["class", "className", "style", "onChange", "onChangeText"]);
 
   const handleChange =
     local.onChange || local.onChangeText
@@ -36,11 +37,11 @@ export function Input(props: InputProps) {
     <NshInput
       {...rest}
       onChange={handleChange}
-      className={local.className ?? "px-2.5 py-1.5 rounded-md border text-sm"}
+      class={local.class ?? local.className ?? "px-2.5 py-1.5 rounded-md border text-sm"}
       style={{
-        backgroundColor: () => colors.input,
-        color: () => colors.foreground,
-        borderColor: () => colors.border,
+        backgroundColor: colors.input,
+        color: colors.foreground,
+        borderColor: colors.border,
         ...local.style,
       }}
     />

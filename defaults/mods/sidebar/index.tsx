@@ -1,7 +1,6 @@
 import { host, mount, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
 import { theme } from "ewe";
-import { Input } from "ewe/ui";
+import { Button, Input } from "ewe/ui";
 
 type SessionSummary = {
   id: string;
@@ -87,38 +86,32 @@ function SidebarMod() {
 
   return (
     <View
-      className="flex-1 flex-col border-r"
+      class="flex-1 flex-col border-r"
       style={{
-        backgroundColor: () => colors.chrome,
-        borderColor: () => colors.border,
+        backgroundColor: colors.chrome,
+        borderColor: colors.border,
       }}
     >
       {/* Top utility bar */}
-      <View className="flex-row items-center justify-between px-2.5 pt-2.5 pb-1.5 gap-1">
-        <View className="flex-row items-center gap-1">
+      <View class="flex-row items-center justify-between px-2.5 pt-2.5 pb-1.5 gap-1">
+        <View class="flex-row items-center gap-1">
           <Button label="≡" onPress={() => run("frame.open", { screen: "palette" })} />
           <Button label="◫" onPress={() => run("layout.toggle", { id: "sidebar" })} />
         </View>
         <View
-          className="flex-row items-center rounded-lg p-0.5 border"
+          class="flex-row items-center rounded-lg p-0.5 border"
           style={{
-            backgroundColor: () => colors.surface,
-            borderColor: () => colors.border,
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
           }}
         >
-          <Button
-            label="Chat"
-            onPress={() => mode.set("chat")}
-          />
-          <Button
-            label="</>"
-            onPress={() => mode.set("code")}
-          />
+          <Button label="Chat" onPress={() => mode.set("chat")} />
+          <Button label="</>" onPress={() => mode.set("code")} />
         </View>
       </View>
 
       {/* Primary navigation */}
-      <View className="flex-col px-2 py-1 gap-1">
+      <View class="flex-col px-2 py-1 gap-1">
         <Button label="+ New" onPress={startNewSession} />
         <Button label="Search" onPress={() => run("frame.open", { screen: "search" })} />
         <Button
@@ -131,69 +124,54 @@ function SidebarMod() {
       </View>
 
       {/* Inline Projects panel */}
-      {() =>
-        activeNav() === "projects" ? (
-          <View className="flex-col px-3 py-2 gap-1.5">
-            <Text className="text-xs font-semibold" style={{ color: () => colors.muted }}>
-              Projects ({() => projects().length})
-            </Text>
-            <Input
-              value={() => newProjectName()}
-              placeholder="New project name..."
-              onChangeText={(t: string) => newProjectName.set(t)}
-              onSubmit={addQuickProject}
-            />
-            <Button label="+ Create" onPress={addQuickProject} />
-          </View>
-        ) : null
-      }
+      {activeNav() === "projects" ? (
+        <View class="flex-col px-3 py-2 gap-1.5">
+          <Text class="text-xs font-semibold" style={{ color: colors.muted }}>
+            Projects ({projects().length})
+          </Text>
+          <Input
+            value={newProjectName()}
+            placeholder="New project name..."
+            onChangeText={(t: string) => newProjectName.set(t)}
+            onSubmit={addQuickProject}
+          />
+          <Button label="+ Create" onPress={addQuickProject} />
+        </View>
+      ) : null}
 
       {/* Recents */}
-      <View className="flex-1 flex-col px-3 pt-3 gap-1.5">
+      <View class="flex-1 flex-col px-3 pt-3 gap-1.5">
         <Button
-          label={() => (recentsOpen() ? "Recents ⌄" : "Recents ›")}
+          label={recentsOpen() ? "Recents ⌄" : "Recents ›"}
           onPress={() => recentsOpen.update((v) => !v)}
         />
-        <Button
-          label="View all"
-          onPress={() => run("frame.open", { screen: "search" })}
-        />
-        {() => {
-          if (!recentsOpen()) return null;
-          const items = sessions();
-          if (items.length === 0) {
-            return (
-              <Text className="text-xs mt-1" style={{ color: () => colors.dim }}>
-                Sessions you start will show up here.
-              </Text>
-            );
-          }
-          return (
-            <View className="flex-col gap-1 mt-1">
-              {items.map((item) => (
+        <Button label="View all" onPress={() => run("frame.open", { screen: "search" })} />
+        {recentsOpen() ? (
+          sessions().length === 0 ? (
+            <Text class="text-xs mt-1" style={{ color: colors.dim }}>
+              Sessions you start will show up here.
+            </Text>
+          ) : (
+            <View class="flex-col gap-1 mt-1">
+              {sessions().map((item) => (
                 <Button
                   label={item.title || item.id}
+                  selected={activeConversationId() === item.id}
                   onPress={() => openSession(item.id)}
                 />
               ))}
             </View>
-          );
-        }}
+          )
+        ) : null}
       </View>
 
       {/* Bottom account / settings footer */}
       <View
-        className="flex-row items-center justify-between px-3 py-2.5 border-t"
-        style={{ borderColor: () => colors.border }}
+        class="flex-row items-center justify-between px-3 py-2.5 border-t"
+        style={{ borderColor: colors.border }}
       >
-        <Button
-          label="ewe"
-          onPress={() => run("frame.open", { screen: "settings" })}
-        />
-        <Button
-          label="Theme"
-          onPress={() => run("theme.toggle", {})}
-        />
+        <Button label="ewe" onPress={() => run("frame.open", { screen: "settings" })} />
+        <Button label="Theme" onPress={() => run("theme.toggle", {})} />
       </View>
     </View>
   );

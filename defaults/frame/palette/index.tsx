@@ -1,7 +1,6 @@
 import { host, mount, signal, Text, View } from "nsh";
-import { Button } from "nsh/base";
 import { theme } from "ewe";
-import { Input } from "ewe/ui";
+import { Button, Input } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", action: "agent.new" as const },
@@ -32,26 +31,26 @@ function CommandPaletteFrame() {
 
   return (
     <View
-      className="flex-1 p-4 gap-2.5 rounded-xl border"
+      class="flex-1 p-4 gap-2.5 rounded-xl border"
       style={{
-        backgroundColor: () => colors.popover,
-        borderColor: () => colors.border,
+        backgroundColor: colors.popover,
+        borderColor: colors.border,
       }}
     >
-      <Text className="text-sm font-semibold" style={{ color: () => colors.foreground }}>
+      <Text class="text-sm font-semibold" style={{ color: colors.foreground }}>
         Command Palette
       </Text>
       <Input
-        value={() => query()}
+        value={query()}
         placeholder="Type a command..."
         onChangeText={(t: string) => query.set(t)}
       />
-      <View className="flex-col gap-1.5">
-        {() =>
-          COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map((cmd) => (
+      <View class="flex-col gap-1.5">
+        {COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map(
+          (cmd) => (
             <Button label={cmd.label} onPress={() => exec(cmd)} />
-          ))
-        }
+          ),
+        )}
       </View>
       <Button
         label="Close (Esc)"
