@@ -144,7 +144,8 @@ where
 
 /// 将只读的出厂默认配置目录（如 `./defaults`）中的基础配置种子复制到用户 XDG `config_dir`：
 /// - 绝不修改 `shipped_dir`；
-/// - 绝不覆盖用户已有的 `settings.json` / `keys.json` / `layouts/*.json` / `themes/*.json`。
+/// - 保留用户自定义的 `settings.json` / `keys.json` / `layouts/*.json` / `themes/*.json`；
+/// - 若检测到旧版实验性 Demo 遗留配置（引用已移除的 `tabbar`/`statusbar`/`workspace`/`inspector`/`focus`），自动平滑升级为新版默认配置。
 pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Result<()> {
     fs::create_dir_all(config_dir)?;
 
@@ -152,12 +153,38 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
         return Ok(());
     }
 
-    for file in ["settings.json", "keys.json"] {
-        let src = shipped_dir.join(file);
-        let dst = config_dir.join(file);
-        if src.is_file() && !dst.exists() {
-            fs::copy(&src, &dst).with_context(|| {
-                format!("初始化默认配置文件失败: {} -> {}", src.display(), dst.display())
+    let settings_src = shipped_dir.join("settings.json");
+    let settings_dst = config_dir.join("settings.json");
+    if settings_src.is_file() {
+        if !settings_dst.exists() || is_legacy_demo_settings(&settings_dst) {
+            if settings_dst.exists() {
+                log::info!(
+                    "[config-migrate] 检测到旧版实验性 settings.json，已升级为新版默认配置"
+                );
+            }
+            fs::copy(&settings_src, &settings_dst).with_context(|| {
+                format!(
+                    "初始化默认配置文件失败: {} -> {}",
+                    settings_src.display(),
+                    settings_dst.display()
+                )
+            })?;
+        }
+    }
+
+    let keys_src = shipped_dir.join("keys.json");
+    let keys_dst = config_dir.join("keys.json");
+    if keys_src.is_file() {
+        if !keys_dst.exists() || is_legacy_demo_keys(&keys_dst) {
+            if keys_dst.exists() {
+                log::info!("[config-migrate] 检测到旧版实验性 keys.json，已升级为新版快捷键配置");
+            }
+            fs::copy(&keys_src, &keys_dst).with_context(|| {
+                format!(
+                    "初始化默认配置文件失败: {} -> {}",
+                    keys_src.display(),
+                    keys_dst.display()
+                )
             })?;
         }
     }
@@ -169,6 +196,11 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
             continue;
         }
         fs::create_dir_all(&dst_dir)?;
+
+        if sub == "layouts" {
+            migrate_legacy_demo_layouts(&src_dir, &dst_dir)?;
+        }
+
         if has_json_files(&dst_dir)? {
             continue;
         }
@@ -188,6 +220,97 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
     }
 
     Ok(())
+}
+
+const REMOVED_DEMO_MODS: &[&str] = &["tabbar", "statusbar", "workspace", "inspector"];
+
+fn json_references_removed_demo_mods(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(m) = map.get("mod").and_then(|v| v.as_str()) {
+                if REMOVED_DEMO_MODS.contains(&m) {
+                    return true;
+                }
+            }
+            map.values().any(json_references_removed_demo_mods)
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(json_references_removed_demo_mods),
+        _ => false,
+    }
+}
+
+fn layout_file_uses_removed_demo_mods(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    json_references_removed_demo_mods(&val)
+}
+
+fn migrate_legacy_demo_layouts(src_dir: &Path, dst_dir: &Path) -> Result<()> {
+    let focus_dst = dst_dir.join("focus.json");
+    if focus_dst.is_file()
+        && !src_dir.join("focus.json").exists()
+        && layout_file_uses_removed_demo_mods(&focus_dst)
+    {
+        let _ = fs::remove_file(&focus_dst);
+        log::info!("[config-migrate] 已清理旧版实验性布局 focus.json");
+    }
+
+    let main_src = src_dir.join("main.json");
+    let main_dst = dst_dir.join("main.json");
+    if main_src.is_file() && main_dst.is_file() && layout_file_uses_removed_demo_mods(&main_dst) {
+        fs::copy(&main_src, &main_dst).with_context(|| {
+            format!(
+                "迁移旧版实验性布局失败: {} -> {}",
+                main_src.display(),
+                main_dst.display()
+            )
+        })?;
+        log::info!("[config-migrate] 检测到旧版实验性 main.json，已升级为默认双栏布局");
+    }
+    Ok(())
+}
+
+fn is_legacy_demo_keys(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(global) = val.get("global").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    global.values().any(|target| {
+        let s = target.to_string();
+        s.contains("\"workspace-a\"")
+            || s.contains("\"workspace-b\"")
+            || (s.contains("\"layout.switch\"") && s.contains("\"focus\""))
+    })
+}
+
+fn is_legacy_demo_settings(path: &Path) -> bool {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return false;
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    let Some(layouts) = val.get("layouts").and_then(|v| v.as_object()) else {
+        return false;
+    };
+    let has_demo_focus = layouts
+        .get("focus")
+        .and_then(|v| v.get("dimUnfocused"))
+        .is_some();
+    let has_demo_density = layouts
+        .get("main")
+        .and_then(|v| v.get("density"))
+        .is_some();
+    has_demo_focus && has_demo_density
 }
 
 fn has_json_files(dir: &Path) -> Result<bool> {
@@ -299,6 +422,55 @@ mod tests {
         assert!(config.join("keys.json").is_file());
         assert!(config.join("layouts").join("main.json").is_file());
         assert!(config.join("themes").join("light.json").is_file());
+
+        let _ = fs::remove_dir_all(&shipped);
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn migrates_legacy_experimental_demo_configs_to_new_defaults() {
+        let shipped = temp_dir("ewe-shipped-mig");
+        let config = temp_dir("ewe-config-mig");
+
+        fs::create_dir_all(shipped.join("layouts")).unwrap();
+        fs::create_dir_all(config.join("layouts")).unwrap();
+
+        fs::write(shipped.join("settings.json"), r#"{"appearance":"dark","layouts":{"main":{"compactSidebar":false}}}"#).unwrap();
+        fs::write(shipped.join("keys.json"), r#"{"global":{"mod+k":["frame.open",{"screen":"search"}]}}"#).unwrap();
+        fs::write(
+            shipped.join("layouts/main.json"),
+            r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"sidebar","content":{"mod":"sidebar"}},{"type":"block","id":"chatbox","content":{"mod":"chatbox"}}]}}"#,
+        )
+        .unwrap();
+
+        // 模拟用户目录中残留的旧版实验性 demo 配置
+        fs::write(
+            config.join("settings.json"),
+            r#"{"appearance":"light","layouts":{"focus":{"dimUnfocused":true},"main":{"density":"tight"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("keys.json"),
+            r#"{"global":{"mod+1":["stack.select",{"stackId":"main-stack","blockId":"workspace-a"}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("layouts/main.json"),
+            r#"{"name":"main","root":{"type":"column","id":"root-col","children":[{"type":"block","id":"topbar","content":{"mod":"tabbar"}},{"type":"block","id":"ws","content":{"mod":"workspace"}}]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            config.join("layouts/focus.json"),
+            r#"{"name":"focus","root":{"type":"block","id":"ws","content":{"mod":"workspace"}}}"#,
+        )
+        .unwrap();
+
+        seed_config_from_defaults(&shipped, &config).unwrap();
+
+        assert!(fs::read_to_string(config.join("settings.json")).unwrap().contains("\"dark\""));
+        assert!(fs::read_to_string(config.join("keys.json")).unwrap().contains("\"mod+k\""));
+        assert!(fs::read_to_string(config.join("layouts/main.json")).unwrap().contains("\"chatbox\""));
+        assert!(!config.join("layouts/focus.json").exists());
 
         let _ = fs::remove_dir_all(&shipped);
         let _ = fs::remove_dir_all(&config);
