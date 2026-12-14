@@ -1,17 +1,246 @@
-//! NSH 原生声明式布局递归渲染器（仅桌面端使用）：
-//! 将 `ewe-shell` 的生效 `LayoutDocument`、悬浮层与 `active_frame_screen` 映射为 `nsh_core::AnyElement`。
+//! NSH 原生声明式布局递归渲染器与桌面壳层 `Root` 组件（仅桌面端使用）：
+//! - 将 `ewe-shell` 的生效 `LayoutDocument`、悬浮层与 `active_frame_screen` 映射为 `nsh_core::AnyElement`；
+//! - 提供 `build_host_root` 构造响应式 `nsh_core::element::Root`，监听 `ewe.shell.refresh` 仅在结构变更时重排布局；
+//! - 自动绑定 `keys.json` 全局快捷键与 `Escape` 关闭当前 Frame Screen。
 
+use crate::bootstrap::AppContext;
+use ewe_core::host::{CommandInvocation, host_methods};
 use ewe_shell::{
+    engine::ShellEngine,
     layout::{BlockContent, FloatingBlock, LayoutDocument, LayoutNode, NodeSize, PaneFrame, node_id},
     theme::ResolvedTheme,
 };
+use nsh_core::element::Root;
 use nsh_core::prelude::*;
 use serde_json::json;
+use std::cell::RefCell;
+use std::sync::{Arc, RwLock};
+use tokio::runtime::Handle;
+
+/// 桌面宿主 `HostChannel` 用于通知壳层 Root 检查布局/主题/弹窗变更的事件名。
+pub const HOST_REFRESH_EVENT: &str = "ewe.shell.refresh";
+
+struct HostShellState {
+    ctx: AppContext,
+    tokio_handle: Handle,
+}
+
+static HOST_SHELL_STATE: RwLock<Option<Arc<HostShellState>>> = RwLock::new(None);
+
+/// 构造桌面端原生主窗口的响应式 `Root` 组件。
+pub fn build_host_root(ctx: AppContext, tokio_handle: Handle) -> Root {
+    *HOST_SHELL_STATE.write().unwrap_or_else(|e| e.into_inner()) =
+        Some(Arc::new(HostShellState { ctx, tokio_handle }));
+    Root::new::<HostShellComponent>(|| ()).app_id("dev.ewe.desktop")
+}
+
+struct HostShellComponent;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LayoutSignature {
+    layout_name: String,
+    theme_name: String,
+    is_dark: bool,
+    focused_pane_id: Option<String>,
+    active_frame_screen: Option<String>,
+    effective_layout_json: String,
+}
+
+fn capture_signature(shell: &ShellEngine) -> LayoutSignature {
+    let theme = shell.resolve_theme();
+    let effective = shell.effective_layout();
+    let effective_layout_json = serde_json::to_string(&effective).unwrap_or_default();
+    LayoutSignature {
+        layout_name: shell.active_layout_name.clone(),
+        theme_name: theme.name,
+        is_dark: theme.is_dark,
+        focused_pane_id: shell.focused_pane_id.clone(),
+        active_frame_screen: shell.active_frame_screen.clone(),
+        effective_layout_json,
+    }
+}
+
+fn appearance_for(is_dark: bool) -> Appearance {
+    if is_dark {
+        Appearance::Dark
+    } else {
+        Appearance::Light
+    }
+}
+
+fn bind_global_key(chord: &str, cmd: CommandInvocation, ctx: AppContext, rt: Handle) {
+    let is_apple = apple_keys();
+    let parsed = match nsh_core::keymap::Keystroke::parse_with(chord, is_apple) {
+        Ok(k) => k,
+        Err(err) => {
+            log::warn!("[desktop-keys] 忽略无效快捷键 `{chord}`: {err}");
+            return;
+        }
+    };
+    if let Some(why) = parsed.reserved(os()) {
+        log::warn!("[desktop-keys] 跳过系统保留快捷键 `{chord}`: {why}");
+        return;
+    }
+    let opts = KeyOptions {
+        scope: KeyScope::App,
+        when: nsh_core::keymap::When::Always,
+        ..KeyOptions::default()
+    };
+    on_key_with(chord, opts, move |_| {
+        let registry = Arc::clone(&ctx.registry);
+        let payload = json!(cmd);
+        rt.spawn(async move {
+            if let Err(err) = registry.call(host_methods::COMMAND_RUN, payload).await {
+                log::warn!("[desktop-keys] 执行快捷键命令失败: {err}");
+            }
+        });
+    });
+}
+
+impl Component for HostShellComponent {
+    type Props = ();
+    type Event = NoEvent;
+
+    fn view(_props: Self::Props, _cx: Scope<Self::Event>) -> impl IntoElement {
+        let Some(state) = HOST_SHELL_STATE
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return view()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .child(text("ewe host state not initialized"))
+                .into_element();
+        };
+
+        let initial_sig = {
+            let guard = state.ctx.shell.lock().unwrap();
+            capture_signature(&guard)
+        };
+        set_color_scheme(appearance_for(initial_sig.is_dark));
+
+        // 绑定 keys.json 全局快捷键
+        let global_keys: Vec<(String, CommandInvocation)> = {
+            let guard = state.ctx.shell.lock().unwrap();
+            guard
+                .keys
+                .global
+                .iter()
+                .map(|(chord, target)| (chord.clone(), target.into_invocation()))
+                .collect()
+        };
+        for (chord, cmd) in global_keys {
+            bind_global_key(&chord, cmd, state.ctx.clone(), state.tokio_handle.clone());
+        }
+
+        // Escape 关闭当前打开的 Frame Screen 浮层（Search / Palette / Settings）
+        {
+            let ctx = state.ctx.clone();
+            let rt = state.tokio_handle.clone();
+            let opts = KeyOptions {
+                scope: KeyScope::App,
+                when: nsh_core::keymap::When::Always,
+                pass_through: true,
+                ..KeyOptions::default()
+            };
+            on_key_with("escape", opts, move |_| {
+                let has_frame = ctx.shell.lock().unwrap().active_frame_screen.is_some();
+                if !has_frame {
+                    return;
+                }
+                let registry = Arc::clone(&ctx.registry);
+                let payload = json!(CommandInvocation {
+                    name: "frame.close".to_string(),
+                    args: json!({}),
+                });
+                rt.spawn(async move {
+                    if let Err(err) = registry.call(host_methods::COMMAND_RUN, payload).await {
+                        log::warn!("[desktop-keys] frame.close 失败: {err}");
+                    }
+                });
+            });
+        }
+
+        let version = signal(0u64);
+        let last_sig = RefCell::new(initial_sig);
+
+        // 仅在布局、主题、焦点分屏或 Frame Screen 发生结构性变化时重排宿主树，
+        // 避免高频流式消息增量导致 Mod 槽位反复卸载/重挂。
+        {
+            let ctx = state.ctx.clone();
+            on_host_event(HOST_REFRESH_EVENT, move |_| {
+                let next_sig = {
+                    let guard = ctx.shell.lock().unwrap();
+                    capture_signature(&guard)
+                };
+                let mut prev = last_sig.borrow_mut();
+                if *prev != next_sig {
+                    if prev.is_dark != next_sig.is_dark {
+                        set_color_scheme(appearance_for(next_sig.is_dark));
+                    }
+                    *prev = next_sig;
+                    version.set(version.get_untracked().wrapping_add(1));
+                }
+            });
+        }
+
+        let shell = Arc::clone(&state.ctx.shell);
+        view()
+            .size_full()
+            .child(dynamic(move || {
+                let _ = version.get();
+                let (doc, theme, focused, frame) = {
+                    let guard = shell.lock().unwrap();
+                    (
+                        guard.effective_layout(),
+                        guard.resolve_theme(),
+                        guard.focused_pane_id.clone(),
+                        guard.active_frame_screen.clone(),
+                    )
+                };
+                render_layout(&doc, &theme, focused.as_deref(), frame.as_deref())
+            }))
+            .into_element()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParentAxis {
     Row,
     Column,
+}
+
+/// 将 `#rgb` / `#rrggbb` / `#rrggbbaa` 十六进制颜色解析为 `Rgba`。
+pub fn parse_hex_color(raw: &str) -> Option<Rgba> {
+    let hex = raw.trim().strip_prefix('#')?;
+    match hex.len() {
+        3 => {
+            let r = u8::from_str_radix(&hex[0..1], 16).ok()? * 17;
+            let g = u8::from_str_radix(&hex[1..2], 16).ok()? * 17;
+            let b = u8::from_str_radix(&hex[2..3], 16).ok()? * 17;
+            Some(rgb(((r as u32) << 16) | ((g as u32) << 8) | (b as u32)))
+        }
+        6 => {
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            Some(rgb(val))
+        }
+        8 => {
+            let val = u32::from_str_radix(hex, 16).ok()?;
+            Some(rgba(val))
+        }
+        _ => None,
+    }
+}
+
+fn apply_bg<E: Styled>(el: E, token: &str, theme: &ResolvedTheme) -> E {
+    let hex = theme.tokens.resolve_color(token);
+    if let Some(c) = parse_hex_color(&hex) {
+        el.bg(c)
+    } else {
+        el
+    }
 }
 
 pub fn render_layout(
@@ -20,29 +249,56 @@ pub fn render_layout(
     focused_pane_id: Option<&str>,
     active_frame_screen: Option<&str>,
 ) -> AnyElement {
-    let mut root = view()
-        .relative()
-        .size_full()
-        .child(render_node(
+    let mut root = apply_bg(view().relative().size_full(), "background", theme).child(
+        render_node(
             &doc.root,
             theme,
             ParentAxis::Column,
             None,
             focused_pane_id,
-        ));
+            true,
+        ),
+    );
 
     for fl in &doc.floating {
         root = root.child(render_floating(fl, theme));
     }
 
     if let Some(screen) = active_frame_screen {
-        root = root.child(
-            native("host.mod_slot")
-                .prop("instanceId", json!(format!("frame:{screen}")))
-                .prop("modName", json!(format!("frame/{screen}")))
-                .prop("isFrameScreen", json!(true))
-                .prop("themeName", json!(theme.name)),
+        let mut card = apply_bg(
+            view()
+                .w(px(640.0))
+                .h(px(480.0))
+                .rounded(px(12.0))
+                .border_1()
+                .overflow_hidden(),
+            "popover",
+            theme,
         );
+        if let Some(border_col) = parse_hex_color(&theme.tokens.border) {
+            card = card.border_color(border_col);
+        }
+        card = card.child(
+            native("host.mod_slot")
+                .size_full()
+                .prop("instanceId", json!(format!("frame:{screen}")))
+                .prop("propsJson", json!("{}"))
+                .prop("isFrameScreen", json!(true))
+                .prop("themeName", json!(theme.name))
+                .prop("modName", json!(format!("frame/{screen}"))),
+        );
+
+        let backdrop = view()
+            .absolute()
+            .inset(px(0.0))
+            .z_index(50)
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .bg(rgba(0x00000059))
+            .child(card);
+
+        root = root.child(backdrop);
     }
 
     root.into_element()
@@ -54,6 +310,7 @@ fn render_node(
     parent_axis: ParentAxis,
     parent_pane_frame: Option<&PaneFrame>,
     focused_pane_id: Option<&str>,
+    is_root: bool,
 ) -> AnyElement {
     match node {
         LayoutNode::Row {
@@ -71,14 +328,18 @@ fn render_node(
                 return view().into_element();
             }
             let mut el = view().flex_row();
-            if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = match parent_axis {
-                    ParentAxis::Row => el.w(px(s)),
-                    ParentAxis::Column => el.h(px(s)),
-                };
-            }
-            if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
-                el = el.flex_1();
+            if is_root {
+                el = el.flex_1().size_full();
+            } else {
+                if let Some(s) = size.and_then(|v| v.as_px()) {
+                    el = match parent_axis {
+                        ParentAxis::Row => el.w(px(s)),
+                        ParentAxis::Column => el.h(px(s)),
+                    };
+                }
+                if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
+                    el = el.flex_1();
+                }
             }
             let effective_gap = pane.as_ref().map(|p| p.gap).or(*gap);
             if let Some(g) = effective_gap {
@@ -88,7 +349,7 @@ fn render_node(
                 el = el.p(px(*p));
             }
             if let Some(bg) = background {
-                let _resolved_hex = theme.tokens.resolve_color(bg);
+                el = apply_bg(el, bg, theme);
             }
             let child_pf = pane.as_ref().or(parent_pane_frame);
             for child in children {
@@ -98,6 +359,7 @@ fn render_node(
                     ParentAxis::Row,
                     child_pf,
                     focused_pane_id,
+                    false,
                 ));
             }
             el.into_element()
@@ -117,14 +379,18 @@ fn render_node(
                 return view().into_element();
             }
             let mut el = view().flex_col();
-            if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = match parent_axis {
-                    ParentAxis::Row => el.w(px(s)),
-                    ParentAxis::Column => el.h(px(s)),
-                };
-            }
-            if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
-                el = el.flex_1();
+            if is_root {
+                el = el.flex_1().size_full();
+            } else {
+                if let Some(s) = size.and_then(|v| v.as_px()) {
+                    el = match parent_axis {
+                        ParentAxis::Row => el.w(px(s)),
+                        ParentAxis::Column => el.h(px(s)),
+                    };
+                }
+                if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
+                    el = el.flex_1();
+                }
             }
             let effective_gap = pane.as_ref().map(|p| p.gap).or(*gap);
             if let Some(g) = effective_gap {
@@ -134,7 +400,7 @@ fn render_node(
                 el = el.p(px(*p));
             }
             if let Some(bg) = background {
-                let _resolved_hex = theme.tokens.resolve_color(bg);
+                el = apply_bg(el, bg, theme);
             }
             let child_pf = pane.as_ref().or(parent_pane_frame);
             for child in children {
@@ -144,6 +410,7 @@ fn render_node(
                     ParentAxis::Column,
                     child_pf,
                     focused_pane_id,
+                    false,
                 ));
             }
             el.into_element()
@@ -151,6 +418,7 @@ fn render_node(
         LayoutNode::Stack {
             size,
             flex,
+            background,
             hidden,
             active,
             children,
@@ -160,14 +428,21 @@ fn render_node(
                 return view().into_element();
             }
             let mut el = view().flex_col();
-            if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = match parent_axis {
-                    ParentAxis::Row => el.w(px(s)),
-                    ParentAxis::Column => el.h(px(s)),
-                };
+            if is_root {
+                el = el.flex_1().size_full();
+            } else {
+                if let Some(s) = size.and_then(|v| v.as_px()) {
+                    el = match parent_axis {
+                        ParentAxis::Row => el.w(px(s)),
+                        ParentAxis::Column => el.h(px(s)),
+                    };
+                }
+                if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
+                    el = el.flex_1();
+                }
             }
-            if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
-                el = el.flex_1();
+            if let Some(bg) = background {
+                el = apply_bg(el, bg, theme);
             }
             if let Some(active_child) = children.iter().find(|c| node_id(c) == active) {
                 el = el.child(render_node(
@@ -176,6 +451,7 @@ fn render_node(
                     ParentAxis::Column,
                     parent_pane_frame,
                     focused_pane_id,
+                    false,
                 ));
             }
             el.into_element()
@@ -184,6 +460,8 @@ fn render_node(
             id,
             size,
             flex,
+            padding,
+            background,
             hidden,
             content,
             ..
@@ -194,9 +472,9 @@ fn render_node(
             let mut slot = match content {
                 BlockContent::Mod { mod_name, props } => native("host.mod_slot")
                     .prop("instanceId", json!(id))
-                    .prop("modName", json!(mod_name))
                     .prop("propsJson", json!(props.to_string()))
-                    .prop("themeName", json!(theme.name)),
+                    .prop("themeName", json!(theme.name))
+                    .prop("modName", json!(mod_name)),
                 BlockContent::Tab { tab, pane } => native("host.tab_pane_host")
                     .prop("instanceId", json!(id))
                     .prop("tab", json!(tab))
@@ -223,16 +501,32 @@ fn render_node(
                     .prop("paneBorderColor", json!(border_color))
                     .prop("paneRadius", json!(pf.radius))
                     .prop("paneVeil", json!(if is_focused { 0.0 } else { pf.veil }));
+                if pf.radius > 0.0 {
+                    slot = slot.rounded(px(pf.radius)).overflow_hidden();
+                }
+                if let Some(c) = parse_hex_color(&border_color) {
+                    slot = slot.border_1().border_color(c);
+                }
             }
 
-            if let Some(NodeSize::PxObj { px: s } | NodeSize::PxNumber(s)) = size {
-                slot = match parent_axis {
-                    ParentAxis::Row => slot.w(px(*s)),
-                    ParentAxis::Column => slot.h(px(*s)),
-                };
+            if let Some(bg) = background {
+                slot = apply_bg(slot, bg, theme);
             }
-            if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
-                slot = slot.flex_1();
+            if let Some(p) = padding {
+                slot = slot.p(px(*p));
+            }
+            if is_root {
+                slot = slot.flex_1().size_full();
+            } else {
+                if let Some(NodeSize::PxObj { px: s } | NodeSize::PxNumber(s)) = size {
+                    slot = match parent_axis {
+                        ParentAxis::Row => slot.w(px(*s)),
+                        ParentAxis::Column => slot.h(px(*s)),
+                    };
+                }
+                if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
+                    slot = slot.flex_1();
+                }
             }
             slot.into_element()
         }
@@ -244,13 +538,27 @@ fn render_floating(fl: &FloatingBlock, theme: &ResolvedTheme) -> AnyElement {
         BlockContent::Mod { mod_name, props } => (mod_name.clone(), props.to_string()),
         BlockContent::Tab { tab, .. } => (format!("tab:{tab}"), "{}".to_string()),
     };
-    native("host.mod_slot")
+    let mut slot = native("host.mod_slot")
+        .absolute()
+        .z_index(20)
+        .w(px(320.0))
+        .h(px(420.0))
+        .rounded(px(10.0))
+        .overflow_hidden()
         .prop("instanceId", json!(fl.id))
-        .prop("modName", json!(mod_name))
         .prop("propsJson", json!(props_json))
         .prop("floatingEdge", json!(fl.edge))
         .prop("floatingAlign", json!(fl.align))
         .prop("floatingPeek", json!(fl.peek.unwrap_or(0.0)))
         .prop("themeName", json!(theme.name))
-        .into_element()
+        .prop("modName", json!(mod_name));
+
+    slot = match fl.edge.as_str() {
+        "left" => slot.left(px(12.0)).top(px(12.0)),
+        "right" => slot.right(px(12.0)).top(px(12.0)),
+        "top" => slot.top(px(12.0)).left(px(12.0)),
+        _ => slot.bottom(px(12.0)).right(px(12.0)),
+    };
+
+    slot.into_element()
 }

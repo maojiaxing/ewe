@@ -57,6 +57,30 @@ pub fn push_state_and_theme(channel: &HostChannel, shell: &ShellEngine) {
     let _ = channel.send(host_events::KEYS_CHANGED, json!(shell.keys));
 }
 
+/// 推送与 Web 端完全一致的全量壳层与领域状态事件（含 Agent / Projects / Bots）。
+pub fn push_full_state(channel: &HostChannel, ctx: &AppContext) {
+    let (snap, resolved_theme, settings, keys) = {
+        let guard = ctx.shell.lock().unwrap();
+        (
+            guard.snapshot(),
+            guard.resolve_theme(),
+            guard.settings.clone(),
+            guard.keys.clone(),
+        )
+    };
+    let agent_state = ctx.agents.lock().unwrap().active_state_json();
+    let projects = json!(ctx.projects.lock().unwrap().list());
+    let bots = json!(ctx.bots.lock().unwrap().list());
+
+    let _ = channel.send(host_events::THEME_CHANGED, json!(resolved_theme));
+    let _ = channel.send(host_events::SETTINGS_CHANGED, json!(settings));
+    let _ = channel.send(host_events::KEYS_CHANGED, json!(keys));
+    let _ = channel.send(host_events::STATE_CHANGED, json!(snap));
+    let _ = channel.send(host_events::AGENT_CHANGED, agent_state);
+    let _ = channel.send(host_events::PROJECTS_CHANGED, projects);
+    let _ = channel.send(host_events::BOTS_CHANGED, bots);
+}
+
 /// 增量精准推送：仅当该副本 `LiveReads` 里读过的主题发生变更时才发送 `v1.topics.changed`。
 pub fn push_dirty_topics(
     channel: &HostChannel,

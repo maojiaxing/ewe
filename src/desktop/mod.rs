@@ -60,17 +60,141 @@ pub fn run(ctx: AppContext, opts: DesktopOptions) -> Result<()> {
         built_mods.len()
     );
 
-    // 2. 若配置了 --web-addr，则在当前进程内拉起 Web 服务，与桌面端共享同一份状态
-    #[cfg(feature = "web")]
-    if let Some(addr) = opts.web_addr {
-        log::info!("桌面端同时开启外部 Web 服务: http://{addr}");
-        rt.block_on(crate::web::serve(addr, ctx, opts.web_dir))?;
+    // 2. macOS 端启动原生 AppKit 窗口与主事件循环，同时支持后台挂载内置 Web 服务
+    #[cfg(target_os = "macos")]
+    {
+        #[cfg(feature = "web")]
+        if let Some(addr) = opts.web_addr {
+            let web_ctx = ctx.clone();
+            let web_dir = opts.web_dir.clone();
+            log::info!("桌面端同时在后台开启外部 Web 服务: http://{addr}");
+            rt.spawn(async move {
+                if let Err(err) = crate::web::serve(addr, web_ctx, web_dir).await {
+                    log::error!("内置 Web 服务异常退出: {err}");
+                }
+            });
+        }
+
+        #[cfg(not(feature = "web"))]
+        if opts.web_addr.is_some() {
+            log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
+        }
+
+        run_macos_window(ctx, built_mods, signer, rt.handle().clone())?;
+        return Ok(());
     }
 
-    #[cfg(not(feature = "web"))]
-    if opts.web_addr.is_some() {
-        log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
+    // 3. 非 macOS 平台：若配置了 --web-addr 则拉起 Web 服务，否则提示当前尚未接入该平台原生窗口
+    #[cfg(not(target_os = "macos"))]
+    {
+        #[cfg(feature = "web")]
+        if let Some(addr) = opts.web_addr {
+            log::info!("桌面端同时开启外部 Web 服务: http://{addr}");
+            rt.block_on(crate::web::serve(addr, ctx, opts.web_dir))?;
+            return Ok(());
+        }
+
+        #[cfg(not(feature = "web"))]
+        if opts.web_addr.is_some() {
+            log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
+        }
+
+        log::info!("当前平台尚未接入原生窗口事件循环；可使用 `ewe web` 或 `--web-addr 127.0.0.1:8080` 打开 Web 界面。");
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos_window(
+    ctx: AppContext,
+    built_mods: HashMap<String, ewe_shell::mods::builder::BuiltMod>,
+    signer: LocalSigner,
+    tokio_handle: tokio::runtime::Handle,
+) -> Result<()> {
+    use nsh_engine::HostChannel;
+    use nsh_platform_macos::{
+        AppOptions, AppSource, Appearance, Components, Limits, run_app, set_ui_sets,
+    };
+    use serde_json::json;
+    use slot_macos::{ActiveModChannels, MacSlotRuntime, register_mod_slot_macos};
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+
+    // 让每个子 Mod 的 QuickJS 引擎都具备完整 `nsh/base`（含 `nsh/base/plot` 子模块）组件集
+    set_ui_sets(vec![nsh_base::registry()]);
+
+    let trust_store = signer.open_trust_store(&ctx.state_dir.join("trust"))?;
+    let active_channels: ActiveModChannels = Arc::new(Mutex::new(HashMap::new()));
+    let host_channel = HostChannel::default();
+
+    // 后台状态广播任务：将 AppContext::state_tx 同步到宿主布局 Root 与全部活跃子 Mod
+    {
+        let mut rx = ctx.state_tx.subscribe();
+        let sync_ctx = ctx.clone();
+        let sync_channels = Arc::clone(&active_channels);
+        let sync_host = host_channel.clone();
+        tokio_handle.spawn(async move {
+            loop {
+                match rx.recv().await {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        let _ = sync_host.send(renderer::HOST_REFRESH_EVENT, json!(null));
+                        let channels: Vec<(ewe_core::copy_store::CopyId, HostChannel)> =
+                            sync_channels.lock().unwrap().values().cloned().collect();
+                        for (copy_id, ch) in channels {
+                            bridge::push_full_state(&ch, &sync_ctx);
+                            let mut snaps = sync_ctx.snapshots.lock().unwrap();
+                            let _ = bridge::push_dirty_topics(&ch, copy_id, &mut snaps);
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        });
     }
 
+    let slot_runtime = Rc::new(MacSlotRuntime::new(
+        ctx.clone(),
+        built_mods,
+        trust_store,
+        tokio_handle.clone(),
+        active_channels,
+    ));
+
+    let host_components = Components::default();
+    register_mod_slot_macos(&host_components, Rc::clone(&slot_runtime));
+
+    let (title, is_dark) = {
+        let guard = ctx.shell.lock().unwrap();
+        let layout_title = guard.active_layout().title.trim().to_string();
+        let title = if layout_title.is_empty() {
+            "ewe".to_string()
+        } else {
+            layout_title
+        };
+        let is_dark = guard.resolve_theme().is_dark;
+        (title, is_dark)
+    };
+
+    let root = renderer::build_host_root(ctx.clone(), tokio_handle);
+    let options = AppOptions {
+        app_id: "dev.ewe.desktop".to_string(),
+        title,
+        size: (1280, 820),
+        components: host_components,
+        appearance: if is_dark {
+            Appearance::Dark
+        } else {
+            Appearance::Light
+        },
+        limits: Limits::standalone(),
+        data_dir: Some(ctx.data_dir.clone()),
+        host: host_channel,
+        ..AppOptions::default()
+    };
+
+    log::info!("正在启动 macOS 原生窗口（AppKit + NSH 0.9.0）...");
+    let _exit = run_app(AppSource::Rust(root), options);
+    slot_runtime.stop_all();
+    log::info!("macOS 原生窗口已关闭");
     Ok(())
 }
