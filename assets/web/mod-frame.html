@@ -454,28 +454,54 @@
 
     .cb-topbar {
       height: 44px;
-      padding: 0 16px;
+      padding: 0 14px 0 18px;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 10px;
       flex-shrink: 0;
+      border-bottom: 1px solid var(--nsh-border);
+      position: relative;
     }
 
     .cb-topbar-left {
       display: flex;
       align-items: center;
-      gap: 8px;
+      gap: 6px;
       min-width: 0;
+    }
+
+    .cb-topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
     }
 
     .cb-title {
       font-size: 13.5px;
       font-weight: 500;
-      color: var(--nsh-muted);
+      color: var(--nsh-foreground);
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
+      max-width: 420px;
+    }
+
+    .cb-title-input {
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-input);
+      border-radius: 6px;
+      padding: 3px 8px;
+      font-size: 13px;
+      color: var(--nsh-foreground);
+      outline: none;
+      width: 220px;
+    }
+
+    .icon-btn.active {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
     }
 
     .cb-badge {
@@ -541,28 +567,37 @@
       line-height: 1.2;
     }
 
-    /* Active thread state */
-    .cb-thread-wrap {
+    /* Active thread split layout (left chat + right inspector) */
+    .cb-active-split {
       flex: 1;
       min-height: 0;
       display: flex;
+      flex-direction: row;
+    }
+
+    .cb-thread-col {
+      flex: 1;
+      min-width: 0;
+      min-height: 0;
+      display: flex;
       flex-direction: column;
+      position: relative;
     }
 
     .cb-messages {
       flex: 1;
       min-height: 0;
       overflow-y: auto;
-      padding: 12px 24px 24px 24px;
+      padding: 20px 28px 36px 28px;
     }
 
     .cb-messages-inner {
       width: 100%;
-      max-width: 720px;
+      max-width: 760px;
       margin: 0 auto;
       display: flex;
       flex-direction: column;
-      gap: 20px;
+      gap: 22px;
     }
 
     .msg-user-row {
@@ -571,9 +606,9 @@
     }
 
     .msg-user-bubble {
-      max-width: 82%;
-      padding: 10px 15px;
-      border-radius: 16px;
+      max-width: 78%;
+      padding: 10px 16px;
+      border-radius: 14px;
       background: var(--nsh-raised);
       border: 1px solid var(--nsh-border);
       color: var(--nsh-foreground);
@@ -585,26 +620,344 @@
 
     .msg-assistant-row {
       display: flex;
-      align-items: flex-start;
-      gap: 12px;
+      flex-direction: column;
+      gap: 8px;
     }
 
-    .msg-assistant-icon {
-      width: 20px;
-      height: 20px;
-      margin-top: 2px;
-      color: var(--nsh-accent);
+    /* Collapsible action / tool trace timeline (matches all 4 reference views) */
+    .trace-toggle {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13.5px;
+      color: var(--nsh-muted);
+      width: fit-content;
+      padding: 3px 6px;
+      margin: -3px -6px;
+      border-radius: 7px;
+      transition: color 0.12s ease, background 0.12s ease;
+    }
+
+    .trace-toggle:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .trace-toggle:focus-visible {
+      outline: 1.5px solid #3b82f6;
+      outline-offset: 2px;
+    }
+
+    .trace-list {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      margin: 4px 0 4px 4px;
+      padding: 4px 0 4px 14px;
+      border-left: 1px solid var(--nsh-border);
+    }
+
+    .trace-list.open {
+      display: flex;
+    }
+
+    .trace-step-item {
+      display: flex;
+      flex-direction: column;
+      border-radius: 10px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .trace-step-item.expanded.has-panel {
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+      padding: 10px 12px;
+      margin: 2px 0;
+      gap: 10px;
+    }
+
+    .trace-step-item.expanded.has-panel.status-failed {
+      border-color: rgba(224, 90, 90, 0.35);
+    }
+
+    .trace-step-head {
+      display: inline-flex;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      font-size: 13.5px;
+      line-height: 1.45;
+      text-align: left;
+      padding: 3px 6px;
+      margin: 0 -6px;
+      border-radius: 6px;
+      color: var(--nsh-muted);
+      width: fit-content;
+      max-width: 100%;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .trace-step-item.expanded.has-panel .trace-step-head {
+      padding: 0;
+      margin: 0;
+    }
+
+    .trace-step-head.clickable:hover {
+      background: var(--nsh-hover);
+    }
+
+    .trace-step-item.expanded.has-panel .trace-step-head.clickable:hover {
+      background: transparent;
+      color: var(--nsh-foreground);
+    }
+
+    .trace-step-head.static {
+      cursor: default;
+    }
+
+    .trace-verb {
+      color: var(--nsh-dim);
+    }
+
+    .trace-verb.standalone {
+      color: var(--nsh-muted);
+    }
+
+    .trace-target {
+      color: var(--nsh-foreground);
+      font-weight: 450;
+      word-break: break-word;
+    }
+
+    .trace-meta {
+      color: var(--nsh-dim);
+      font-size: 13px;
+    }
+
+    .trace-status-failed {
+      color: var(--nsh-blocked);
+      font-weight: 500;
+    }
+
+    .trace-status-blocked {
+      color: var(--nsh-dim);
+    }
+
+    .trace-status-running {
+      color: var(--nsh-working);
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+    }
+
+    .trace-chev {
+      color: var(--nsh-dim);
+      display: inline-flex;
+      align-items: center;
       flex-shrink: 0;
     }
 
-    .msg-assistant-body {
-      flex: 1;
-      min-width: 0;
-      font-size: 14.5px;
-      line-height: 1.62;
+    .trace-step-body {
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .trace-step-item.expanded .trace-step-body {
+      display: flex;
+    }
+
+    .trace-cmd-bar {
+      position: relative;
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 8px 36px 8px 12px;
+      border-radius: 8px;
+      background: var(--nsh-background);
+      border: 1px solid var(--nsh-border);
+      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.5;
+      overflow-x: auto;
+      white-space: pre;
+    }
+
+    .trace-cmd-prompt {
+      color: var(--nsh-dim);
+      user-select: none;
+      flex-shrink: 0;
+    }
+
+    .trace-cmd-copy {
+      position: absolute;
+      top: 5px;
+      right: 6px;
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-dim);
+      opacity: 0;
+      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
+    }
+
+    .trace-cmd-bar:hover .trace-cmd-copy {
+      opacity: 1;
+    }
+
+    .trace-cmd-copy:hover {
+      background: var(--nsh-hover);
       color: var(--nsh-foreground);
+    }
+
+    .sh-bin { color: #7dd3fc; }
+    .sh-flag { color: #94a3b8; }
+    .sh-str { color: #a3c995; }
+    .sh-num { color: #93c5fd; }
+    .sh-arg { color: var(--nsh-foreground); }
+
+    .trace-output-wrap {
+      position: relative;
+      border-radius: 8px;
+      overflow: hidden;
+    }
+
+    .trace-output {
+      margin: 0;
+      padding: 4px 6px 10px 4px;
+      max-height: 260px;
+      overflow-y: auto;
+      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      line-height: 1.55;
+      color: var(--nsh-muted);
       white-space: pre-wrap;
       word-break: break-word;
+    }
+
+    .trace-output-wrap.scrollable::after {
+      content: "";
+      position: absolute;
+      left: 0;
+      right: 10px;
+      bottom: 0;
+      height: 28px;
+      pointer-events: none;
+      background: linear-gradient(to bottom, transparent, var(--nsh-surface));
+    }
+
+    .trace-detail-text {
+      font-size: 12.5px;
+      color: var(--nsh-muted);
+      line-height: 1.5;
+      padding: 4px 2px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    /* Editorial Markdown prose */
+    .msg-assistant-body {
+      font-size: 14.5px;
+      line-height: 1.68;
+      color: var(--nsh-foreground);
+      word-break: break-word;
+    }
+
+    .msg-assistant-body p {
+      margin: 0 0 12px 0;
+    }
+
+    .msg-assistant-body p:last-child {
+      margin-bottom: 0;
+    }
+
+    .msg-assistant-body h1,
+    .msg-assistant-body h2,
+    .msg-assistant-body h3 {
+      margin: 16px 0 8px 0;
+      font-weight: 600;
+      color: var(--nsh-foreground);
+      line-height: 1.4;
+    }
+
+    .msg-assistant-body h1 { font-size: 17px; }
+    .msg-assistant-body h2 { font-size: 15.5px; }
+    .msg-assistant-body h3 { font-size: 14.5px; }
+
+    .msg-assistant-body ul,
+    .msg-assistant-body ol {
+      margin: 6px 0 12px 0;
+      padding-left: 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .msg-assistant-body blockquote {
+      margin: 8px 0 12px 0;
+      padding: 4px 12px;
+      border-left: 2px solid var(--nsh-input);
+      color: var(--nsh-muted);
+    }
+
+    .msg-assistant-body strong {
+      font-weight: 600;
+      color: var(--nsh-foreground);
+    }
+
+    .inline-code {
+      display: inline-block;
+      padding: 1px 6px;
+      margin: 0 1px;
+      border-radius: 5px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+      font-size: 0.86em;
+      line-height: 1.4;
+      color: var(--nsh-foreground);
+    }
+
+    .code-block {
+      position: relative;
+      margin: 10px 0 14px 0;
+      border-radius: 10px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+      overflow: hidden;
+    }
+
+    .code-block pre {
+      margin: 0;
+      padding: 14px 42px 14px 16px;
+      overflow-x: auto;
+      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+      font-size: 12.5px;
+      line-height: 1.58;
+      color: var(--nsh-foreground);
+      white-space: pre;
+    }
+
+    .code-copy-btn {
+      position: absolute;
+      top: 9px;
+      right: 9px;
+      width: 28px;
+      height: 28px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-dim);
+      background: transparent;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .code-copy-btn:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
     }
 
     .msg-meta {
@@ -650,15 +1003,43 @@
       background: var(--nsh-hover);
     }
 
+    /* Floating scroll-to-bottom button */
+    .scroll-bottom-btn {
+      position: absolute;
+      left: 50%;
+      bottom: 92px;
+      transform: translateX(-50%);
+      width: 32px;
+      height: 32px;
+      border-radius: 50%;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
+      z-index: 20;
+      transition: background 0.12s ease, transform 0.12s ease;
+    }
+
+    .scroll-bottom-btn.visible {
+      display: inline-flex;
+    }
+
+    .scroll-bottom-btn:hover {
+      background: var(--nsh-hover);
+    }
+
     .cb-dock {
       width: 100%;
-      max-width: 720px;
+      max-width: 760px;
       margin: 0 auto;
-      padding: 6px 24px 16px 24px;
+      padding: 4px 28px 12px 28px;
       flex-shrink: 0;
     }
 
-    /* Composer Card (matches screenshot) */
+    /* Composer Card (welcome mode vs docked active-thread pill mode) */
     .composer-wrap {
       width: 100%;
       position: relative;
@@ -711,6 +1092,40 @@
       gap: 6px;
     }
 
+    /* Compact single-line pill style when docked inside active conversation */
+    .composer-wrap.docked .composer-card {
+      flex-direction: row;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 10px 7px 10px;
+      border-radius: 13px;
+    }
+
+    .composer-wrap.docked .composer-textarea {
+      flex: 1;
+      min-height: 24px;
+      padding: 2px 2px;
+      font-size: 14px;
+      line-height: 1.45;
+      order: 2;
+    }
+
+    .composer-wrap.docked .composer-actions {
+      display: contents;
+    }
+
+    .composer-wrap.docked .composer-left {
+      order: 1;
+      flex-shrink: 0;
+    }
+
+    .composer-wrap.docked .composer-send {
+      order: 3;
+      flex-shrink: 0;
+      width: 28px;
+      height: 28px;
+    }
+
     .composer-plus {
       width: 28px;
       height: 28px;
@@ -748,15 +1163,23 @@
     }
 
     .composer-send.empty {
-      opacity: 0.55;
+      opacity: 0.45;
     }
 
     .composer-footer {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      padding: 10px 6px 0 6px;
+      padding: 8px 4px 0 4px;
       position: relative;
+      gap: 10px;
+    }
+
+    .composer-footer-right {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-left: auto;
     }
 
     .picker-trigger {
@@ -776,10 +1199,271 @@
 
     .picker-trigger.dim {
       color: var(--nsh-dim);
+      font-size: 12.5px;
     }
 
     .picker-trigger.dim:hover {
       color: var(--nsh-muted);
+    }
+
+    /* Manual / Auto mode switch (matches screenshot) */
+    .mode-pill-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 2px 4px;
+      border-radius: 6px;
+      color: var(--nsh-accent);
+      transition: opacity 0.12s ease;
+    }
+
+    .mode-pill-btn.auto {
+      color: var(--nsh-done);
+    }
+
+    .toggle-track {
+      width: 28px;
+      height: 15px;
+      border-radius: 999px;
+      background: var(--nsh-input);
+      position: relative;
+      display: inline-block;
+      transition: background 0.15s ease;
+    }
+
+    .toggle-thumb {
+      width: 11px;
+      height: 11px;
+      border-radius: 50%;
+      background: var(--nsh-muted);
+      position: absolute;
+      top: 2px;
+      left: 2px;
+      transition: transform 0.15s ease, background 0.15s ease;
+    }
+
+    .mode-pill-btn.auto .toggle-track {
+      background: var(--nsh-done);
+    }
+
+    .mode-pill-btn.auto .toggle-thumb {
+      transform: translateX(13px);
+      background: #ffffff;
+    }
+
+    /* Slash command menu */
+    .slash-menu {
+      position: absolute;
+      left: 0;
+      right: 0;
+      bottom: calc(100% + 8px);
+      max-width: 340px;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-border);
+      border-radius: 11px;
+      padding: 5px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 45;
+    }
+
+    .slash-menu.open {
+      display: flex;
+    }
+
+    .slash-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      color: var(--nsh-foreground);
+      text-align: left;
+    }
+
+    .slash-item:hover,
+    .slash-item.selected {
+      background: var(--nsh-hover);
+    }
+
+    .slash-cmd {
+      font-family: ui-monospace, "JetBrains Mono", monospace;
+      color: var(--nsh-accent);
+      font-size: 12px;
+    }
+
+    /* ==================== RIGHT INSPECTOR PANEL ==================== */
+    .cb-inspector {
+      width: 268px;
+      flex-shrink: 0;
+      border-left: 1px solid var(--nsh-border);
+      background: var(--nsh-background);
+      overflow-y: auto;
+      padding: 14px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 18px;
+      user-select: none;
+    }
+
+    .cb-inspector.hidden {
+      display: none;
+    }
+
+    .insp-section {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .insp-section + .insp-section {
+      padding-top: 16px;
+      border-top: 1px solid var(--nsh-border);
+    }
+
+    .insp-heading {
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--nsh-dim);
+      letter-spacing: 0.01em;
+    }
+
+    .insp-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      min-height: 24px;
+      font-size: 13px;
+      color: var(--nsh-foreground);
+    }
+
+    .insp-row-btn {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+      text-align: left;
+      padding: 3px 4px;
+      margin: -3px -4px;
+      border-radius: 6px;
+      color: var(--nsh-foreground);
+      transition: background 0.12s ease;
+    }
+
+    .insp-row-btn:hover {
+      background: var(--nsh-hover);
+    }
+
+    .insp-icon {
+      color: var(--nsh-muted);
+      display: inline-flex;
+      flex-shrink: 0;
+    }
+
+    .insp-label {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      min-width: 0;
+    }
+
+    .insp-label-dim {
+      color: var(--nsh-dim);
+    }
+
+    .insp-link {
+      font-size: 12.5px;
+      color: var(--nsh-muted);
+      text-decoration: underline;
+      text-underline-offset: 3px;
+      flex-shrink: 0;
+    }
+
+    .insp-link:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .insp-subpanel {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+    }
+
+    .insp-subpanel.open {
+      display: flex;
+    }
+
+    .insp-textarea {
+      width: 100%;
+      min-height: 64px;
+      background: var(--nsh-background);
+      border: 1px solid var(--nsh-border);
+      border-radius: 6px;
+      padding: 6px 8px;
+      font-size: 12px;
+      color: var(--nsh-foreground);
+      resize: vertical;
+      outline: none;
+    }
+
+    .insp-note {
+      font-size: 12.5px;
+      color: var(--nsh-dim);
+      line-height: 1.45;
+    }
+
+    .ctx-bar-track {
+      width: 100%;
+      height: 5px;
+      border-radius: 999px;
+      background: var(--nsh-raised);
+      overflow: hidden;
+    }
+
+    .ctx-bar-fill {
+      height: 100%;
+      border-radius: 999px;
+      background: var(--nsh-accent);
+      transition: width 0.2s ease;
+    }
+
+    .diff-stats {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-family: ui-monospace, "JetBrains Mono", monospace;
+      font-size: 12.5px;
+    }
+
+    .diff-add { color: var(--nsh-done); }
+    .diff-del { color: var(--nsh-blocked); }
+
+    .insp-action-btn {
+      padding: 5px 10px;
+      border-radius: 7px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+      font-size: 12px;
+      font-weight: 500;
+      flex-shrink: 0;
+      transition: background 0.12s ease;
+    }
+
+    .insp-action-btn:hover {
+      background: var(--nsh-hover);
     }
 
     .popover {
@@ -1335,8 +2019,20 @@
       chevronDown: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
       chevronRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>`,
       arrowUp: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>`,
+      arrowDown: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="6 13 12 19 18 13"/></svg>`,
       stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`,
       close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
+      dots: `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>`,
+      listCheck: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="9" y1="7" x2="20" y2="7"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="17" x2="20" y2="17"/><circle cx="4.5" cy="7" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="17" r="1" fill="currentColor"/></svg>`,
+      panelRight: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>`,
+      monitor: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>`,
+      folder: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
+      gitBranch: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 8.5a6 6 0 0 1-6 6H6"/></svg>`,
+      fileText: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="14 3 14 9 20 9"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
+      memory: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 0 0-5.9.8A3 3 0 0 0 5 11.5a3 3 0 0 0 1.2 5.4A3 3 0 0 0 12 19a3 3 0 0 0 5.8-2.1A3 3 0 0 0 19 11.5a3 3 0 0 0-1.1-5.7A3 3 0 0 0 12 5z"/><line x1="12" y1="5" x2="12" y2="19"/></svg>`,
+      diff: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2.5"/><line x1="12" y1="8" x2="12" y2="13"/><line x1="9.5" y1="10.5" x2="14.5" y2="10.5"/><line x1="9.5" y1="16" x2="14.5" y2="16"/></svg>`,
+      copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+      check: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
       spark: `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="16" y1="3" x2="16" y2="11.5"/><line x1="16" y1="20.5" x2="16" y2="29"/><line x1="3" y1="16" x2="11.5" y2="16"/><line x1="20.5" y1="16" x2="29" y2="16"/><line x1="6.8" y1="6.8" x2="12.8" y2="12.8"/><line x1="19.2" y1="19.2" x2="25.2" y2="25.2"/><line x1="25.2" y1="6.8" x2="19.2" y2="12.8"/><line x1="12.8" y1="19.2" x2="6.8" y2="25.2"/><line x1="10.2" y1="4.4" x2="13.8" y2="12"/><line x1="18.2" y1="20" x2="21.8" y2="27.6"/><line x1="4.4" y1="21.8" x2="12" y2="18.2"/><line x1="20" y1="13.8" x2="27.6" y2="10.2"/></svg>`
     };
 
@@ -1622,15 +2318,344 @@
         return "Good evening";
       }
 
-      let conversation = { id: "session-1", title: "", messages: [], pending_permissions: [] };
+      function renderInlineMarkdown(escapedLine) {
+        const codes = [];
+        let out = escapedLine.replace(/`([^`]+)`/g, (_m, inner) => {
+          const idx = codes.length;
+          codes.push(`<code class="inline-code">${inner}</code>`);
+          return `\u0000C${idx}\u0000`;
+        });
+        out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+        out = out.replace(/\u0000C(\d+)\u0000/g, (_m, idx) => codes[Number(idx)] || "");
+        return out;
+      }
+
+      function renderMarkdown(raw) {
+        const text = String(raw ?? "").replace(/\r\n/g, "\n");
+        const lines = text.split("\n");
+        const html = [];
+        let i = 0;
+
+        while (i < lines.length) {
+          const line = lines[i];
+
+          // Fenced code block
+          if (line.trim().startsWith("```")) {
+            const codeLines = [];
+            i += 1;
+            while (i < lines.length && !lines[i].trim().startsWith("```")) {
+              codeLines.push(lines[i]);
+              i += 1;
+            }
+            if (i < lines.length) i += 1;
+            const codeRaw = codeLines.join("\n");
+            html.push(
+              `<div class="code-block"><button class="code-copy-btn" data-copy="${encodeURIComponent(codeRaw)}" title="Copy">${ICONS.copy}</button><pre><code>${escapeHtml(codeRaw)}</code></pre></div>`
+            );
+            continue;
+          }
+
+          // Blank line
+          if (line.trim() === "") {
+            i += 1;
+            continue;
+          }
+
+          // Heading
+          const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
+          if (hMatch) {
+            const level = hMatch[1].length;
+            html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${level}>`);
+            i += 1;
+            continue;
+          }
+
+          // Blockquote
+          if (line.trim().startsWith(">")) {
+            const qLines = [];
+            while (i < lines.length && lines[i].trim().startsWith(">")) {
+              qLines.push(lines[i].trim().replace(/^>\s?/, ""));
+              i += 1;
+            }
+            html.push(`<blockquote>${qLines.map((l) => renderInlineMarkdown(escapeHtml(l))).join("<br/>")}</blockquote>`);
+            continue;
+          }
+
+          // Unordered list
+          if (/^\s*[-*•]\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
+              items.push(lines[i].replace(/^\s*[-*•]\s+/, ""));
+              i += 1;
+            }
+            html.push(`<ul>${items.map((it) => `<li>${renderInlineMarkdown(escapeHtml(it))}</li>`).join("")}</ul>`);
+            continue;
+          }
+
+          // Ordered list
+          if (/^\s*\d+\.\s+/.test(line)) {
+            const items = [];
+            while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
+              items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
+              i += 1;
+            }
+            html.push(`<ol>${items.map((it) => `<li>${renderInlineMarkdown(escapeHtml(it))}</li>`).join("")}</ol>`);
+            continue;
+          }
+
+          // Paragraph
+          const pLines = [];
+          while (
+            i < lines.length &&
+            lines[i].trim() !== "" &&
+            !lines[i].trim().startsWith("```") &&
+            !/^#{1,3}\s+/.test(lines[i]) &&
+            !lines[i].trim().startsWith(">") &&
+            !/^\s*[-*•]\s+/.test(lines[i]) &&
+            !/^\s*\d+\.\s+/.test(lines[i])
+          ) {
+            pLines.push(lines[i]);
+            i += 1;
+          }
+          html.push(`<p>${pLines.map((l) => renderInlineMarkdown(escapeHtml(l))).join("<br/>")}</p>`);
+        }
+
+        return html.join("");
+      }
+
+      const SLASH_COMMANDS = [
+        { cmd: "/clear", desc: "Start a new session" },
+        { cmd: "/model", desc: "Switch model or @bot" },
+        { cmd: "/project", desc: "Select or create project" },
+        { cmd: "/mode", desc: "Toggle Manual / Auto permission mode" },
+        { cmd: "/inspector", desc: "Toggle Environment / Context panel" },
+        { cmd: "/search", desc: "Open Search modal (⌘K)" },
+        { cmd: "/settings", desc: "Open Settings (⌘,)" }
+      ];
+
+      let conversation = {
+        id: "session-1",
+        title: "",
+        permission_mode: "manual",
+        branch: "main",
+        context_tokens: 0,
+        diff_added: 0,
+        diff_removed: 0,
+        messages: [],
+        pending_permissions: []
+      };
       let projects = [];
       let bots = [];
       let selectedProjectId = null;
       let selectedBotTag = null;
       let selectedModel = null;
       let sidebarHidden = false;
+      let inspectorOpen = true;
       let sending = false;
-      let openPopover = null; // "project" | "model" | "plus" | null
+      let openPopover = null; // "project" | "model" | "plus" | "sessionMenu" | null
+      let slashSelectedIndex = 0;
+      let renamingTitle = false;
+      let envInstructionsOpen = false;
+      let envMemoryOpen = false;
+      let envBranchOpen = false;
+      let envMemoryNote = "";
+      const expandedTraces = new Set();
+      const expandedSteps = new Set();
+
+      function summarizeToolSteps(steps) {
+        if (!Array.isArray(steps) || steps.length === 0) return "";
+        const order = [];
+        const counts = new Map();
+        let failed = 0;
+        let blocked = 0;
+
+        for (const st of steps) {
+          const kind = (st.kind || "command").toLowerCase();
+          if (!counts.has(kind)) {
+            counts.set(kind, 0);
+            order.push(kind);
+          }
+          counts.set(kind, counts.get(kind) + 1);
+          const status = (st.status || "done").toLowerCase();
+          if (status === "failed" || status === "error") failed += 1;
+          else if (status === "blocked") blocked += 1;
+        }
+
+        const phraseFor = (kind, n) => {
+          switch (kind) {
+            case "command": return n === 1 ? "ran a command" : `ran ${n} commands`;
+            case "skill": return n === 1 ? "ran a skill" : `ran skill ${n} times`;
+            case "subagent": return n === 1 ? "ran a subagent" : `ran ${n} subagents`;
+            case "fetch": return n === 1 ? "fetched a page" : `fetched ${n} pages`;
+            case "search_files": return "searched for files";
+            case "search_text": return "searched code";
+            case "search_web": return "searched the web";
+            case "read": return n === 1 ? "read a file" : `read ${n} files`;
+            case "edit": return n === 1 ? "edited a file" : `edited ${n} files`;
+            default: return n === 1 ? "ran an action" : `ran ${n} actions`;
+          }
+        };
+
+        const primaryKinds = order.slice(0, 3);
+        const restKinds = order.slice(3);
+        const phrases = primaryKinds.map((k) => phraseFor(k, counts.get(k)));
+        if (restKinds.length > 0) {
+          const restTotal = restKinds.reduce((sum, k) => sum + counts.get(k), 0);
+          phrases.push(`and ${restTotal} more action${restTotal > 1 ? "s" : ""}`);
+        }
+
+        let summary = phrases.join(", ");
+        if (failed > 0) summary += `, ${failed} failed`;
+        if (blocked > 0) summary += `, ${blocked} blocked`;
+        return summary ? summary.charAt(0).toUpperCase() + summary.slice(1) : "";
+      }
+
+      function highlightShellCommand(cmd) {
+        const tokens = String(cmd ?? "").match(/'[^']*'|"[^"]*"|\S+|\s+/g) || [];
+        let seenBinary = false;
+        return tokens
+          .map((tok) => {
+            if (/^\s+$/.test(tok)) return tok;
+            const esc = escapeHtml(tok);
+            if ((tok.startsWith("'") && tok.endsWith("'")) || (tok.startsWith('"') && tok.endsWith('"'))) {
+              return `<span class="sh-str">${esc}</span>`;
+            }
+            if (!seenBinary) {
+              seenBinary = true;
+              return `<span class="sh-bin">${esc}</span>`;
+            }
+            if (tok.startsWith("-")) {
+              const eqIdx = tok.indexOf("=");
+              if (eqIdx > 0) {
+                const flagPart = escapeHtml(tok.slice(0, eqIdx + 1));
+                const valPart = tok.slice(eqIdx + 1);
+                const valHtml = (valPart.startsWith("'") || valPart.startsWith('"'))
+                  ? `<span class="sh-str">${escapeHtml(valPart)}</span>`
+                  : `<span class="sh-arg">${escapeHtml(valPart)}</span>`;
+                return `<span class="sh-flag">${flagPart}</span>${valHtml}`;
+              }
+              return `<span class="sh-flag">${esc}</span>`;
+            }
+            if (/^\d+$/.test(tok)) {
+              return `<span class="sh-num">${esc}</span>`;
+            }
+            return `<span class="sh-arg">${esc}</span>`;
+          })
+          .join("");
+      }
+
+      function renderToolTraceGroup(convId, msgId, steps) {
+        const frag = document.createDocumentFragment();
+        const traceKey = `${convId}:${msgId}`;
+        const isOpen = expandedTraces.has(traceKey);
+        const summaryText = summarizeToolSteps(steps);
+
+        const toggle = document.createElement("button");
+        toggle.className = "trace-toggle";
+        toggle.innerHTML = `<span>${escapeHtml(summaryText)}</span><span class="trace-chev">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>`;
+
+        const traceBox = document.createElement("div");
+        traceBox.className = `trace-list${isOpen ? " open" : ""}`;
+
+        steps.forEach((st, idx) => {
+          const stepKey = `${traceKey}:${idx}`;
+          const status = (st.status || "done").toLowerCase();
+          const hasExpandable = Boolean(st.command || st.output || st.detail);
+          const stepOpen = hasExpandable && expandedSteps.has(stepKey);
+
+          const itemEl = document.createElement("div");
+          itemEl.className = `trace-step-item${stepOpen ? " expanded" : ""}${hasExpandable ? " has-panel" : ""}${status === "failed" || status === "error" ? " status-failed" : ""}`;
+
+          const headEl = document.createElement(hasExpandable ? "button" : "div");
+          headEl.className = `trace-step-head ${hasExpandable ? "clickable" : "static"}`;
+
+          const renderHeadHtml = (openNow) => {
+            const parts = [];
+            const hasTarget = Boolean(st.target && st.target.trim().length > 0);
+            parts.push(`<span class="trace-verb${hasTarget ? "" : " standalone"}">${escapeHtml(st.label)}</span>`);
+            if (hasTarget) {
+              parts.push(`<span class="trace-target">${escapeHtml(st.target)}</span>`);
+            }
+            if (st.meta && st.meta.trim().length > 0) {
+              const metaStr = st.meta.trim();
+              const formattedMeta = metaStr.startsWith("(") ? metaStr : `· ${metaStr}`;
+              parts.push(`<span class="trace-meta">${escapeHtml(formattedMeta)}</span>`);
+            }
+            if (status === "failed" || status === "error") {
+              parts.push(`<span class="trace-status-failed">Failed</span>`);
+            } else if (status === "blocked") {
+              parts.push(`<span class="trace-status-blocked">Blocked</span>`);
+            } else if (status === "running") {
+              parts.push(`<span class="trace-status-running"><i class="cb-dot"></i>Running</span>`);
+            }
+            if (hasExpandable) {
+              parts.push(`<span class="trace-chev">${openNow ? ICONS.chevronDown : ICONS.chevronRight}</span>`);
+            }
+            return parts.join("");
+          };
+
+          headEl.innerHTML = renderHeadHtml(stepOpen);
+          itemEl.appendChild(headEl);
+
+          if (hasExpandable) {
+            const bodyEl = document.createElement("div");
+            bodyEl.className = "trace-step-body";
+
+            if (st.command) {
+              const cmdBar = document.createElement("div");
+              cmdBar.className = "trace-cmd-bar";
+              cmdBar.innerHTML = `<span class="trace-cmd-prompt">$</span><code>${highlightShellCommand(st.command)}</code><button class="trace-cmd-copy" title="Copy command">${ICONS.copy}</button>`;
+              const copyBtn = cmdBar.querySelector(".trace-cmd-copy");
+              copyBtn.onclick = (e) => {
+                e.stopPropagation();
+                navigator.clipboard?.writeText(st.command).catch(() => {});
+                copyBtn.innerHTML = ICONS.check;
+                setTimeout(() => { copyBtn.innerHTML = ICONS.copy; }, 1400);
+              };
+              bodyEl.appendChild(cmdBar);
+            }
+
+            if (st.output) {
+              const outWrap = document.createElement("div");
+              const lineCount = st.output.split("\n").length;
+              outWrap.className = `trace-output-wrap${lineCount > 10 ? " scrollable" : ""}`;
+              const pre = document.createElement("pre");
+              pre.className = "trace-output";
+              pre.textContent = st.output;
+              outWrap.appendChild(pre);
+              bodyEl.appendChild(outWrap);
+            } else if (st.detail) {
+              const det = document.createElement("div");
+              det.className = "trace-detail-text";
+              det.textContent = st.detail;
+              bodyEl.appendChild(det);
+            }
+
+            itemEl.appendChild(bodyEl);
+
+            headEl.onclick = () => {
+              if (expandedSteps.has(stepKey)) expandedSteps.delete(stepKey);
+              else expandedSteps.add(stepKey);
+              const openNow = expandedSteps.has(stepKey);
+              itemEl.classList.toggle("expanded", openNow);
+              headEl.innerHTML = renderHeadHtml(openNow);
+            };
+          }
+
+          traceBox.appendChild(itemEl);
+        });
+
+        toggle.onclick = () => {
+          if (expandedTraces.has(traceKey)) expandedTraces.delete(traceKey);
+          else expandedTraces.add(traceKey);
+          const openNow = expandedTraces.has(traceKey);
+          traceBox.classList.toggle("open", openNow);
+          toggle.innerHTML = `<span>${escapeHtml(summaryText)}</span><span class="trace-chev">${openNow ? ICONS.chevronDown : ICONS.chevronRight}</span>`;
+        };
+
+        frag.append(toggle, traceBox);
+        return frag;
+      }
 
       root.innerHTML = `
         <div class="cb">
@@ -1638,10 +2663,15 @@
             <div class="cb-topbar-left">
               <button class="icon-btn" id="cb-open-sidebar" title="Show Sidebar (⌘B)" style="display:none">${ICONS.sidebar}</button>
               <span class="cb-title" id="cb-session-title"></span>
-              <span class="cb-badge" id="cb-project-badge" style="display:none"></span>
-              <span class="cb-badge" id="cb-status-badge" style="display:none"><i class="cb-dot"></i><span id="cb-status-text">Running</span></span>
+              <input class="cb-title-input" id="cb-title-input" style="display:none" />
+              <button class="icon-btn" id="cb-more-btn" title="Session actions" style="display:none">${ICONS.dots}</button>
+              <span class="cb-badge" id="cb-status-badge" style="display:none"><i class="cb-dot"></i><span id="cb-status-text">Working</span></span>
             </div>
-            <button class="icon-btn" id="cb-new-btn" title="New Session" style="display:none">${ICONS.plus}</button>
+            <div class="cb-topbar-right">
+              <button class="icon-btn" id="cb-tasks-btn" title="Context & Tasks" style="display:none">${ICONS.listCheck}</button>
+              <button class="icon-btn active" id="cb-inspector-btn" title="Toggle Inspector Panel" style="display:none">${ICONS.panelRight}</button>
+            </div>
+            <div class="popover" id="pop-session-menu" style="left:16px;top:40px"></div>
           </div>
 
           <div class="cb-welcome" id="cb-welcome">
@@ -1654,24 +2684,98 @@
             </div>
           </div>
 
-          <div class="cb-thread-wrap" id="cb-thread" style="display:none">
-            <div class="cb-messages" id="cb-messages">
-              <div class="cb-messages-inner" id="cb-messages-inner"></div>
+          <div class="cb-active-split" id="cb-active-split" style="display:none">
+            <div class="cb-thread-col">
+              <div class="cb-messages" id="cb-messages">
+                <div class="cb-messages-inner" id="cb-messages-inner"></div>
+              </div>
+              <button class="scroll-bottom-btn" id="cb-scroll-bottom" title="Scroll to bottom">${ICONS.arrowDown}</button>
+              <div class="cb-dock" id="composer-slot-dock"></div>
             </div>
-            <div class="cb-dock" id="composer-slot-dock"></div>
+
+            <aside class="cb-inspector" id="cb-inspector">
+              <div class="insp-section">
+                <div class="insp-heading">Environment</div>
+                <div class="insp-row">
+                  <div class="insp-row-btn" style="cursor:default">
+                    <span class="insp-icon">${ICONS.monitor}</span>
+                    <span class="insp-label">This computer</span>
+                  </div>
+                  <button class="insp-link" id="insp-save-env">Save</button>
+                </div>
+
+                <div class="insp-row">
+                  <button class="insp-row-btn" id="insp-project-btn" title="Change project or folder">
+                    <span class="insp-icon">${ICONS.folder}</span>
+                    <span class="insp-label" id="insp-project-text">Select folder</span>
+                  </button>
+                </div>
+
+                <div class="insp-row">
+                  <button class="insp-row-btn" id="insp-branch-btn" title="Set git branch">
+                    <span class="insp-icon">${ICONS.gitBranch}</span>
+                    <span class="insp-label" id="insp-branch-text">main</span>
+                  </button>
+                </div>
+                <div class="insp-subpanel" id="insp-branch-panel">
+                  <input class="sb-input" id="insp-branch-input" placeholder="Branch name..." />
+                  <button class="insp-action-btn" id="insp-branch-save">Update branch</button>
+                </div>
+
+                <div class="insp-row">
+                  <button class="insp-row-btn" id="insp-instructions-btn">
+                    <span class="insp-icon">${ICONS.fileText}</span>
+                    <span class="insp-label">Instructions</span>
+                  </button>
+                </div>
+                <div class="insp-subpanel" id="insp-instructions-panel">
+                  <textarea class="insp-textarea" id="insp-instructions-input" placeholder="Project instructions injected into agent turns..."></textarea>
+                  <button class="insp-action-btn" id="insp-instructions-save">Save instructions</button>
+                </div>
+
+                <div class="insp-row">
+                  <button class="insp-row-btn" id="insp-memory-btn">
+                    <span class="insp-icon">${ICONS.memory}</span>
+                    <span class="insp-label">Memory</span>
+                  </button>
+                </div>
+                <div class="insp-subpanel" id="insp-memory-panel">
+                  <textarea class="insp-textarea" id="insp-memory-input" placeholder="Session memory & notes..."></textarea>
+                </div>
+              </div>
+
+              <div class="insp-section">
+                <div class="insp-heading">Context</div>
+                <div id="insp-context-body" class="insp-note">Send a message to see context usage.</div>
+              </div>
+
+              <div class="insp-section">
+                <div class="insp-heading">Changes</div>
+                <div class="insp-row">
+                  <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                    <span class="insp-icon">${ICONS.diff}</span>
+                    <span class="diff-stats" id="insp-diff-stats">
+                      <span class="insp-note">No changes</span>
+                    </span>
+                  </div>
+                  <button class="insp-action-btn" id="insp-commit-btn">Commit changes</button>
+                </div>
+              </div>
+            </aside>
           </div>
         </div>
       `;
 
-      // Reusable single composer DOM node (preserves textarea focus & draft across empty <-> thread transitions)
+      // Single reusable composer node (welcome card <-> docked single-line pill)
       const composerWrap = document.createElement("div");
       composerWrap.className = "composer-wrap";
       composerWrap.innerHTML = `
+        <div class="slash-menu" id="slash-menu"></div>
         <div class="composer-card">
           <textarea class="composer-textarea" id="cb-input" rows="1" placeholder="How can I help you today?"></textarea>
           <div class="composer-actions">
             <div class="composer-left">
-              <button class="composer-plus" id="cb-plus" title="Mention @bot or add context">${ICONS.plus}</button>
+              <button class="composer-plus" id="cb-plus" title="Commands, @bot, or context">${ICONS.plus}</button>
               <span class="cb-badge" id="cb-bot-chip" style="display:none"></span>
             </div>
             <button class="composer-send empty" id="cb-send" title="Send (Enter)">${ICONS.arrowUp}</button>
@@ -1683,9 +2787,15 @@
             <span id="cb-proj-label">Project or folder</span>
             ${ICONS.chevronDown}
           </button>
-          <button class="picker-trigger dim" id="cb-model-btn">
-            <span id="cb-model-label">Default model</span>
-          </button>
+          <div class="composer-footer-right">
+            <button class="picker-trigger dim" id="cb-model-btn">
+              <span id="cb-model-label">Default model</span>
+            </button>
+            <button class="mode-pill-btn" id="cb-mode-toggle" style="display:none" title="Toggle Manual / Auto permission mode">
+              <span id="cb-mode-label">Manual</span>
+              <span class="toggle-track"><span class="toggle-thumb"></span></span>
+            </button>
+          </div>
 
           <div class="popover" id="pop-project" style="left:0;top:40px"></div>
           <div class="popover" id="pop-model" style="right:0;top:40px"></div>
@@ -1702,11 +2812,21 @@
       const popProject = composerWrap.querySelector("#pop-project");
       const popModel = composerWrap.querySelector("#pop-model");
       const popPlus = composerWrap.querySelector("#pop-plus");
+      const popSessionMenu = document.getElementById("pop-session-menu");
+      const slashMenuEl = composerWrap.querySelector("#slash-menu");
+      const messagesScroller = document.getElementById("cb-messages");
+      const scrollBottomBtn = document.getElementById("cb-scroll-bottom");
+
+      function isDockedMode() {
+        return (conversation.messages || []).length > 0;
+      }
 
       function autoResizeInput() {
+        const minH = isDockedMode() ? 24 : 44;
         inputEl.style.height = "auto";
-        inputEl.style.height = `${Math.min(200, Math.max(44, inputEl.scrollHeight))}px`;
+        inputEl.style.height = `${Math.min(180, Math.max(minH, inputEl.scrollHeight))}px`;
         updateSendButton();
+        renderSlashMenu();
       }
 
       function isRunning() {
@@ -1730,14 +2850,80 @@
         popProject.classList.remove("open");
         popModel.classList.remove("open");
         popPlus.classList.remove("open");
+        popSessionMenu.classList.remove("open");
       }
 
       function positionFooterPopovers(isDocked) {
-        const props = isDocked ? { top: "", bottom: "40px" } : { top: "40px", bottom: "" };
+        const props = isDocked ? { top: "", bottom: "36px" } : { top: "40px", bottom: "" };
         popProject.style.top = props.top;
         popProject.style.bottom = props.bottom;
         popModel.style.top = props.top;
         popModel.style.bottom = props.bottom;
+      }
+
+      function matchingSlashCommands() {
+        const raw = inputEl.value;
+        if (!raw.startsWith("/") || raw.includes("\n")) return [];
+        const needle = raw.trim().toLowerCase();
+        return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(needle));
+      }
+
+      function executeSlashCommand(cmd) {
+        inputEl.value = "";
+        slashMenuEl.classList.remove("open");
+        autoResizeInput();
+        if (cmd === "/clear") {
+          host.call("v1.agent.active.set", { conversationId: null });
+        } else if (cmd === "/search") {
+          run("frame.open", { screen: "search" });
+        } else if (cmd === "/settings") {
+          run("frame.open", { screen: "settings" });
+        } else if (cmd === "/inspector") {
+          inspectorOpen = !inspectorOpen;
+          renderInspector();
+        } else if (cmd === "/mode") {
+          togglePermissionMode();
+        } else if (cmd === "/model") {
+          openPopover = "model";
+          renderModelPopover();
+          popModel.classList.add("open");
+        } else if (cmd === "/project") {
+          openPopover = "project";
+          renderProjectPopover();
+          popProject.classList.add("open");
+        }
+      }
+
+      function renderSlashMenu() {
+        const matches = matchingSlashCommands();
+        if (matches.length === 0) {
+          slashMenuEl.classList.remove("open");
+          slashMenuEl.innerHTML = "";
+          return;
+        }
+        if (slashSelectedIndex >= matches.length) slashSelectedIndex = 0;
+        slashMenuEl.innerHTML = "";
+        matches.forEach((m, idx) => {
+          const btn = document.createElement("button");
+          btn.className = `slash-item${idx === slashSelectedIndex ? " selected" : ""}`;
+          btn.innerHTML = `<span class="slash-cmd">${escapeHtml(m.cmd)}</span><span class="menu-item-dim">${escapeHtml(m.desc)}</span>`;
+          btn.onmousedown = (e) => {
+            e.preventDefault();
+            executeSlashCommand(m.cmd);
+          };
+          slashMenuEl.appendChild(btn);
+        });
+        slashMenuEl.classList.add("open");
+      }
+
+      async function togglePermissionMode() {
+        const nextMode = conversation.permission_mode === "auto" ? "manual" : "auto";
+        conversation.permission_mode = nextMode;
+        renderLabels();
+        await host.call("v1.agent.update", {
+          conversationId: conversation.id,
+          permissionMode: nextMode
+        }).catch(() => {});
       }
 
       function renderProjectPopover() {
@@ -1745,10 +2931,12 @@
         const noneBtn = document.createElement("button");
         noneBtn.className = "menu-item";
         noneBtn.innerHTML = `<span>No project</span><span class="menu-item-dim">${selectedProjectId ? "" : "✓"}</span>`;
-        noneBtn.onclick = () => {
+        noneBtn.onclick = async () => {
           selectedProjectId = null;
           closePopovers();
+          await host.call("v1.agent.update", { conversationId: conversation.id, projectId: null }).catch(() => {});
           renderLabels();
+          renderInspector();
         };
         popProject.appendChild(noneBtn);
 
@@ -1760,10 +2948,12 @@
             const btn = document.createElement("button");
             btn.className = "menu-item";
             btn.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${selectedProjectId === p.id ? "✓" : escapeHtml(p.workspace_path || "")}</span>`;
-            btn.onclick = () => {
+            btn.onclick = async () => {
               selectedProjectId = p.id;
               closePopovers();
+              await host.call("v1.agent.update", { conversationId: conversation.id, projectId: p.id }).catch(() => {});
               renderLabels();
+              renderInspector();
             };
             popProject.appendChild(btn);
           });
@@ -1794,10 +2984,12 @@
             workspace_path: path || null
           });
           selectedProjectId = id;
+          await host.call("v1.agent.update", { conversationId: conversation.id, projectId: id }).catch(() => {});
           const list = await host.call("v1.projects.list", {});
           if (Array.isArray(list)) projects = list;
           closePopovers();
           renderLabels();
+          renderInspector();
         };
         form.querySelector("#new-proj-submit").onclick = submitProj;
         form.querySelector("#new-proj-name").onkeydown = (e) => { if (e.key === "Enter") submitProj(); };
@@ -1816,10 +3008,11 @@
           btn.className = "menu-item";
           const active = !selectedBotTag && selectedModel === m.id;
           btn.innerHTML = `<span>${m.label}</span><span class="menu-item-dim">${active ? "✓" : m.sub}</span>`;
-          btn.onclick = () => {
+          btn.onclick = async () => {
             selectedBotTag = null;
             selectedModel = m.id;
             closePopovers();
+            await host.call("v1.agent.update", { conversationId: conversation.id, model: m.id }).catch(() => {});
             renderLabels();
           };
           popModel.appendChild(btn);
@@ -1848,6 +3041,15 @@
         popPlus.innerHTML = "";
         const items = [
           {
+            label: "Slash commands",
+            hint: "/",
+            action: () => {
+              inputEl.value = "/";
+              autoResizeInput();
+              inputEl.focus();
+            }
+          },
+          {
             label: "Mention @bot",
             hint: "@",
             action: () => {
@@ -1865,7 +3067,6 @@
               openPopover = "project";
               renderProjectPopover();
               popProject.classList.add("open");
-              return true;
             }
           }
         ];
@@ -1881,12 +3082,68 @@
         });
       }
 
+      function renderSessionMenu() {
+        popSessionMenu.innerHTML = "";
+        const actions = [
+          {
+            label: "Rename session",
+            action: () => {
+              renamingTitle = true;
+              const titleEl = document.getElementById("cb-session-title");
+              const titleInput = document.getElementById("cb-title-input");
+              titleEl.style.display = "none";
+              titleInput.style.display = "inline-block";
+              titleInput.value = conversation.title || "";
+              titleInput.focus();
+              titleInput.select();
+            }
+          },
+          {
+            label: "Copy transcript",
+            action: () => {
+              const transcript = (conversation.messages || [])
+                .map((m) => `${m.role === "user" ? "User" : "Assistant"}:\n${m.content}`)
+                .join("\n\n");
+              navigator.clipboard?.writeText(transcript).catch(() => {});
+            }
+          },
+          {
+            label: "New session",
+            action: () => host.call("v1.agent.active.set", { conversationId: null })
+          },
+          {
+            label: "Delete session",
+            action: () => host.call("v1.agent.delete", { conversationId: conversation.id })
+          }
+        ];
+        actions.forEach((a) => {
+          const btn = document.createElement("button");
+          btn.className = "menu-item";
+          btn.textContent = a.label;
+          btn.onclick = () => {
+            closePopovers();
+            a.action();
+          };
+          popSessionMenu.appendChild(btn);
+        });
+      }
+
       function renderLabels() {
+        const docked = isDockedMode();
         const proj = projects.find((p) => p.id === selectedProjectId);
+        const projBtn = composerWrap.querySelector("#cb-proj-btn");
+        projBtn.style.display = docked ? "none" : "inline-flex";
         composerWrap.querySelector("#cb-proj-label").textContent = proj ? proj.name : "Project or folder";
         composerWrap.querySelector("#cb-model-label").textContent = selectedBotTag
           ? `@${selectedBotTag}`
           : (selectedModel || "Default model");
+
+        const modeBtn = composerWrap.querySelector("#cb-mode-toggle");
+        const modeLabel = composerWrap.querySelector("#cb-mode-label");
+        const isAuto = conversation.permission_mode === "auto";
+        modeBtn.style.display = docked ? "inline-flex" : "none";
+        modeBtn.classList.toggle("auto", isAuto);
+        modeLabel.textContent = isAuto ? "Auto" : "Manual";
 
         const chip = composerWrap.querySelector("#cb-bot-chip");
         if (selectedBotTag) {
@@ -1895,30 +3152,88 @@
         } else {
           chip.style.display = "none";
         }
+      }
 
-        const projBadge = document.getElementById("cb-project-badge");
-        if (proj && conversation.messages.length > 0) {
-          projBadge.textContent = proj.name;
-          projBadge.style.display = "inline-flex";
+      function renderInspector() {
+        const panel = document.getElementById("cb-inspector");
+        const toggleBtn = document.getElementById("cb-inspector-btn");
+        panel.classList.toggle("hidden", !inspectorOpen);
+        toggleBtn.classList.toggle("active", inspectorOpen);
+
+        const proj = projects.find((p) => p.id === selectedProjectId);
+        const projText = document.getElementById("insp-project-text");
+        if (proj) {
+          projText.innerHTML = proj.workspace_path
+            ? `${escapeHtml(proj.name)} <span class="insp-label-dim">· ${escapeHtml(proj.workspace_path)}</span>`
+            : escapeHtml(proj.name);
         } else {
-          projBadge.style.display = "none";
+          projText.innerHTML = `<span class="insp-label-dim">Select project or folder</span>`;
+        }
+
+        document.getElementById("insp-branch-text").textContent = conversation.branch || "main";
+        document.getElementById("insp-branch-panel").classList.toggle("open", envBranchOpen);
+        document.getElementById("insp-instructions-panel").classList.toggle("open", envInstructionsOpen);
+        document.getElementById("insp-memory-panel").classList.toggle("open", envMemoryOpen);
+        if (proj && document.activeElement !== document.getElementById("insp-instructions-input")) {
+          document.getElementById("insp-instructions-input").value = proj.instructions || "";
+        }
+
+        const ctxBody = document.getElementById("insp-context-body");
+        const tokens = conversation.context_tokens || 0;
+        const msgCount = (conversation.messages || []).length;
+        if (msgCount === 0 || tokens === 0) {
+          ctxBody.innerHTML = `Send a message to see context usage.`;
+        } else {
+          const pct = Math.min(100, Math.max(2, Math.round((tokens / 200000) * 100)));
+          ctxBody.innerHTML = `
+            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;color:var(--nsh-muted)">
+              <span>~${tokens.toLocaleString()} tokens</span>
+              <span>${msgCount} msgs</span>
+            </div>
+            <div class="ctx-bar-track"><div class="ctx-bar-fill" style="width:${pct}%"></div></div>
+          `;
+        }
+
+        const diffEl = document.getElementById("insp-diff-stats");
+        const added = conversation.diff_added || 0;
+        const removed = conversation.diff_removed || 0;
+        if (added > 0 || removed > 0) {
+          diffEl.innerHTML = `<span class="diff-add">+${added.toLocaleString()}</span><span class="diff-del">-${removed.toLocaleString()}</span>`;
+        } else {
+          diffEl.innerHTML = `<span class="insp-note">Clean working tree</span>`;
         }
       }
 
+      function updateScrollButton() {
+        if (!isDockedMode()) {
+          scrollBottomBtn.classList.remove("visible");
+          return;
+        }
+        const dist = messagesScroller.scrollHeight - messagesScroller.scrollTop - messagesScroller.clientHeight;
+        scrollBottomBtn.classList.toggle("visible", dist > 72);
+      }
+
       function renderConversation() {
-        const hasMessages = (conversation.messages || []).length > 0;
+        const hasMessages = isDockedMode();
         const topbar = document.getElementById("cb-topbar");
         const openSbBtn = document.getElementById("cb-open-sidebar");
-        const newBtn = document.getElementById("cb-new-btn");
+        const moreBtn = document.getElementById("cb-more-btn");
+        const tasksBtn = document.getElementById("cb-tasks-btn");
+        const inspBtn = document.getElementById("cb-inspector-btn");
         const titleEl = document.getElementById("cb-session-title");
         const statusBadge = document.getElementById("cb-status-badge");
         const statusText = document.getElementById("cb-status-text");
 
         const showTopbar = sidebarHidden || hasMessages;
         topbar.style.display = showTopbar ? "flex" : "none";
+        topbar.style.borderBottomColor = hasMessages ? "var(--nsh-border)" : "transparent";
         openSbBtn.style.display = sidebarHidden ? "inline-flex" : "none";
-        newBtn.style.display = hasMessages ? "inline-flex" : "none";
-        titleEl.textContent = hasMessages ? (conversation.title || "Session") : "";
+        moreBtn.style.display = hasMessages ? "inline-flex" : "none";
+        tasksBtn.style.display = hasMessages ? "inline-flex" : "none";
+        inspBtn.style.display = hasMessages ? "inline-flex" : "none";
+        if (!renamingTitle) {
+          titleEl.textContent = hasMessages ? (conversation.title || "Session") : "";
+        }
 
         if (conversation.turn_state === "running" || conversation.turn_state === "waiting_permission") {
           statusBadge.style.display = "inline-flex";
@@ -1928,18 +3243,21 @@
         }
 
         const welcomeEl = document.getElementById("cb-welcome");
-        const threadEl = document.getElementById("cb-thread");
+        const splitEl = document.getElementById("cb-active-split");
+
+        composerWrap.classList.toggle("docked", hasMessages);
+        inputEl.placeholder = hasMessages ? "Type / for commands" : "How can I help you today?";
 
         if (!hasMessages) {
           welcomeEl.style.display = "flex";
-          threadEl.style.display = "none";
+          splitEl.style.display = "none";
           if (composerWrap.parentElement !== slotWelcome) {
             slotWelcome.appendChild(composerWrap);
           }
           positionFooterPopovers(false);
         } else {
           welcomeEl.style.display = "none";
-          threadEl.style.display = "flex";
+          splitEl.style.display = "flex";
           if (composerWrap.parentElement !== slotDock) {
             slotDock.appendChild(composerWrap);
           }
@@ -1968,21 +3286,30 @@
             } else {
               const row = document.createElement("div");
               row.className = "msg-assistant-row";
-              const icon = document.createElement("span");
-              icon.className = "msg-assistant-icon";
-              icon.innerHTML = ICONS.spark;
-              const body = document.createElement("div");
-              body.className = "msg-assistant-body";
+
+              if (Array.isArray(m.steps) && m.steps.length > 0) {
+                row.appendChild(renderToolTraceGroup(conversation.id, m.id, m.steps));
+              }
+
               if (m.bot_tag) {
                 const meta = document.createElement("div");
                 meta.className = "msg-meta";
                 meta.textContent = `@${m.bot_tag}`;
-                body.appendChild(meta);
+                row.appendChild(meta);
               }
-              const text = document.createElement("div");
-              text.textContent = m.content;
-              body.appendChild(text);
-              row.append(icon, body);
+
+              const body = document.createElement("div");
+              body.className = "msg-assistant-body";
+              body.innerHTML = renderMarkdown(m.content);
+              body.querySelectorAll(".code-copy-btn").forEach((btn) => {
+                btn.onclick = () => {
+                  const codeText = decodeURIComponent(btn.dataset.copy || "");
+                  navigator.clipboard?.writeText(codeText).catch(() => {});
+                  btn.innerHTML = ICONS.check;
+                  setTimeout(() => { btn.innerHTML = ICONS.copy; }, 1400);
+                };
+              });
+              row.appendChild(body);
               listEl.appendChild(row);
             }
           });
@@ -1990,7 +3317,7 @@
           if (conversation.turn_state === "running") {
             const working = document.createElement("div");
             working.className = "msg-assistant-row";
-            working.innerHTML = `<span class="msg-assistant-icon">${ICONS.spark}</span><div class="msg-assistant-body" style="color:var(--nsh-dim)">Thinking…</div>`;
+            working.innerHTML = `<div class="msg-assistant-body" style="color:var(--nsh-dim)">Thinking…</div>`;
             listEl.appendChild(working);
           }
 
@@ -2012,24 +3339,38 @@
             listEl.appendChild(card);
           });
 
-          const scroller = document.getElementById("cb-messages");
-          scroller.scrollTop = scroller.scrollHeight;
+          messagesScroller.scrollTop = messagesScroller.scrollHeight;
+          updateScrollButton();
+          renderInspector();
         }
 
         renderLabels();
+        autoResizeInput();
         updateSendButton();
       }
 
-      async function sendMessage() {
-        const raw = inputEl.value.trim();
+      async function sendMessage(overrideText) {
+        const raw = (overrideText ?? inputEl.value).trim();
         if (!raw || sending) return;
+
+        // Slash command shortcut execution
+        if (!overrideText && raw.startsWith("/")) {
+          const exact = SLASH_COMMANDS.find((c) => c.cmd === raw.toLowerCase());
+          if (exact) {
+            executeSlashCommand(exact.cmd);
+            return;
+          }
+        }
+
         const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
         const botTag = tagMatch ? tagMatch[1] : (selectedBotTag || undefined);
         const text = tagMatch ? raw.slice(tagMatch[0].length).trim() : raw;
         if (!text) return;
 
-        inputEl.value = "";
-        autoResizeInput();
+        if (!overrideText) {
+          inputEl.value = "";
+          autoResizeInput();
+        }
         sending = true;
         updateSendButton();
 
@@ -2059,16 +3400,43 @@
 
       inputEl.addEventListener("input", autoResizeInput);
       inputEl.addEventListener("keydown", (e) => {
+        const slashItems = matchingSlashCommands();
+        if (slashItems.length > 0 && slashMenuEl.classList.contains("open")) {
+          if (e.key === "ArrowDown") {
+            e.preventDefault();
+            slashSelectedIndex = (slashSelectedIndex + 1) % slashItems.length;
+            renderSlashMenu();
+            return;
+          }
+          if (e.key === "ArrowUp") {
+            e.preventDefault();
+            slashSelectedIndex = (slashSelectedIndex - 1 + slashItems.length) % slashItems.length;
+            renderSlashMenu();
+            return;
+          }
+          if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
+            e.preventDefault();
+            executeSlashCommand(slashItems[slashSelectedIndex].cmd);
+            return;
+          }
+        }
         if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
           e.preventDefault();
           sendMessage();
         }
       });
 
+      messagesScroller.addEventListener("scroll", updateScrollButton);
+      scrollBottomBtn.onclick = () => {
+        messagesScroller.scrollTo({ top: messagesScroller.scrollHeight, behavior: "smooth" });
+      };
+
       sendBtn.onclick = () => {
         if (isRunning()) cancelTurn();
         else sendMessage();
       };
+
+      composerWrap.querySelector("#cb-mode-toggle").onclick = togglePermissionMode;
 
       composerWrap.querySelector("#cb-proj-btn").onclick = (e) => {
         e.stopPropagation();
@@ -2103,16 +3471,140 @@
         }
       };
 
-      document.addEventListener("click", closePopovers);
+      document.getElementById("cb-more-btn").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "sessionMenu";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "sessionMenu";
+          renderSessionMenu();
+          popSessionMenu.classList.add("open");
+        }
+      };
 
+      const titleInputEl = document.getElementById("cb-title-input");
+      const finishRename = async (save) => {
+        if (!renamingTitle) return;
+        renamingTitle = false;
+        const nextTitle = titleInputEl.value.trim();
+        titleInputEl.style.display = "none";
+        document.getElementById("cb-session-title").style.display = "inline";
+        if (save && nextTitle) {
+          conversation.title = nextTitle;
+          document.getElementById("cb-session-title").textContent = nextTitle;
+          await host.call("v1.agent.update", { conversationId: conversation.id, title: nextTitle }).catch(() => {});
+        }
+      };
+      titleInputEl.onkeydown = (e) => {
+        if (e.key === "Enter") finishRename(true);
+        if (e.key === "Escape") finishRename(false);
+      };
+      titleInputEl.onblur = () => finishRename(true);
+
+      document.getElementById("cb-inspector-btn").onclick = () => {
+        inspectorOpen = !inspectorOpen;
+        renderInspector();
+      };
+
+      document.getElementById("cb-tasks-btn").onclick = () => {
+        inspectorOpen = true;
+        renderInspector();
+      };
+
+      // Inspector interactive controls
+      document.getElementById("insp-project-btn").onclick = (e) => {
+        e.stopPropagation();
+        closePopovers();
+        openPopover = "project";
+        renderProjectPopover();
+        popProject.classList.add("open");
+      };
+
+      document.getElementById("insp-branch-btn").onclick = () => {
+        envBranchOpen = !envBranchOpen;
+        const inp = document.getElementById("insp-branch-input");
+        inp.value = conversation.branch || "main";
+        renderInspector();
+        if (envBranchOpen) inp.focus();
+      };
+      document.getElementById("insp-branch-save").onclick = async () => {
+        const branch = document.getElementById("insp-branch-input").value.trim() || "main";
+        conversation.branch = branch;
+        envBranchOpen = false;
+        await host.call("v1.agent.update", { conversationId: conversation.id, branch }).catch(() => {});
+        renderInspector();
+      };
+
+      document.getElementById("insp-instructions-btn").onclick = () => {
+        envInstructionsOpen = !envInstructionsOpen;
+        renderInspector();
+        if (envInstructionsOpen) document.getElementById("insp-instructions-input").focus();
+      };
+      document.getElementById("insp-instructions-save").onclick = async () => {
+        const instructions = document.getElementById("insp-instructions-input").value;
+        const existing = projects.find((p) => p.id === selectedProjectId);
+        const id = existing ? existing.id : `proj-${Date.now()}`;
+        await host.call("v1.projects.upsert", {
+          id,
+          name: existing ? existing.name : (conversation.title || "Workspace"),
+          description: existing ? existing.description : "",
+          instructions,
+          workspace_path: existing ? existing.workspace_path : null
+        }).catch(() => {});
+        selectedProjectId = id;
+        envInstructionsOpen = false;
+        const list = await host.call("v1.projects.list", {}).catch(() => null);
+        if (Array.isArray(list)) projects = list;
+        renderInspector();
+      };
+
+      document.getElementById("insp-memory-btn").onclick = () => {
+        envMemoryOpen = !envMemoryOpen;
+        document.getElementById("insp-memory-input").value = envMemoryNote;
+        renderInspector();
+        if (envMemoryOpen) document.getElementById("insp-memory-input").focus();
+      };
+      document.getElementById("insp-memory-input").oninput = (e) => {
+        envMemoryNote = e.target.value;
+      };
+
+      document.getElementById("insp-save-env").onclick = async () => {
+        const btn = document.getElementById("insp-save-env");
+        const existing = projects.find((p) => p.id === selectedProjectId);
+        const id = existing ? existing.id : `proj-${Date.now()}`;
+        await host.call("v1.projects.upsert", {
+          id,
+          name: existing ? existing.name : (conversation.title || "This computer"),
+          description: `Branch: ${conversation.branch || "main"}`,
+          instructions: existing ? existing.instructions : "",
+          workspace_path: existing ? existing.workspace_path : "."
+        }).catch(() => {});
+        selectedProjectId = id;
+        await host.call("v1.agent.update", { conversationId: conversation.id, projectId: id }).catch(() => {});
+        btn.textContent = "Saved";
+        setTimeout(() => { btn.textContent = "Save"; }, 1400);
+      };
+
+      document.getElementById("insp-commit-btn").onclick = () => {
+        sendMessage("Review the current changes and prepare a git commit.");
+      };
+
+      document.addEventListener("click", closePopovers);
       document.getElementById("cb-open-sidebar").onclick = () => run("layout.toggle", { id: "sidebar" });
-      document.getElementById("cb-new-btn").onclick = () => host.call("v1.agent.active.set", { conversationId: null });
 
       const applyAgentState = (payload) => {
         const conv = payload?.conversation ?? (payload?.id ? payload : null);
         if (!conv) return;
-        conversation = conv;
+        conversation = {
+          permission_mode: "manual",
+          branch: "main",
+          context_tokens: 0,
+          diff_added: 0,
+          diff_removed: 0,
+          ...conv
+        };
         if (conv.project_id) selectedProjectId = conv.project_id;
+        if (conv.model !== undefined) selectedModel = conv.model;
         renderConversation();
       };
 
@@ -2121,6 +3613,7 @@
         if (Array.isArray(list)) {
           projects = list;
           renderLabels();
+          renderInspector();
         }
       });
       host.on("v1.bots.changed", (list) => {
@@ -2137,7 +3630,7 @@
       });
 
       host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
-      host.call("v1.projects.list", {}).then((list) => { if (Array.isArray(list)) { projects = list; renderLabels(); } }).catch(() => {});
+      host.call("v1.projects.list", {}).then((list) => { if (Array.isArray(list)) { projects = list; renderLabels(); renderInspector(); } }).catch(() => {});
       host.call("v1.bots.list", {}).then((list) => { if (Array.isArray(list)) { bots = list; renderLabels(); } }).catch(() => {});
       host.call("v1.state.get", {}).then((s) => {
         if (typeof s?.sidebar_hidden === "boolean") {

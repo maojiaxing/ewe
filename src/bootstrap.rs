@@ -151,6 +151,18 @@ impl AppContext {
             }
         };
 
+        // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Chatbox 细节
+        if bridge.is_none() {
+            let mut agent_guard = agents.lock().unwrap();
+            let mut proj_guard = projects.lock().unwrap();
+            let mut bot_guard = bots.lock().unwrap();
+            agent_guard.seed_showcase_session(&mut proj_guard, &mut bot_guard);
+            let mut snap_guard = snapshots.lock().unwrap();
+            proj_guard.sync_snapshot(&mut snap_guard);
+            bot_guard.sync_snapshot(&mut snap_guard);
+            agent_guard.sync_snapshot(&mut snap_guard);
+        }
+
         // 5. 将 UI 壳层与业务领域模块统一注册到 HostRegistry
         registry.register_module(&ShellModule::new(Arc::clone(&shell), Arc::clone(&notify)));
         registry.register_module(&ProjectModule::new(

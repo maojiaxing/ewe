@@ -47,6 +47,7 @@ pub mod host_methods {
     pub const AGENT_HISTORY: &str = "v1.agent.history";
     pub const AGENT_ACTIVE_GET: &str = "v1.agent.active.get";
     pub const AGENT_ACTIVE_SET: &str = "v1.agent.active.set";
+    pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
 
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
