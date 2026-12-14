@@ -1,0 +1,13 @@
+{
+  "id": "mod.local.workspace",
+  "name": "Workspace",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.command.run",
+      "v1.doc.read"
+    ]
+  }
+}

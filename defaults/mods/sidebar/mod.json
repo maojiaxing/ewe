@@ -1,0 +1,13 @@
+{
+  "id": "mod.local.sidebar",
+  "name": "Sidebar",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.state.get",
+      "v1.command.run"
+    ]
+  }
+}

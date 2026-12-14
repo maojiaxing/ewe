@@ -1,0 +1,11 @@
+{
+  "name": "statusbar",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "permissions": {
+    "host": [
+      "v1.state.get",
+      "v1.theme.get"
+    ]
+  }
+}

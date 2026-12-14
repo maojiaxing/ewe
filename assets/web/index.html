@@ -1,0 +1,502 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ewe (/juː/) — Your Personal Shell for Sheepcote</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body, #app { margin: 0; width: 100%; height: 100%; overflow: hidden; font-family: system-ui, -apple-system, sans-serif; }
+    #app { position: relative; }
+    .nsh-row { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
+    .nsh-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+    .nsh-slot { position: relative; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
+    .nsh-slot iframe { width: 100%; height: 100%; border: 0; display: block; flex: 1; }
+    .pane-header {
+      display: flex; align-items: center; justify-content: space-between; padding: 0 10px;
+      font-size: 11px; user-select: none; cursor: pointer; flex-shrink: 0;
+    }
+    .pane-veil {
+      position: absolute; inset: 0; pointer-events: none; transition: opacity 0.15s ease;
+    }
+    .nsh-floating {
+      position: absolute; z-index: 40; width: 290px; height: 340px;
+      border-radius: 10px; overflow: hidden; box-shadow: 0 12px 32px rgba(0,0,0,0.28);
+      transition: transform 0.2s ease;
+    }
+    .nsh-floating.edge-right { right: 8px; bottom: 38px; transform: translateX(calc(100% - var(--peek, 28px))); }
+    .nsh-floating.edge-right:hover { transform: translateX(0); }
+    .nsh-floating.edge-left { left: 8px; bottom: 38px; transform: translateX(calc(-100% + var(--peek, 28px))); }
+    .nsh-floating.edge-left:hover { transform: translateX(0); }
+    .nsh-floating iframe { width: 100%; height: 100%; border: 0; display: block; }
+    #frame-overlay {
+      position: fixed; inset: 0; z-index: 80; display: none; align-items: flex-start; justify-content: center;
+      padding-top: 72px; background: rgba(0, 0, 0, 0.42); backdrop-filter: blur(4px);
+    }
+    #frame-overlay.open { display: flex; }
+    #frame-box {
+      width: 540px; max-width: 92vw; height: 420px; border-radius: 12px; overflow: hidden;
+      box-shadow: 0 24px 60px rgba(0, 0, 0, 0.45);
+    }
+    #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
+    #parking { display: none; }
+    #conn-banner {
+      position: fixed; top: 8px; right: 12px; z-index: 120; padding: 4px 10px; border-radius: 999px;
+      font-size: 11px; background: #1e293b; color: #f8fafc; border: 1px solid #475569;
+      display: none; pointer-events: none;
+    }
+    #conn-banner.visible { display: block; }
+    #editor-drawer {
+      position: fixed; right: 16px; bottom: 40px; width: 480px; max-width: 92vw; height: 440px;
+      background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 12px;
+      display: none; flex-direction: column; box-shadow: 0 18px 45px rgba(0,0,0,0.35); z-index: 99;
+    }
+    #editor-drawer.open { display: flex; }
+    #editor-drawer header { padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; font-size: 12px; }
+    #editor-drawer textarea { flex: 1; background: #020617; color: #93c5fd; border: 0; padding: 10px; font-family: ui-monospace, monospace; font-size: 12px; resize: none; }
+    #editor-drawer footer { padding: 8px 12px; display: flex; gap: 8px; align-items: center; justify-content: space-between; border-top: 1px solid #334155; }
+    #editor-drawer button { padding: 5px 10px; border-radius: 6px; border: 0; cursor: pointer; font-size: 12px; }
+    #ed-status { font-size: 11px; color: #94a3b8; }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <div id="conn-banner">正在连接宿主服务…</div>
+  <!-- 跨布局独立 Frame Screen 覆盖层（defaults/frame/palette & defaults/frame/settings） -->
+  <div id="frame-overlay"><div id="frame-box"></div></div>
+  <div id="parking"></div>
+
+  <div id="editor-drawer">
+    <header>
+      <span>实时编辑 Layout JSON（保存至 Rust 内核，校验失败自动回滚）</span>
+      <button id="ed-close" style="background:#334155;color:#fff">关闭</button>
+    </header>
+    <textarea id="ed-text"></textarea>
+    <footer>
+      <span id="ed-status"></span>
+      <button id="ed-apply" style="background:#2563eb;color:#fff">保存并热重载</button>
+    </footer>
+  </div>
+
+  <script>
+    const allowedByMod = {
+      tabbar: ["v1.state.get", "v1.theme.get", "v1.layout.options.get", "v1.command.run"],
+      sidebar: ["v1.state.get", "v1.theme.get", "v1.layout.options.get", "v1.command.run"],
+      workspace: ["v1.state.get", "v1.theme.get", "v1.command.run", "v1.doc.read"],
+      statusbar: ["v1.state.get", "v1.theme.get"],
+      inspector: ["v1.state.get", "v1.theme.get", "v1.layout.options.get", "v1.command.run"],
+      "frame/palette": ["v1.state.get", "v1.theme.get", "v1.command.run"],
+      "frame/settings": ["v1.state.get", "v1.theme.get", "v1.layout.options.get", "v1.settings.get", "v1.settings.set", "v1.command.run"]
+    };
+
+    const store = {
+      state: null,
+      theme: null,
+      settings: null,
+      keys: { global: {} },
+      effectiveLayout: null,
+      authoredLayout: null
+    };
+
+    const iframePool = new Map();
+    const wsPending = new Map();
+    const wsOutbox = [];
+    let ws = null;
+    let wsSeq = 0;
+    let renderScheduled = false;
+
+    function resolveColor(tokens, val) {
+      if (!tokens) return val || "transparent";
+      if (!val) return tokens.background;
+      if (val.startsWith("#")) return val;
+      if (val.startsWith("ansi") && Array.isArray(tokens.ansi)) {
+        const i = Number(val.slice(4));
+        if (tokens.ansi[i]) return tokens.ansi[i];
+      }
+      return tokens[val] || tokens.background;
+    }
+
+    function readSizePx(node) {
+      if (!node || node.size == null) return null;
+      return typeof node.size === "number" ? node.size : (node.size.px ?? null);
+    }
+
+    function enrichedSnapshot(rawState) {
+      if (!rawState) return null;
+      return {
+        ...rawState,
+        layout_option_defs: store.effectiveLayout?.options || {}
+      };
+    }
+
+    function setConnBanner(text) {
+      const el = document.getElementById("conn-banner");
+      if (!text) {
+        el.classList.remove("visible");
+      } else {
+        el.textContent = text;
+        el.classList.add("visible");
+      }
+    }
+
+    function sendWsFrame(frame) {
+      const raw = JSON.stringify(frame);
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(raw);
+      } else {
+        wsOutbox.push(raw);
+      }
+    }
+
+    function callHost(method, data = {}) {
+      return new Promise((resolve, reject) => {
+        const callId = `shell-${++wsSeq}`;
+        wsPending.set(callId, { resolve, reject, method });
+        sendWsFrame({ callId, method, data });
+      });
+    }
+
+    function runCommand(name, args = {}) {
+      if (name === "host.openLayoutEditor") {
+        openLayoutEditor();
+        return Promise.resolve({ ok: true });
+      }
+      return callHost("v1.command.run", { name, args }).catch((err) => {
+        console.error("命令执行失败:", name, err);
+      });
+    }
+
+    function openLayoutEditor() {
+      if (!store.authoredLayout) return;
+      document.getElementById("ed-text").value = JSON.stringify(store.authoredLayout, null, 2);
+      document.getElementById("ed-status").textContent = `当前布局：${store.authoredLayout.name}`;
+      document.getElementById("editor-drawer").classList.add("open");
+    }
+
+    function broadcastToIframe(iframe) {
+      if (!iframe.contentWindow) return;
+      const snap = enrichedSnapshot(store.state);
+      if (snap) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.state.changed", payload: snap }, "*");
+      }
+      if (store.theme) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.theme.changed", payload: store.theme }, "*");
+      }
+      if (store.settings) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.settings.changed", payload: store.settings }, "*");
+      }
+    }
+
+    function broadcastState() {
+      for (const { iframe } of iframePool.values()) {
+        broadcastToIframe(iframe);
+      }
+    }
+
+    function getOrCreateFrame(instanceId, modName, props) {
+      if (iframePool.has(instanceId)) return iframePool.get(instanceId).iframe;
+      const iframe = document.createElement("iframe");
+      iframe.sandbox = "allow-scripts";
+      const qs = new URLSearchParams({ instanceId, mod: modName, props: JSON.stringify(props || {}) });
+      iframe.src = `mod-frame.html?${qs.toString()}`;
+      iframePool.set(instanceId, { iframe, modName });
+      iframe.addEventListener("load", () => broadcastToIframe(iframe));
+      return iframe;
+    }
+
+    function renderNode(node, parentDir, tokens, parentPaneFrame = null) {
+      if (!node || node.hidden) return null;
+      const pxSize = readSizePx(node);
+      if (node.type === "row" || node.type === "column") {
+        const div = document.createElement("div");
+        div.className = node.type === "row" ? "nsh-row" : "nsh-col";
+        if (node.flex) div.style.flex = String(node.flex);
+        if (pxSize) div.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
+        const effGap = node.pane ? node.pane.gap : node.gap;
+        if (effGap) div.style.gap = `${effGap}px`;
+        if (node.padding) div.style.padding = `${node.padding}px`;
+        if (node.background) div.style.background = resolveColor(tokens, node.background);
+        const childPf = node.pane || parentPaneFrame;
+        for (const ch of node.children || []) {
+          const childEl = renderNode(ch, node.type, tokens, childPf);
+          if (childEl) div.appendChild(childEl);
+        }
+        return div;
+      }
+      if (node.type === "stack") {
+        const div = document.createElement("div");
+        div.className = "nsh-col";
+        if (node.flex) div.style.flex = String(node.flex);
+        if (node.background) div.style.background = resolveColor(tokens, node.background);
+        const activeChild = (node.children || []).find((c) => c.id === node.active) || node.children?.[0];
+        if (activeChild) {
+          const childEl = renderNode(activeChild, "column", tokens, parentPaneFrame);
+          if (childEl) { childEl.style.flex = "1"; div.appendChild(childEl); }
+        }
+        return div;
+      }
+      if (node.type === "block") {
+        const slot = document.createElement("div");
+        slot.className = "nsh-slot";
+        if (node.flex) slot.style.flex = String(node.flex);
+        if (pxSize) slot.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
+        if (node.background) slot.style.background = resolveColor(tokens, node.background);
+
+        if (parentPaneFrame) {
+          const focused = store.state?.focused_pane_id === node.id;
+          const borderSpec = focused ? parentPaneFrame.focus : parentPaneFrame.border;
+          if (borderSpec) slot.style.border = `${borderSpec.width}px solid ${resolveColor(tokens, borderSpec.color)}`;
+          if (parentPaneFrame.radius) slot.style.borderRadius = `${parentPaneFrame.radius}px`;
+          if (parentPaneFrame.header) {
+            const hdr = document.createElement("div");
+            hdr.className = "pane-header";
+            hdr.style.height = `${parentPaneFrame.header.height || 28}px`;
+            hdr.style.background = resolveColor(tokens, "chrome");
+            hdr.style.borderBottom = `1px solid ${tokens.border}`;
+            hdr.style.color = focused ? tokens.foreground : tokens.muted;
+            hdr.innerHTML = `<span>${focused ? "●" : "○"} ${node.id} · ${node.content.props?.docId || node.content.mod}</span><span>${focused ? "当前焦点" : "点击聚焦"}</span>`;
+            hdr.onclick = () => runCommand("pane.focus", { id: node.id });
+            slot.appendChild(hdr);
+          }
+          slot.appendChild(getOrCreateFrame(node.id, node.content.mod, node.content.props));
+          if (!focused && parentPaneFrame.veil > 0) {
+            const veil = document.createElement("div");
+            veil.className = "pane-veil";
+            veil.style.background = tokens.background;
+            veil.style.opacity = String(parentPaneFrame.veil);
+            slot.appendChild(veil);
+          }
+        } else {
+          slot.appendChild(getOrCreateFrame(node.id, node.content.mod, node.content.props));
+        }
+        return slot;
+      }
+      return null;
+    }
+
+    function renderFrameOverlay(tokens) {
+      const overlay = document.getElementById("frame-overlay");
+      const box = document.getElementById("frame-box");
+      const parking = document.getElementById("parking");
+      for (const ch of Array.from(box.children)) parking.appendChild(ch);
+      const screen = store.state?.active_frame_screen;
+      if (!screen) {
+        overlay.classList.remove("open");
+        return;
+      }
+      overlay.classList.add("open");
+      box.style.border = `1px solid ${tokens.border}`;
+      box.appendChild(getOrCreateFrame(`frame:${screen}`, `frame/${screen}`, {}));
+    }
+
+    function mountLayout() {
+      if (!store.effectiveLayout || !store.theme || !store.state) return;
+      const parking = document.getElementById("parking");
+      for (const { iframe } of iframePool.values()) parking.appendChild(iframe);
+      const app = document.getElementById("app");
+      app.innerHTML = "";
+
+      const tokens = store.theme.tokens;
+      const rootEl = renderNode(store.effectiveLayout.root, "column", tokens);
+      if (rootEl) {
+        rootEl.style.width = "100%";
+        rootEl.style.height = "100%";
+        app.appendChild(rootEl);
+      }
+
+      for (const fl of store.effectiveLayout.floating || []) {
+        const wrap = document.createElement("div");
+        wrap.className = `nsh-floating edge-${fl.edge || "right"}`;
+        wrap.style.setProperty("--peek", `${fl.peek || 28}px`);
+        wrap.style.border = `1px solid ${tokens.border}`;
+        wrap.appendChild(getOrCreateFrame(fl.id, fl.content.mod, fl.content.props));
+        app.appendChild(wrap);
+      }
+
+      renderFrameOverlay(tokens);
+      broadcastState();
+    }
+
+    function scheduleRender() {
+      if (renderScheduled) return;
+      renderScheduled = true;
+      queueMicrotask(() => {
+        renderScheduled = false;
+        mountLayout();
+      });
+    }
+
+    function handleServerMessage(msg) {
+      if (!msg) return;
+      if (msg.type === "nsh:host:event") {
+        if (msg.name === "v1.layout.changed" && msg.payload) {
+          store.effectiveLayout = msg.payload.effective;
+          store.authoredLayout = msg.payload.authored;
+        } else if (msg.name === "v1.theme.changed") {
+          store.theme = msg.payload;
+        } else if (msg.name === "v1.settings.changed") {
+          store.settings = msg.payload;
+        } else if (msg.name === "v1.keys.changed" && msg.payload) {
+          store.keys = msg.payload;
+        } else if (msg.name === "v1.state.changed") {
+          store.state = msg.payload;
+        }
+        scheduleRender();
+        return;
+      }
+
+      if (msg.type === "nsh:host:reply" && wsPending.has(msg.callId)) {
+        const pending = wsPending.get(msg.callId);
+        wsPending.delete(msg.callId);
+        const data = pending.method === "v1.state.get" ? enrichedSnapshot(msg.data) : msg.data;
+        if (pending.iframe) {
+          pending.iframe.contentWindow?.postMessage(
+            {
+              type: "nsh:host:reply",
+              callId: pending.origCallId,
+              ok: msg.ok,
+              data,
+              error: msg.error
+            },
+            "*"
+          );
+        } else if (msg.ok) {
+          pending.resolve(data);
+        } else {
+          pending.reject(msg.error);
+        }
+      }
+    }
+
+    function connectWs() {
+      const proto = location.protocol === "https:" ? "wss:" : "ws:";
+      const url = `${proto}//${location.host}/ws`;
+      setConnBanner("正在连接宿主服务…");
+
+      const sock = new WebSocket(url);
+      ws = sock;
+
+      sock.addEventListener("open", () => {
+        setConnBanner("");
+        while (wsOutbox.length > 0 && sock.readyState === WebSocket.OPEN) {
+          sock.send(wsOutbox.shift());
+        }
+      });
+
+      sock.addEventListener("message", (ev) => {
+        try {
+          handleServerMessage(JSON.parse(ev.data));
+        } catch (err) {
+          console.error("解析宿主消息失败:", err);
+        }
+      });
+
+      sock.addEventListener("close", () => {
+        for (const [id, pending] of wsPending.entries()) {
+          wsPending.delete(id);
+          if (pending.iframe) {
+            pending.iframe.contentWindow?.postMessage(
+              { type: "nsh:host:reply", callId: pending.origCallId, ok: false, error: "连接已断开" },
+              "*"
+            );
+          } else {
+            pending.reject("连接已断开");
+          }
+        }
+        setConnBanner("与宿主服务断开，正在重连…");
+        setTimeout(connectWs, 1500);
+      });
+    }
+
+    // 接收来自子 Mod iframe 的宿主调用，校验权限后转发给 Rust /ws
+    window.addEventListener("message", (ev) => {
+      const m = ev.data;
+      if (!m || m.type !== "nsh:host:call") return;
+      const entry = iframePool.get(m.instanceId);
+      if (!entry || ev.source !== entry.iframe.contentWindow) return;
+      const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
+
+      if (!(allowedByMod[entry.modName] || []).includes(m.method)) {
+        return reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
+      }
+
+      if (m.method === "v1.command.run" && m.data?.name === "host.openLayoutEditor") {
+        openLayoutEditor();
+        return reply({ ok: true, data: { ok: true } });
+      }
+
+      const wsCallId = `mod-${++wsSeq}`;
+      wsPending.set(wsCallId, {
+        iframe: entry.iframe,
+        origCallId: m.callId,
+        method: m.method
+      });
+      sendWsFrame({ callId: wsCallId, method: m.method, data: m.data || {} });
+    });
+
+    function formatKeyChord(e) {
+      const parts = [];
+      if (e.metaKey || e.ctrlKey) parts.push("mod");
+      if (e.altKey) parts.push("alt");
+      if (e.shiftKey) parts.push("shift");
+      const key = (e.key || "").toLowerCase();
+      if (!key || ["meta", "control", "alt", "shift"].includes(key)) return null;
+      parts.push(key);
+      return parts.join("+");
+    }
+
+    function resolveKeyTarget(target) {
+      if (typeof target === "string") return { name: target, args: {} };
+      if (Array.isArray(target) && typeof target[0] === "string") {
+        return { name: target[0], args: target[1] || {} };
+      }
+      return null;
+    }
+
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && store.state?.active_frame_screen) {
+        e.preventDefault();
+        runCommand("frame.close");
+        return;
+      }
+      const chord = formatKeyChord(e);
+      if (!chord) return;
+      const globalMap = store.keys?.global || {};
+      const matchedKey = Object.keys(globalMap).find((k) => k.toLowerCase() === chord);
+      if (!matchedKey) return;
+      const cmd = resolveKeyTarget(globalMap[matchedKey]);
+      if (cmd) {
+        e.preventDefault();
+        runCommand(cmd.name, cmd.args);
+      }
+    });
+
+    document.getElementById("frame-overlay").onclick = (e) => {
+      if (e.target.id === "frame-overlay") runCommand("frame.close");
+    };
+    document.getElementById("ed-close").onclick = () => document.getElementById("editor-drawer").classList.remove("open");
+    document.getElementById("ed-apply").onclick = async () => {
+      const statusEl = document.getElementById("ed-status");
+      statusEl.textContent = "正在校验并保存…";
+      try {
+        const res = await fetch("/api/layout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ raw: document.getElementById("ed-text").value })
+        });
+        const body = await res.json();
+        if (res.ok && body.ok) {
+          statusEl.textContent = "已保存并热重载";
+        } else {
+          statusEl.textContent = `校验失败（已保留旧版）：${body.error || res.statusText}`;
+        }
+      } catch (err) {
+        statusEl.textContent = `保存失败：${err.message}`;
+      }
+    };
+
+    // 启动即连接 Rust Web 宿主（并在首次打开时由服务端推送完整状态与布局）
+    connectWs();
+  </script>
+</body>
+</html>

@@ -1,0 +1,15 @@
+{
+  "name": "frame-settings",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "permissions": {
+    "host": [
+      "v1.state.get",
+      "v1.theme.get",
+      "v1.layout.options.get",
+      "v1.settings.get",
+      "v1.settings.set",
+      "v1.command.run"
+    ]
+  }
+}

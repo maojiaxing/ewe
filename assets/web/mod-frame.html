@@ -1,0 +1,329 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ewe Mod Sandbox</title>
+  <style>
+    :root {
+      --nsh-background:#fcfcfb; --nsh-canvas:#f3f3f0; --nsh-chrome:#f9f9f7; --nsh-surface:#ffffff;
+      --nsh-popover:#ffffff; --nsh-raised:#f0efec; --nsh-hover:#edece8; --nsh-selected:#f7e5dd;
+      --nsh-border:#e4e3dd; --nsh-foreground:#0b0b0b; --nsh-muted:#52514e; --nsh-dim:#898781;
+      --nsh-accent:#c6613f; --nsh-accent_foreground:#ffffff;
+      --nsh-working:#d97757; --nsh-blocked:#d03b3b; --nsh-done:#199e70;
+      --nsh-font-size:13px; --nsh-line-height:1.15;
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; height:100vh; overflow:auto; font-family:system-ui,-apple-system,sans-serif; font-size:var(--nsh-font-size); line-height:var(--nsh-line-height); background:var(--nsh-background); color:var(--nsh-foreground); container-type:inline-size; }
+    button, select, input { font-family:inherit; font-size:12px; }
+    button, select { background:var(--nsh-accent); color:var(--nsh-accent_foreground); border:0; border-radius:6px; padding:5px 9px; cursor:pointer; }
+    button.ghost, select.ghost { background:var(--nsh-surface); color:var(--nsh-foreground); border:1px solid var(--nsh-border); }
+    button.ghost:hover { background:var(--nsh-hover); }
+    .topbar { height:100%; display:flex; align-items:center; gap:6px; padding:0 12px; border-bottom:1px solid var(--nsh-border); background:var(--nsh-chrome); }
+    .sidebar { padding:12px; display:flex; flex-direction:column; gap:8px; border-right:1px solid var(--nsh-border); min-height:100%; background:var(--nsh-chrome); }
+    .statusbar { height:100%; display:flex; align-items:center; justify-content:space-between; padding:0 12px; font-size:11px; color:var(--nsh-muted); border-top:1px solid var(--nsh-border); background:var(--nsh-chrome); }
+    .ws { padding:14px; display:grid; grid-template-columns:1fr; gap:10px; }
+    @container (min-width: 520px) { .ws { grid-template-columns:1fr 1fr; } }
+    .card { background:var(--nsh-surface); border:1px solid var(--nsh-border); border-radius:10px; padding:12px; }
+    .muted { color:var(--nsh-muted); font-size:12px; }
+    .pill { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--nsh-border); background:var(--nsh-raised); }
+    .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+    .inspector, .frame-page { padding:14px; height:100%; background:var(--nsh-popover); display:flex; flex-direction:column; gap:10px; font-size:12px; overflow:auto; }
+    .swatches { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px; }
+    .swatch { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--nsh-muted); }
+    .swatch i { width:14px; height:14px; border-radius:4px; border:1px solid var(--nsh-border); display:inline-block; flex-shrink:0; }
+    .row-between { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid var(--nsh-border); }
+    .palette-input { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--nsh-border); background:var(--nsh-surface); color:var(--nsh-foreground); outline:none; }
+    .palette-item { width:100%; text-align:left; padding:8px 10px; border-radius:6px; background:var(--nsh-surface); color:var(--nsh-foreground); border:1px solid var(--nsh-border); }
+    .palette-item:hover { background:var(--nsh-hover); }
+    pre { margin:8px 0 0; padding:8px; border-radius:6px; background:var(--nsh-raised); font-size:11px; white-space:pre-wrap; }
+  </style>
+</head>
+<body>
+  <div id="root" style="height:100%"></div>
+  <script>
+    const q = new URLSearchParams(location.search);
+    const instanceId = q.get("instanceId") || "block";
+    const modName = q.get("mod") || "workspace";
+    const props = JSON.parse(q.get("props") || "{}");
+
+    let seq = 0;
+    const pending = new Map();
+    const listeners = new Map();
+    const host = {
+      call(method, data) {
+        return new Promise((resolve, reject) => {
+          const callId = `${instanceId}-${++seq}`;
+          pending.set(callId, { resolve, reject });
+          parent.postMessage({ type: "nsh:host:call", callId, instanceId, modName, method, data }, "*");
+        });
+      },
+      on(name, cb) {
+        if (!listeners.has(name)) listeners.set(name, new Set());
+        listeners.get(name).add(cb);
+      }
+    };
+
+    function applyThemeTokens(resolved) {
+      if (!resolved?.tokens) return;
+      const rootStyle = document.documentElement.style;
+      for (const [k, v] of Object.entries(resolved.tokens)) {
+        if (typeof v === "string") rootStyle.setProperty(`--nsh-${k}`, v);
+      }
+    }
+    function applySettingsCss(s) {
+      if (!s) return;
+      if (s.font_size) document.documentElement.style.setProperty("--nsh-font-size", `${s.font_size}px`);
+      if (s.line_height) document.documentElement.style.setProperty("--nsh-line-height", String(s.line_height));
+    }
+
+    window.addEventListener("message", (ev) => {
+      const m = ev.data;
+      if (!m) return;
+      if (m.type === "nsh:host:reply" && pending.has(m.callId)) {
+        const { resolve, reject } = pending.get(m.callId);
+        pending.delete(m.callId);
+        m.ok ? resolve(m.data) : reject(m.error);
+      } else if (m.type === "nsh:host:event") {
+        if (m.name === "v1.theme.changed") applyThemeTokens(m.payload);
+        if (m.name === "v1.settings.changed") applySettingsCss(m.payload);
+        listeners.get(m.name)?.forEach((cb) => cb(m.payload));
+      }
+    });
+
+    const run = (name, args = {}) => host.call("v1.command.run", { name, args });
+    const root = document.getElementById("root");
+
+    if (modName === "frame/palette") {
+      const commands = [
+        { label: "切换布局：默认工作台 (main)", name: "layout.switch", args: { name: "main" } },
+        { label: "切换布局：专注双栏 + PaneFrame (focus)", name: "layout.switch", args: { name: "focus" } },
+        { label: "打开全局设置 (Settings · ⌘,)", name: "frame.open", args: { screen: "settings" } },
+        { label: "切换亮/暗外观", name: "theme.toggle", args: {} },
+        { label: "打开 Layout JSON 编辑器", name: "host.openLayoutEditor", args: {} },
+        { label: "重置当前布局 .state/", name: "layout.state.reset", args: {} }
+      ];
+      root.innerHTML = `
+        <div class="frame-page">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>Command Palette（defaults/frame/palette）</strong>
+            <button class="ghost" id="pal-close">Esc 关闭</button>
+          </div>
+          <input class="palette-input" id="pal-q" placeholder="搜索命令（独立于 layout，始终可用）..." autofocus />
+          <div id="pal-list" style="display:flex;flex-direction:column;gap:6px"></div>
+        </div>`;
+      const renderList = (kw = "") => {
+        const box = document.getElementById("pal-list");
+        box.innerHTML = "";
+        commands.filter((c) => c.label.toLowerCase().includes(kw.toLowerCase())).forEach((c) => {
+          const btn = document.createElement("button");
+          btn.className = "palette-item";
+          btn.textContent = c.label;
+          btn.onclick = async () => {
+            await run(c.name, c.args);
+            if (c.name !== "frame.open") await run("frame.close");
+          };
+          box.appendChild(btn);
+        });
+      };
+      document.getElementById("pal-q").oninput = (e) => renderList(e.target.value);
+      document.getElementById("pal-close").onclick = () => run("frame.close");
+      renderList();
+    } else if (modName === "frame/settings") {
+      root.innerHTML = `
+        <div class="frame-page">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>Settings（defaults/frame/settings）</strong>
+            <button class="ghost" id="set-close">Esc 关闭</button>
+          </div>
+          <div class="muted">全局设置写入 <code>settings.json</code>；下方 Look 区域动态读取当前布局的 <code>layout.options</code>。</div>
+          <div id="set-global"></div>
+          <strong style="margin-top:4px" id="set-look-title">Settings › Look（当前布局选项）</strong>
+          <div id="set-layout-opts"></div>
+        </div>`;
+      document.getElementById("set-close").onclick = () => run("frame.close");
+      let latestSettings = null, latestState = null;
+      const renderSettings = () => {
+        if (!latestSettings || !latestState) return;
+        const g = document.getElementById("set-global");
+        g.innerHTML = `
+          <div class="row-between">
+            <span>外观 (appearance)</span>
+            <button class="ghost" id="sg-app">${latestSettings.appearance}</button>
+          </div>
+          <div class="row-between">
+            <span>字号 (font_size)</span>
+            <div style="display:flex;gap:4px">
+              <button class="ghost" id="sg-fs-down">-</button>
+              <span style="padding:4px 6px">${latestSettings.font_size}px</span>
+              <button class="ghost" id="sg-fs-up">+</button>
+            </div>
+          </div>
+          <div class="row-between">
+            <span>行高 (line_height)</span>
+            <button class="ghost" id="sg-lh">${latestSettings.line_height}</button>
+          </div>
+          <div class="row-between">
+            <span>选中即复制 (copy_on_select)</span>
+            <button class="ghost" id="sg-cos">${latestSettings.copy_on_select ? "开" : "关"}</button>
+          </div>`;
+        document.getElementById("sg-app").onclick = () => run("theme.toggle");
+        document.getElementById("sg-fs-down").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.max(11, latestSettings.font_size - 1) });
+        document.getElementById("sg-fs-up").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.min(20, latestSettings.font_size + 1) });
+        document.getElementById("sg-lh").onclick = () => host.call("v1.settings.set", { key: "line_height", value: latestSettings.line_height >= 1.4 ? 1.15 : 1.45 });
+        document.getElementById("sg-cos").onclick = () => host.call("v1.settings.set", { key: "copy_on_select", value: !latestSettings.copy_on_select });
+
+        document.getElementById("set-look-title").textContent = `Settings › Look（${latestState.active_layout}.json 的 options）`;
+        const optBox = document.getElementById("set-layout-opts");
+        optBox.innerHTML = "";
+        for (const [key, def] of Object.entries(latestState.layout_option_defs || {})) {
+          const curVal = latestState.layout_options?.[key] ?? def.default;
+          const row = document.createElement("div");
+          row.className = "row-between";
+          const lbl = document.createElement("span");
+          lbl.textContent = def.label || key;
+          const btn = document.createElement("button");
+          btn.className = "ghost";
+          if (def.kind === "switch") {
+            btn.textContent = curVal ? "开" : "关";
+            btn.onclick = () => run("layout.option.set", { key, value: !curVal });
+          } else {
+            btn.textContent = String(curVal);
+            btn.onclick = () => {
+              const idx = def.values.indexOf(curVal);
+              const next = def.values[(idx + 1) % def.values.length];
+              run("layout.option.set", { key, value: next });
+            };
+          }
+          row.append(lbl, btn);
+          optBox.appendChild(row);
+        }
+      };
+      host.on("v1.settings.changed", (s) => { latestSettings = s; renderSettings(); });
+      host.on("v1.state.changed", (s) => { latestState = s; renderSettings(); });
+      host.call("v1.settings.get", {}).then((s) => { latestSettings = s; renderSettings(); }).catch(() => {});
+      host.call("v1.state.get", {}).then((s) => { latestState = s; renderSettings(); }).catch(() => {});
+    } else if (modName === "tabbar") {
+      root.innerHTML = `
+        <div class="topbar">
+          <strong style="font-size:13px">ewe · Sheepcote</strong>
+          <button class="ghost" id="b-side">侧边栏</button>
+          <button class="ghost" id="b-w1">Welcome</button>
+          <button class="ghost" id="b-w2">Architecture</button>
+          <div style="flex:1"></div>
+          <button class="ghost" id="b-main">main</button>
+          <button class="ghost" id="b-focus">focus (PaneFrame)</button>
+          <select class="ghost" id="b-picker" title="Theme Picker"></select>
+          <button class="ghost" id="b-pal">命令 (⌘⇧P)</button>
+          <button class="ghost" id="b-set">设置 (⌘,)</button>
+          <button id="b-edit">JSON</button>
+        </div>`;
+      document.getElementById("b-side").onclick = () => run("layout.toggle", { id: "sidebar" });
+      document.getElementById("b-w1").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-a" });
+      document.getElementById("b-w2").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-b" });
+      document.getElementById("b-main").onclick = () => run("layout.switch", { name: "main" });
+      document.getElementById("b-focus").onclick = () => run("layout.switch", { name: "focus" });
+      document.getElementById("b-pal").onclick = () => run("frame.open", { screen: "palette" });
+      document.getElementById("b-set").onclick = () => run("frame.open", { screen: "settings" });
+      document.getElementById("b-edit").onclick = () => run("host.openLayoutEditor", {});
+      const picker = document.getElementById("b-picker");
+      picker.onchange = () => run("theme.pick", { name: picker.value });
+      host.on("v1.state.changed", (s) => {
+        picker.innerHTML = (s.available_themes || []).map((t) => `<option value="${t}" ${t === s.theme_name ? "selected" : ""}>${t}</option>`).join("");
+      });
+    } else if (modName === "sidebar") {
+      root.innerHTML = `
+        <div class="sidebar">
+          <div class="muted"><strong>sidebar mod</strong>（.state/ 与 options）</div>
+          <button class="ghost" id="s-w1">📄 Welcome</button>
+          <button class="ghost" id="s-w2">🧱 Architecture</button>
+          <div class="muted" style="margin-top:6px">布局选项（也可在 Settings 调）</div>
+          <button class="ghost" id="opt-compact">紧凑侧边栏：关</button>
+          <button class="ghost" id="opt-density">画布密度：comfortable</button>
+          <div class="muted" style="margin-top:6px">点击状态（.state/）</div>
+          <button class="ghost" id="s-wide">加宽到 310px</button>
+          <button class="ghost" id="s-reset">重置 .state/</button>
+        </div>`;
+      let curOpts = { compactSidebar: false, density: "comfortable" };
+      document.getElementById("s-w1").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-a" });
+      document.getElementById("s-w2").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-b" });
+      document.getElementById("opt-compact").onclick = () => run("layout.option.set", { key: "compactSidebar", value: !curOpts.compactSidebar });
+      document.getElementById("opt-density").onclick = () => run("layout.option.set", { key: "density", value: curOpts.density === "comfortable" ? "tight" : "comfortable" });
+      document.getElementById("s-wide").onclick = () => run("layout.resize", { id: "sidebar", px: 310 });
+      document.getElementById("s-reset").onclick = () => run("layout.state.reset", {});
+      host.on("v1.state.changed", (s) => {
+        if (!s?.layout_options) return;
+        curOpts = s.layout_options;
+        document.getElementById("opt-compact").textContent = `紧凑侧边栏：${curOpts.compactSidebar ? "开 (180px)" : "关"}`;
+        document.getElementById("opt-density").textContent = `画布密度：${curOpts.density || "comfortable"}`;
+      });
+    } else if (modName === "inspector") {
+      root.innerHTML = `
+        <div class="inspector">
+          <div style="display:flex;justify-content:space-between;align-items:center">
+            <strong>Floating Inspector</strong>
+            <span class="muted" id="ins-src">-</span>
+          </div>
+          <div class="muted" id="ins-state">.state/：未修改</div>
+          <div class="swatches" id="ins-swatches"></div>
+          <button class="ghost" id="ins-reset">清除当前布局 .state/</button>
+        </div>`;
+      document.getElementById("ins-reset").onclick = () => run("layout.state.reset", {});
+      host.on("v1.theme.changed", (t) => {
+        document.getElementById("ins-src").textContent = `${t.name} (${t.source})`;
+        const keys = ["background","canvas","chrome","surface","popover","border","accent","working","blocked","done"];
+        document.getElementById("ins-swatches").innerHTML = keys.map((k) =>
+          `<div class="swatch"><i style="background:${t.tokens[k]}"></i><span>${k}</span></div>`
+        ).join("");
+      });
+      host.on("v1.state.changed", (s) => {
+        document.getElementById("ins-state").textContent = `.state/ 点击覆盖：${s.has_click_state ? "已生效（持久化）" : "干净（跟随声明）"}`;
+      });
+    } else if (modName === "statusbar") {
+      root.innerHTML = `<div class="statusbar"><span id="st-left">连接中…</span><span id="st-right">就绪</span></div>`;
+      host.on("v1.state.changed", (s) => {
+        const stTag = s.has_click_state ? " · .state/ active" : "";
+        document.getElementById("st-left").textContent = `Layout: ${s.active_layout} · Theme: ${s.theme_name} (${s.theme_source})${stTag}`;
+        document.getElementById("st-right").textContent = s.last_error ? `⚠ ${s.last_error}` : "⌘⇧P 命令面板 · ⌘, 设置 · 右下悬停 Inspector";
+      });
+    } else {
+      let count = 0;
+      const docId = props.docId || "welcome";
+      root.innerHTML = `
+        <div class="ws">
+          <div class="card">
+            <div style="font-weight:600;font-size:14px">workspace mod · ${instanceId}</div>
+            <p class="muted">docId=${docId} · 状态语义色演示：</p>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+              <span class="pill"><i class="dot" style="background:var(--nsh-working)"></i>working</span>
+              <span class="pill"><i class="dot" style="background:var(--nsh-done)"></i>done</span>
+              <span class="pill"><i class="dot" style="background:var(--nsh-blocked)"></i>blocked</span>
+            </div>
+            <p class="muted">跨布局保活计数：<strong id="cnt">0</strong></p>
+            <button id="inc">+1 验证跨布局保活</button>
+          </div>
+          <div class="card">
+            <div style="font-weight:600;font-size:14px">CoreEngine 能力桥接</div>
+            <button id="read">读取宿主文档 (${docId})</button>
+            <pre id="doc">点击按钮通过 v1.doc.read 读取...</pre>
+          </div>
+        </div>`;
+      document.getElementById("inc").onclick = () => {
+        count += 1;
+        document.getElementById("cnt").textContent = String(count);
+      };
+      document.getElementById("read").onclick = async () => {
+        try {
+          const doc = await host.call("v1.doc.read", { docId });
+          document.getElementById("doc").textContent = `${doc.title}\n\n${doc.content}`;
+        } catch (e) {
+          document.getElementById("doc").textContent = JSON.stringify(e, null, 2);
+        }
+      };
+    }
+
+    host.call("v1.state.get", {}).catch(() => {});
+    host.call("v1.theme.get", {}).then(applyThemeTokens).catch(() => {});
+  </script>
+</body>
+</html>

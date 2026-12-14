@@ -1,0 +1,12 @@
+{
+  "name": "frame-palette",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "permissions": {
+    "host": [
+      "v1.state.get",
+      "v1.theme.get",
+      "v1.command.run"
+    ]
+  }
+}

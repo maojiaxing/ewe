@@ -1,0 +1,84 @@
+[package]
+name = "ewe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ewe"
+path = "src/main.rs"
+
+[features]
+default = ["desktop", "web", "bridge-sheepcote"]
+desktop = [
+    "ewe-shell/nshpkg",
+    "dep:nsh-core",
+    "dep:nsh-base",
+    "dep:nsh-engine",
+    "dep:nsh-package",
+    "dep:nsh-platform-macos",
+    "dep:nsh-platform-windows",
+]
+web = ["dep:axum", "dep:tower-http"]
+bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote"]
+
+[dependencies]
+ewe-core = { path = "crates/ewe-core" }
+ewe-shell = { path = "crates/ewe-shell" }
+ewe-bridges = { path = "crates/ewe-bridges", default-features = false, optional = true }
+
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+log.workspace = true
+env_logger.workspace = true
+
+# desktop 可选依赖（仅 NSH 原生窗口渲染与 QuickJS 槽位）
+nsh-core = { workspace = true, optional = true }
+nsh-base = { workspace = true, optional = true }
+nsh-engine = { workspace = true, optional = true }
+nsh-package = { workspace = true, optional = true }
+
+# web 可选依赖
+axum = { version = "0.8", features = ["ws"], optional = true }
+tower-http = { version = "0.6", features = ["fs", "cors"], optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { workspace = true, optional = true }
+
+[workspace]
+resolver = "3"
+members = [
+    "crates/ewe-core",
+    "crates/ewe-shell",
+    "crates/ewe-bridges",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+nsh-core = "0.9.0"
+nsh-base = "0.9.0"
+nsh-engine = { version = "0.9.0", features = ["js"] }
+nsh-package = "0.9.0"
+nsh-bundler = { version = "0.9.0", default-features = false }
+nsh-platform-macos = "0.9.0"
+nsh-platform-windows = "0.9.0"
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net"] }
+notify = "8"
+log = "0.4"
+env_logger = "0.11"

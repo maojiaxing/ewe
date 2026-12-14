@@ -1,0 +1,124 @@
+{
+  "name": "main",
+  "title": "默认工作台",
+  "options": {
+    "compactSidebar": {
+      "kind": "switch",
+      "label": "紧凑侧边栏",
+      "default": false,
+      "set": {
+        "sidebar": {
+          "size": { "px": 180 }
+        }
+      }
+    },
+    "density": {
+      "kind": "choice",
+      "label": "画布密度",
+      "values": ["comfortable", "tight"],
+      "default": "comfortable",
+      "set": {
+        "comfortable": {
+          "middle-row": { "gap": 6, "padding": 6 }
+        },
+        "tight": {
+          "middle-row": { "gap": 0, "padding": 0 }
+        }
+      }
+    }
+  },
+  "floating": [
+    {
+      "id": "theme-inspector",
+      "edge": "right",
+      "align": "end",
+      "peek": 28,
+      "content": {
+        "mod": "inspector",
+        "props": { "title": "Theme & State" }
+      }
+    }
+  ],
+  "root": {
+    "type": "column",
+    "id": "root-col",
+    "background": "canvas",
+    "children": [
+      {
+        "type": "block",
+        "id": "topbar",
+        "size": { "px": 46 },
+        "background": "chrome",
+        "content": {
+          "mod": "tabbar",
+          "props": {
+            "showLayoutSwitch": true
+          }
+        }
+      },
+      {
+        "type": "row",
+        "id": "middle-row",
+        "flex": 1,
+        "gap": 6,
+        "padding": 6,
+        "background": "canvas",
+        "children": [
+          {
+            "type": "block",
+            "id": "sidebar",
+            "size": { "px": 250 },
+            "hidden": false,
+            "background": "chrome",
+            "content": {
+              "mod": "sidebar",
+              "props": {
+                "compact": false
+              }
+            }
+          },
+          {
+            "type": "stack",
+            "id": "main-stack",
+            "flex": 1,
+            "active": "workspace-a",
+            "children": [
+              {
+                "type": "block",
+                "id": "workspace-a",
+                "background": "background",
+                "content": {
+                  "mod": "workspace",
+                  "props": {
+                    "docId": "welcome"
+                  }
+                }
+              },
+              {
+                "type": "block",
+                "id": "workspace-b",
+                "background": "background",
+                "content": {
+                  "mod": "workspace",
+                  "props": {
+                    "docId": "architecture"
+                  }
+                }
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "type": "block",
+        "id": "statusbar",
+        "size": { "px": 28 },
+        "background": "chrome",
+        "content": {
+          "mod": "statusbar",
+          "props": {}
+        }
+      }
+    ]
+  }
+}

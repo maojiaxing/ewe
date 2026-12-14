@@ -1,0 +1,139 @@
+//! 统一命名命令、HostChannel 能力协议与去中心化 `HostRegistry` 分发总线。
+//!
+//! 所有业务域（Project / Bot / Agent / Terminal）、UI 壳层（`ewe-shell`）以及外部桥接
+//! （`ewe-bridges`）均通过实现 `HostModule` 向同一个 `HostRegistry` 注册方法，
+//! Desktop 与 Web 端只需透传调用，不再各自重复编写路由分发逻辑。
+
+use anyhow::{Result, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+
+pub mod host_methods {
+    // UI 壳层能力（由 ewe-shell::ShellModule 注册）
+    pub const STATE_GET: &str = "v1.state.get";
+    pub const THEME_GET: &str = "v1.theme.get";
+    pub const OPTIONS_GET: &str = "v1.layout.options.get";
+    pub const SETTINGS_GET: &str = "v1.settings.get";
+    pub const SETTINGS_SET: &str = "v1.settings.set";
+    pub const KEYS_GET: &str = "v1.keys.get";
+    pub const COMMAND_RUN: &str = "v1.command.run";
+    pub const DOC_READ: &str = "v1.doc.read";
+
+    // 副本级运行时能力（按 CopyId / CopyStorage 隔离）
+    pub const COMMAND_NEXT: &str = "v1.command.next";
+    pub const SNAPSHOT_READ: &str = "v1.snapshot.read";
+    pub const STORAGE_GET: &str = "v1.storage.get";
+    pub const STORAGE_SET: &str = "v1.storage.set";
+    pub const STORAGE_REMOVE: &str = "v1.storage.remove";
+
+    // 核心业务领域能力（Projects / Bots / Agent / Terminal）
+    pub const PROJECTS_LIST: &str = "v1.projects.list";
+    pub const PROJECTS_GET: &str = "v1.projects.get";
+    pub const PROJECTS_UPSERT: &str = "v1.projects.upsert";
+    pub const PROJECTS_DELETE: &str = "v1.projects.delete";
+
+    pub const BOTS_LIST: &str = "v1.bots.list";
+    pub const BOTS_GET: &str = "v1.bots.get";
+    pub const BOTS_RESOLVE_TAG: &str = "v1.bots.resolve_tag";
+    pub const BOTS_UPSERT: &str = "v1.bots.upsert";
+    pub const BOTS_DELETE: &str = "v1.bots.delete";
+
+    pub const AGENT_SEND: &str = "v1.agent.send";
+    pub const AGENT_CANCEL: &str = "v1.agent.cancel";
+    pub const AGENT_APPROVE: &str = "v1.agent.approve";
+    pub const AGENT_HISTORY: &str = "v1.agent.history";
+
+    pub const TERMINAL_LIST: &str = "v1.terminal.list";
+
+    // 外部桥接通用原语（由具体 Bridge 实现按需注册）
+    pub const HUB_RPC: &str = "v1.hub.rpc";
+    pub const HUB_STREAM_SEND: &str = "v1.hub.stream.send";
+    pub const HUB_EVENTS_POLL: &str = "v1.hub.events.poll";
+}
+
+pub mod host_events {
+    pub const STATE_CHANGED: &str = "v1.state.changed";
+    pub const THEME_CHANGED: &str = "v1.theme.changed";
+    pub const SETTINGS_CHANGED: &str = "v1.settings.changed";
+    pub const LAYOUT_CHANGED: &str = "v1.layout.changed";
+    pub const KEYS_CHANGED: &str = "v1.keys.changed";
+    /// 仅在副本读过的主题发生变更时精准推送脏主题列表
+    pub const TOPICS_CHANGED: &str = "v1.topics.changed";
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CommandInvocation {
+    pub name: String,
+    #[serde(default)]
+    pub args: Value,
+}
+
+pub fn is_host_method_allowed(method: &str, patterns: &[String]) -> bool {
+    if method.is_empty() || method.len() > 128 || method.contains("..") {
+        return false;
+    }
+    patterns.iter().any(|p| {
+        if p == "*" {
+            true
+        } else if let Some(prefix) = p.strip_suffix('*') {
+            method.starts_with(prefix)
+        } else {
+            p == method
+        }
+    })
+}
+
+pub type RpcHandler =
+    Arc<dyn Fn(Value) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> + Send + Sync>;
+
+#[derive(Default)]
+pub struct HostRegistry {
+    handlers: HashMap<String, RpcHandler>,
+    modules: Vec<&'static str>,
+}
+
+impl HostRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn register_module(&mut self, module: &dyn HostModule) {
+        self.modules.push(module.name());
+        module.register(self);
+    }
+
+    pub fn register_method(&mut self, name: impl Into<String>, handler: RpcHandler) {
+        self.handlers.insert(name.into(), handler);
+    }
+
+    pub fn get(&self, name: &str) -> Option<&RpcHandler> {
+        self.handlers.get(name)
+    }
+
+    pub async fn call(&self, method: &str, payload: Value) -> Result<Value> {
+        let Some(handler) = self.handlers.get(method) else {
+            bail!("unsupported host method: {method}");
+        };
+        handler(payload).await
+    }
+
+    pub fn method_names(&self) -> Vec<String> {
+        let mut names: Vec<_> = self.handlers.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
+    pub fn module_names(&self) -> &[&'static str] {
+        &self.modules
+    }
+}
+
+/// 跨平台（Desktop / Web / WASM）通用的显式模块注册接口
+pub trait HostModule {
+    fn name(&self) -> &'static str;
+    fn register(&self, reg: &mut HostRegistry);
+}
