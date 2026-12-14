@@ -1,7 +1,7 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
 import { theme } from "ewe";
-import { Button, Input, Select } from "ewe/ui";
+import { Button, Icon, Input, Select } from "ewe/ui";
 
 type ToolStep = {
   kind?: string;
@@ -341,12 +341,13 @@ function ChatboxMod() {
           >
             <Button
               variant="icon"
-              label="+"
               onPress={() => {
                 const cur = draft();
                 if (!cur.startsWith("/")) draft.set(`/${cur}`);
               }}
-            />
+            >
+              <Icon name="plus" size={16} color={colors.muted} />
+            </Button>
             <Input
               multiline
               value={draft()}
@@ -365,17 +366,19 @@ function ChatboxMod() {
               <Button
                 variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-                label="■"
                 onPress={cancelTurn}
-              />
+              >
+                <Icon name="stop" size={13} color={colors.accent_foreground} />
+              </Button>
             ) : (
               <Button
                 variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
                 style={{ opacity: hasDraft ? 1 : 0.45 }}
-                label="↑"
                 onPress={sendMessage}
-              />
+              >
+                <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
+              </Button>
             )}
           </View>
         ) : (
@@ -403,27 +406,30 @@ function ChatboxMod() {
             <View class="flex-row items-center justify-between">
               <Button
                 variant="icon"
-                label="+"
                 onPress={() => {
                   const cur = draft();
                   if (!cur.startsWith("/")) draft.set(`/${cur}`);
                 }}
-              />
+              >
+                <Icon name="plus" size={16} color={colors.muted} />
+              </Button>
               {isRunning() ? (
                 <Button
                   variant="accent"
                   class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                  label="■"
                   onPress={cancelTurn}
-                />
+                >
+                  <Icon name="stop" size={13} color={colors.accent_foreground} />
+                </Button>
               ) : (
                 <Button
                   variant="accent"
                   class="w-8 h-8 rounded-lg flex-row items-center justify-center"
                   style={{ opacity: hasDraft ? 1 : 0.45 }}
-                  label="↑"
                   onPress={sendMessage}
-                />
+                >
+                  <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
+                </Button>
               )}
             </View>
           </View>
@@ -486,8 +492,13 @@ function ChatboxMod() {
               onPress={() => toggleTrace(m.id)}
             >
               <Text class="text-xs" style={{ color: colors.muted }}>
-                {summarizeToolSteps(m.steps)} {traceOpen ? "⌄" : "›"}
+                {summarizeToolSteps(m.steps)}
               </Text>
+              <Icon
+                name={traceOpen ? "chevronDown" : "chevronRight"}
+                size={13}
+                color={colors.dim}
+              />
             </Button>
 
             {traceOpen ? (
@@ -560,9 +571,11 @@ function ChatboxMod() {
                           </Text>
                         ) : null}
                         {hasPanel ? (
-                          <Text class="text-xs" style={{ color: colors.dim }}>
-                            {stepExpanded ? "⌄" : "›"}
-                          </Text>
+                          <Icon
+                            name={stepExpanded ? "chevronDown" : "chevronRight"}
+                            size={12}
+                            color={colors.dim}
+                          />
                         ) : null}
                       </Button>
 
@@ -626,14 +639,15 @@ function ChatboxMod() {
             {sidebarHidden() ? (
               <Button
                 variant="icon"
-                label="◫"
                 onPress={() =>
                   host.call("v1.command.run", {
                     name: "layout.toggle",
                     args: { id: "sidebar" },
                   })
                 }
-              />
+              >
+                <Icon name="sidebar" size={16} color={colors.muted} />
+              </Button>
             ) : null}
             <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
               {conversation().title || ""}
@@ -642,9 +656,14 @@ function ChatboxMod() {
           {conversation().messages.length > 0 ? (
             <Button
               variant="icon"
-              label={inspectorOpen() ? "◨" : "◧"}
               onPress={() => inspectorOpen.update((v) => !v)}
-            />
+            >
+              <Icon
+                name="panelRight"
+                size={16}
+                color={inspectorOpen() ? colors.foreground : colors.muted}
+              />
+            </Button>
           ) : null}
         </View>
       ) : null}
@@ -653,9 +672,7 @@ function ChatboxMod() {
         <View class="flex-1 flex-col items-center justify-center px-6 pb-12">
           <View class="flex-col items-center w-full gap-6" style={{ maxWidth: 680 }}>
             <View class="flex-row items-center gap-3">
-              <Text class="text-3xl font-bold" style={{ color: colors.accent }}>
-                ✳
-              </Text>
+              <Icon name="spark" size={30} color={colors.accent} />
               <Text class="text-3xl" style={{ color: colors.foreground }}>
                 {getGreeting()}
               </Text>
@@ -725,17 +742,13 @@ function ChatboxMod() {
                       Environment
                     </Text>
                     <View class="flex-row items-center gap-2">
-                      <Text class="text-xs" style={{ color: colors.muted }}>
-                        ⌘
-                      </Text>
+                      <Icon name="monitor" size={15} color={colors.muted} />
                       <Text class="text-xs" style={{ color: colors.foreground }}>
                         This computer
                       </Text>
                     </View>
                     <View class="flex-row items-center gap-2">
-                      <Text class="text-xs" style={{ color: colors.muted }}>
-                        ⎇
-                      </Text>
+                      <Icon name="gitBranch" size={15} color={colors.muted} />
                       <Text class="text-xs" style={{ color: colors.foreground }}>
                         {conversation().branch || "main"}
                       </Text>
@@ -749,12 +762,18 @@ function ChatboxMod() {
                         instructionsOpen.update((v) => !v);
                       }}
                     >
-                      <Text class="text-xs" style={{ color: colors.foreground }}>
-                        Instructions
-                      </Text>
-                      <Text class="text-xs" style={{ color: colors.dim }}>
-                        AGENTS.md ›
-                      </Text>
+                      <View class="flex-row items-center gap-2">
+                        <Icon name="fileText" size={15} color={colors.muted} />
+                        <Text class="text-xs" style={{ color: colors.foreground }}>
+                          Instructions
+                        </Text>
+                      </View>
+                      <View class="flex-row items-center gap-1">
+                        <Text class="text-xs" style={{ color: colors.dim }}>
+                          AGENTS.md
+                        </Text>
+                        <Icon name="chevronRight" size={12} color={colors.dim} />
+                      </View>
                     </Button>
                     {instructionsOpen() ? (
                       <View

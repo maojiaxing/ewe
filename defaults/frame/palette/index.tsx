@@ -1,6 +1,6 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme } from "ewe";
-import { Button, Input } from "ewe/ui";
+import { Button, Icon, Input } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", hint: "Agent", action: "agent.new" as const },
@@ -52,9 +52,10 @@ function CommandPaletteFrame() {
         />
         <Button
           variant="icon"
-          label="×"
           onPress={() => host.call("v1.command.run", { name: "frame.close", args: {} })}
-        />
+        >
+          <Icon name="close" size={16} color={colors.muted} />
+        </Button>
       </View>
 
       <Scroll class="flex-1">

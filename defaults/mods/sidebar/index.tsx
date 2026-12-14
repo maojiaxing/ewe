@@ -1,6 +1,6 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme, themeMeta } from "ewe";
-import { Button, Input } from "ewe/ui";
+import { Button, Icon, type IconName, Input } from "ewe/ui";
 
 type SessionSummary = {
   id: string;
@@ -83,7 +83,7 @@ function SidebarMod() {
   };
 
   const renderNavRow = (
-    icon: string,
+    icon: IconName,
     label: string,
     isActive: boolean,
     onPress: () => void,
@@ -96,12 +96,11 @@ function SidebarMod() {
       }}
       onPress={onPress}
     >
-      <Text
-        class="text-xs w-4 text-center"
-        style={{ color: isActive ? colors.foreground : colors.muted }}
-      >
-        {icon}
-      </Text>
+      <Icon
+        name={icon}
+        size={15}
+        color={isActive ? colors.foreground : colors.muted}
+      />
       <Text
         class="text-sm"
         style={{ color: isActive ? colors.foreground : colors.muted }}
@@ -126,14 +125,16 @@ function SidebarMod() {
         <View class="flex-row items-center gap-0.5">
           <Button
             variant="icon"
-            label="≡"
             onPress={() => run("frame.open", { screen: "palette" })}
-          />
+          >
+            <Icon name="menu" size={16} color={colors.muted} />
+          </Button>
           <Button
             variant="icon"
-            label="◫"
             onPress={() => run("layout.toggle", { id: "sidebar" })}
-          />
+          >
+            <Icon name="sidebar" size={16} color={colors.muted} />
+          </Button>
         </View>
         <View
           class="flex-row items-center rounded-lg p-0.5 border gap-0.5"
@@ -144,33 +145,31 @@ function SidebarMod() {
         >
           <Button
             variant="ghost"
-            class="h-6 px-2 rounded-md flex-row items-center justify-center"
+            class="w-7 h-6 rounded-md flex-row items-center justify-center"
             style={{
               backgroundColor: mode() === "chat" ? colors.popover : "transparent",
             }}
             onPress={() => mode.set("chat")}
           >
-            <Text
-              class="text-xs font-medium"
-              style={{ color: mode() === "chat" ? colors.foreground : colors.dim }}
-            >
-              Chat
-            </Text>
+            <Icon
+              name="chatMode"
+              size={15}
+              color={mode() === "chat" ? colors.foreground : colors.dim}
+            />
           </Button>
           <Button
             variant="ghost"
-            class="h-6 px-2 rounded-md flex-row items-center justify-center"
+            class="w-7 h-6 rounded-md flex-row items-center justify-center"
             style={{
               backgroundColor: mode() === "code" ? colors.popover : "transparent",
             }}
             onPress={() => mode.set("code")}
           >
-            <Text
-              class="text-xs font-medium"
-              style={{ color: mode() === "code" ? colors.foreground : colors.dim }}
-            >
-              {"</>"}
-            </Text>
+            <Icon
+              name="codeMode"
+              size={15}
+              color={mode() === "code" ? colors.foreground : colors.dim}
+            />
           </Button>
         </View>
       </View>
@@ -182,25 +181,23 @@ function SidebarMod() {
           class="w-full h-9 px-2.5 mb-1 rounded-lg border flex-row items-center justify-start gap-2.5"
           onPress={startNewSession}
         >
-          <Text class="text-sm font-medium w-4 text-center" style={{ color: colors.foreground }}>
-            +
-          </Text>
+          <Icon name="plus" size={16} color={colors.foreground} />
           <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
             New
           </Text>
         </Button>
 
-        {renderNavRow("⌕", "Search", false, () => run("frame.open", { screen: "search" }))}
-        {renderNavRow("◰", "Projects", activeNav() === "projects", () =>
+        {renderNavRow("search", "Search", false, () => run("frame.open", { screen: "search" }))}
+        {renderNavRow("projects", "Projects", activeNav() === "projects", () =>
           activeNav.set(activeNav() === "projects" ? "chat" : "projects"),
         )}
-        {renderNavRow("◈", "Artifacts", activeNav() === "artifacts", () =>
+        {renderNavRow("artifacts", "Artifacts", activeNav() === "artifacts", () =>
           activeNav.set("artifacts"),
         )}
-        {renderNavRow("◷", "Scheduled", activeNav() === "scheduled", () =>
+        {renderNavRow("scheduled", "Scheduled", activeNav() === "scheduled", () =>
           activeNav.set("scheduled"),
         )}
-        {renderNavRow("⌘", "Plugins", activeNav() === "plugins", () =>
+        {renderNavRow("plugins", "Plugins", activeNav() === "plugins", () =>
           activeNav.set("plugins"),
         )}
       </View>
@@ -244,8 +241,13 @@ function SidebarMod() {
             onPress={() => recentsOpen.update((v) => !v)}
           >
             <Text class="text-xs" style={{ color: colors.dim }}>
-              {recentsOpen() ? "Recents ⌄" : "Recents ›"}
+              Recents
             </Text>
+            <Icon
+              name={recentsOpen() ? "chevronDown" : "chevronRight"}
+              size={13}
+              color={colors.dim}
+            />
           </Button>
           <Button
             variant="ghost"
@@ -314,9 +316,14 @@ function SidebarMod() {
         </Button>
         <Button
           variant="icon"
-          label={themeMeta().is_dark ? "☀" : "☾"}
           onPress={() => run("theme.toggle", {})}
-        />
+        >
+          <Icon
+            name={themeMeta().is_dark ? "sun" : "moon"}
+            size={15}
+            color={colors.muted}
+          />
+        </Button>
       </View>
     </View>
   );

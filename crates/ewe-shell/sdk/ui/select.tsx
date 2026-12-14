@@ -1,6 +1,7 @@
 import { split, Text, View } from "nsh";
 import { Select as NshSelect } from "nsh/base";
 import { theme } from "../theme";
+import { Icon } from "./icon";
 
 export interface SelectItem {
   value: string;
@@ -56,9 +57,7 @@ export function Select(props: SelectProps) {
       >
         {selectedLabel()}
       </Text>
-      <Text class="text-xs" style={{ color: colors.dim }}>
-        ▾
-      </Text>
+      <Icon name="chevronDown" size={13} color={colors.dim} />
     </View>
   );
 

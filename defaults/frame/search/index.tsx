@@ -1,6 +1,6 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme } from "ewe";
-import { Button, Input } from "ewe/ui";
+import { Button, Icon, Input } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
 
@@ -118,6 +118,7 @@ function SearchFrameMod() {
     >
       {/* Header: Search input + close */}
       <View class="flex-row items-center justify-between px-4 pt-3.5 pb-2 gap-2">
+        <Icon name="search" size={16} color={colors.dim} />
         <View class="flex-1">
           <Input
             value={query()}
@@ -132,7 +133,9 @@ function SearchFrameMod() {
             }}
           />
         </View>
-        <Button variant="icon" label="×" onPress={close} />
+        <Button variant="icon" onPress={close}>
+          <Icon name="close" size={16} color={colors.muted} />
+        </Button>
       </View>
 
       {/* Category tabs */}

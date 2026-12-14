@@ -1,6 +1,6 @@
 import { host, mount, signal, Text, View } from "nsh";
 import { theme } from "ewe";
-import { Button } from "ewe/ui";
+import { Button, Icon } from "ewe/ui";
 
 function SettingsFrameMod() {
   const colors = theme();
@@ -47,7 +47,9 @@ function SettingsFrameMod() {
             Layout: {state().active_layout ?? "main"} · Theme: {state().theme_name ?? "night"}
           </Text>
         </View>
-        <Button variant="icon" label="×" onPress={() => run("frame.close", {})} />
+        <Button variant="icon" onPress={() => run("frame.close", {})}>
+          <Icon name="close" size={16} color={colors.muted} />
+        </Button>
       </View>
 
       <View class="flex-1 flex-col gap-2">

@@ -15,6 +15,42 @@ export interface ButtonProps {
   [key: string]: any;
 }
 
+export type IconName =
+  | "menu"
+  | "sidebar"
+  | "panelRight"
+  | "back"
+  | "forward"
+  | "chatMode"
+  | "codeMode"
+  | "plus"
+  | "search"
+  | "projects"
+  | "artifacts"
+  | "scheduled"
+  | "plugins"
+  | "chevronDown"
+  | "chevronRight"
+  | "arrowUp"
+  | "arrowDown"
+  | "stop"
+  | "close"
+  | "dots"
+  | "monitor"
+  | "folder"
+  | "gitBranch"
+  | "fileText"
+  | "sun"
+  | "moon"
+  | "spark";
+
+export interface IconProps {
+  name: IconName;
+  size?: number;
+  color?: string;
+  style?: Record<string, any>;
+}
+
 export interface InputProps {
   value?: string;
   defaultValue?: string;
@@ -72,6 +108,9 @@ export interface SelectProps {
 
 /** Themed button wrapping `nsh/base` `<Button />`. */
 export function Button(props: ButtonProps): any;
+
+/** Crisp vector SVG icon tinted with the active theme color. */
+export function Icon(props: IconProps): any;
 
 /** Themed text input wrapping `nsh/base` `<Input />`. */
 export function Input(props: InputProps): any;
