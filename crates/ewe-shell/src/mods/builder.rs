@@ -40,6 +40,7 @@ pub fn resolve_entry(source_dir: &Path, configured: Option<&str>) -> Result<Stri
 pub struct BundledMod {
     pub folder_name: String,
     pub mod_id: String,
+    pub mod_name: String,
     pub version: String,
     pub js_code: String,
     pub source_map: Option<String>,
@@ -104,19 +105,26 @@ pub async fn bundle_mod_dir(
         &fs::read_to_string(source_dir.join("mod.json"))
             .with_context(|| format!("读取 {folder_name}/mod.json 失败"))?,
     )?;
-    let _entry = resolve_entry(source_dir, manifest.entry.as_deref())?;
+    let entry = resolve_entry(source_dir, manifest.entry.as_deref())?;
 
     let stage_dir = stage_for_nsh_bundler(source_dir, folder_name)?;
     let caps = capabilities(&stage_dir)?;
-    let caps_json = serde_json::to_value(&caps)?;
+    let caps_json = caps
+        .as_ref()
+        .map(|c| c.to_json())
+        .unwrap_or(serde_json::Value::Null);
+
+    let mut app = AppInfo::default();
+    app.id = Some(manifest.id.clone());
+    app.name = Some(manifest.name.clone());
+    app.version = Some(manifest.version.clone());
+    app.build = Some(build_number);
 
     let mut opts = BundleOptions::default();
-    opts.app_info = Some(AppInfo {
-        id: manifest.id.clone(),
-        version: manifest.version.clone(),
-        build: build_number,
-    });
-    let bundle_res = bundle_async(&stage_dir, opts).await;
+    opts.entry = stage_dir.join(&entry);
+    opts.app = app;
+
+    let bundle_res = bundle_async(&opts).await;
     let _ = fs::remove_dir_all(&stage_dir);
     let bundle = bundle_res
         .map_err(|e| anyhow::anyhow!("打包 Mod `{folder_name}` 失败:\n{}", e.plain))?;
@@ -124,6 +132,7 @@ pub async fn bundle_mod_dir(
     Ok(BundledMod {
         folder_name: folder_name.to_string(),
         mod_id: manifest.id,
+        mod_name: manifest.name,
         version: manifest.version,
         js_code: bundle.code,
         source_map: bundle.source_map,
@@ -145,24 +154,19 @@ pub async fn build_mod_dir(
     let contents = nsh_package::Contents {
         app: nsh_package::App {
             id: bundled.mod_id.clone(),
+            name: bundled.mod_name.clone(),
             version: bundled.version.clone(),
             build: build_number,
-            capabilities: Some(bundled.declared_caps.clone()),
-            ..Default::default()
         },
-        js_source: bundled.js_code.into_bytes(),
-        source_map: bundled.source_map.map(String::into_bytes),
+        capabilities: (!bundled.declared_caps.is_null()).then(|| bundled.declared_caps.clone()),
+        source: bundled.js_code,
         bytecode: None,
+        source_map: bundled.source_map,
         assets: Vec::new(),
-        ..Default::default()
+        min_runtime: Some(nsh_package::RUNTIME_VERSION.to_string()),
     };
 
-    let bytes = nsh_package::build(
-        &contents,
-        &signer.release_key,
-        &signer.release_cert,
-        Some(nsh_package::RUNTIME_VERSION),
-    )?;
+    let bytes = nsh_package::build(&contents, &signer.release_key, &signer.release_cert)?;
     fs::create_dir_all(out_dir)?;
     let pkg_path = out_dir.join(format!("{folder_name}-{build_number}.nshpkg"));
     fs::write(&pkg_path, bytes)?;

@@ -51,10 +51,10 @@ pub fn apply_mod_launch_params(channel: &HostChannel, shell: &ShellEngine, block
 pub fn push_state_and_theme(channel: &HostChannel, shell: &ShellEngine) {
     let snap = shell.snapshot();
     let resolved_theme = shell.resolve_theme();
-    let _ = channel.emit(host_events::STATE_CHANGED, json!(snap));
-    let _ = channel.emit(host_events::THEME_CHANGED, json!(resolved_theme));
-    let _ = channel.emit(host_events::SETTINGS_CHANGED, json!(shell.settings));
-    let _ = channel.emit(host_events::KEYS_CHANGED, json!(shell.keys));
+    let _ = channel.send(host_events::STATE_CHANGED, json!(snap));
+    let _ = channel.send(host_events::THEME_CHANGED, json!(resolved_theme));
+    let _ = channel.send(host_events::SETTINGS_CHANGED, json!(shell.settings));
+    let _ = channel.send(host_events::KEYS_CHANGED, json!(shell.keys));
 }
 
 /// 增量精准推送：仅当该副本 `LiveReads` 里读过的主题发生变更时才发送 `v1.topics.changed`。
@@ -72,7 +72,7 @@ pub fn push_dirty_topics(
         let value = snapshots.read(copy_id, topic);
         payload.insert(topic.clone(), value);
     }
-    let _ = channel.emit(
+    let _ = channel.send(
         host_events::TOPICS_CHANGED,
         json!({
             "copyId": copy_id.0,

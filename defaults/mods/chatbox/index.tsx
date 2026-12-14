@@ -113,6 +113,8 @@ function ChatboxMod() {
   const colors = theme();
   const sidebarHidden = signal(false);
   const inspectorOpen = signal(true);
+  const instructionsOpen = signal(false);
+  const instructionsDraft = signal("");
   const conversation = signal<Conversation>({
     id: (host.params?.conversationId as string) || "session-1",
     permission_mode: "manual",
@@ -464,6 +466,53 @@ function ChatboxMod() {
                     <Text className="text-xs" style={{ color: () => colors.muted }}>
                       Branch: {() => conversation().branch || "main"}
                     </Text>
+                    <Button
+                      label="Instructions (AGENTS.md)"
+                      onPress={() => {
+                        const proj = projects().find((p) => p.id === selectedProjectId());
+                        instructionsDraft.set(proj?.instructions || "");
+                        instructionsOpen.update((v) => !v);
+                      }}
+                    />
+                    {() =>
+                      instructionsOpen() ? (
+                        <View
+                          className="flex-col p-2.5 gap-2 rounded-lg border"
+                          style={{
+                            backgroundColor: () => colors.surface,
+                            borderColor: () => colors.border,
+                          }}
+                        >
+                          <Text className="text-xs font-semibold" style={{ color: () => colors.foreground }}>
+                            Instructions · AGENTS.md
+                          </Text>
+                          <Input
+                            multiline
+                            value={() => instructionsDraft()}
+                            placeholder="# AGENTS.md"
+                            onChangeText={(t: string) => instructionsDraft.set(t)}
+                          />
+                          <Button
+                            label="Save"
+                            onPress={async () => {
+                              const existing = projects().find((p) => p.id === selectedProjectId());
+                              const id = existing ? existing.id : `proj-${Date.now()}`;
+                              await host.call("v1.projects.upsert", {
+                                id,
+                                name: existing ? existing.name : (conversation().branch || "Workspace"),
+                                description: "",
+                                instructions: instructionsDraft(),
+                                workspace_path: existing?.workspace_path ?? null,
+                                knowledge_refs: ["AGENTS.md"],
+                              });
+                              selectedProjectId.set(id);
+                              instructionsOpen.set(false);
+                              await refresh();
+                            }}
+                          />
+                        </View>
+                      ) : null
+                    }
                   </View>
                   <View className="flex-col gap-1 border-t pt-3" style={{ borderColor: () => colors.border }}>
                     <Text className="text-xs font-semibold" style={{ color: () => colors.dim }}>

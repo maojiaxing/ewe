@@ -6,6 +6,7 @@ use ewe_shell::{
     theme::ResolvedTheme,
 };
 use nsh_core::prelude::*;
+use serde_json::json;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ParentAxis {
@@ -37,10 +38,10 @@ pub fn render_layout(
     if let Some(screen) = active_frame_screen {
         root = root.child(
             native("host.mod_slot")
-                .prop("instanceId", format!("frame:{screen}"))
-                .prop("modName", format!("frame/{screen}"))
-                .prop("isFrameScreen", "true")
-                .prop("themeName", theme.name.clone()),
+                .prop("instanceId", json!(format!("frame:{screen}")))
+                .prop("modName", json!(format!("frame/{screen}")))
+                .prop("isFrameScreen", json!(true))
+                .prop("themeName", json!(theme.name)),
         );
     }
 
@@ -192,16 +193,16 @@ fn render_node(
             }
             let mut slot = match content {
                 BlockContent::Mod { mod_name, props } => native("host.mod_slot")
-                    .prop("instanceId", id.clone())
-                    .prop("modName", mod_name.clone())
-                    .prop("propsJson", props.to_string())
-                    .prop("themeName", theme.name.clone()),
+                    .prop("instanceId", json!(id))
+                    .prop("modName", json!(mod_name))
+                    .prop("propsJson", json!(props.to_string()))
+                    .prop("themeName", json!(theme.name)),
                 BlockContent::Tab { tab, pane } => native("host.tab_pane_host")
-                    .prop("instanceId", id.clone())
-                    .prop("tab", tab.clone())
-                    .prop("paneRadius", pane.radius.to_string())
-                    .prop("paneVeil", pane.veil.to_string())
-                    .prop("themeName", theme.name.clone()),
+                    .prop("instanceId", json!(id))
+                    .prop("tab", json!(tab))
+                    .prop("paneRadius", json!(pane.radius))
+                    .prop("paneVeil", json!(pane.veil))
+                    .prop("themeName", json!(theme.name)),
             };
 
             if let Some(pf) = parent_pane_frame {
@@ -218,17 +219,10 @@ fn render_node(
                         .unwrap_or_else(|| theme.tokens.border.clone())
                 };
                 slot = slot
-                    .prop("paneFocused", is_focused.to_string())
-                    .prop("paneBorderColor", border_color)
-                    .prop("paneRadius", pf.radius.to_string())
-                    .prop(
-                        "paneVeil",
-                        if is_focused {
-                            "0".into()
-                        } else {
-                            pf.veil.to_string()
-                        },
-                    );
+                    .prop("paneFocused", json!(is_focused))
+                    .prop("paneBorderColor", json!(border_color))
+                    .prop("paneRadius", json!(pf.radius))
+                    .prop("paneVeil", json!(if is_focused { 0.0 } else { pf.veil }));
             }
 
             if let Some(NodeSize::PxObj { px: s } | NodeSize::PxNumber(s)) = size {
@@ -251,12 +245,12 @@ fn render_floating(fl: &FloatingBlock, theme: &ResolvedTheme) -> AnyElement {
         BlockContent::Tab { tab, .. } => (format!("tab:{tab}"), "{}".to_string()),
     };
     native("host.mod_slot")
-        .prop("instanceId", fl.id.clone())
-        .prop("modName", mod_name)
-        .prop("propsJson", props_json)
-        .prop("floatingEdge", fl.edge.clone())
-        .prop("floatingAlign", fl.align.clone())
-        .prop("floatingPeek", fl.peek.unwrap_or(0.0).to_string())
-        .prop("themeName", theme.name.clone())
+        .prop("instanceId", json!(fl.id))
+        .prop("modName", json!(mod_name))
+        .prop("propsJson", json!(props_json))
+        .prop("floatingEdge", json!(fl.edge))
+        .prop("floatingAlign", json!(fl.align))
+        .prop("floatingPeek", json!(fl.peek.unwrap_or(0.0)))
+        .prop("themeName", json!(theme.name))
         .into_element()
 }

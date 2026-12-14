@@ -19,32 +19,32 @@ impl LocalSigner {
         let rel_path = keys_dir.join("release.secret");
         let cert_path = keys_dir.join("release.cert");
 
-        // NOTE(nsh 0.9.0): 若 SecretKey/Certificate 序列化方法名有微调，对照本地 cargo doc 对齐
-        let (root, release, cert) = if root_path.exists() && rel_path.exists() && cert_path.exists() {
+        let (root, release, cert) = if root_path.exists() && rel_path.exists() && cert_path.exists()
+        {
             (
-                SecretKey::from_bytes(&fs::read(&root_path)?)?,
-                SecretKey::from_bytes(&fs::read(&rel_path)?)?,
-                Certificate::from_bytes(&fs::read(&cert_path)?)?,
+                SecretKey::from_base64(&fs::read_to_string(&root_path)?)?,
+                SecretKey::from_base64(&fs::read_to_string(&rel_path)?)?,
+                Certificate::from_json(&fs::read_to_string(&cert_path)?)?,
             )
         } else {
-            let root = SecretKey::generate();
-            let release = SecretKey::generate();
+            let root = SecretKey::generate()?;
+            let release = SecretKey::generate()?;
             let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
             let cert = nsh_package::certify(
                 &root,
-                &release.public_key(),
-                &["mod.local.*"],
+                &release.public(),
+                &["mod.local.*".to_string(), "frame.ewe.*".to_string()],
                 now.saturating_sub(60),
                 now + 10 * 365 * 24 * 3600,
-            )?;
-            fs::write(&root_path, root.to_bytes())?;
-            fs::write(&rel_path, release.to_bytes())?;
-            fs::write(&cert_path, cert.to_bytes())?;
+            );
+            fs::write(&root_path, root.to_base64())?;
+            fs::write(&rel_path, release.to_base64())?;
+            fs::write(&cert_path, cert.to_json())?;
             (root, release, cert)
         };
 
         Ok(Self {
-            root_pub: root.public_key(),
+            root_pub: root.public(),
             release_key: release,
             release_cert: cert,
         })
@@ -53,7 +53,7 @@ impl LocalSigner {
     pub fn open_trust_store(&self, state_dir: &Path) -> Result<TrustStore> {
         fs::create_dir_all(state_dir)?;
         let mut store = TrustStore::open(state_dir)?;
-        store.trust_root(self.root_pub.clone());
+        store.add_root(self.root_pub);
         Ok(store)
     }
 }

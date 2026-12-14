@@ -1466,6 +1466,198 @@
       background: var(--nsh-hover);
     }
 
+    /* ==================== INSTRUCTIONS MODAL (AGENTS.md) ==================== */
+    .inst-backdrop {
+      position: absolute;
+      inset: 0;
+      z-index: 60;
+      background: rgba(0, 0, 0, 0.42);
+      display: none;
+      align-items: center;
+      justify-content: center;
+      padding: 20px;
+    }
+
+    .inst-backdrop.open {
+      display: flex;
+    }
+
+    .inst-modal {
+      width: 560px;
+      max-width: 100%;
+      max-height: 86%;
+      border-radius: 16px;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-border);
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      color: var(--nsh-foreground);
+    }
+
+    .inst-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 18px 18px 12px 18px;
+    }
+
+    .inst-header-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .inst-title {
+      margin: 0;
+      font-size: 17px;
+      font-weight: 600;
+      color: var(--nsh-foreground);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .inst-scope-wrap {
+      padding: 0 20px 10px 20px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .inst-segment {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px;
+      border-radius: 9px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      width: fit-content;
+      gap: 2px;
+    }
+
+    .inst-seg-btn {
+      padding: 5px 12px;
+      border-radius: 6px;
+      font-size: 13px;
+      color: var(--nsh-muted);
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .inst-seg-btn:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .inst-seg-btn.active {
+      background: var(--nsh-surface);
+      color: var(--nsh-foreground);
+      font-weight: 500;
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
+    }
+
+    .inst-subtitle {
+      font-size: 12.5px;
+      color: var(--nsh-dim);
+    }
+
+    .inst-editor-wrap {
+      padding: 0 20px;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .inst-editor {
+      width: 100%;
+      height: 290px;
+      min-height: 180px;
+      max-height: 46vh;
+      padding: 14px 16px;
+      border-radius: 10px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-size: 13.5px;
+      line-height: 1.58;
+      resize: vertical;
+      outline: none;
+    }
+
+    .inst-editor:focus {
+      border-color: var(--nsh-input);
+    }
+
+    .inst-meta-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 10px 20px 14px 20px;
+    }
+
+    .inst-filename {
+      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      color: var(--nsh-dim);
+    }
+
+    .inst-personal-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 5px 11px;
+      border-radius: 8px;
+      border: 1px solid var(--nsh-border);
+      background: var(--nsh-surface);
+      color: var(--nsh-foreground);
+      font-size: 12.5px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .inst-personal-btn:hover {
+      background: var(--nsh-hover);
+      border-color: var(--nsh-input);
+    }
+
+    .inst-personal-btn:focus-visible {
+      outline: 1.5px solid #3b82f6;
+      outline-offset: 2px;
+    }
+
+    .inst-footer {
+      display: flex;
+      align-items: center;
+      justify-content: flex-end;
+      gap: 10px;
+      padding: 4px 20px 18px 20px;
+    }
+
+    .inst-save-btn {
+      padding: 7px 16px;
+      border-radius: 8px;
+      font-size: 13px;
+      font-weight: 500;
+      background: var(--nsh-accent);
+      color: var(--nsh-accent_foreground);
+      transition: opacity 0.12s ease, background 0.12s ease;
+    }
+
+    .inst-save-btn:hover:not(:disabled) {
+      opacity: 0.92;
+    }
+
+    .inst-save-btn:disabled {
+      background: var(--nsh-raised);
+      color: var(--nsh-dim);
+      cursor: default;
+      opacity: 0.75;
+    }
+
     .popover {
       position: absolute;
       z-index: 40;
@@ -2728,10 +2920,6 @@
                     <span class="insp-label">Instructions</span>
                   </button>
                 </div>
-                <div class="insp-subpanel" id="insp-instructions-panel">
-                  <textarea class="insp-textarea" id="insp-instructions-input" placeholder="Project instructions injected into agent turns..."></textarea>
-                  <button class="insp-action-btn" id="insp-instructions-save">Save instructions</button>
-                </div>
 
                 <div class="insp-row">
                   <button class="insp-row-btn" id="insp-memory-btn">
@@ -2762,6 +2950,43 @@
                 </div>
               </div>
             </aside>
+          </div>
+
+          <!-- Instructions Modal (AGENTS.md) -->
+          <div class="inst-backdrop" id="inst-backdrop">
+            <div class="inst-modal" id="inst-modal" role="dialog" aria-modal="true">
+              <div class="inst-header">
+                <div class="inst-header-left">
+                  <button class="icon-btn" id="inst-back-btn" title="Back">${ICONS.back}</button>
+                  <h2 class="inst-title" id="inst-title">Instructions</h2>
+                </div>
+                <button class="icon-btn" id="inst-close-btn" title="Close (Esc)">${ICONS.close}</button>
+              </div>
+
+              <div class="inst-scope-wrap">
+                <div class="inst-segment" id="inst-segment">
+                  <button class="inst-seg-btn active" id="inst-seg-shared">Everyone on this project</button>
+                  <button class="inst-seg-btn" id="inst-seg-local">Only me</button>
+                </div>
+                <div class="inst-subtitle" id="inst-subtitle">Shared with teammates once committed.</div>
+              </div>
+
+              <div class="inst-editor-wrap">
+                <textarea class="inst-editor" id="inst-editor" placeholder="# AGENTS.md&#10;&#10;Add repository guidance for agents..."></textarea>
+              </div>
+
+              <div class="inst-meta-row">
+                <span class="inst-filename" id="inst-filename">AGENTS.md</span>
+                <button class="inst-personal-btn" id="inst-personal-btn">
+                  <span id="inst-personal-label">Personal instructions</span>
+                  ${ICONS.chevronRight}
+                </button>
+              </div>
+
+              <div class="inst-footer">
+                <button class="inst-save-btn" id="inst-save-btn" disabled>Save</button>
+              </div>
+            </div>
           </div>
         </div>
       `;
@@ -3172,11 +3397,7 @@
 
         document.getElementById("insp-branch-text").textContent = conversation.branch || "main";
         document.getElementById("insp-branch-panel").classList.toggle("open", envBranchOpen);
-        document.getElementById("insp-instructions-panel").classList.toggle("open", envInstructionsOpen);
         document.getElementById("insp-memory-panel").classList.toggle("open", envMemoryOpen);
-        if (proj && document.activeElement !== document.getElementById("insp-instructions-input")) {
-          document.getElementById("insp-instructions-input").value = proj.instructions || "";
-        }
 
         const ctxBody = document.getElementById("insp-context-body");
         const tokens = conversation.context_tokens || 0;
@@ -3535,28 +3756,159 @@
         renderInspector();
       };
 
-      document.getElementById("insp-instructions-btn").onclick = () => {
-        envInstructionsOpen = !envInstructionsOpen;
-        renderInspector();
-        if (envInstructionsOpen) document.getElementById("insp-instructions-input").focus();
+      // Instructions Modal (AGENTS.md)
+      let instScope = "shared"; // "shared" | "local" | "personal"
+      let instSavedValue = "";
+      let personalInstructionsText = "# AGENTS.md\n\nGlobal personal preferences applied across all projects.\n";
+
+      const instBackdrop = document.getElementById("inst-backdrop");
+      const instEditor = document.getElementById("inst-editor");
+      const instSaveBtn = document.getElementById("inst-save-btn");
+
+      function currentProjectObj() {
+        return projects.find((p) => p.id === selectedProjectId) || null;
+      }
+
+      function readInstructionsForScope(scope) {
+        if (scope === "personal") return personalInstructionsText;
+        const proj = currentProjectObj();
+        if (!proj) return "";
+        if (scope === "local") {
+          return (proj.metadata && typeof proj.metadata.local_instructions === "string")
+            ? proj.metadata.local_instructions
+            : "";
+        }
+        return proj.instructions || "";
+      }
+
+      function renderInstructionsModal() {
+        instBackdrop.classList.toggle("open", envInstructionsOpen);
+        if (!envInstructionsOpen) return;
+
+        const proj = currentProjectObj();
+        const projName = proj ? proj.name : (conversation.branch || "project");
+        const isPersonal = instScope === "personal";
+
+        document.getElementById("inst-title").textContent = isPersonal
+          ? "Personal instructions"
+          : `Instructions for ${projName}`;
+
+        const seg = document.getElementById("inst-segment");
+        seg.style.display = isPersonal ? "none" : "inline-flex";
+        document.getElementById("inst-seg-shared").classList.toggle("active", instScope === "shared");
+        document.getElementById("inst-seg-local").classList.toggle("active", instScope === "local");
+
+        const subtitle = document.getElementById("inst-subtitle");
+        const filenameEl = document.getElementById("inst-filename");
+        const personalBtn = document.getElementById("inst-personal-btn");
+
+        if (instScope === "shared") {
+          subtitle.textContent = "Shared with teammates once committed.";
+          filenameEl.textContent = "AGENTS.md";
+          personalBtn.style.display = "inline-flex";
+        } else if (instScope === "local") {
+          subtitle.textContent = "Only visible to you on this computer (gitignored).";
+          filenameEl.textContent = "AGENTS.local.md";
+          personalBtn.style.display = "inline-flex";
+        } else {
+          subtitle.textContent = "Applies to all projects on this computer.";
+          filenameEl.textContent = "~/.config/ewe/AGENTS.md";
+          personalBtn.style.display = "none";
+        }
+
+        instSavedValue = readInstructionsForScope(instScope);
+        instEditor.value = instSavedValue;
+        instSaveBtn.textContent = "Save";
+        instSaveBtn.disabled = true;
+      }
+
+      function openInstructionsModal(scope = "shared") {
+        instScope = scope;
+        envInstructionsOpen = true;
+        renderInstructionsModal();
+        setTimeout(() => instEditor.focus(), 20);
+      }
+
+      function closeInstructionsModal() {
+        envInstructionsOpen = false;
+        instBackdrop.classList.remove("open");
+      }
+
+      instEditor.addEventListener("input", () => {
+        instSaveBtn.textContent = "Save";
+        instSaveBtn.disabled = instEditor.value === instSavedValue;
+      });
+
+      document.getElementById("insp-instructions-btn").onclick = () => openInstructionsModal("shared");
+      document.getElementById("inst-close-btn").onclick = closeInstructionsModal;
+      document.getElementById("inst-back-btn").onclick = () => {
+        if (instScope === "personal") {
+          instScope = "shared";
+          renderInstructionsModal();
+        } else {
+          closeInstructionsModal();
+        }
       };
-      document.getElementById("insp-instructions-save").onclick = async () => {
-        const instructions = document.getElementById("insp-instructions-input").value;
-        const existing = projects.find((p) => p.id === selectedProjectId);
+      instBackdrop.onclick = (e) => {
+        if (e.target === instBackdrop) closeInstructionsModal();
+      };
+
+      document.getElementById("inst-seg-shared").onclick = () => {
+        instScope = "shared";
+        renderInstructionsModal();
+      };
+      document.getElementById("inst-seg-local").onclick = () => {
+        instScope = "local";
+        renderInstructionsModal();
+      };
+      document.getElementById("inst-personal-btn").onclick = () => {
+        instScope = "personal";
+        renderInstructionsModal();
+      };
+
+      instSaveBtn.onclick = async () => {
+        const text = instEditor.value;
+        if (instScope === "personal") {
+          personalInstructionsText = text;
+          instSavedValue = text;
+          instSaveBtn.textContent = "Saved";
+          instSaveBtn.disabled = true;
+          return;
+        }
+        const existing = currentProjectObj();
         const id = existing ? existing.id : `proj-${Date.now()}`;
+        const prevMeta = (existing && existing.metadata && typeof existing.metadata === "object")
+          ? { ...existing.metadata }
+          : {};
+        prevMeta.instructions_file = "AGENTS.md";
+        if (instScope === "local") {
+          prevMeta.local_instructions = text;
+        }
         await host.call("v1.projects.upsert", {
           id,
-          name: existing ? existing.name : (conversation.title || "Workspace"),
+          name: existing ? existing.name : (conversation.branch || "Workspace"),
           description: existing ? existing.description : "",
-          instructions,
-          workspace_path: existing ? existing.workspace_path : null
+          instructions: instScope === "shared" ? text : (existing ? existing.instructions : ""),
+          workspace_path: existing ? existing.workspace_path : null,
+          knowledge_refs: existing?.knowledge_refs?.length ? existing.knowledge_refs : ["AGENTS.md"],
+          metadata: prevMeta
         }).catch(() => {});
         selectedProjectId = id;
-        envInstructionsOpen = false;
         const list = await host.call("v1.projects.list", {}).catch(() => null);
         if (Array.isArray(list)) projects = list;
+        instSavedValue = text;
+        instSaveBtn.textContent = "Saved";
+        instSaveBtn.disabled = true;
         renderInspector();
       };
+
+      window.addEventListener("keydown", (e) => {
+        if (envInstructionsOpen && (e.key === "Escape" || e.code === "Escape")) {
+          e.preventDefault();
+          e.stopPropagation();
+          closeInstructionsModal();
+        }
+      }, true);
 
       document.getElementById("insp-memory-btn").onclick = () => {
         envMemoryOpen = !envMemoryOpen;

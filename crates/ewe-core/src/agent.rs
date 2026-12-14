@@ -483,16 +483,40 @@ impl AgentManager {
 
         let proj_id = "proj-bulletin-board".to_string();
         if projects.get(&proj_id).is_none() {
+            let agents_md = "\
+# AGENTS.md
+
+This file provides guidance to coding agents when working with code in this repository.
+
+## Project Overview
+
+This is a Spring Boot microservice application for a CPMS (Centralized Procurement Management System) bulletin board system. The project is a multi-module Maven project built on the LBX framework.
+
+## Build Commands
+
+```bash
+# Build the entire project
+mvn clean install -Palimaven,changsha,cs,gz
+```
+
+## Git & Merge Conventions
+
+- Keep both branches' `.gitignore` rules when resolving tail-append conflicts.
+- Validate merges offline with `git merge-tree` before pushing to `test` or `release`.";
+
             projects.upsert(crate::project::Project {
                 id: proj_id.clone(),
                 name: "test".to_string(),
                 description: "CPMS bulletin board service".to_string(),
-                instructions: "优先保留两边分支的忽略规则，合并前先通过 git merge-tree 离线验证冲突范围。".to_string(),
+                instructions: agents_md.to_string(),
                 machine_id: Some("local".to_string()),
                 workspace_path: Some("lbx-ms-biz-cpms-bulletin-board".to_string()),
                 default_bot_id: None,
-                knowledge_refs: vec![],
-                metadata: serde_json::Value::Null,
+                knowledge_refs: vec!["AGENTS.md".to_string()],
+                metadata: json!({
+                    "instructions_file": "AGENTS.md",
+                    "local_instructions": "# AGENTS.local.md\n\n- Prefer concise Chinese summaries with exact commit hashes.\n- Avoid modifying `.worktrees/` or `.scratch/` files."
+                }),
             });
         }
 
