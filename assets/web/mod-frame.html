@@ -875,6 +875,291 @@
       color: var(--nsh-muted);
       font-size: 12px;
     }
+
+    /* ==================== FRAME: SEARCH MODAL ==================== */
+    .search-modal {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--nsh-popover);
+      color: var(--nsh-foreground);
+      user-select: none;
+    }
+
+    .search-top {
+      display: flex;
+      flex-direction: column;
+      border-bottom: 1px solid var(--nsh-border);
+      flex-shrink: 0;
+    }
+
+    .search-input-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 15px 16px 8px 20px;
+    }
+
+    .search-input {
+      flex: 1;
+      min-width: 0;
+      background: transparent;
+      border: 0;
+      outline: none;
+      font-size: 15.5px;
+      line-height: 1.4;
+      color: var(--nsh-foreground);
+      padding: 2px 0;
+    }
+
+    .search-input::placeholder {
+      color: var(--nsh-dim);
+    }
+
+    .search-close {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-muted);
+      flex-shrink: 0;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .search-close:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .search-tabs {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      padding: 4px 16px 13px 16px;
+      overflow-x: auto;
+    }
+
+    .search-tab {
+      padding: 5px 11px;
+      border-radius: 8px;
+      font-size: 13.5px;
+      line-height: 1.3;
+      color: var(--nsh-foreground);
+      background: transparent;
+      white-space: nowrap;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .search-tab:hover {
+      background: var(--nsh-hover);
+    }
+
+    .search-tab.active {
+      background: var(--nsh-input);
+      color: var(--nsh-foreground);
+      font-weight: 500;
+    }
+
+    .search-filters {
+      display: none;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 18px;
+      border-top: 1px solid var(--nsh-border);
+      background: rgba(0, 0, 0, 0.08);
+      font-size: 12px;
+    }
+
+    .search-filters.open {
+      display: flex;
+    }
+
+    .filter-pill {
+      padding: 3px 9px;
+      border-radius: 999px;
+      border: 1px solid var(--nsh-border);
+      background: var(--nsh-surface);
+      color: var(--nsh-muted);
+      font-size: 12px;
+      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+    }
+
+    .filter-pill:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .filter-pill.active {
+      background: var(--nsh-selected);
+      border-color: var(--nsh-accent);
+      color: var(--nsh-foreground);
+    }
+
+    .search-body {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .search-empty {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 14px;
+      padding: 24px;
+      text-align: center;
+    }
+
+    .search-empty-text {
+      font-size: 14px;
+      color: var(--nsh-muted);
+    }
+
+    .search-all-btn {
+      padding: 7px 14px;
+      border-radius: 8px;
+      background: var(--nsh-input);
+      color: var(--nsh-foreground);
+      font-size: 13px;
+      font-weight: 500;
+      transition: opacity 0.12s ease, background 0.12s ease;
+    }
+
+    .search-all-btn:hover {
+      opacity: 0.9;
+    }
+
+    .search-list {
+      display: flex;
+      flex-direction: column;
+      padding: 10px 12px;
+      gap: 3px;
+    }
+
+    .search-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 9px 12px;
+      border-radius: 9px;
+      text-align: left;
+      transition: background 0.1s ease;
+    }
+
+    .search-row:hover,
+    .search-row.selected {
+      background: var(--nsh-hover);
+    }
+
+    .search-row-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .search-row-icon {
+      color: var(--nsh-dim);
+      display: inline-flex;
+      flex-shrink: 0;
+    }
+
+    .search-row-text {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      flex: 1;
+      gap: 2px;
+    }
+
+    .search-row-title {
+      font-size: 13.5px;
+      color: var(--nsh-foreground);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .search-row-sub {
+      font-size: 12px;
+      color: var(--nsh-dim);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .search-row-tag {
+      font-size: 11px;
+      color: var(--nsh-dim);
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+      flex-shrink: 0;
+    }
+
+    .search-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 10px 18px;
+      border-top: 1px solid var(--nsh-border);
+      flex-shrink: 0;
+      font-size: 12px;
+      color: var(--nsh-dim);
+    }
+
+    .search-footer-left {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .hint-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      color: var(--nsh-dim);
+      transition: color 0.12s ease;
+    }
+
+    .hint-btn:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .kbd-group {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+    }
+
+    .kbd {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      min-width: 20px;
+      height: 20px;
+      padding: 0 5px;
+      border-radius: 5px;
+      border: 1px solid var(--nsh-border);
+      background: rgba(255, 255, 255, 0.04);
+      font-size: 11px;
+      line-height: 1;
+      color: var(--nsh-muted);
+    }
   </style>
 </head>
 <body>
@@ -938,7 +1223,10 @@
         run("frame.close");
         return;
       }
-      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey && !e.altKey) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        run("frame.open", { screen: "search" });
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         run("layout.toggle", { id: "sidebar" });
       } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
@@ -978,6 +1266,7 @@
       chevronRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>`,
       arrowUp: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>`,
       stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`,
+      close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
       spark: `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="16" y1="3" x2="16" y2="11.5"/><line x1="16" y1="20.5" x2="16" y2="29"/><line x1="3" y1="16" x2="11.5" y2="16"/><line x1="20.5" y1="16" x2="29" y2="16"/><line x1="6.8" y1="6.8" x2="12.8" y2="12.8"/><line x1="19.2" y1="19.2" x2="25.2" y2="25.2"/><line x1="25.2" y1="6.8" x2="19.2" y2="12.8"/><line x1="12.8" y1="19.2" x2="6.8" y2="25.2"/><line x1="10.2" y1="4.4" x2="13.8" y2="12"/><line x1="18.2" y1="20" x2="21.8" y2="27.6"/><line x1="4.4" y1="21.8" x2="12" y2="18.2"/><line x1="20" y1="13.8" x2="27.6" y2="10.2"/></svg>`
     };
 
@@ -1007,10 +1296,6 @@
             <button class="sb-nav-item" id="nav-artifacts">${ICONS.artifacts}<span>Artifacts</span></button>
             <button class="sb-nav-item" id="nav-scheduled">${ICONS.scheduled}<span>Scheduled</span></button>
             <button class="sb-nav-item" id="nav-plugins">${ICONS.plugins}<span>Plugins</span></button>
-          </div>
-
-          <div class="sb-panel" id="panel-search">
-            <input class="sb-input" id="search-input" placeholder="Search recent sessions..." />
           </div>
 
           <div class="sb-panel" id="panel-projects">
@@ -1053,9 +1338,7 @@
       let activeConversationId = "";
       let projects = [];
       let recentsExpanded = true;
-      let searchOpen = false;
       let projectsOpen = false;
-      let searchQuery = "";
       const navHistory = [];
       let navCursor = -1;
 
@@ -1080,19 +1363,14 @@
           body.innerHTML = "";
           return;
         }
-        const kw = searchQuery.trim().toLowerCase();
-        const filtered = kw
-          ? sessions.filter((s) => (s.title || s.id).toLowerCase().includes(kw))
-          : sessions;
-
-        if (filtered.length === 0) {
-          body.innerHTML = `<div class="sb-empty">${kw ? "No matching sessions." : "Sessions you start will show up here."}</div>`;
+        if (sessions.length === 0) {
+          body.innerHTML = `<div class="sb-empty">Sessions you start will show up here.</div>`;
           return;
         }
 
         const list = document.createElement("div");
         list.className = "sb-session-list";
-        filtered.forEach((s) => {
+        sessions.forEach((s) => {
           const item = document.createElement("div");
           item.className = `sb-session${s.id === activeConversationId ? " active" : ""}`;
           const title = document.createElement("span");
@@ -1183,16 +1461,7 @@
       };
 
       document.getElementById("nav-search").onclick = () => {
-        searchOpen = !searchOpen;
-        document.getElementById("panel-search").classList.toggle("open", searchOpen);
-        document.getElementById("nav-search").classList.toggle("active", searchOpen);
-        if (searchOpen) document.getElementById("search-input").focus();
-      };
-
-      document.getElementById("search-input").oninput = (e) => {
-        searchQuery = e.target.value;
-        recentsExpanded = true;
-        renderRecents();
+        run("frame.open", { screen: "search" });
       };
 
       document.getElementById("nav-projects").onclick = () => {
@@ -1230,12 +1499,7 @@
         renderRecents();
       };
       document.getElementById("recents-view-all").onclick = () => {
-        searchOpen = true;
-        recentsExpanded = true;
-        document.getElementById("panel-search").classList.add("open");
-        document.getElementById("nav-search").classList.add("active");
-        document.getElementById("search-input").focus();
-        renderRecents();
+        run("frame.open", { screen: "search" });
       };
 
       const userMenu = document.getElementById("user-menu");
@@ -1817,11 +2081,370 @@
     }
 
     /* ================================================================
-       3. FRAME: COMMAND PALETTE
+       3. FRAME: SEARCH MODAL
+       ================================================================ */
+    else if (modName === "frame/search") {
+      const TABS = ["All", "Artifacts", "Sessions", "Code", "Projects", "Scheduled"];
+      let activeTab = "All";
+      let query = "";
+      let filtersOpen = false;
+      let filterProjectId = null;
+      let filterHasBot = false;
+      let selectedIndex = 0;
+      let sessions = [];
+      let projects = [];
+      let bots = [];
+
+      root.innerHTML = `
+        <div class="search-modal">
+          <div class="search-top">
+            <div class="search-input-row">
+              <input class="search-input" id="srch-input" placeholder="Search" autocomplete="off" autofocus />
+              <button class="search-close" id="srch-close" title="Close (Esc)">${ICONS.close}</button>
+            </div>
+            <div class="search-tabs" id="srch-tabs"></div>
+            <div class="search-filters" id="srch-filters"></div>
+          </div>
+
+          <div class="search-body" id="srch-body"></div>
+
+          <div class="search-footer">
+            <div class="search-footer-left">
+              <button class="hint-btn" id="hint-close">
+                <span>Close</span>
+                <span class="kbd">Esc</span>
+              </button>
+              <button class="hint-btn" id="hint-type">
+                <span>Change type</span>
+                <span class="kbd-group">
+                  <span class="kbd">←</span>
+                  <span class="kbd">→</span>
+                </span>
+              </button>
+              <button class="hint-btn" id="hint-filters">
+                <span>Filters</span>
+                <span class="kbd">/</span>
+              </button>
+            </div>
+            <button class="hint-btn" id="hint-compose">
+              <span>Compose</span>
+              <span class="kbd">Tab</span>
+            </button>
+          </div>
+        </div>
+      `;
+
+      const inputEl = document.getElementById("srch-input");
+      const tabsEl = document.getElementById("srch-tabs");
+      const filtersEl = document.getElementById("srch-filters");
+      const bodyEl = document.getElementById("srch-body");
+
+      function buildResults() {
+        const kw = query.trim().toLowerCase();
+        const items = [];
+
+        if (activeTab === "All" || activeTab === "Sessions") {
+          for (const s of sessions) {
+            if (filterProjectId && s.project_id !== filterProjectId) continue;
+            if (filterHasBot && !s.active_bot_tag) continue;
+            const title = s.title || s.id;
+            const msgText = (s.messages || []).map((m) => m.content || "").join(" ");
+            const preview = (s.messages?.[s.messages.length - 1]?.content || "").replace(/\s+/g, " ").trim();
+            const haystack = `${title} ${msgText} ${s.active_bot_tag || ""}`.toLowerCase();
+            if (!kw || haystack.includes(kw)) {
+              items.push({
+                kind: "Sessions",
+                icon: ICONS.chatMode,
+                title,
+                subtitle: preview.slice(0, 96),
+                tag: s.active_bot_tag ? `@${s.active_bot_tag}` : "Session",
+                onSelect: async () => {
+                  await host.call("v1.agent.active.set", { conversationId: s.id });
+                  await run("frame.close");
+                }
+              });
+            }
+          }
+        }
+
+        if (activeTab === "All" || activeTab === "Projects") {
+          if (!filterHasBot) {
+            for (const p of projects) {
+              if (filterProjectId && p.id !== filterProjectId) continue;
+              const sub = p.workspace_path || p.description || "";
+              const haystack = `${p.name} ${sub}`.toLowerCase();
+              if (!kw || haystack.includes(kw)) {
+                items.push({
+                  kind: "Projects",
+                  icon: ICONS.projects,
+                  title: p.name,
+                  subtitle: sub,
+                  tag: "Project",
+                  onSelect: async () => {
+                    await host.call("v1.agent.active.set", { conversationId: null, projectId: p.id });
+                    await run("frame.close");
+                  }
+                });
+              }
+            }
+          }
+        }
+
+        return items;
+      }
+
+      function renderTabs() {
+        tabsEl.innerHTML = "";
+        TABS.forEach((tab) => {
+          const btn = document.createElement("button");
+          btn.className = `search-tab${tab === activeTab ? " active" : ""}`;
+          btn.textContent = tab;
+          btn.onclick = () => {
+            activeTab = tab;
+            selectedIndex = 0;
+            renderAll();
+            inputEl.focus();
+          };
+          tabsEl.appendChild(btn);
+        });
+      }
+
+      function renderFilters() {
+        filtersEl.classList.toggle("open", filtersOpen);
+        if (!filtersOpen) return;
+        filtersEl.innerHTML = "";
+
+        const botBtn = document.createElement("button");
+        botBtn.className = `filter-pill${filterHasBot ? " active" : ""}`;
+        botBtn.textContent = "With @bot";
+        botBtn.onclick = () => {
+          filterHasBot = !filterHasBot;
+          selectedIndex = 0;
+          renderAll();
+        };
+        filtersEl.appendChild(botBtn);
+
+        projects.forEach((p) => {
+          const btn = document.createElement("button");
+          btn.className = `filter-pill${filterProjectId === p.id ? " active" : ""}`;
+          btn.textContent = `Project: ${p.name}`;
+          btn.onclick = () => {
+            filterProjectId = filterProjectId === p.id ? null : p.id;
+            selectedIndex = 0;
+            renderAll();
+          };
+          filtersEl.appendChild(btn);
+        });
+
+        if (filterProjectId || filterHasBot) {
+          const clearBtn = document.createElement("button");
+          clearBtn.className = "filter-pill";
+          clearBtn.textContent = "Clear filters";
+          clearBtn.onclick = () => {
+            filterProjectId = null;
+            filterHasBot = false;
+            selectedIndex = 0;
+            renderAll();
+          };
+          filtersEl.appendChild(clearBtn);
+        }
+      }
+
+      function renderResults() {
+        const items = buildResults();
+        if (selectedIndex >= items.length) selectedIndex = Math.max(0, items.length - 1);
+
+        if (items.length === 0) {
+          const label = activeTab === "All" ? "No results" : `No results in ${activeTab}`;
+          const showSearchAll = activeTab !== "All" || filterProjectId || filterHasBot || query.trim().length > 0;
+          bodyEl.innerHTML = `
+            <div class="search-empty">
+              <div class="search-empty-text">${escapeHtml(label)}</div>
+              ${showSearchAll ? `<button class="search-all-btn" id="srch-all-btn">Search all</button>` : ""}
+            </div>
+          `;
+          const allBtn = document.getElementById("srch-all-btn");
+          if (allBtn) {
+            allBtn.onclick = () => {
+              activeTab = "All";
+              filterProjectId = null;
+              filterHasBot = false;
+              selectedIndex = 0;
+              renderAll();
+              inputEl.focus();
+            };
+          }
+          return;
+        }
+
+        const listEl = document.createElement("div");
+        listEl.className = "search-list";
+        items.forEach((item, idx) => {
+          const row = document.createElement("button");
+          row.className = `search-row${idx === selectedIndex ? " selected" : ""}`;
+          row.innerHTML = `
+            <div class="search-row-left">
+              <span class="search-row-icon">${item.icon}</span>
+              <div class="search-row-text">
+                <span class="search-row-title">${escapeHtml(item.title)}</span>
+                ${item.subtitle ? `<span class="search-row-sub">${escapeHtml(item.subtitle)}</span>` : ""}
+              </div>
+            </div>
+            <span class="search-row-tag">${escapeHtml(item.tag)}</span>
+          `;
+          row.onmouseenter = () => {
+            selectedIndex = idx;
+            Array.from(listEl.children).forEach((el, i) => el.classList.toggle("selected", i === idx));
+          };
+          row.onclick = () => item.onSelect();
+          listEl.appendChild(row);
+        });
+        bodyEl.innerHTML = "";
+        bodyEl.appendChild(listEl);
+      }
+
+      function renderAll() {
+        renderTabs();
+        renderFilters();
+        renderResults();
+      }
+
+      function stepTab(delta) {
+        const idx = TABS.indexOf(activeTab);
+        activeTab = TABS[(idx + delta + TABS.length) % TABS.length];
+        selectedIndex = 0;
+        renderAll();
+      }
+
+      async function composeNew() {
+        await host.call("v1.agent.active.set", { conversationId: null });
+        await run("frame.close");
+      }
+
+      inputEl.addEventListener("input", (e) => {
+        query = e.target.value;
+        selectedIndex = 0;
+        renderResults();
+      });
+
+      window.addEventListener("keydown", (e) => {
+        if (e.key === "Escape") {
+          e.preventDefault();
+          run("frame.close");
+          return;
+        }
+        if (e.key === "Tab") {
+          e.preventDefault();
+          composeNew();
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          const atStart = inputEl.selectionStart === 0 && inputEl.selectionEnd === 0;
+          if (document.activeElement !== inputEl || query.length === 0 || atStart) {
+            e.preventDefault();
+            stepTab(-1);
+          }
+          return;
+        }
+        if (e.key === "ArrowRight") {
+          const atEnd = inputEl.selectionStart === inputEl.value.length && inputEl.selectionEnd === inputEl.value.length;
+          if (document.activeElement !== inputEl || query.length === 0 || atEnd) {
+            e.preventDefault();
+            stepTab(1);
+          }
+          return;
+        }
+        if (e.key === "/" && !e.metaKey && !e.ctrlKey && !e.altKey) {
+          if (document.activeElement !== inputEl || query.length === 0) {
+            e.preventDefault();
+            filtersOpen = !filtersOpen;
+            renderFilters();
+          }
+          return;
+        }
+        if (e.key === "ArrowDown") {
+          const items = buildResults();
+          if (items.length > 0) {
+            e.preventDefault();
+            selectedIndex = (selectedIndex + 1) % items.length;
+            renderResults();
+          }
+          return;
+        }
+        if (e.key === "ArrowUp") {
+          const items = buildResults();
+          if (items.length > 0) {
+            e.preventDefault();
+            selectedIndex = (selectedIndex - 1 + items.length) % items.length;
+            renderResults();
+          }
+          return;
+        }
+        if (e.key === "Enter") {
+          const items = buildResults();
+          if (items[selectedIndex]) {
+            e.preventDefault();
+            items[selectedIndex].onSelect();
+          }
+        }
+      });
+
+      document.getElementById("srch-close").onclick = () => run("frame.close");
+      document.getElementById("hint-close").onclick = () => run("frame.close");
+      document.getElementById("hint-type").onclick = () => { stepTab(1); inputEl.focus(); };
+      document.getElementById("hint-filters").onclick = () => {
+        filtersOpen = !filtersOpen;
+        renderFilters();
+        inputEl.focus();
+      };
+      document.getElementById("hint-compose").onclick = composeNew;
+
+      host.on("v1.agent.changed", (state) => {
+        if (Array.isArray(state?.sessions)) {
+          sessions = state.sessions;
+          renderResults();
+        }
+      });
+      host.on("v1.projects.changed", (list) => {
+        if (Array.isArray(list)) {
+          projects = list;
+          renderAll();
+        }
+      });
+      host.on("v1.bots.changed", (list) => {
+        if (Array.isArray(list)) bots = list;
+      });
+      host.on("v1.frame.focus", () => {
+        setTimeout(() => inputEl.focus(), 10);
+      });
+
+      host.call("v1.agent.active.get", {}).then((state) => {
+        if (Array.isArray(state?.sessions)) {
+          sessions = state.sessions;
+          renderResults();
+        }
+      }).catch(() => {});
+      host.call("v1.projects.list", {}).then((list) => {
+        if (Array.isArray(list)) {
+          projects = list;
+          renderAll();
+        }
+      }).catch(() => {});
+      host.call("v1.bots.list", {}).then((list) => {
+        if (Array.isArray(list)) bots = list;
+      }).catch(() => {});
+
+      renderAll();
+      setTimeout(() => inputEl.focus(), 20);
+    }
+
+    /* ================================================================
+       4. FRAME: COMMAND PALETTE
        ================================================================ */
     else if (modName === "frame/palette") {
       const commands = [
         { label: "New Session", action: "agent.new" },
+        { label: "Search (⌘K)", name: "frame.open", args: { screen: "search" } },
         { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
         { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
         { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },

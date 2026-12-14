@@ -637,8 +637,29 @@ mod tests {
         crate::paths::seed_config_from_defaults(&defaults_dir, &config_dir).unwrap();
 
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let mut engine =
-            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
+        let mut engine = ShellEngine::load_from_paths(
+            &config_dir,
+            &state_dir,
+            &defaults_dir.join("frame"),
+            snapshots,
+        )
+        .unwrap();
+
+        assert!(engine.frame_screens.contains(&"search".to_string()));
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "frame.open".into(),
+                args: json!({ "screen": "search" }),
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().active_frame_screen.as_deref(), Some("search"));
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "frame.close".into(),
+                args: json!({}),
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().active_frame_screen, None);
 
         assert_eq!(
             engine.available_themes_for_active_layout(),

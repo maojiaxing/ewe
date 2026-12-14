@@ -5,6 +5,7 @@ import { Input } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", action: "agent.new" as const },
+  { label: "Search (⌘K)", name: "frame.open", args: { screen: "search" } },
   { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
   { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
   { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },

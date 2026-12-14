@@ -1,0 +1,19 @@
+{
+  "id": "frame.ewe.search",
+  "name": "Search",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.state.get",
+      "v1.theme.get",
+      "v1.command.run",
+      "v1.agent.active.get",
+      "v1.agent.active.set",
+      "v1.agent.history",
+      "v1.projects.list",
+      "v1.bots.list"
+    ]
+  }
+}

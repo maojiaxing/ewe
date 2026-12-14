@@ -23,7 +23,7 @@ const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响�
 - `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `sidebar`）。
 - `stack.select` `{ "stackId": "<stack-id>", "blockId": "<child-id>" }`：切换 `stack` 节点当前显示的页签。
 - `theme.toggle` `{}`：切换宿主亮/暗色主题并透传到所有活跃 Mod。
-- `frame.open` / `frame.close` `{ "screen": "palette" | "settings" }`：打开或关闭跨布局框架界面。
+- `frame.open` / `frame.close` `{ "screen": "search" | "palette" | "settings" }`：打开或关闭跨布局框架界面。
 
 ## Agent 与业务域方法
 - `v1.agent.active.get` / `v1.agent.active.set` / `v1.agent.delete`：读取、切换、新建或删除会话。

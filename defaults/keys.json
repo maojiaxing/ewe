@@ -1,5 +1,11 @@
 {
   "global": {
+    "mod+k": [
+      "frame.open",
+      {
+        "screen": "search"
+      }
+    ],
     "mod+shift+p": [
       "frame.open",
       {

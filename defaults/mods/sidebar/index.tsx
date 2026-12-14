@@ -16,14 +16,13 @@ type ProjectItem = {
   workspace_path?: string | null;
 };
 
-type NavSection = "chat" | "search" | "projects" | "artifacts" | "scheduled" | "plugins";
+type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
 
 function SidebarMod() {
   const colors = theme();
   const mode = signal<"chat" | "code">("chat");
   const activeNav = signal<NavSection>("chat");
   const recentsOpen = signal(true);
-  const searchQuery = signal("");
   const sessions = signal<SessionSummary[]>([]);
   const activeConversationId = signal<string>("");
   const projects = signal<ProjectItem[]>([]);
@@ -84,13 +83,6 @@ function SidebarMod() {
     await refresh();
   };
 
-  const filteredSessions = () => {
-    const q = searchQuery().trim().toLowerCase();
-    const list = sessions();
-    if (!q) return list;
-    return list.filter((s) => (s.title || s.id).toLowerCase().includes(q));
-  };
-
   refresh();
 
   return (
@@ -128,10 +120,7 @@ function SidebarMod() {
       {/* Primary navigation */}
       <View className="flex-col px-2 py-1 gap-1">
         <Button label="+ New" onPress={startNewSession} />
-        <Button
-          label="Search"
-          onPress={() => activeNav.set(activeNav() === "search" ? "chat" : "search")}
-        />
+        <Button label="Search" onPress={() => run("frame.open", { screen: "search" })} />
         <Button
           label="Projects"
           onPress={() => activeNav.set(activeNav() === "projects" ? "chat" : "projects")}
@@ -141,17 +130,9 @@ function SidebarMod() {
         <Button label="Plugins" onPress={() => activeNav.set("plugins")} />
       </View>
 
-      {/* Inline Search / Projects panel */}
+      {/* Inline Projects panel */}
       {() =>
-        activeNav() === "search" ? (
-          <View className="px-3 py-1.5">
-            <Input
-              value={() => searchQuery()}
-              placeholder="Search sessions..."
-              onChangeText={(t: string) => searchQuery.set(t)}
-            />
-          </View>
-        ) : activeNav() === "projects" ? (
+        activeNav() === "projects" ? (
           <View className="flex-col px-3 py-2 gap-1.5">
             <Text className="text-xs font-semibold" style={{ color: () => colors.muted }}>
               Projects ({() => projects().length})
@@ -173,12 +154,13 @@ function SidebarMod() {
           label={() => (recentsOpen() ? "Recents ⌄" : "Recents ›")}
           onPress={() => recentsOpen.update((v) => !v)}
         />
-        <Text className="text-xs" style={{ color: () => colors.muted }}>
-          View all
-        </Text>
+        <Button
+          label="View all"
+          onPress={() => run("frame.open", { screen: "search" })}
+        />
         {() => {
           if (!recentsOpen()) return null;
-          const items = filteredSessions();
+          const items = sessions();
           if (items.length === 0) {
             return (
               <Text className="text-xs mt-1" style={{ color: () => colors.dim }}>
