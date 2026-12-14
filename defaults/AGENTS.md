@@ -19,12 +19,16 @@ const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响�
 基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Input`、`Link`、`Select`）自动注入 `theme()` 语义色。
 
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
-- `layout.switch` `{ "name": "main" | "focus" | "<custom>" }`：切换当前激活布局。
-- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态。
+- `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。
+- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `sidebar`）。
 - `stack.select` `{ "stackId": "<stack-id>", "blockId": "<child-id>" }`：切换 `stack` 节点当前显示的页签。
 - `theme.toggle` `{}`：切换宿主亮/暗色主题并透传到所有活跃 Mod。
-- `doc.read` `{ "docId": "<id>" }`：读取宿主内置文档内容。
-- `ui.toast` `{ "message": "...", "level": "info" | "warn" | "error" }`：弹出宿主级提示。
+- `frame.open` / `frame.close` `{ "screen": "palette" | "settings" }`：打开或关闭跨布局框架界面。
+
+## Agent 与业务域方法
+- `v1.agent.active.get` / `v1.agent.active.set` / `v1.agent.delete`：读取、切换、新建或删除会话。
+- `v1.agent.send` / `v1.agent.cancel` / `v1.agent.approve` / `v1.agent.history`：发送消息、取消运行、审批权限与拉取会话历史。
+- `v1.projects.*` / `v1.bots.*`：管理项目上下文与 `@bot` 角色。
 
 ## 沙箱与热重载规则
 - 保存 `layouts/*.json` 或 `mods/*` 时宿主自动热重载；若校验或编译失败，自动保留上一个可用版本（`last_good`）并在状态栏报告错误。

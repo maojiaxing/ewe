@@ -21,7 +21,6 @@ pub mod host_methods {
     pub const SETTINGS_SET: &str = "v1.settings.set";
     pub const KEYS_GET: &str = "v1.keys.get";
     pub const COMMAND_RUN: &str = "v1.command.run";
-    pub const DOC_READ: &str = "v1.doc.read";
 
     // 副本级运行时能力（按 CopyId / CopyStorage 隔离）
     pub const COMMAND_NEXT: &str = "v1.command.next";
@@ -46,6 +45,9 @@ pub mod host_methods {
     pub const AGENT_CANCEL: &str = "v1.agent.cancel";
     pub const AGENT_APPROVE: &str = "v1.agent.approve";
     pub const AGENT_HISTORY: &str = "v1.agent.history";
+    pub const AGENT_ACTIVE_GET: &str = "v1.agent.active.get";
+    pub const AGENT_ACTIVE_SET: &str = "v1.agent.active.set";
+    pub const AGENT_DELETE: &str = "v1.agent.delete";
 
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
 
@@ -61,6 +63,9 @@ pub mod host_events {
     pub const SETTINGS_CHANGED: &str = "v1.settings.changed";
     pub const LAYOUT_CHANGED: &str = "v1.layout.changed";
     pub const KEYS_CHANGED: &str = "v1.keys.changed";
+    pub const AGENT_CHANGED: &str = "v1.agent.changed";
+    pub const PROJECTS_CHANGED: &str = "v1.projects.changed";
+    pub const BOTS_CHANGED: &str = "v1.bots.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
 }

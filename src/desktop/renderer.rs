@@ -7,6 +7,12 @@ use ewe_shell::{
 };
 use nsh_core::prelude::*;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ParentAxis {
+    Row,
+    Column,
+}
+
 pub fn render_layout(
     doc: &LayoutDocument,
     theme: &ResolvedTheme,
@@ -16,7 +22,13 @@ pub fn render_layout(
     let mut root = view()
         .relative()
         .size_full()
-        .child(render_node(&doc.root, theme, None, focused_pane_id));
+        .child(render_node(
+            &doc.root,
+            theme,
+            ParentAxis::Column,
+            None,
+            focused_pane_id,
+        ));
 
     for fl in &doc.floating {
         root = root.child(render_floating(fl, theme));
@@ -38,6 +50,7 @@ pub fn render_layout(
 fn render_node(
     node: &LayoutNode,
     theme: &ResolvedTheme,
+    parent_axis: ParentAxis,
     parent_pane_frame: Option<&PaneFrame>,
     focused_pane_id: Option<&str>,
 ) -> AnyElement {
@@ -58,7 +71,10 @@ fn render_node(
             }
             let mut el = view().flex_row();
             if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = el.h(px(s));
+                el = match parent_axis {
+                    ParentAxis::Row => el.w(px(s)),
+                    ParentAxis::Column => el.h(px(s)),
+                };
             }
             if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
                 el = el.flex_1();
@@ -75,7 +91,13 @@ fn render_node(
             }
             let child_pf = pane.as_ref().or(parent_pane_frame);
             for child in children {
-                el = el.child(render_node(child, theme, child_pf, focused_pane_id));
+                el = el.child(render_node(
+                    child,
+                    theme,
+                    ParentAxis::Row,
+                    child_pf,
+                    focused_pane_id,
+                ));
             }
             el.into_element()
         }
@@ -95,7 +117,10 @@ fn render_node(
             }
             let mut el = view().flex_col();
             if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = el.w(px(s));
+                el = match parent_axis {
+                    ParentAxis::Row => el.w(px(s)),
+                    ParentAxis::Column => el.h(px(s)),
+                };
             }
             if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
                 el = el.flex_1();
@@ -112,7 +137,13 @@ fn render_node(
             }
             let child_pf = pane.as_ref().or(parent_pane_frame);
             for child in children {
-                el = el.child(render_node(child, theme, child_pf, focused_pane_id));
+                el = el.child(render_node(
+                    child,
+                    theme,
+                    ParentAxis::Column,
+                    child_pf,
+                    focused_pane_id,
+                ));
             }
             el.into_element()
         }
@@ -129,7 +160,10 @@ fn render_node(
             }
             let mut el = view().flex_col();
             if let Some(s) = size.and_then(|v| v.as_px()) {
-                el = el.w(px(s));
+                el = match parent_axis {
+                    ParentAxis::Row => el.w(px(s)),
+                    ParentAxis::Column => el.h(px(s)),
+                };
             }
             if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
                 el = el.flex_1();
@@ -138,6 +172,7 @@ fn render_node(
                 el = el.child(render_node(
                     active_child,
                     theme,
+                    ParentAxis::Column,
                     parent_pane_frame,
                     focused_pane_id,
                 ));
@@ -197,7 +232,10 @@ fn render_node(
             }
 
             if let Some(NodeSize::PxObj { px: s } | NodeSize::PxNumber(s)) = size {
-                slot = slot.w(px(*s)).h(px(*s));
+                slot = match parent_axis {
+                    ParentAxis::Row => slot.w(px(*s)),
+                    ParentAxis::Column => slot.h(px(*s)),
+                };
             }
             if flex.is_some() || size.and_then(|v| v.as_weight()).is_some() {
                 slot = slot.flex_1();

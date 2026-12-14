@@ -1,8 +1,10 @@
 {
-  "name": "frame-settings",
-  "version": "0.1.0",
+  "id": "frame.ewe.settings",
+  "name": "Settings",
+  "version": "0.2.0",
+  "build": 2,
   "entry": "index.tsx",
-  "permissions": {
+  "capabilities": {
     "host": [
       "v1.state.get",
       "v1.theme.get",

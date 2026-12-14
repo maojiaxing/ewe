@@ -21,7 +21,7 @@
    - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`。
    - `src/desktop/`（`feature = "desktop"`）：NSH 原生布局渲染、macOS/Windows 槽位与 `HostChannel <-> HostRegistry` 桥接。
    - `src/web/`（`feature = "web"`）：Axum HTTP/WS 协议适配（控制面委派 `HostRegistry`）+ 编译期内嵌 `assets/web/`（支持 `--web-dir` 覆盖热调试）。
-   - `defaults/mods/*`（含 `chatbox`、`workspace`、`sidebar`、`tabbar`、`statusbar`、`inspector`）与 `defaults/frame/*`（`palette`、`settings`）。
+   - `defaults/mods/*`（`sidebar`、`chatbox`）与 `defaults/frame/*`（`palette`、`settings`）。
 
 ## 快速使用
 

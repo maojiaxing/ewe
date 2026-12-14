@@ -32,6 +32,7 @@ pub struct ShellStateSnapshot {
     pub available_frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
     pub focused_pane_id: Option<String>,
+    pub sidebar_hidden: bool,
     pub layout_options: HashMap<String, Value>,
     pub has_click_state: bool,
     pub last_error: Option<String>,
@@ -51,7 +52,6 @@ pub struct ShellEngine {
     pub system_is_dark: bool,
     pub active_layout_name: String,
     pub keys: KeysConfig,
-    pub docs: HashMap<String, (String, String)>,
     pub last_error: Option<String>,
     pub snapshots: Arc<Mutex<LiveSnapshotStore>>,
 }
@@ -168,22 +168,6 @@ impl ShellEngine {
             layouts.keys().next().cloned().unwrap()
         };
 
-        let mut docs = HashMap::new();
-        docs.insert(
-            "welcome".into(),
-            (
-                "Welcome · ewe (/juː/) Personal Shell".into(),
-                "ewe-shell 统一托管布局、主题、快捷键与 Mod 生命周期；ewe-core 提供业务域与 HostRegistry 总线；ewe-bridges 负责对接 Sheepcote 等外部系统。".into(),
-            ),
-        );
-        docs.insert(
-            "architecture".into(),
-            (
-                "Architecture · ewe-core + ewe-shell + ewe-bridges".into(),
-                "defaults/frame/ 独立于任何 layout，避免改坏布局后锁死入口；focus 布局展示 PaneFrame（焦点高亮边框 + 非焦点 veil 淡化 + 标题栏）。".into(),
-            ),
-        );
-
         let mut engine = Self {
             config_dir: config_dir.to_path_buf(),
             state_dir: state_dir.to_path_buf(),
@@ -191,13 +175,12 @@ impl ShellEngine {
             click_states,
             frame_screens,
             active_frame_screen: None,
-            focused_pane_id: Some("workspace-a".into()),
+            focused_pane_id: Some("chatbox".into()),
             themes,
             settings,
             system_is_dark: false,
             active_layout_name,
             keys,
-            docs,
             last_error: None,
             snapshots,
         };
@@ -344,6 +327,10 @@ impl ShellEngine {
             .get(&self.active_layout_name)
             .map(|c| !c.is_empty())
             .unwrap_or(false);
+        let sidebar_hidden = self
+            .effective_layout()
+            .find_node_hidden("sidebar")
+            .unwrap_or(false);
         ShellStateSnapshot {
             active_layout: self.active_layout_name.clone(),
             theme_name: resolved.name,
@@ -353,6 +340,7 @@ impl ShellEngine {
             available_frame_screens: self.frame_screens.clone(),
             active_frame_screen: self.active_frame_screen.clone(),
             focused_pane_id: self.focused_pane_id.clone(),
+            sidebar_hidden,
             layout_options: self.active_option_values(),
             has_click_state,
             last_error: self.last_error.clone(),
@@ -596,14 +584,6 @@ impl ShellEngine {
         }
     }
 
-    pub fn read_doc(&self, doc_id: &str) -> Result<Value> {
-        let (title, content) = self
-            .docs
-            .get(doc_id)
-            .with_context(|| format!("文档不存在: {doc_id}"))?;
-        Ok(json!({ "id": doc_id, "title": title, "content": content }))
-    }
-
     fn click_state_path(&self, layout_name: &str) -> PathBuf {
         self.state_dir
             .join("layouts")
@@ -665,23 +645,33 @@ mod tests {
             vec!["light".to_string(), "night".to_string()]
         );
         let initial = engine.resolve_theme();
-        assert_eq!(initial.name, "light");
-        assert!(!initial.is_dark);
-        assert_eq!(initial.tokens.accent, "#c6613f");
+        assert_eq!(initial.name, "night");
+        assert!(initial.is_dark);
+        assert_eq!(initial.tokens.accent, "#d97757");
+        assert!(!engine.snapshot().sidebar_hidden);
 
-        // 切换到 night 主题，交互状态应持久化到 state_dir/layouts/main.json，而非 config_dir
+        // 切换到 light 主题，交互状态应持久化到 state_dir/layouts/main.json，而非 config_dir
         engine
             .dispatch_command(CommandInvocation {
                 name: "theme.pick".into(),
-                args: json!({ "name": "night" }),
+                args: json!({ "name": "light" }),
             })
             .unwrap();
         let picked = engine.resolve_theme();
-        assert_eq!(picked.name, "night");
-        assert!(picked.is_dark);
-        assert_eq!(picked.tokens.accent, "#d97757");
+        assert_eq!(picked.name, "light");
+        assert!(!picked.is_dark);
+        assert_eq!(picked.tokens.accent, "#c6613f");
         assert!(state_dir.join("layouts").join("main.json").is_file());
         assert!(!config_dir.join("layouts").join(".state").exists());
+
+        // 折叠侧边栏应反映到 snapshot.sidebar_hidden
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.toggle".into(),
+                args: json!({ "id": "sidebar" }),
+            })
+            .unwrap();
+        assert!(engine.snapshot().sidebar_hidden);
 
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&state_dir);

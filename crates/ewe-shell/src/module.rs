@@ -1,4 +1,4 @@
-//! `ShellModule`：将 `ewe-shell` 的全部 UI 壳层能力（Layout / Theme / Settings / Keys / Command / Docs）
+//! `ShellModule`：将 `ewe-shell` 的全部 UI 壳层能力（Layout / Theme / Settings / Keys / Command）
 //! 注册到统一的 `ewe_core::host::HostRegistry`，供 Desktop 与 Web 端共享调用。
 
 use crate::engine::ShellEngine;
@@ -118,20 +118,6 @@ impl HostModule for ShellModule {
                         let val = shell.lock().unwrap().dispatch_command(cmd)?;
                         notify();
                         Ok(val)
-                    })
-                }),
-            );
-        }
-
-        {
-            let shell = Arc::clone(&self.shell);
-            reg.register_method(
-                host_methods::DOC_READ,
-                Arc::new(move |payload| {
-                    let shell = Arc::clone(&shell);
-                    Box::pin(async move {
-                        let doc_id = payload["docId"].as_str().unwrap_or("welcome");
-                        shell.lock().unwrap().read_doc(doc_id)
                     })
                 }),
             );

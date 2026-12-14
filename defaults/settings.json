@@ -3,7 +3,7 @@
     "light": "light",
     "dark": "night"
   },
-  "appearance": "light",
+  "appearance": "dark",
   "colors": {},
   "font": "JetBrains Mono",
   "font_size": 14.0,
@@ -11,13 +11,8 @@
   "ui_font": "system-ui",
   "copy_on_select": true,
   "layouts": {
-    "focus": {
-      "dimUnfocused": true,
-      "splitGap": "narrow"
-    },
     "main": {
-      "compactSidebar": false,
-      "density": "tight"
+      "compactSidebar": false
     }
   }
 }

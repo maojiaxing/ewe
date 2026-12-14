@@ -196,6 +196,9 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(),
             guard.active_layout().clone(),
         )
     };
+    let agent_state = ctx.agents.lock().unwrap().active_state_json();
+    let projects = json!(ctx.projects.lock().unwrap().list());
+    let bots = json!(ctx.bots.lock().unwrap().list());
     let events = [
         (
             host_events::LAYOUT_CHANGED,
@@ -205,6 +208,9 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(),
         (host_events::SETTINGS_CHANGED, json!(settings)),
         (host_events::KEYS_CHANGED, json!(keys)),
         (host_events::STATE_CHANGED, json!(snap)),
+        (host_events::AGENT_CHANGED, agent_state),
+        (host_events::PROJECTS_CHANGED, projects),
+        (host_events::BOTS_CHANGED, bots),
     ];
     for (name, payload) in events {
         let frame = json!({

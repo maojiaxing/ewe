@@ -1,7 +1,9 @@
 import { host, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
+import { theme } from "ewe";
 
 function SettingsFrameMod() {
+  const colors = theme();
   const settings = signal<any>({});
   const state = signal<any>({});
 
@@ -16,22 +18,34 @@ function SettingsFrameMod() {
     host.call("v1.command.run", { name, args });
 
   return (
-    <View className="flex-1 p-4 gap-3 bg-popover border border-border rounded-xl">
-      <Text className="text-base font-semibold text-foreground">
-        Settings（Frame Mod · 写入 settings.json）
+    <View
+      className="flex-1 p-4 gap-3 rounded-xl border"
+      style={{
+        backgroundColor: () => colors.popover,
+        borderColor: () => colors.border,
+      }}
+    >
+      <Text className="text-base font-semibold" style={{ color: () => colors.foreground }}>
+        Settings
       </Text>
-      <Text className="text-xs text-muted-foreground">
-        当前布局：{() => state().active_layout ?? "main"} · 主题：{() => state().theme_name ?? "-"} ({() => state().theme_source ?? "-"})
+      <Text className="text-xs" style={{ color: () => colors.muted }}>
+        Layout: {() => state().active_layout ?? "main"} · Theme: {() => state().theme_name ?? "night"}
       </Text>
       <Button
-        label={() => `选中即复制 (copy_on_select): ${settings().copy_on_select ? "开" : "关"}`}
+        label={() => `Appearance: ${settings().appearance ?? "dark"}`}
+        onPress={() => run("theme.toggle", {})}
+      />
+      <Button
+        label={() => `Copy on select: ${settings().copy_on_select ? "On" : "Off"}`}
         onPress={() => setGlobal("copy_on_select", !settings().copy_on_select)}
       />
       <Button
-        label={() => `行高 (line_height): ${settings().line_height ?? 1.15}`}
-        onPress={() => setGlobal("line_height", (settings().line_height ?? 1.15) >= 1.4 ? 1.15 : 1.45)}
+        label={() => `Line height: ${settings().line_height ?? 1.45}`}
+        onPress={() =>
+          setGlobal("line_height", (settings().line_height ?? 1.45) >= 1.4 ? 1.2 : 1.45)
+        }
       />
-      <Button label="关闭 (Esc)" onPress={() => run("frame.close", {})} />
+      <Button label="Close (Esc)" onPress={() => run("frame.close", {})} />
     </View>
   );
 }

@@ -1,33 +1,61 @@
 import { host, mount, signal, Text, View } from "nsh";
 import { Button } from "nsh/base";
+import { theme } from "ewe";
+import { Input } from "ewe/ui";
 
 const COMMANDS = [
-  { label: "切换布局：默认工作台 (main)", name: "layout.switch", args: { name: "main" } },
-  { label: "切换布局：专注双栏 (focus)", name: "layout.switch", args: { name: "focus" } },
-  { label: "打开全局设置 (Settings)", name: "frame.open", args: { screen: "settings" } },
-  { label: "切换亮/暗外观", name: "theme.toggle", args: {} },
-  { label: "重置当前布局 .state/", name: "layout.state.reset", args: {} },
+  { label: "New Session", action: "agent.new" as const },
+  { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
+  { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
+  { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },
+  { label: "Reset Layout State", name: "layout.state.reset", args: {} },
 ];
 
 function CommandPaletteFrame() {
+  const colors = theme();
   const query = signal("");
 
-  const exec = async (name: string, args: Record<string, unknown>) => {
-    await host.call("v1.command.run", { name, args });
-    if (name !== "frame.open") {
+  const exec = async (cmd: (typeof COMMANDS)[number]) => {
+    if ("action" in cmd && cmd.action === "agent.new") {
+      await host.call("v1.agent.active.set", { conversationId: null });
       await host.call("v1.command.run", { name: "frame.close", args: {} });
+      return;
+    }
+    if ("name" in cmd && cmd.name) {
+      await host.call("v1.command.run", { name: cmd.name, args: cmd.args });
+      if (cmd.name !== "frame.open") {
+        await host.call("v1.command.run", { name: "frame.close", args: {} });
+      }
     }
   };
 
   return (
-    <View className="flex-1 p-4 gap-2 bg-popover border border-border rounded-xl">
-      <Text className="text-sm font-semibold text-foreground">
-        Command Palette（独立于 Layout 的 Frame Screen）
+    <View
+      className="flex-1 p-4 gap-2.5 rounded-xl border"
+      style={{
+        backgroundColor: () => colors.popover,
+        borderColor: () => colors.border,
+      }}
+    >
+      <Text className="text-sm font-semibold" style={{ color: () => colors.foreground }}>
+        Command Palette
       </Text>
-      {COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map((cmd) => (
-        <Button key={cmd.label} label={cmd.label} onPress={() => exec(cmd.name, cmd.args)} />
-      ))}
-      <Button label="关闭 (Esc)" onPress={() => host.call("v1.command.run", { name: "frame.close", args: {} })} />
+      <Input
+        value={() => query()}
+        placeholder="Type a command..."
+        onChangeText={(t: string) => query.set(t)}
+      />
+      <View className="flex-col gap-1.5">
+        {() =>
+          COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map((cmd) => (
+            <Button label={cmd.label} onPress={() => exec(cmd)} />
+          ))
+        }
+      </View>
+      <Button
+        label="Close (Esc)"
+        onPress={() => host.call("v1.command.run", { name: "frame.close", args: {} })}
+      />
     </View>
   );
 }

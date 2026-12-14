@@ -17,32 +17,6 @@
       {
         "id": "sidebar"
       }
-    ],
-    "mod+shift+l": [
-      "layout.switch",
-      {
-        "name": "focus"
-      }
-    ],
-    "mod+shift+m": [
-      "layout.switch",
-      {
-        "name": "main"
-      }
-    ],
-    "mod+1": [
-      "stack.select",
-      {
-        "stackId": "main-stack",
-        "blockId": "workspace-a"
-      }
-    ],
-    "mod+2": [
-      "stack.select",
-      {
-        "stackId": "main-stack",
-        "blockId": "workspace-b"
-      }
     ]
   }
 }

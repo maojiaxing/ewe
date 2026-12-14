@@ -3,55 +3,894 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ewe Mod Sandbox</title>
+  <title>ewe Mod</title>
   <style>
     :root {
-      --nsh-background:#fcfcfb; --nsh-canvas:#f3f3f0; --nsh-chrome:#f9f9f7; --nsh-surface:#ffffff;
-      --nsh-popover:#ffffff; --nsh-raised:#f0efec; --nsh-hover:#edece8; --nsh-selected:#f7e5dd;
-      --nsh-border:#e4e3dd; --nsh-foreground:#0b0b0b; --nsh-muted:#52514e; --nsh-dim:#898781;
-      --nsh-accent:#c6613f; --nsh-accent_foreground:#ffffff;
-      --nsh-working:#d97757; --nsh-blocked:#d03b3b; --nsh-done:#199e70;
-      --nsh-font-size:13px; --nsh-line-height:1.15;
+      --nsh-background: #151515;
+      --nsh-canvas: #0b0b0b;
+      --nsh-chrome: #131313;
+      --nsh-surface: #1a1a19;
+      --nsh-popover: #2c2c2a;
+      --nsh-raised: #20201f;
+      --nsh-hover: #262624;
+      --nsh-selected: #3a261f;
+      --nsh-border: #2c2c2a;
+      --nsh-input: #454442;
+      --nsh-foreground: #f0efec;
+      --nsh-muted: #c3c2b7;
+      --nsh-dim: #898781;
+      --nsh-accent: #d97757;
+      --nsh-accent_foreground: #ffffff;
+      --nsh-working: #d97757;
+      --nsh-blocked: #e05a5a;
+      --nsh-done: #34b887;
+      --nsh-font-size: 14px;
+      --nsh-line-height: 1.45;
     }
+
     * { box-sizing: border-box; }
-    body { margin:0; height:100vh; overflow:auto; font-family:system-ui,-apple-system,sans-serif; font-size:var(--nsh-font-size); line-height:var(--nsh-line-height); background:var(--nsh-background); color:var(--nsh-foreground); container-type:inline-size; }
-    button, select, input { font-family:inherit; font-size:12px; }
-    button, select { background:var(--nsh-accent); color:var(--nsh-accent_foreground); border:0; border-radius:6px; padding:5px 9px; cursor:pointer; }
-    button.ghost, select.ghost { background:var(--nsh-surface); color:var(--nsh-foreground); border:1px solid var(--nsh-border); }
-    button.ghost:hover { background:var(--nsh-hover); }
-    .topbar { height:100%; display:flex; align-items:center; gap:6px; padding:0 12px; border-bottom:1px solid var(--nsh-border); background:var(--nsh-chrome); }
-    .sidebar { padding:12px; display:flex; flex-direction:column; gap:8px; border-right:1px solid var(--nsh-border); min-height:100%; background:var(--nsh-chrome); }
-    .statusbar { height:100%; display:flex; align-items:center; justify-content:space-between; padding:0 12px; font-size:11px; color:var(--nsh-muted); border-top:1px solid var(--nsh-border); background:var(--nsh-chrome); }
-    .ws { padding:14px; display:grid; grid-template-columns:1fr; gap:10px; }
-    @container (min-width: 520px) { .ws { grid-template-columns:1fr 1fr; } }
-    .card { background:var(--nsh-surface); border:1px solid var(--nsh-border); border-radius:10px; padding:12px; }
-    .muted { color:var(--nsh-muted); font-size:12px; }
-    .pill { display:inline-flex; align-items:center; gap:5px; padding:2px 8px; border-radius:999px; font-size:11px; border:1px solid var(--nsh-border); background:var(--nsh-raised); }
-    .dot { width:8px; height:8px; border-radius:50%; display:inline-block; }
-    .inspector, .frame-page { padding:14px; height:100%; background:var(--nsh-popover); display:flex; flex-direction:column; gap:10px; font-size:12px; overflow:auto; }
-    .swatches { display:grid; grid-template-columns:repeat(2, 1fr); gap:5px; }
-    .swatch { display:flex; align-items:center; gap:6px; font-size:11px; color:var(--nsh-muted); }
-    .swatch i { width:14px; height:14px; border-radius:4px; border:1px solid var(--nsh-border); display:inline-block; flex-shrink:0; }
-    .row-between { display:flex; align-items:center; justify-content:space-between; gap:8px; padding:6px 0; border-bottom:1px solid var(--nsh-border); }
-    .palette-input { width:100%; padding:8px 10px; border-radius:8px; border:1px solid var(--nsh-border); background:var(--nsh-surface); color:var(--nsh-foreground); outline:none; }
-    .palette-item { width:100%; text-align:left; padding:8px 10px; border-radius:6px; background:var(--nsh-surface); color:var(--nsh-foreground); border:1px solid var(--nsh-border); }
-    .palette-item:hover { background:var(--nsh-hover); }
-    pre { margin:8px 0 0; padding:8px; border-radius:6px; background:var(--nsh-raised); font-size:11px; white-space:pre-wrap; }
+
+    html, body {
+      margin: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      font-size: var(--nsh-font-size);
+      line-height: var(--nsh-line-height);
+      background: var(--nsh-background);
+      color: var(--nsh-foreground);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    #root {
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+    }
+
+    button {
+      font-family: inherit;
+      font-size: inherit;
+      color: inherit;
+      background: transparent;
+      border: 0;
+      padding: 0;
+      cursor: pointer;
+    }
+
+    input, textarea {
+      font-family: inherit;
+      color: var(--nsh-foreground);
+    }
+
+    /* Scrollbars */
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb { background: var(--nsh-border); border-radius: 999px; }
+    ::-webkit-scrollbar-thumb:hover { background: var(--nsh-input); }
+
+    /* ==================== SIDEBAR ==================== */
+    .sb {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--nsh-chrome);
+      border-right: 1px solid var(--nsh-border);
+      user-select: none;
+    }
+
+    .sb-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 10px 8px 10px;
+      gap: 6px;
+      flex-shrink: 0;
+    }
+
+    .sb-top-left {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .icon-btn {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-muted);
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .icon-btn:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .icon-btn.dim {
+      color: var(--nsh-dim);
+    }
+
+    .icon-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+
+    .icon-btn:disabled:hover {
+      background: transparent;
+      color: var(--nsh-dim);
+    }
+
+    .mode-switch {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: 8px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+    }
+
+    .mode-btn {
+      width: 28px;
+      height: 24px;
+      border-radius: 6px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-dim);
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .mode-btn:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .mode-btn.active {
+      background: var(--nsh-popover);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-nav {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      padding: 4px 8px 6px 8px;
+      flex-shrink: 0;
+    }
+
+    .sb-new-btn {
+      height: 36px;
+      padding: 0 10px;
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--nsh-foreground);
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      margin-bottom: 4px;
+      transition: background 0.12s ease, border-color 0.12s ease;
+    }
+
+    .sb-new-btn:hover {
+      background: var(--nsh-hover);
+      border-color: var(--nsh-input);
+    }
+
+    .sb-nav-item {
+      height: 33px;
+      padding: 0 10px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-size: 13.5px;
+      color: var(--nsh-muted);
+      transition: background 0.12s ease, color 0.12s ease;
+      text-align: left;
+    }
+
+    .sb-nav-item:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-nav-item.active {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-panel {
+      padding: 6px 10px 8px 10px;
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      border-bottom: 1px solid var(--nsh-border);
+    }
+
+    .sb-panel.open {
+      display: flex;
+    }
+
+    .sb-input {
+      width: 100%;
+      padding: 6px 9px;
+      border-radius: 7px;
+      border: 1px solid var(--nsh-border);
+      background: var(--nsh-surface);
+      font-size: 12.5px;
+      outline: none;
+    }
+
+    .sb-input:focus {
+      border-color: var(--nsh-input);
+    }
+
+    .sb-mini-btn {
+      padding: 5px 9px;
+      border-radius: 6px;
+      font-size: 12px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-mini-btn:hover {
+      background: var(--nsh-hover);
+    }
+
+    .sb-recents {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 14px 12px 10px 12px;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .sb-recents-head {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--nsh-dim);
+      padding: 2px 2px;
+      width: fit-content;
+    }
+
+    .sb-recents-head:hover {
+      color: var(--nsh-muted);
+    }
+
+    .sb-view-all {
+      font-size: 13px;
+      color: var(--nsh-muted);
+      margin-top: 8px;
+      padding: 2px 2px;
+      width: fit-content;
+    }
+
+    .sb-view-all:hover {
+      color: var(--nsh-foreground);
+    }
+
+    .sb-empty {
+      margin-top: 10px;
+      font-size: 12.5px;
+      color: var(--nsh-dim);
+      line-height: 1.45;
+      padding: 0 2px;
+    }
+
+    .sb-session-list {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      margin-top: 8px;
+    }
+
+    .sb-session {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      height: 32px;
+      padding: 0 8px;
+      border-radius: 7px;
+      font-size: 13px;
+      color: var(--nsh-muted);
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .sb-session:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-session.active {
+      background: var(--nsh-raised);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-session-title {
+      flex: 1;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sb-session-del {
+      opacity: 0;
+      width: 20px;
+      height: 20px;
+      border-radius: 4px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-size: 13px;
+      color: var(--nsh-dim);
+      flex-shrink: 0;
+    }
+
+    .sb-session:hover .sb-session-del {
+      opacity: 1;
+    }
+
+    .sb-session-del:hover {
+      background: var(--nsh-popover);
+      color: var(--nsh-foreground);
+    }
+
+    .sb-footer {
+      position: relative;
+      padding: 8px 10px;
+      border-top: 1px solid var(--nsh-border);
+      flex-shrink: 0;
+    }
+
+    .sb-user-btn {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 6px;
+      border-radius: 8px;
+      transition: background 0.12s ease;
+    }
+
+    .sb-user-btn:hover {
+      background: var(--nsh-hover);
+    }
+
+    .sb-user-left {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+    }
+
+    .sb-avatar {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      background: #2e8b7d;
+      color: #ffffff;
+      font-size: 11px;
+      font-weight: 600;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .sb-username {
+      font-size: 13.5px;
+      color: var(--nsh-foreground);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .sb-menu {
+      position: absolute;
+      left: 10px;
+      right: 10px;
+      bottom: 52px;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-border);
+      border-radius: 10px;
+      padding: 4px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+      z-index: 30;
+    }
+
+    .sb-menu.open {
+      display: flex;
+    }
+
+    .menu-item {
+      width: 100%;
+      text-align: left;
+      padding: 7px 10px;
+      border-radius: 7px;
+      font-size: 12.5px;
+      color: var(--nsh-foreground);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .menu-item:hover {
+      background: var(--nsh-hover);
+    }
+
+    .menu-item-dim {
+      font-size: 11px;
+      color: var(--nsh-dim);
+    }
+
+    /* ==================== CHATBOX ==================== */
+    .cb {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      background: var(--nsh-background);
+      position: relative;
+    }
+
+    .cb-topbar {
+      height: 44px;
+      padding: 0 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .cb-topbar-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .cb-title {
+      font-size: 13.5px;
+      font-weight: 500;
+      color: var(--nsh-muted);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .cb-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 11px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-muted);
+    }
+
+    .cb-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: var(--nsh-working);
+    }
+
+    /* Empty centered welcome state */
+    .cb-welcome {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 0 24px 7vh 24px;
+    }
+
+    .cb-welcome-inner {
+      width: 100%;
+      max-width: 680px;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+    }
+
+    .cb-greeting {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 12px;
+      margin-bottom: 26px;
+      user-select: none;
+    }
+
+    .cb-greeting-icon {
+      width: 30px;
+      height: 30px;
+      color: var(--nsh-accent);
+      flex-shrink: 0;
+    }
+
+    .cb-greeting-text {
+      margin: 0;
+      font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif;
+      font-size: 34px;
+      font-weight: 400;
+      letter-spacing: -0.015em;
+      color: var(--nsh-foreground);
+      line-height: 1.2;
+    }
+
+    /* Active thread state */
+    .cb-thread-wrap {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .cb-messages {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding: 12px 24px 24px 24px;
+    }
+
+    .cb-messages-inner {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 20px;
+    }
+
+    .msg-user-row {
+      display: flex;
+      justify-content: flex-end;
+    }
+
+    .msg-user-bubble {
+      max-width: 82%;
+      padding: 10px 15px;
+      border-radius: 16px;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+      font-size: 14px;
+      line-height: 1.55;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg-assistant-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+    }
+
+    .msg-assistant-icon {
+      width: 20px;
+      height: 20px;
+      margin-top: 2px;
+      color: var(--nsh-accent);
+      flex-shrink: 0;
+    }
+
+    .msg-assistant-body {
+      flex: 1;
+      min-width: 0;
+      font-size: 14.5px;
+      line-height: 1.62;
+      color: var(--nsh-foreground);
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .msg-meta {
+      font-size: 11px;
+      color: var(--nsh-dim);
+      margin-bottom: 4px;
+    }
+
+    .perm-card {
+      padding: 12px 14px;
+      border-radius: 12px;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-accent);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .perm-actions {
+      display: flex;
+      gap: 8px;
+    }
+
+    .btn-accent {
+      padding: 6px 12px;
+      border-radius: 7px;
+      background: var(--nsh-accent);
+      color: var(--nsh-accent_foreground);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    .btn-ghost {
+      padding: 6px 12px;
+      border-radius: 7px;
+      background: var(--nsh-surface);
+      border: 1px solid var(--nsh-border);
+      color: var(--nsh-foreground);
+      font-size: 12.5px;
+    }
+
+    .btn-ghost:hover {
+      background: var(--nsh-hover);
+    }
+
+    .cb-dock {
+      width: 100%;
+      max-width: 720px;
+      margin: 0 auto;
+      padding: 6px 24px 16px 24px;
+      flex-shrink: 0;
+    }
+
+    /* Composer Card (matches screenshot) */
+    .composer-wrap {
+      width: 100%;
+      position: relative;
+    }
+
+    .composer-card {
+      width: 100%;
+      background: var(--nsh-raised);
+      border: 1px solid var(--nsh-border);
+      border-radius: 16px;
+      padding: 14px 14px 11px 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      transition: border-color 0.14s ease, box-shadow 0.14s ease;
+    }
+
+    .composer-card:focus-within {
+      border-color: var(--nsh-input);
+    }
+
+    .composer-textarea {
+      width: 100%;
+      min-height: 44px;
+      max-height: 200px;
+      background: transparent;
+      border: 0;
+      outline: none;
+      resize: none;
+      font-size: 14.5px;
+      line-height: 1.5;
+      color: var(--nsh-foreground);
+      padding: 0;
+    }
+
+    .composer-textarea::placeholder {
+      color: var(--nsh-dim);
+    }
+
+    .composer-actions {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .composer-left {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .composer-plus {
+      width: 28px;
+      height: 28px;
+      border-radius: 7px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      color: var(--nsh-muted);
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .composer-plus:hover {
+      background: var(--nsh-hover);
+      color: var(--nsh-foreground);
+    }
+
+    .composer-send {
+      width: 30px;
+      height: 30px;
+      border-radius: 8px;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      background: var(--nsh-accent);
+      color: var(--nsh-accent_foreground);
+      transition: opacity 0.12s ease, transform 0.08s ease;
+    }
+
+    .composer-send:hover {
+      opacity: 0.92;
+    }
+
+    .composer-send:active {
+      transform: scale(0.96);
+    }
+
+    .composer-send.empty {
+      opacity: 0.55;
+    }
+
+    .composer-footer {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 10px 6px 0 6px;
+      position: relative;
+    }
+
+    .picker-trigger {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 13px;
+      color: var(--nsh-foreground);
+      padding: 3px 6px;
+      border-radius: 6px;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+
+    .picker-trigger:hover {
+      background: var(--nsh-hover);
+    }
+
+    .picker-trigger.dim {
+      color: var(--nsh-dim);
+    }
+
+    .picker-trigger.dim:hover {
+      color: var(--nsh-muted);
+    }
+
+    .popover {
+      position: absolute;
+      z-index: 40;
+      min-width: 230px;
+      max-width: 300px;
+      background: var(--nsh-popover);
+      border: 1px solid var(--nsh-border);
+      border-radius: 10px;
+      padding: 5px;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      display: none;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .popover.open {
+      display: flex;
+    }
+
+    .popover-sep {
+      height: 1px;
+      background: var(--nsh-border);
+      margin: 4px 2px;
+    }
+
+    .popover-form {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      padding: 6px;
+    }
+
+    /* ==================== FRAME SCREENS (PALETTE & SETTINGS) ==================== */
+    .frame-page {
+      padding: 16px;
+      height: 100%;
+      background: var(--nsh-popover);
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      font-size: 13px;
+      overflow-y: auto;
+    }
+
+    .frame-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    .palette-input {
+      width: 100%;
+      padding: 9px 12px;
+      border-radius: 8px;
+      border: 1px solid var(--nsh-border);
+      background: var(--nsh-surface);
+      color: var(--nsh-foreground);
+      outline: none;
+      font-size: 13px;
+    }
+
+    .palette-input:focus {
+      border-color: var(--nsh-input);
+    }
+
+    .palette-item {
+      width: 100%;
+      text-align: left;
+      padding: 9px 11px;
+      border-radius: 7px;
+      background: var(--nsh-surface);
+      color: var(--nsh-foreground);
+      border: 1px solid var(--nsh-border);
+      font-size: 13px;
+    }
+
+    .palette-item:hover {
+      background: var(--nsh-hover);
+    }
+
+    .row-between {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      padding: 8px 0;
+      border-bottom: 1px solid var(--nsh-border);
+    }
+
+    .muted {
+      color: var(--nsh-muted);
+      font-size: 12px;
+    }
   </style>
 </head>
 <body>
-  <div id="root" style="height:100%"></div>
+  <div id="root"></div>
+
   <script>
     const q = new URLSearchParams(location.search);
     const instanceId = q.get("instanceId") || "block";
-    const modName = q.get("mod") || "workspace";
-    const props = JSON.parse(q.get("props") || "{}");
+    const modName = q.get("mod") || "chatbox";
 
     let seq = 0;
     const pending = new Map();
     const listeners = new Map();
+
     const host = {
-      call(method, data) {
+      call(method, data = {}) {
         return new Promise((resolve, reject) => {
           const callId = `${instanceId}-${++seq}`;
           pending.set(callId, { resolve, reject });
@@ -71,6 +910,7 @@
         if (typeof v === "string") rootStyle.setProperty(`--nsh-${k}`, v);
       }
     }
+
     function applySettingsCss(s) {
       if (!s) return;
       if (s.font_size) document.documentElement.style.setProperty("--nsh-font-size", `${s.font_size}px`);
@@ -91,27 +931,912 @@
       }
     });
 
+    // Forward global shortcuts from inside sandboxed iframes
+    window.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && modName.startsWith("frame/")) {
+        e.preventDefault();
+        run("frame.close");
+        return;
+      }
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "b" && !e.shiftKey && !e.altKey) {
+        e.preventDefault();
+        run("layout.toggle", { id: "sidebar" });
+      } else if ((e.metaKey || e.ctrlKey) && e.key === ",") {
+        e.preventDefault();
+        run("frame.open", { screen: "settings" });
+      } else if ((e.metaKey || e.ctrlKey) && e.shiftKey && e.key.toLowerCase() === "p") {
+        e.preventDefault();
+        run("frame.open", { screen: "palette" });
+      }
+    });
+
     const run = (name, args = {}) => host.call("v1.command.run", { name, args });
     const root = document.getElementById("root");
 
-    if (modName === "frame/palette") {
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    const ICONS = {
+      menu: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`,
+      sidebar: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
+      back: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
+      forward: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
+      chatMode: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`,
+      codeMode: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 6 2 12 8 18"/><polyline points="16 6 22 12 16 18"/><line x1="14" y1="4" x2="10" y2="20"/></svg>`,
+      plus: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
+      search: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>`,
+      projects: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M5 7V5a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v2"/><line x1="9" y1="12" x2="15" y2="12"/></svg>`,
+      artifacts: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="4" width="12" height="14" rx="2"/><path d="M16 18v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2h2"/></svg>`,
+      scheduled: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
+      plugins: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v4a6 6 0 0 1-12 0V8z"/></svg>`,
+      chevronDown: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
+      chevronRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>`,
+      arrowUp: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>`,
+      stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`,
+      spark: `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="16" y1="3" x2="16" y2="11.5"/><line x1="16" y1="20.5" x2="16" y2="29"/><line x1="3" y1="16" x2="11.5" y2="16"/><line x1="20.5" y1="16" x2="29" y2="16"/><line x1="6.8" y1="6.8" x2="12.8" y2="12.8"/><line x1="19.2" y1="19.2" x2="25.2" y2="25.2"/><line x1="25.2" y1="6.8" x2="19.2" y2="12.8"/><line x1="12.8" y1="19.2" x2="6.8" y2="25.2"/><line x1="10.2" y1="4.4" x2="13.8" y2="12"/><line x1="18.2" y1="20" x2="21.8" y2="27.6"/><line x1="4.4" y1="21.8" x2="12" y2="18.2"/><line x1="20" y1="13.8" x2="27.6" y2="10.2"/></svg>`
+    };
+
+    /* ================================================================
+       1. SIDEBAR MOD
+       ================================================================ */
+    if (modName === "sidebar") {
+      root.innerHTML = `
+        <div class="sb">
+          <div class="sb-top">
+            <div class="sb-top-left">
+              <button class="icon-btn" id="sb-menu-btn" title="Command Palette (⌘⇧P)">${ICONS.menu}</button>
+              <button class="icon-btn" id="sb-toggle-btn" title="Toggle Sidebar (⌘B)">${ICONS.sidebar}</button>
+              <button class="icon-btn dim" id="sb-back-btn" title="Back" disabled>${ICONS.back}</button>
+              <button class="icon-btn dim" id="sb-fwd-btn" title="Forward" disabled>${ICONS.forward}</button>
+            </div>
+            <div class="mode-switch">
+              <button class="mode-btn active" id="mode-chat" title="Chat Mode">${ICONS.chatMode}</button>
+              <button class="mode-btn" id="mode-code" title="Code Mode">${ICONS.codeMode}</button>
+            </div>
+          </div>
+
+          <div class="sb-nav">
+            <button class="sb-new-btn" id="nav-new">${ICONS.plus}<span>New</span></button>
+            <button class="sb-nav-item" id="nav-search">${ICONS.search}<span>Search</span></button>
+            <button class="sb-nav-item" id="nav-projects">${ICONS.projects}<span>Projects</span></button>
+            <button class="sb-nav-item" id="nav-artifacts">${ICONS.artifacts}<span>Artifacts</span></button>
+            <button class="sb-nav-item" id="nav-scheduled">${ICONS.scheduled}<span>Scheduled</span></button>
+            <button class="sb-nav-item" id="nav-plugins">${ICONS.plugins}<span>Plugins</span></button>
+          </div>
+
+          <div class="sb-panel" id="panel-search">
+            <input class="sb-input" id="search-input" placeholder="Search recent sessions..." />
+          </div>
+
+          <div class="sb-panel" id="panel-projects">
+            <div style="display:flex;gap:6px">
+              <input class="sb-input" id="proj-name-input" placeholder="New project name..." />
+              <button class="sb-mini-btn" id="proj-add-btn">Add</button>
+            </div>
+            <div id="proj-list" style="display:flex;flex-direction:column;gap:3px;max-height:130px;overflow:auto"></div>
+          </div>
+
+          <div class="sb-recents">
+            <button class="sb-recents-head" id="recents-toggle">
+              <span>Recents</span>
+              <span id="recents-chev">${ICONS.chevronDown}</span>
+            </button>
+            <button class="sb-view-all" id="recents-view-all">View all</button>
+            <div id="recents-body">
+              <div class="sb-empty">Sessions you start will show up here.</div>
+            </div>
+          </div>
+
+          <div class="sb-footer">
+            <div class="sb-menu" id="user-menu">
+              <button class="menu-item" id="um-settings"><span>Settings</span><span class="menu-item-dim">⌘,</span></button>
+              <button class="menu-item" id="um-palette"><span>Command Palette</span><span class="menu-item-dim">⌘⇧P</span></button>
+              <button class="menu-item" id="um-theme"><span>Toggle Light / Dark</span><span class="menu-item-dim" id="um-theme-label">night</span></button>
+            </div>
+            <button class="sb-user-btn" id="user-btn">
+              <div class="sb-user-left">
+                <span class="sb-avatar">E</span>
+                <span class="sb-username">ewe</span>
+              </div>
+              <span style="color:var(--nsh-dim);display:inline-flex">${ICONS.chevronDown}</span>
+            </button>
+          </div>
+        </div>
+      `;
+
+      let sessions = [];
+      let activeConversationId = "";
+      let projects = [];
+      let recentsExpanded = true;
+      let searchOpen = false;
+      let projectsOpen = false;
+      let searchQuery = "";
+      const navHistory = [];
+      let navCursor = -1;
+
+      const pushHistory = (id) => {
+        if (!id) return;
+        if (navHistory[navCursor] === id) return;
+        navHistory.splice(navCursor + 1);
+        navHistory.push(id);
+        navCursor = navHistory.length - 1;
+        updateHistoryButtons();
+      };
+
+      const updateHistoryButtons = () => {
+        document.getElementById("sb-back-btn").disabled = navCursor <= 0;
+        document.getElementById("sb-fwd-btn").disabled = navCursor < 0 || navCursor >= navHistory.length - 1;
+      };
+
+      const renderRecents = () => {
+        const body = document.getElementById("recents-body");
+        document.getElementById("recents-chev").innerHTML = recentsExpanded ? ICONS.chevronDown : ICONS.chevronRight;
+        if (!recentsExpanded) {
+          body.innerHTML = "";
+          return;
+        }
+        const kw = searchQuery.trim().toLowerCase();
+        const filtered = kw
+          ? sessions.filter((s) => (s.title || s.id).toLowerCase().includes(kw))
+          : sessions;
+
+        if (filtered.length === 0) {
+          body.innerHTML = `<div class="sb-empty">${kw ? "No matching sessions." : "Sessions you start will show up here."}</div>`;
+          return;
+        }
+
+        const list = document.createElement("div");
+        list.className = "sb-session-list";
+        filtered.forEach((s) => {
+          const item = document.createElement("div");
+          item.className = `sb-session${s.id === activeConversationId ? " active" : ""}`;
+          const title = document.createElement("span");
+          title.className = "sb-session-title";
+          title.textContent = s.title || s.id;
+          const del = document.createElement("button");
+          del.className = "sb-session-del";
+          del.title = "Delete session";
+          del.textContent = "×";
+          del.onclick = async (ev) => {
+            ev.stopPropagation();
+            const res = await host.call("v1.agent.delete", { conversationId: s.id });
+            applyAgentState(res);
+          };
+          item.onclick = async () => {
+            pushHistory(s.id);
+            const res = await host.call("v1.agent.active.set", { conversationId: s.id });
+            applyAgentState(res);
+          };
+          item.append(title, del);
+          list.appendChild(item);
+        });
+        body.innerHTML = "";
+        body.appendChild(list);
+      };
+
+      const renderProjects = () => {
+        const box = document.getElementById("proj-list");
+        if (projects.length === 0) {
+          box.innerHTML = `<div class="sb-empty" style="margin-top:2px">No projects yet.</div>`;
+          return;
+        }
+        box.innerHTML = "";
+        projects.forEach((p) => {
+          const row = document.createElement("button");
+          row.className = "menu-item";
+          row.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${escapeHtml(p.workspace_path || "")}</span>`;
+          row.onclick = async () => {
+            const res = await host.call("v1.agent.active.set", { conversationId: null, projectId: p.id });
+            applyAgentState(res);
+          };
+          box.appendChild(row);
+        });
+      };
+
+      const applyAgentState = (payload) => {
+        if (!payload) return;
+        if (typeof payload.activeConversationId === "string") {
+          activeConversationId = payload.activeConversationId;
+          pushHistory(activeConversationId);
+        }
+        if (Array.isArray(payload.sessions)) {
+          sessions = payload.sessions;
+        }
+        renderRecents();
+      };
+
+      document.getElementById("sb-menu-btn").onclick = () => run("frame.open", { screen: "palette" });
+      document.getElementById("sb-toggle-btn").onclick = () => run("layout.toggle", { id: "sidebar" });
+
+      document.getElementById("sb-back-btn").onclick = async () => {
+        if (navCursor <= 0) return;
+        navCursor -= 1;
+        updateHistoryButtons();
+        const res = await host.call("v1.agent.active.set", { conversationId: navHistory[navCursor] });
+        applyAgentState(res);
+      };
+      document.getElementById("sb-fwd-btn").onclick = async () => {
+        if (navCursor >= navHistory.length - 1) return;
+        navCursor += 1;
+        updateHistoryButtons();
+        const res = await host.call("v1.agent.active.set", { conversationId: navHistory[navCursor] });
+        applyAgentState(res);
+      };
+
+      document.getElementById("mode-chat").onclick = () => {
+        document.getElementById("mode-chat").classList.add("active");
+        document.getElementById("mode-code").classList.remove("active");
+      };
+      document.getElementById("mode-code").onclick = () => {
+        document.getElementById("mode-code").classList.add("active");
+        document.getElementById("mode-chat").classList.remove("active");
+      };
+
+      document.getElementById("nav-new").onclick = async () => {
+        const res = await host.call("v1.agent.active.set", { conversationId: null });
+        applyAgentState(res);
+      };
+
+      document.getElementById("nav-search").onclick = () => {
+        searchOpen = !searchOpen;
+        document.getElementById("panel-search").classList.toggle("open", searchOpen);
+        document.getElementById("nav-search").classList.toggle("active", searchOpen);
+        if (searchOpen) document.getElementById("search-input").focus();
+      };
+
+      document.getElementById("search-input").oninput = (e) => {
+        searchQuery = e.target.value;
+        recentsExpanded = true;
+        renderRecents();
+      };
+
+      document.getElementById("nav-projects").onclick = () => {
+        projectsOpen = !projectsOpen;
+        document.getElementById("panel-projects").classList.toggle("open", projectsOpen);
+        document.getElementById("nav-projects").classList.toggle("active", projectsOpen);
+        if (projectsOpen) renderProjects();
+      };
+
+      const createProject = async () => {
+        const input = document.getElementById("proj-name-input");
+        const name = input.value.trim();
+        if (!name) return;
+        await host.call("v1.projects.upsert", {
+          id: `proj-${Date.now()}`,
+          name,
+          description: "",
+          instructions: ""
+        });
+        input.value = "";
+        const list = await host.call("v1.projects.list", {});
+        if (Array.isArray(list)) {
+          projects = list;
+          renderProjects();
+        }
+      };
+
+      document.getElementById("proj-add-btn").onclick = createProject;
+      document.getElementById("proj-name-input").onkeydown = (e) => {
+        if (e.key === "Enter") createProject();
+      };
+
+      document.getElementById("recents-toggle").onclick = () => {
+        recentsExpanded = !recentsExpanded;
+        renderRecents();
+      };
+      document.getElementById("recents-view-all").onclick = () => {
+        searchOpen = true;
+        recentsExpanded = true;
+        document.getElementById("panel-search").classList.add("open");
+        document.getElementById("nav-search").classList.add("active");
+        document.getElementById("search-input").focus();
+        renderRecents();
+      };
+
+      const userMenu = document.getElementById("user-menu");
+      document.getElementById("user-btn").onclick = (e) => {
+        e.stopPropagation();
+        userMenu.classList.toggle("open");
+      };
+      document.addEventListener("click", () => userMenu.classList.remove("open"));
+      document.getElementById("um-settings").onclick = () => {
+        userMenu.classList.remove("open");
+        run("frame.open", { screen: "settings" });
+      };
+      document.getElementById("um-palette").onclick = () => {
+        userMenu.classList.remove("open");
+        run("frame.open", { screen: "palette" });
+      };
+      document.getElementById("um-theme").onclick = () => {
+        userMenu.classList.remove("open");
+        run("theme.toggle", {});
+      };
+
+      host.on("v1.agent.changed", applyAgentState);
+      host.on("v1.projects.changed", (list) => {
+        if (Array.isArray(list)) {
+          projects = list;
+          renderProjects();
+        }
+      });
+      host.on("v1.theme.changed", (t) => {
+        if (t?.name) document.getElementById("um-theme-label").textContent = t.name;
+      });
+
+      host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
+      host.call("v1.projects.list", {}).then((list) => {
+        if (Array.isArray(list)) {
+          projects = list;
+          renderProjects();
+        }
+      }).catch(() => {});
+    }
+
+    /* ================================================================
+       2. AGENT CHATBOX MOD
+       ================================================================ */
+    else if (modName === "chatbox") {
+      function getGreeting() {
+        const h = new Date().getHours();
+        if (h < 12) return "Good morning";
+        if (h < 18) return "Good afternoon";
+        return "Good evening";
+      }
+
+      let conversation = { id: "session-1", title: "", messages: [], pending_permissions: [] };
+      let projects = [];
+      let bots = [];
+      let selectedProjectId = null;
+      let selectedBotTag = null;
+      let selectedModel = null;
+      let sidebarHidden = false;
+      let sending = false;
+      let openPopover = null; // "project" | "model" | "plus" | null
+
+      root.innerHTML = `
+        <div class="cb">
+          <div class="cb-topbar" id="cb-topbar" style="display:none">
+            <div class="cb-topbar-left">
+              <button class="icon-btn" id="cb-open-sidebar" title="Show Sidebar (⌘B)" style="display:none">${ICONS.sidebar}</button>
+              <span class="cb-title" id="cb-session-title"></span>
+              <span class="cb-badge" id="cb-project-badge" style="display:none"></span>
+              <span class="cb-badge" id="cb-status-badge" style="display:none"><i class="cb-dot"></i><span id="cb-status-text">Running</span></span>
+            </div>
+            <button class="icon-btn" id="cb-new-btn" title="New Session" style="display:none">${ICONS.plus}</button>
+          </div>
+
+          <div class="cb-welcome" id="cb-welcome">
+            <div class="cb-welcome-inner">
+              <div class="cb-greeting">
+                <span class="cb-greeting-icon">${ICONS.spark}</span>
+                <h1 class="cb-greeting-text" id="cb-greeting-text">${getGreeting()}</h1>
+              </div>
+              <div id="composer-slot-welcome" style="width:100%"></div>
+            </div>
+          </div>
+
+          <div class="cb-thread-wrap" id="cb-thread" style="display:none">
+            <div class="cb-messages" id="cb-messages">
+              <div class="cb-messages-inner" id="cb-messages-inner"></div>
+            </div>
+            <div class="cb-dock" id="composer-slot-dock"></div>
+          </div>
+        </div>
+      `;
+
+      // Reusable single composer DOM node (preserves textarea focus & draft across empty <-> thread transitions)
+      const composerWrap = document.createElement("div");
+      composerWrap.className = "composer-wrap";
+      composerWrap.innerHTML = `
+        <div class="composer-card">
+          <textarea class="composer-textarea" id="cb-input" rows="1" placeholder="How can I help you today?"></textarea>
+          <div class="composer-actions">
+            <div class="composer-left">
+              <button class="composer-plus" id="cb-plus" title="Mention @bot or add context">${ICONS.plus}</button>
+              <span class="cb-badge" id="cb-bot-chip" style="display:none"></span>
+            </div>
+            <button class="composer-send empty" id="cb-send" title="Send (Enter)">${ICONS.arrowUp}</button>
+          </div>
+        </div>
+
+        <div class="composer-footer">
+          <button class="picker-trigger" id="cb-proj-btn">
+            <span id="cb-proj-label">Project or folder</span>
+            ${ICONS.chevronDown}
+          </button>
+          <button class="picker-trigger dim" id="cb-model-btn">
+            <span id="cb-model-label">Default model</span>
+          </button>
+
+          <div class="popover" id="pop-project" style="left:0;top:40px"></div>
+          <div class="popover" id="pop-model" style="right:0;top:40px"></div>
+          <div class="popover" id="pop-plus" style="left:0;bottom:48px"></div>
+        </div>
+      `;
+
+      const slotWelcome = document.getElementById("composer-slot-welcome");
+      const slotDock = document.getElementById("composer-slot-dock");
+      slotWelcome.appendChild(composerWrap);
+
+      const inputEl = composerWrap.querySelector("#cb-input");
+      const sendBtn = composerWrap.querySelector("#cb-send");
+      const popProject = composerWrap.querySelector("#pop-project");
+      const popModel = composerWrap.querySelector("#pop-model");
+      const popPlus = composerWrap.querySelector("#pop-plus");
+
+      function autoResizeInput() {
+        inputEl.style.height = "auto";
+        inputEl.style.height = `${Math.min(200, Math.max(44, inputEl.scrollHeight))}px`;
+        updateSendButton();
+      }
+
+      function isRunning() {
+        return sending || conversation.turn_state === "running";
+      }
+
+      function updateSendButton() {
+        if (isRunning()) {
+          sendBtn.innerHTML = ICONS.stop;
+          sendBtn.title = "Stop";
+          sendBtn.classList.remove("empty");
+        } else {
+          sendBtn.innerHTML = ICONS.arrowUp;
+          sendBtn.title = "Send (Enter)";
+          sendBtn.classList.toggle("empty", inputEl.value.trim().length === 0);
+        }
+      }
+
+      function closePopovers() {
+        openPopover = null;
+        popProject.classList.remove("open");
+        popModel.classList.remove("open");
+        popPlus.classList.remove("open");
+      }
+
+      function positionFooterPopovers(isDocked) {
+        const props = isDocked ? { top: "", bottom: "40px" } : { top: "40px", bottom: "" };
+        popProject.style.top = props.top;
+        popProject.style.bottom = props.bottom;
+        popModel.style.top = props.top;
+        popModel.style.bottom = props.bottom;
+      }
+
+      function renderProjectPopover() {
+        popProject.innerHTML = "";
+        const noneBtn = document.createElement("button");
+        noneBtn.className = "menu-item";
+        noneBtn.innerHTML = `<span>No project</span><span class="menu-item-dim">${selectedProjectId ? "" : "✓"}</span>`;
+        noneBtn.onclick = () => {
+          selectedProjectId = null;
+          closePopovers();
+          renderLabels();
+        };
+        popProject.appendChild(noneBtn);
+
+        if (projects.length > 0) {
+          const sep = document.createElement("div");
+          sep.className = "popover-sep";
+          popProject.appendChild(sep);
+          projects.forEach((p) => {
+            const btn = document.createElement("button");
+            btn.className = "menu-item";
+            btn.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${selectedProjectId === p.id ? "✓" : escapeHtml(p.workspace_path || "")}</span>`;
+            btn.onclick = () => {
+              selectedProjectId = p.id;
+              closePopovers();
+              renderLabels();
+            };
+            popProject.appendChild(btn);
+          });
+        }
+
+        const sep2 = document.createElement("div");
+        sep2.className = "popover-sep";
+        popProject.appendChild(sep2);
+
+        const form = document.createElement("div");
+        form.className = "popover-form";
+        form.innerHTML = `
+          <input class="sb-input" id="new-proj-name" placeholder="Project or folder name..." />
+          <input class="sb-input" id="new-proj-path" placeholder="Workspace path (optional)" />
+          <button class="btn-accent" id="new-proj-submit" style="width:100%">+ Bind Project</button>
+        `;
+        form.onclick = (e) => e.stopPropagation();
+        const submitProj = async () => {
+          const name = form.querySelector("#new-proj-name").value.trim();
+          const path = form.querySelector("#new-proj-path").value.trim();
+          if (!name) return;
+          const id = `proj-${Date.now()}`;
+          await host.call("v1.projects.upsert", {
+            id,
+            name,
+            description: "",
+            instructions: "",
+            workspace_path: path || null
+          });
+          selectedProjectId = id;
+          const list = await host.call("v1.projects.list", {});
+          if (Array.isArray(list)) projects = list;
+          closePopovers();
+          renderLabels();
+        };
+        form.querySelector("#new-proj-submit").onclick = submitProj;
+        form.querySelector("#new-proj-name").onkeydown = (e) => { if (e.key === "Enter") submitProj(); };
+        popProject.appendChild(form);
+      }
+
+      function renderModelPopover() {
+        popModel.innerHTML = "";
+        const defaults = [
+          { id: null, label: "Default model", sub: "auto" },
+          { id: "claude-sonnet", label: "Claude Sonnet", sub: "balanced" },
+          { id: "claude-opus", label: "Claude Opus", sub: "deep" }
+        ];
+        defaults.forEach((m) => {
+          const btn = document.createElement("button");
+          btn.className = "menu-item";
+          const active = !selectedBotTag && selectedModel === m.id;
+          btn.innerHTML = `<span>${m.label}</span><span class="menu-item-dim">${active ? "✓" : m.sub}</span>`;
+          btn.onclick = () => {
+            selectedBotTag = null;
+            selectedModel = m.id;
+            closePopovers();
+            renderLabels();
+          };
+          popModel.appendChild(btn);
+        });
+
+        if (bots.length > 0) {
+          const sep = document.createElement("div");
+          sep.className = "popover-sep";
+          popModel.appendChild(sep);
+          bots.forEach((b) => {
+            const btn = document.createElement("button");
+            btn.className = "menu-item";
+            btn.innerHTML = `<span>@${escapeHtml(b.tag)} · ${escapeHtml(b.name)}</span><span class="menu-item-dim">${selectedBotTag === b.tag ? "✓" : escapeHtml(b.model || "")}</span>`;
+            btn.onclick = () => {
+              selectedBotTag = b.tag;
+              selectedModel = b.model || null;
+              closePopovers();
+              renderLabels();
+            };
+            popModel.appendChild(btn);
+          });
+        }
+      }
+
+      function renderPlusPopover() {
+        popPlus.innerHTML = "";
+        const items = [
+          {
+            label: "Mention @bot",
+            hint: "@",
+            action: () => {
+              if (!inputEl.value.startsWith("@")) {
+                inputEl.value = `@${inputEl.value}`;
+                autoResizeInput();
+              }
+              inputEl.focus();
+            }
+          },
+          {
+            label: "Select Project or folder",
+            hint: "",
+            action: () => {
+              openPopover = "project";
+              renderProjectPopover();
+              popProject.classList.add("open");
+              return true;
+            }
+          }
+        ];
+        items.forEach((it) => {
+          const btn = document.createElement("button");
+          btn.className = "menu-item";
+          btn.innerHTML = `<span>${it.label}</span><span class="menu-item-dim">${it.hint}</span>`;
+          btn.onclick = () => {
+            closePopovers();
+            it.action();
+          };
+          popPlus.appendChild(btn);
+        });
+      }
+
+      function renderLabels() {
+        const proj = projects.find((p) => p.id === selectedProjectId);
+        composerWrap.querySelector("#cb-proj-label").textContent = proj ? proj.name : "Project or folder";
+        composerWrap.querySelector("#cb-model-label").textContent = selectedBotTag
+          ? `@${selectedBotTag}`
+          : (selectedModel || "Default model");
+
+        const chip = composerWrap.querySelector("#cb-bot-chip");
+        if (selectedBotTag) {
+          chip.textContent = `@${selectedBotTag}`;
+          chip.style.display = "inline-flex";
+        } else {
+          chip.style.display = "none";
+        }
+
+        const projBadge = document.getElementById("cb-project-badge");
+        if (proj && conversation.messages.length > 0) {
+          projBadge.textContent = proj.name;
+          projBadge.style.display = "inline-flex";
+        } else {
+          projBadge.style.display = "none";
+        }
+      }
+
+      function renderConversation() {
+        const hasMessages = (conversation.messages || []).length > 0;
+        const topbar = document.getElementById("cb-topbar");
+        const openSbBtn = document.getElementById("cb-open-sidebar");
+        const newBtn = document.getElementById("cb-new-btn");
+        const titleEl = document.getElementById("cb-session-title");
+        const statusBadge = document.getElementById("cb-status-badge");
+        const statusText = document.getElementById("cb-status-text");
+
+        const showTopbar = sidebarHidden || hasMessages;
+        topbar.style.display = showTopbar ? "flex" : "none";
+        openSbBtn.style.display = sidebarHidden ? "inline-flex" : "none";
+        newBtn.style.display = hasMessages ? "inline-flex" : "none";
+        titleEl.textContent = hasMessages ? (conversation.title || "Session") : "";
+
+        if (conversation.turn_state === "running" || conversation.turn_state === "waiting_permission") {
+          statusBadge.style.display = "inline-flex";
+          statusText.textContent = conversation.turn_state === "waiting_permission" ? "Needs approval" : "Working";
+        } else {
+          statusBadge.style.display = "none";
+        }
+
+        const welcomeEl = document.getElementById("cb-welcome");
+        const threadEl = document.getElementById("cb-thread");
+
+        if (!hasMessages) {
+          welcomeEl.style.display = "flex";
+          threadEl.style.display = "none";
+          if (composerWrap.parentElement !== slotWelcome) {
+            slotWelcome.appendChild(composerWrap);
+          }
+          positionFooterPopovers(false);
+        } else {
+          welcomeEl.style.display = "none";
+          threadEl.style.display = "flex";
+          if (composerWrap.parentElement !== slotDock) {
+            slotDock.appendChild(composerWrap);
+          }
+          positionFooterPopovers(true);
+
+          const listEl = document.getElementById("cb-messages-inner");
+          listEl.innerHTML = "";
+
+          (conversation.messages || []).forEach((m) => {
+            if (m.role === "user") {
+              const row = document.createElement("div");
+              row.className = "msg-user-row";
+              const bubble = document.createElement("div");
+              bubble.className = "msg-user-bubble";
+              if (m.bot_tag) {
+                const meta = document.createElement("div");
+                meta.className = "msg-meta";
+                meta.textContent = `@${m.bot_tag}`;
+                bubble.appendChild(meta);
+              }
+              const content = document.createElement("div");
+              content.textContent = m.content;
+              bubble.appendChild(content);
+              row.appendChild(bubble);
+              listEl.appendChild(row);
+            } else {
+              const row = document.createElement("div");
+              row.className = "msg-assistant-row";
+              const icon = document.createElement("span");
+              icon.className = "msg-assistant-icon";
+              icon.innerHTML = ICONS.spark;
+              const body = document.createElement("div");
+              body.className = "msg-assistant-body";
+              if (m.bot_tag) {
+                const meta = document.createElement("div");
+                meta.className = "msg-meta";
+                meta.textContent = `@${m.bot_tag}`;
+                body.appendChild(meta);
+              }
+              const text = document.createElement("div");
+              text.textContent = m.content;
+              body.appendChild(text);
+              row.append(icon, body);
+              listEl.appendChild(row);
+            }
+          });
+
+          if (conversation.turn_state === "running") {
+            const working = document.createElement("div");
+            working.className = "msg-assistant-row";
+            working.innerHTML = `<span class="msg-assistant-icon">${ICONS.spark}</span><div class="msg-assistant-body" style="color:var(--nsh-dim)">Thinking…</div>`;
+            listEl.appendChild(working);
+          }
+
+          (conversation.pending_permissions || []).forEach((perm) => {
+            const card = document.createElement("div");
+            card.className = "perm-card";
+            card.innerHTML = `
+              <div style="font-weight:600;font-size:13px">Permission required</div>
+              <div style="font-size:13px;color:var(--nsh-muted)">${escapeHtml(perm.summary)}</div>
+              <div class="perm-actions">
+                <button class="btn-accent" data-allow="true">Allow</button>
+                <button class="btn-ghost" data-allow="false">Deny</button>
+              </div>
+            `;
+            card.querySelector('[data-allow="true"]').onclick = () =>
+              host.call("v1.agent.approve", { conversationId: conversation.id, requestId: perm.request_id, allow: true });
+            card.querySelector('[data-allow="false"]').onclick = () =>
+              host.call("v1.agent.approve", { conversationId: conversation.id, requestId: perm.request_id, allow: false });
+            listEl.appendChild(card);
+          });
+
+          const scroller = document.getElementById("cb-messages");
+          scroller.scrollTop = scroller.scrollHeight;
+        }
+
+        renderLabels();
+        updateSendButton();
+      }
+
+      async function sendMessage() {
+        const raw = inputEl.value.trim();
+        if (!raw || sending) return;
+        const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
+        const botTag = tagMatch ? tagMatch[1] : (selectedBotTag || undefined);
+        const text = tagMatch ? raw.slice(tagMatch[0].length).trim() : raw;
+        if (!text) return;
+
+        inputEl.value = "";
+        autoResizeInput();
+        sending = true;
+        updateSendButton();
+
+        try {
+          const res = await host.call("v1.agent.send", {
+            conversationId: conversation.id,
+            projectId: selectedProjectId || undefined,
+            botTag,
+            model: selectedModel || undefined,
+            text
+          });
+          if (res?.conversation) {
+            conversation = res.conversation;
+          }
+        } catch (err) {
+          console.error("Send failed:", err);
+        } finally {
+          sending = false;
+          renderConversation();
+          inputEl.focus();
+        }
+      }
+
+      async function cancelTurn() {
+        await host.call("v1.agent.cancel", { conversationId: conversation.id }).catch(() => {});
+      }
+
+      inputEl.addEventListener("input", autoResizeInput);
+      inputEl.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
+          e.preventDefault();
+          sendMessage();
+        }
+      });
+
+      sendBtn.onclick = () => {
+        if (isRunning()) cancelTurn();
+        else sendMessage();
+      };
+
+      composerWrap.querySelector("#cb-proj-btn").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "project";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "project";
+          renderProjectPopover();
+          popProject.classList.add("open");
+        }
+      };
+
+      composerWrap.querySelector("#cb-model-btn").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "model";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "model";
+          renderModelPopover();
+          popModel.classList.add("open");
+        }
+      };
+
+      composerWrap.querySelector("#cb-plus").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "plus";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "plus";
+          renderPlusPopover();
+          popPlus.classList.add("open");
+        }
+      };
+
+      document.addEventListener("click", closePopovers);
+
+      document.getElementById("cb-open-sidebar").onclick = () => run("layout.toggle", { id: "sidebar" });
+      document.getElementById("cb-new-btn").onclick = () => host.call("v1.agent.active.set", { conversationId: null });
+
+      const applyAgentState = (payload) => {
+        const conv = payload?.conversation ?? (payload?.id ? payload : null);
+        if (!conv) return;
+        conversation = conv;
+        if (conv.project_id) selectedProjectId = conv.project_id;
+        renderConversation();
+      };
+
+      host.on("v1.agent.changed", applyAgentState);
+      host.on("v1.projects.changed", (list) => {
+        if (Array.isArray(list)) {
+          projects = list;
+          renderLabels();
+        }
+      });
+      host.on("v1.bots.changed", (list) => {
+        if (Array.isArray(list)) {
+          bots = list;
+          renderLabels();
+        }
+      });
+      host.on("v1.state.changed", (s) => {
+        if (typeof s?.sidebar_hidden === "boolean") {
+          sidebarHidden = s.sidebar_hidden;
+          renderConversation();
+        }
+      });
+
+      host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
+      host.call("v1.projects.list", {}).then((list) => { if (Array.isArray(list)) { projects = list; renderLabels(); } }).catch(() => {});
+      host.call("v1.bots.list", {}).then((list) => { if (Array.isArray(list)) { bots = list; renderLabels(); } }).catch(() => {});
+      host.call("v1.state.get", {}).then((s) => {
+        if (typeof s?.sidebar_hidden === "boolean") {
+          sidebarHidden = s.sidebar_hidden;
+          renderConversation();
+        }
+      }).catch(() => {});
+
+      renderConversation();
+      setTimeout(() => inputEl.focus(), 40);
+    }
+
+    /* ================================================================
+       3. FRAME: COMMAND PALETTE
+       ================================================================ */
+    else if (modName === "frame/palette") {
       const commands = [
-        { label: "切换布局：默认工作台 (main)", name: "layout.switch", args: { name: "main" } },
-        { label: "切换布局：专注双栏 + PaneFrame (focus)", name: "layout.switch", args: { name: "focus" } },
-        { label: "打开全局设置 (Settings · ⌘,)", name: "frame.open", args: { screen: "settings" } },
-        { label: "切换亮/暗外观", name: "theme.toggle", args: {} },
-        { label: "打开 Layout JSON 编辑器", name: "host.openLayoutEditor", args: {} },
-        { label: "重置当前布局 .state/", name: "layout.state.reset", args: {} }
+        { label: "New Session", action: "agent.new" },
+        { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
+        { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
+        { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },
+        { label: "Reset Layout State", name: "layout.state.reset", args: {} }
       ];
       root.innerHTML = `
         <div class="frame-page">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>Command Palette（defaults/frame/palette）</strong>
-            <button class="ghost" id="pal-close">Esc 关闭</button>
+          <div class="frame-head">
+            <strong>Command Palette</strong>
+            <button class="btn-ghost" id="pal-close">Esc</button>
           </div>
-          <input class="palette-input" id="pal-q" placeholder="搜索命令（独立于 layout，始终可用）..." autofocus />
+          <input class="palette-input" id="pal-q" placeholder="Search commands..." autofocus />
           <div id="pal-list" style="display:flex;flex-direction:column;gap:6px"></div>
-        </div>`;
+        </div>
+      `;
       const renderList = (kw = "") => {
         const box = document.getElementById("pal-list");
         box.innerHTML = "";
@@ -120,6 +1845,11 @@
           btn.className = "palette-item";
           btn.textContent = c.label;
           btn.onclick = async () => {
+            if (c.action === "agent.new") {
+              await host.call("v1.agent.active.set", { conversationId: null });
+              await run("frame.close");
+              return;
+            }
             await run(c.name, c.args);
             if (c.name !== "frame.open") await run("frame.close");
           };
@@ -129,51 +1859,59 @@
       document.getElementById("pal-q").oninput = (e) => renderList(e.target.value);
       document.getElementById("pal-close").onclick = () => run("frame.close");
       renderList();
-    } else if (modName === "frame/settings") {
+    }
+
+    /* ================================================================
+       4. FRAME: SETTINGS
+       ================================================================ */
+    else if (modName === "frame/settings") {
       root.innerHTML = `
         <div class="frame-page">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>Settings（defaults/frame/settings）</strong>
-            <button class="ghost" id="set-close">Esc 关闭</button>
+          <div class="frame-head">
+            <strong>Settings</strong>
+            <button class="btn-ghost" id="set-close">Esc</button>
           </div>
-          <div class="muted">全局设置写入 <code>settings.json</code>；下方 Look 区域动态读取当前布局的 <code>layout.options</code>。</div>
+          <div class="muted">Changes are persisted to XDG settings.json.</div>
           <div id="set-global"></div>
-          <strong style="margin-top:4px" id="set-look-title">Settings › Look（当前布局选项）</strong>
+          <strong style="margin-top:6px" id="set-look-title">Layout Options</strong>
           <div id="set-layout-opts"></div>
-        </div>`;
+        </div>
+      `;
       document.getElementById("set-close").onclick = () => run("frame.close");
-      let latestSettings = null, latestState = null;
+      let latestSettings = null;
+      let latestState = null;
+
       const renderSettings = () => {
         if (!latestSettings || !latestState) return;
         const g = document.getElementById("set-global");
         g.innerHTML = `
           <div class="row-between">
-            <span>外观 (appearance)</span>
-            <button class="ghost" id="sg-app">${latestSettings.appearance}</button>
+            <span>Appearance</span>
+            <button class="btn-ghost" id="sg-app">${escapeHtml(latestSettings.appearance)}</button>
           </div>
           <div class="row-between">
-            <span>字号 (font_size)</span>
-            <div style="display:flex;gap:4px">
-              <button class="ghost" id="sg-fs-down">-</button>
-              <span style="padding:4px 6px">${latestSettings.font_size}px</span>
-              <button class="ghost" id="sg-fs-up">+</button>
+            <span>Font Size</span>
+            <div style="display:flex;gap:6px;align-items:center">
+              <button class="btn-ghost" id="sg-fs-down">-</button>
+              <span>${latestSettings.font_size}px</span>
+              <button class="btn-ghost" id="sg-fs-up">+</button>
             </div>
           </div>
           <div class="row-between">
-            <span>行高 (line_height)</span>
-            <button class="ghost" id="sg-lh">${latestSettings.line_height}</button>
+            <span>Line Height</span>
+            <button class="btn-ghost" id="sg-lh">${latestSettings.line_height}</button>
           </div>
           <div class="row-between">
-            <span>选中即复制 (copy_on_select)</span>
-            <button class="ghost" id="sg-cos">${latestSettings.copy_on_select ? "开" : "关"}</button>
-          </div>`;
+            <span>Copy on Select</span>
+            <button class="btn-ghost" id="sg-cos">${latestSettings.copy_on_select ? "On" : "Off"}</button>
+          </div>
+        `;
         document.getElementById("sg-app").onclick = () => run("theme.toggle");
         document.getElementById("sg-fs-down").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.max(11, latestSettings.font_size - 1) });
         document.getElementById("sg-fs-up").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.min(20, latestSettings.font_size + 1) });
-        document.getElementById("sg-lh").onclick = () => host.call("v1.settings.set", { key: "line_height", value: latestSettings.line_height >= 1.4 ? 1.15 : 1.45 });
+        document.getElementById("sg-lh").onclick = () => host.call("v1.settings.set", { key: "line_height", value: latestSettings.line_height >= 1.4 ? 1.2 : 1.45 });
         document.getElementById("sg-cos").onclick = () => host.call("v1.settings.set", { key: "copy_on_select", value: !latestSettings.copy_on_select });
 
-        document.getElementById("set-look-title").textContent = `Settings › Look（${latestState.active_layout}.json 的 options）`;
         const optBox = document.getElementById("set-layout-opts");
         optBox.innerHTML = "";
         for (const [key, def] of Object.entries(latestState.layout_option_defs || {})) {
@@ -183,9 +1921,9 @@
           const lbl = document.createElement("span");
           lbl.textContent = def.label || key;
           const btn = document.createElement("button");
-          btn.className = "ghost";
+          btn.className = "btn-ghost";
           if (def.kind === "switch") {
-            btn.textContent = curVal ? "开" : "关";
+            btn.textContent = curVal ? "On" : "Off";
             btn.onclick = () => run("layout.option.set", { key, value: !curVal });
           } else {
             btn.textContent = String(curVal);
@@ -199,130 +1937,13 @@
           optBox.appendChild(row);
         }
       };
+
       host.on("v1.settings.changed", (s) => { latestSettings = s; renderSettings(); });
       host.on("v1.state.changed", (s) => { latestState = s; renderSettings(); });
       host.call("v1.settings.get", {}).then((s) => { latestSettings = s; renderSettings(); }).catch(() => {});
       host.call("v1.state.get", {}).then((s) => { latestState = s; renderSettings(); }).catch(() => {});
-    } else if (modName === "tabbar") {
-      root.innerHTML = `
-        <div class="topbar">
-          <strong style="font-size:13px">ewe · Sheepcote</strong>
-          <button class="ghost" id="b-side">侧边栏</button>
-          <button class="ghost" id="b-w1">Welcome</button>
-          <button class="ghost" id="b-w2">Architecture</button>
-          <div style="flex:1"></div>
-          <button class="ghost" id="b-main">main</button>
-          <button class="ghost" id="b-focus">focus (PaneFrame)</button>
-          <select class="ghost" id="b-picker" title="Theme Picker"></select>
-          <button class="ghost" id="b-pal">命令 (⌘⇧P)</button>
-          <button class="ghost" id="b-set">设置 (⌘,)</button>
-          <button id="b-edit">JSON</button>
-        </div>`;
-      document.getElementById("b-side").onclick = () => run("layout.toggle", { id: "sidebar" });
-      document.getElementById("b-w1").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-a" });
-      document.getElementById("b-w2").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-b" });
-      document.getElementById("b-main").onclick = () => run("layout.switch", { name: "main" });
-      document.getElementById("b-focus").onclick = () => run("layout.switch", { name: "focus" });
-      document.getElementById("b-pal").onclick = () => run("frame.open", { screen: "palette" });
-      document.getElementById("b-set").onclick = () => run("frame.open", { screen: "settings" });
-      document.getElementById("b-edit").onclick = () => run("host.openLayoutEditor", {});
-      const picker = document.getElementById("b-picker");
-      picker.onchange = () => run("theme.pick", { name: picker.value });
-      host.on("v1.state.changed", (s) => {
-        picker.innerHTML = (s.available_themes || []).map((t) => `<option value="${t}" ${t === s.theme_name ? "selected" : ""}>${t}</option>`).join("");
-      });
-    } else if (modName === "sidebar") {
-      root.innerHTML = `
-        <div class="sidebar">
-          <div class="muted"><strong>sidebar mod</strong>（.state/ 与 options）</div>
-          <button class="ghost" id="s-w1">📄 Welcome</button>
-          <button class="ghost" id="s-w2">🧱 Architecture</button>
-          <div class="muted" style="margin-top:6px">布局选项（也可在 Settings 调）</div>
-          <button class="ghost" id="opt-compact">紧凑侧边栏：关</button>
-          <button class="ghost" id="opt-density">画布密度：comfortable</button>
-          <div class="muted" style="margin-top:6px">点击状态（.state/）</div>
-          <button class="ghost" id="s-wide">加宽到 310px</button>
-          <button class="ghost" id="s-reset">重置 .state/</button>
-        </div>`;
-      let curOpts = { compactSidebar: false, density: "comfortable" };
-      document.getElementById("s-w1").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-a" });
-      document.getElementById("s-w2").onclick = () => run("stack.select", { stackId: "main-stack", blockId: "workspace-b" });
-      document.getElementById("opt-compact").onclick = () => run("layout.option.set", { key: "compactSidebar", value: !curOpts.compactSidebar });
-      document.getElementById("opt-density").onclick = () => run("layout.option.set", { key: "density", value: curOpts.density === "comfortable" ? "tight" : "comfortable" });
-      document.getElementById("s-wide").onclick = () => run("layout.resize", { id: "sidebar", px: 310 });
-      document.getElementById("s-reset").onclick = () => run("layout.state.reset", {});
-      host.on("v1.state.changed", (s) => {
-        if (!s?.layout_options) return;
-        curOpts = s.layout_options;
-        document.getElementById("opt-compact").textContent = `紧凑侧边栏：${curOpts.compactSidebar ? "开 (180px)" : "关"}`;
-        document.getElementById("opt-density").textContent = `画布密度：${curOpts.density || "comfortable"}`;
-      });
-    } else if (modName === "inspector") {
-      root.innerHTML = `
-        <div class="inspector">
-          <div style="display:flex;justify-content:space-between;align-items:center">
-            <strong>Floating Inspector</strong>
-            <span class="muted" id="ins-src">-</span>
-          </div>
-          <div class="muted" id="ins-state">.state/：未修改</div>
-          <div class="swatches" id="ins-swatches"></div>
-          <button class="ghost" id="ins-reset">清除当前布局 .state/</button>
-        </div>`;
-      document.getElementById("ins-reset").onclick = () => run("layout.state.reset", {});
-      host.on("v1.theme.changed", (t) => {
-        document.getElementById("ins-src").textContent = `${t.name} (${t.source})`;
-        const keys = ["background","canvas","chrome","surface","popover","border","accent","working","blocked","done"];
-        document.getElementById("ins-swatches").innerHTML = keys.map((k) =>
-          `<div class="swatch"><i style="background:${t.tokens[k]}"></i><span>${k}</span></div>`
-        ).join("");
-      });
-      host.on("v1.state.changed", (s) => {
-        document.getElementById("ins-state").textContent = `.state/ 点击覆盖：${s.has_click_state ? "已生效（持久化）" : "干净（跟随声明）"}`;
-      });
-    } else if (modName === "statusbar") {
-      root.innerHTML = `<div class="statusbar"><span id="st-left">连接中…</span><span id="st-right">就绪</span></div>`;
-      host.on("v1.state.changed", (s) => {
-        const stTag = s.has_click_state ? " · .state/ active" : "";
-        document.getElementById("st-left").textContent = `Layout: ${s.active_layout} · Theme: ${s.theme_name} (${s.theme_source})${stTag}`;
-        document.getElementById("st-right").textContent = s.last_error ? `⚠ ${s.last_error}` : "⌘⇧P 命令面板 · ⌘, 设置 · 右下悬停 Inspector";
-      });
-    } else {
-      let count = 0;
-      const docId = props.docId || "welcome";
-      root.innerHTML = `
-        <div class="ws">
-          <div class="card">
-            <div style="font-weight:600;font-size:14px">workspace mod · ${instanceId}</div>
-            <p class="muted">docId=${docId} · 状态语义色演示：</p>
-            <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
-              <span class="pill"><i class="dot" style="background:var(--nsh-working)"></i>working</span>
-              <span class="pill"><i class="dot" style="background:var(--nsh-done)"></i>done</span>
-              <span class="pill"><i class="dot" style="background:var(--nsh-blocked)"></i>blocked</span>
-            </div>
-            <p class="muted">跨布局保活计数：<strong id="cnt">0</strong></p>
-            <button id="inc">+1 验证跨布局保活</button>
-          </div>
-          <div class="card">
-            <div style="font-weight:600;font-size:14px">CoreEngine 能力桥接</div>
-            <button id="read">读取宿主文档 (${docId})</button>
-            <pre id="doc">点击按钮通过 v1.doc.read 读取...</pre>
-          </div>
-        </div>`;
-      document.getElementById("inc").onclick = () => {
-        count += 1;
-        document.getElementById("cnt").textContent = String(count);
-      };
-      document.getElementById("read").onclick = async () => {
-        try {
-          const doc = await host.call("v1.doc.read", { docId });
-          document.getElementById("doc").textContent = `${doc.title}\n\n${doc.content}`;
-        } catch (e) {
-          document.getElementById("doc").textContent = JSON.stringify(e, null, 2);
-        }
-      };
     }
 
-    host.call("v1.state.get", {}).catch(() => {});
     host.call("v1.theme.get", {}).then(applyThemeTokens).catch(() => {});
   </script>
 </body>
