@@ -1,12 +1,16 @@
+export type ButtonVariant = "ghost" | "surface" | "raised" | "accent" | "icon";
+
 export interface ButtonProps {
   label?: string;
   children?: any;
+  variant?: ButtonVariant;
   disabled?: boolean;
   selected?: boolean;
   busy?: boolean;
   class?: string;
   className?: string;
   style?: Record<string, any>;
+  hoverStyle?: Record<string, any>;
   onPress?: () => void;
   [key: string]: any;
 }
@@ -58,6 +62,7 @@ export interface SelectProps {
   searchPlaceholder?: string;
   cleanable?: boolean;
   disabled?: boolean;
+  trigger?: any;
   class?: string;
   className?: string;
   style?: Record<string, any>;

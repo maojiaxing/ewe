@@ -1,4 +1,4 @@
-import { split } from "nsh";
+import { split, Text, View } from "nsh";
 import { Select as NshSelect } from "nsh/base";
 import { theme } from "../theme";
 
@@ -18,6 +18,7 @@ export interface SelectProps {
   searchPlaceholder?: string;
   cleanable?: boolean;
   disabled?: boolean;
+  trigger?: any;
   class?: string;
   className?: string;
   style?: Record<string, any>;
@@ -26,21 +27,54 @@ export interface SelectProps {
 }
 
 /**
- * 主题化下拉选择框：基于 `nsh/base` 原生 `<Select />`，自动应用 `ewe` 表面色与边框色。
+ * 主题化下拉选择框：基于 `nsh/base` 原生 `<Select />`，内置默认触发器与浮层主题色。
  */
 export function Select(props: SelectProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["class", "className", "style"]);
+  const [local, rest] = split(props, ["class", "className", "style", "trigger"]);
+
+  const selectedLabel = () => {
+    const val = props.value;
+    const list = Array.isArray(props.items) ? props.items : [];
+    const matched = list.find((item) => item.value === (val ?? ""));
+    return matched?.title || props.placeholder || "Select";
+  };
+
+  const defaultTrigger = (
+    <View
+      class={local.class ?? local.className ?? "flex-row items-center gap-1.5 px-2 py-1 rounded-md"}
+      style={{
+        backgroundColor: "transparent",
+        ...local.style,
+      }}
+    >
+      <Text
+        class="text-xs"
+        style={{
+          color: props.value ? colors.foreground : colors.muted,
+        }}
+      >
+        {selectedLabel()}
+      </Text>
+      <Text class="text-xs" style={{ color: colors.dim }}>
+        ▾
+      </Text>
+    </View>
+  );
 
   return (
     <NshSelect
       {...rest}
-      class={local.class ?? local.className ?? "rounded-md border text-sm"}
-      style={{
-        backgroundColor: colors.surface,
-        color: colors.foreground,
+      trigger={local.trigger ?? defaultTrigger}
+      popupClass="rounded-lg border p-1"
+      popupStyle={{
+        backgroundColor: colors.popover,
         borderColor: colors.border,
-        ...local.style,
+      }}
+      itemClass="px-2.5 py-1.5 rounded-md"
+      itemStyle={{
+        color: colors.foreground,
+        fontSize: 13,
       }}
     />
   );

@@ -1,14 +1,14 @@
-import { host, mount, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme } from "ewe";
 import { Button, Input } from "ewe/ui";
 
 const COMMANDS = [
-  { label: "New Session", action: "agent.new" as const },
-  { label: "Search (⌘K)", name: "frame.open", args: { screen: "search" } },
-  { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
-  { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
-  { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },
-  { label: "Reset Layout State", name: "layout.state.reset", args: {} },
+  { label: "New Session", hint: "Agent", action: "agent.new" as const },
+  { label: "Search", hint: "⌘K", name: "frame.open", args: { screen: "search" } },
+  { label: "Toggle Sidebar", hint: "⌘B", name: "layout.toggle", args: { id: "sidebar" } },
+  { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
+  { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
+  { label: "Reset Layout State", hint: "Layout", name: "layout.state.reset", args: {} },
 ];
 
 function CommandPaletteFrame() {
@@ -31,31 +31,61 @@ function CommandPaletteFrame() {
 
   return (
     <View
-      class="flex-1 p-4 gap-2.5 rounded-xl border"
-      style={{
-        backgroundColor: colors.popover,
-        borderColor: colors.border,
-      }}
+      class="flex-1 flex-col"
+      style={{ backgroundColor: colors.popover }}
     >
-      <Text class="text-sm font-semibold" style={{ color: colors.foreground }}>
-        Command Palette
-      </Text>
-      <Input
-        value={query()}
-        placeholder="Type a command..."
-        onChangeText={(t: string) => query.set(t)}
-      />
-      <View class="flex-col gap-1.5">
-        {COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map(
-          (cmd) => (
-            <Button label={cmd.label} onPress={() => exec(cmd)} />
-          ),
-        )}
+      <View
+        class="flex-row items-center justify-between px-4 py-3 border-b gap-2"
+        style={{ borderColor: colors.border }}
+      >
+        <Input
+          value={query()}
+          placeholder="Type a command..."
+          onChangeText={(t: string) => query.set(t)}
+          class="flex-1 text-sm py-0.5"
+          style={{
+            backgroundColor: "transparent",
+            borderColor: "transparent",
+            borderWidth: 0,
+            color: colors.foreground,
+          }}
+        />
+        <Button
+          variant="icon"
+          label="×"
+          onPress={() => host.call("v1.command.run", { name: "frame.close", args: {} })}
+        />
       </View>
-      <Button
-        label="Close (Esc)"
-        onPress={() => host.call("v1.command.run", { name: "frame.close", args: {} })}
-      />
+
+      <Scroll class="flex-1">
+        <View class="flex-col p-2 gap-0.5">
+          {COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map(
+            (cmd) => (
+              <Button
+                variant="ghost"
+                class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
+                onPress={() => exec(cmd)}
+              >
+                <Text class="text-sm" style={{ color: colors.foreground }}>
+                  {cmd.label}
+                </Text>
+                <Text class="text-xs" style={{ color: colors.dim }}>
+                  {cmd.hint}
+                </Text>
+              </Button>
+            ),
+          )}
+        </View>
+      </Scroll>
+
+      <View
+        class="flex-row items-center justify-between px-4 py-2 border-t"
+        style={{ borderColor: colors.border }}
+      >
+        <Text class="text-xs" style={{ color: colors.dim }}>
+          Command Palette · Esc to close
+        </Text>
+      </View>
     </View>
   );
 }

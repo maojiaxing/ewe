@@ -1,4 +1,4 @@
-import { host, mount, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text, View } from "nsh";
 import { theme } from "ewe";
 import { Button, Input } from "ewe/ui";
 
@@ -111,10 +111,9 @@ function SearchFrameMod() {
 
   return (
     <View
-      class="flex-1 flex-col rounded-2xl border"
+      class="flex-1 flex-col"
       style={{
         backgroundColor: colors.popover,
-        borderColor: colors.border,
       }}
     >
       {/* Header: Search input + close */}
@@ -124,48 +123,82 @@ function SearchFrameMod() {
             value={query()}
             placeholder="Search"
             onChangeText={(t: string) => query.set(t)}
+            class="w-full text-sm py-1"
             style={{
-              backgroundColor: colors.popover,
-              borderColor: colors.popover,
+              backgroundColor: "transparent",
+              borderColor: "transparent",
+              borderWidth: 0,
               color: colors.foreground,
             }}
           />
         </View>
-        <Button label="×" onPress={close} />
+        <Button variant="icon" label="×" onPress={close} />
       </View>
 
       {/* Category tabs */}
       <View
-        class="flex-row items-center px-4 pb-3 gap-1.5 border-b"
+        class="flex-row items-center px-4 pb-2.5 gap-1 border-b"
         style={{ borderColor: colors.border }}
       >
-        {TABS.map((tab) => (
-          <Button label={tab} selected={activeTab() === tab} onPress={() => activeTab.set(tab)} />
-        ))}
+        {TABS.map((tab) => {
+          const isActive = activeTab() === tab;
+          return (
+            <Button
+              variant="ghost"
+              class="px-2.5 py-1 rounded-md flex-row items-center justify-center"
+              style={{
+                backgroundColor: isActive ? colors.raised : "transparent",
+              }}
+              onPress={() => activeTab.set(tab)}
+            >
+              <Text
+                class="text-xs font-medium"
+                style={{ color: isActive ? colors.foreground : colors.muted }}
+              >
+                {tab}
+              </Text>
+            </Button>
+          );
+        })}
       </View>
 
       {/* Results body */}
-      <View class="flex-1 flex-col p-4 gap-2">
-        {results().length === 0 ? (
-          <View class="flex-1 flex-col items-center justify-center gap-3">
-            <Text class="text-sm" style={{ color: colors.muted }}>
-              {activeTab() === "All" ? "No results found" : `No results in ${activeTab()}`}
-            </Text>
-            {activeTab() !== "All" ? (
-              <Button label="Search all" onPress={() => activeTab.set("All")} />
-            ) : null}
-          </View>
-        ) : (
-          <View class="flex-col gap-1.5">
-            {results().map((item) => (
+      <Scroll class="flex-1">
+        <View class="flex-1 flex-col p-3 gap-1">
+          {results().length === 0 ? (
+            <View class="flex-1 flex-col items-center justify-center py-12 gap-3">
+              <Text class="text-sm" style={{ color: colors.muted }}>
+                {activeTab() === "All" ? "No results found" : `No results in ${activeTab()}`}
+              </Text>
+              {activeTab() !== "All" ? (
+                <Button variant="raised" label="Search all" onPress={() => activeTab.set("All")} />
+              ) : null}
+            </View>
+          ) : (
+            results().map((item) => (
               <Button
-                label={`${item.title}${item.subtitle ? ` · ${item.subtitle}` : ""}`}
+                variant="ghost"
+                class="w-full px-3 py-2 rounded-lg flex-col items-start gap-0.5"
                 onPress={item.onSelect}
-              />
-            ))}
-          </View>
-        )}
-      </View>
+              >
+                <View class="w-full flex-row items-center justify-between gap-2">
+                  <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                    {item.title}
+                  </Text>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    {item.kind}
+                  </Text>
+                </View>
+                {item.subtitle ? (
+                  <Text class="text-xs" numberOfLines={1} style={{ color: colors.muted }}>
+                    {item.subtitle}
+                  </Text>
+                ) : null}
+              </Button>
+            ))
+          )}
+        </View>
+      </Scroll>
 
       {/* Footer keyboard hints */}
       <View
@@ -175,7 +208,7 @@ function SearchFrameMod() {
         <Text class="text-xs" style={{ color: colors.dim }}>
           Close [Esc] · Change type [← →] · Filters [/]
         </Text>
-        <Button label="Compose [Tab]" onPress={composeNew} />
+        <Button variant="ghost" label="Compose [Tab]" onPress={composeNew} />
       </View>
     </View>
   );

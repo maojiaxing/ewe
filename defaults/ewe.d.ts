@@ -64,15 +64,19 @@ declare module "ewe" {
    */
   export function themeMeta(): ThemeMeta;
 
+  export type ButtonVariant = "ghost" | "surface" | "raised" | "accent" | "icon";
+
   export interface ButtonProps {
     label?: string;
     children?: any;
+    variant?: ButtonVariant;
     disabled?: boolean;
     selected?: boolean;
     busy?: boolean;
     class?: string;
     className?: string;
     style?: Record<string, any>;
+    hoverStyle?: Record<string, any>;
     onPress?: () => void;
     [key: string]: any;
   }
@@ -124,6 +128,7 @@ declare module "ewe" {
     searchPlaceholder?: string;
     cleanable?: boolean;
     disabled?: boolean;
+    trigger?: any;
     class?: string;
     className?: string;
     style?: Record<string, any>;
@@ -209,15 +214,19 @@ declare module "ewe/theme" {
 }
 
 declare module "ewe/ui" {
+  export type ButtonVariant = "ghost" | "surface" | "raised" | "accent" | "icon";
+
   export interface ButtonProps {
     label?: string;
     children?: any;
+    variant?: ButtonVariant;
     disabled?: boolean;
     selected?: boolean;
     busy?: boolean;
     class?: string;
     className?: string;
     style?: Record<string, any>;
+    hoverStyle?: Record<string, any>;
     onPress?: () => void;
     [key: string]: any;
   }
@@ -269,6 +278,7 @@ declare module "ewe/ui" {
     searchPlaceholder?: string;
     cleanable?: boolean;
     disabled?: boolean;
+    trigger?: any;
     class?: string;
     className?: string;
     style?: Record<string, any>;

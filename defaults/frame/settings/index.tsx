@@ -17,35 +17,61 @@ function SettingsFrameMod() {
   const run = (name: string, args: Record<string, unknown> = {}) =>
     host.call("v1.command.run", { name, args });
 
+  const renderSettingRow = (label: string, value: string, onPress: () => void) => (
+    <Button
+      variant="ghost"
+      class="w-full px-3 py-2.5 rounded-lg flex-row items-center justify-between"
+      style={{ backgroundColor: colors.surface }}
+      onPress={onPress}
+    >
+      <Text class="text-sm" style={{ color: colors.foreground }}>
+        {label}
+      </Text>
+      <Text class="text-xs font-medium" style={{ color: colors.accent }}>
+        {value}
+      </Text>
+    </Button>
+  );
+
   return (
     <View
-      class="flex-1 p-4 gap-3 rounded-xl border"
-      style={{
-        backgroundColor: colors.popover,
-        borderColor: colors.border,
-      }}
+      class="flex-1 flex-col p-5 gap-4"
+      style={{ backgroundColor: colors.popover }}
     >
-      <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
-        Settings
-      </Text>
-      <Text class="text-xs" style={{ color: colors.muted }}>
-        Layout: {state().active_layout ?? "main"} · Theme: {state().theme_name ?? "night"}
-      </Text>
-      <Button
-        label={`Appearance: ${settings().appearance ?? "dark"}`}
-        onPress={() => run("theme.toggle", {})}
-      />
-      <Button
-        label={`Copy on select: ${settings().copy_on_select ? "On" : "Off"}`}
-        onPress={() => setGlobal("copy_on_select", !settings().copy_on_select)}
-      />
-      <Button
-        label={`Line height: ${settings().line_height ?? 1.45}`}
-        onPress={() =>
-          setGlobal("line_height", (settings().line_height ?? 1.45) >= 1.4 ? 1.2 : 1.45)
-        }
-      />
-      <Button label="Close (Esc)" onPress={() => run("frame.close", {})} />
+      <View class="flex-row items-center justify-between">
+        <View class="flex-col gap-0.5">
+          <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
+            Settings
+          </Text>
+          <Text class="text-xs" style={{ color: colors.dim }}>
+            Layout: {state().active_layout ?? "main"} · Theme: {state().theme_name ?? "night"}
+          </Text>
+        </View>
+        <Button variant="icon" label="×" onPress={() => run("frame.close", {})} />
+      </View>
+
+      <View class="flex-1 flex-col gap-2">
+        {renderSettingRow(
+          "Appearance",
+          settings().appearance ?? "dark",
+          () => run("theme.toggle", {}),
+        )}
+        {renderSettingRow(
+          "Copy on select",
+          settings().copy_on_select ? "On" : "Off",
+          () => setGlobal("copy_on_select", !settings().copy_on_select),
+        )}
+        {renderSettingRow(
+          "Line height",
+          String(settings().line_height ?? 1.45),
+          () =>
+            setGlobal("line_height", (settings().line_height ?? 1.45) >= 1.4 ? 1.2 : 1.45),
+        )}
+      </View>
+
+      <View class="flex-row justify-end">
+        <Button variant="raised" label="Done" onPress={() => run("frame.close", {})} />
+      </View>
     </View>
   );
 }

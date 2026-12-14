@@ -1,5 +1,5 @@
-import { host, mount, signal, Text, View } from "nsh";
-import { theme } from "ewe";
+import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { theme, themeMeta } from "ewe";
 import { Button, Input } from "ewe/ui";
 
 type SessionSummary = {
@@ -82,6 +82,35 @@ function SidebarMod() {
     await refresh();
   };
 
+  const renderNavRow = (
+    icon: string,
+    label: string,
+    isActive: boolean,
+    onPress: () => void,
+  ) => (
+    <Button
+      variant="ghost"
+      class="w-full h-8 px-2.5 rounded-lg flex-row items-center justify-start gap-2.5"
+      style={{
+        backgroundColor: isActive ? colors.hover : "transparent",
+      }}
+      onPress={onPress}
+    >
+      <Text
+        class="text-xs w-4 text-center"
+        style={{ color: isActive ? colors.foreground : colors.muted }}
+      >
+        {icon}
+      </Text>
+      <Text
+        class="text-sm"
+        style={{ color: isActive ? colors.foreground : colors.muted }}
+      >
+        {label}
+      </Text>
+    </Button>
+  );
+
   refresh();
 
   return (
@@ -93,85 +122,201 @@ function SidebarMod() {
       }}
     >
       {/* Top utility bar */}
-      <View class="flex-row items-center justify-between px-2.5 pt-2.5 pb-1.5 gap-1">
-        <View class="flex-row items-center gap-1">
-          <Button label="≡" onPress={() => run("frame.open", { screen: "palette" })} />
-          <Button label="◫" onPress={() => run("layout.toggle", { id: "sidebar" })} />
+      <View class="flex-row items-center justify-between px-2.5 pt-2.5 pb-2 gap-1.5">
+        <View class="flex-row items-center gap-0.5">
+          <Button
+            variant="icon"
+            label="≡"
+            onPress={() => run("frame.open", { screen: "palette" })}
+          />
+          <Button
+            variant="icon"
+            label="◫"
+            onPress={() => run("layout.toggle", { id: "sidebar" })}
+          />
         </View>
         <View
-          class="flex-row items-center rounded-lg p-0.5 border"
+          class="flex-row items-center rounded-lg p-0.5 border gap-0.5"
           style={{
             backgroundColor: colors.surface,
             borderColor: colors.border,
           }}
         >
-          <Button label="Chat" onPress={() => mode.set("chat")} />
-          <Button label="</>" onPress={() => mode.set("code")} />
+          <Button
+            variant="ghost"
+            class="h-6 px-2 rounded-md flex-row items-center justify-center"
+            style={{
+              backgroundColor: mode() === "chat" ? colors.popover : "transparent",
+            }}
+            onPress={() => mode.set("chat")}
+          >
+            <Text
+              class="text-xs font-medium"
+              style={{ color: mode() === "chat" ? colors.foreground : colors.dim }}
+            >
+              Chat
+            </Text>
+          </Button>
+          <Button
+            variant="ghost"
+            class="h-6 px-2 rounded-md flex-row items-center justify-center"
+            style={{
+              backgroundColor: mode() === "code" ? colors.popover : "transparent",
+            }}
+            onPress={() => mode.set("code")}
+          >
+            <Text
+              class="text-xs font-medium"
+              style={{ color: mode() === "code" ? colors.foreground : colors.dim }}
+            >
+              {"</>"}
+            </Text>
+          </Button>
         </View>
       </View>
 
       {/* Primary navigation */}
-      <View class="flex-col px-2 py-1 gap-1">
-        <Button label="+ New" onPress={startNewSession} />
-        <Button label="Search" onPress={() => run("frame.open", { screen: "search" })} />
+      <View class="flex-col px-2 pt-1 pb-1.5 gap-0.5">
         <Button
-          label="Projects"
-          onPress={() => activeNav.set(activeNav() === "projects" ? "chat" : "projects")}
-        />
-        <Button label="Artifacts" onPress={() => activeNav.set("artifacts")} />
-        <Button label="Scheduled" onPress={() => activeNav.set("scheduled")} />
-        <Button label="Plugins" onPress={() => activeNav.set("plugins")} />
+          variant="raised"
+          class="w-full h-9 px-2.5 mb-1 rounded-lg border flex-row items-center justify-start gap-2.5"
+          onPress={startNewSession}
+        >
+          <Text class="text-sm font-medium w-4 text-center" style={{ color: colors.foreground }}>
+            +
+          </Text>
+          <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+            New
+          </Text>
+        </Button>
+
+        {renderNavRow("⌕", "Search", false, () => run("frame.open", { screen: "search" }))}
+        {renderNavRow("◰", "Projects", activeNav() === "projects", () =>
+          activeNav.set(activeNav() === "projects" ? "chat" : "projects"),
+        )}
+        {renderNavRow("◈", "Artifacts", activeNav() === "artifacts", () =>
+          activeNav.set("artifacts"),
+        )}
+        {renderNavRow("◷", "Scheduled", activeNav() === "scheduled", () =>
+          activeNav.set("scheduled"),
+        )}
+        {renderNavRow("⌘", "Plugins", activeNav() === "plugins", () =>
+          activeNav.set("plugins"),
+        )}
       </View>
 
       {/* Inline Projects panel */}
       {activeNav() === "projects" ? (
-        <View class="flex-col px-3 py-2 gap-1.5">
-          <Text class="text-xs font-semibold" style={{ color: colors.muted }}>
+        <View
+          class="flex-col px-2.5 py-2 gap-1.5 border-b"
+          style={{ borderColor: colors.border }}
+        >
+          <Text class="text-xs font-medium" style={{ color: colors.dim }}>
             Projects ({projects().length})
           </Text>
           <Input
             value={newProjectName()}
             placeholder="New project name..."
+            class="px-2.5 py-1.5 rounded-lg border text-xs"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
             onChangeText={(t: string) => newProjectName.set(t)}
             onSubmit={addQuickProject}
           />
-          <Button label="+ Create" onPress={addQuickProject} />
+          <Button
+            variant="raised"
+            class="px-2.5 py-1 rounded-md border flex-row items-center justify-center"
+            label="+ Create"
+            onPress={addQuickProject}
+          />
         </View>
       ) : null}
 
       {/* Recents */}
-      <View class="flex-1 flex-col px-3 pt-3 gap-1.5">
-        <Button
-          label={recentsOpen() ? "Recents ⌄" : "Recents ›"}
-          onPress={() => recentsOpen.update((v) => !v)}
-        />
-        <Button label="View all" onPress={() => run("frame.open", { screen: "search" })} />
-        {recentsOpen() ? (
-          sessions().length === 0 ? (
-            <Text class="text-xs mt-1" style={{ color: colors.dim }}>
-              Sessions you start will show up here.
+      <Scroll class="flex-1">
+        <View class="flex-col px-3 pt-3.5 pb-2.5 gap-1">
+          <Button
+            variant="ghost"
+            class="px-1 py-0.5 rounded-md flex-row items-center justify-start gap-1"
+            onPress={() => recentsOpen.update((v) => !v)}
+          >
+            <Text class="text-xs" style={{ color: colors.dim }}>
+              {recentsOpen() ? "Recents ⌄" : "Recents ›"}
             </Text>
-          ) : (
-            <View class="flex-col gap-1 mt-1">
-              {sessions().map((item) => (
-                <Button
-                  label={item.title || item.id}
-                  selected={activeConversationId() === item.id}
-                  onPress={() => openSession(item.id)}
-                />
-              ))}
-            </View>
-          )
-        ) : null}
-      </View>
+          </Button>
+          <Button
+            variant="ghost"
+            class="px-1 py-0.5 rounded-md flex-row items-center justify-start"
+            onPress={() => run("frame.open", { screen: "search" })}
+          >
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              View all
+            </Text>
+          </Button>
+          {recentsOpen() ? (
+            sessions().length === 0 ? (
+              <Text class="text-xs mt-2 px-1" style={{ color: colors.dim }}>
+                Sessions you start will show up here.
+              </Text>
+            ) : (
+              <View class="flex-col gap-0.5 mt-1.5">
+                {sessions().map((item) => {
+                  const isActive = activeConversationId() === item.id;
+                  return (
+                    <Button
+                      variant="ghost"
+                      class="w-full h-8 px-2 rounded-md flex-row items-center justify-start"
+                      style={{
+                        backgroundColor: isActive ? colors.raised : "transparent",
+                      }}
+                      onPress={() => openSession(item.id)}
+                    >
+                      <Text
+                        class="text-xs"
+                        numberOfLines={1}
+                        style={{ color: isActive ? colors.foreground : colors.muted }}
+                      >
+                        {item.title || item.id}
+                      </Text>
+                    </Button>
+                  );
+                })}
+              </View>
+            )
+          ) : null}
+        </View>
+      </Scroll>
 
       {/* Bottom account / settings footer */}
       <View
-        class="flex-row items-center justify-between px-3 py-2.5 border-t"
+        class="flex-row items-center justify-between px-2.5 py-2 border-t gap-1"
         style={{ borderColor: colors.border }}
       >
-        <Button label="ewe" onPress={() => run("frame.open", { screen: "settings" })} />
-        <Button label="Theme" onPress={() => run("theme.toggle", {})} />
+        <Button
+          variant="ghost"
+          class="flex-1 px-1.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+          onPress={() => run("frame.open", { screen: "settings" })}
+        >
+          <View
+            class="w-5 h-5 rounded-full items-center justify-center"
+            style={{ backgroundColor: "#2e8b7d" }}
+          >
+            <Text class="text-xs font-semibold" style={{ color: "#ffffff" }}>
+              E
+            </Text>
+          </View>
+          <Text class="text-sm" style={{ color: colors.foreground }}>
+            ewe
+          </Text>
+        </Button>
+        <Button
+          variant="icon"
+          label={themeMeta().is_dark ? "☀" : "☾"}
+          onPress={() => run("theme.toggle", {})}
+        />
       </View>
     </View>
   );

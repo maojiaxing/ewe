@@ -1,4 +1,5 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { TextView } from "nsh/base";
 import { theme } from "ewe";
 import { Button, Input, Select } from "ewe/ui";
 
@@ -114,6 +115,8 @@ function ChatboxMod() {
   const inspectorOpen = signal(true);
   const instructionsOpen = signal(false);
   const instructionsDraft = signal("");
+  const expandedTraces = signal<Record<string, boolean>>({});
+  const expandedSteps = signal<Record<string, boolean>>({});
   const conversation = signal<Conversation>({
     id: (host.params?.conversationId as string) || "session-1",
     permission_mode: "manual",
@@ -130,6 +133,14 @@ function ChatboxMod() {
   const selectedBotTag = signal<string | null>(null);
   const draft = signal("");
   const sending = signal(false);
+
+  const toggleTrace = (msgId: string) => {
+    expandedTraces.update((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
+  };
+
+  const toggleStep = (stepKey: string) => {
+    expandedSteps.update((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }));
+  };
 
   const applyAgentState = (payload: any) => {
     const conv = payload?.conversation ?? (payload?.id ? payload : null);
@@ -255,71 +266,348 @@ function ChatboxMod() {
 
   const isRunning = () => sending() || conversation().turn_state === "running";
 
-  const renderComposer = (docked: boolean) => (
-    <View class="flex-col w-full gap-2">
-      <View
-        class="flex-col rounded-2xl border p-3 gap-2"
-        style={{
-          backgroundColor: colors.raised,
-          borderColor: colors.border,
-        }}
-      >
-        <Input
-          multiline
-          value={draft()}
-          placeholder={docked ? "Type / for commands" : "How can I help you today? (@bot to mention)"}
-          onChangeText={(t: string) => draft.set(t)}
-          onSubmit={sendMessage}
-          style={{
-            backgroundColor: colors.raised,
-            color: colors.foreground,
-            borderColor: colors.raised,
-          }}
-        />
-        <View class="flex-row items-center justify-between">
-          <Button
-            label="+"
-            onPress={() => {
-              const cur = draft();
-              if (!cur.startsWith("/")) draft.set(`/${cur}`);
-            }}
-          />
-          {isRunning() ? (
-            <Button label="■" onPress={cancelTurn} />
-          ) : (
-            <Button label="↑" onPress={sendMessage} />
-          )}
-        </View>
-      </View>
+  const markdownStyles = () => ({
+    root: { color: colors.foreground, fontSize: 14, lineHeight: 23 },
+    paragraph: { color: colors.foreground },
+    heading1: { color: colors.foreground, fontSize: 17, fontWeight: "600" },
+    heading2: { color: colors.foreground, fontSize: 15.5, fontWeight: "600" },
+    heading3: { color: colors.foreground, fontSize: 14.5, fontWeight: "600" },
+    strong: { color: colors.foreground, fontWeight: "600" },
+    blockquote: { borderColor: colors.input, color: colors.muted },
+    listMarker: { color: colors.dim },
+    link: { color: colors.accent },
+    code: {
+      backgroundColor: colors.raised,
+      color: colors.foreground,
+      borderRadius: 5,
+      paddingHorizontal: 5,
+      fontSize: 12.5,
+    },
+    codeBlock: {
+      backgroundColor: colors.surface,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: 12,
+    },
+    codeBlockCode: {
+      color: colors.foreground,
+      fontSize: 12.5,
+      lineHeight: 20,
+    },
+  });
 
-      <View class="flex-row items-center justify-between px-1 gap-2">
-        {!docked ? (
-          <Select
-            items={projectOptions()}
-            value={selectedProjectId() ?? null}
-            placeholder="Project or folder"
-            onChange={(val: string | null) => selectedProjectId.set(val || null)}
+  const renderPermissionSwitch = () => {
+    const isAuto = conversation().permission_mode === "auto";
+    return (
+      <Button
+        variant="ghost"
+        class="px-1.5 py-0.5 rounded-md flex-row items-center gap-1.5"
+        onPress={togglePermissionMode}
+      >
+        <View
+          class="w-7 h-4 rounded-full flex-row items-center px-0.5"
+          style={{
+            backgroundColor: isAuto ? colors.done : colors.input,
+            justifyContent: isAuto ? "flex-end" : "flex-start",
+          }}
+        >
+          <View
+            class="w-3 h-3 rounded-full"
+            style={{ backgroundColor: isAuto ? "#ffffff" : colors.muted }}
           />
-        ) : (
-          <View class="flex-1" />
-        )}
-        <View class="flex-row items-center gap-2">
-          <Select
-            items={modelOptions()}
-            value={selectedBotTag() ?? null}
-            placeholder="Default model"
-            onChange={(val: string | null) => selectedBotTag.set(val || null)}
-          />
-          {docked ? (
+        </View>
+        <Text
+          class="text-xs font-medium"
+          style={{ color: isAuto ? colors.done : colors.accent }}
+        >
+          {isAuto ? "Auto" : "Manual"}
+        </Text>
+      </Button>
+    );
+  };
+
+  const renderComposer = (docked: boolean) => {
+    const hasDraft = draft().trim().length > 0;
+    return (
+      <View class="flex-col w-full gap-1.5">
+        {docked ? (
+          <View
+            class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
+            style={{
+              backgroundColor: colors.raised,
+              borderColor: colors.border,
+            }}
+          >
             <Button
-              label={conversation().permission_mode === "auto" ? "Auto" : "Manual"}
-              onPress={togglePermissionMode}
+              variant="icon"
+              label="+"
+              onPress={() => {
+                const cur = draft();
+                if (!cur.startsWith("/")) draft.set(`/${cur}`);
+              }}
             />
-          ) : null}
+            <Input
+              multiline
+              value={draft()}
+              placeholder="Type / for commands"
+              onChangeText={(t: string) => draft.set(t)}
+              onSubmit={sendMessage}
+              class="flex-1 text-sm py-0.5"
+              style={{
+                backgroundColor: "transparent",
+                borderColor: "transparent",
+                borderWidth: 0,
+                color: colors.foreground,
+              }}
+            />
+            {isRunning() ? (
+              <Button
+                variant="accent"
+                class="w-7 h-7 rounded-lg flex-row items-center justify-center"
+                label="■"
+                onPress={cancelTurn}
+              />
+            ) : (
+              <Button
+                variant="accent"
+                class="w-7 h-7 rounded-lg flex-row items-center justify-center"
+                style={{ opacity: hasDraft ? 1 : 0.45 }}
+                label="↑"
+                onPress={sendMessage}
+              />
+            )}
+          </View>
+        ) : (
+          <View
+            class="flex-col rounded-2xl border p-3.5 gap-2.5"
+            style={{
+              backgroundColor: colors.raised,
+              borderColor: colors.border,
+            }}
+          >
+            <Input
+              multiline
+              value={draft()}
+              placeholder="How can I help you today? (@bot to mention)"
+              onChangeText={(t: string) => draft.set(t)}
+              onSubmit={sendMessage}
+              class="w-full text-sm min-h-11"
+              style={{
+                backgroundColor: "transparent",
+                borderColor: "transparent",
+                borderWidth: 0,
+                color: colors.foreground,
+              }}
+            />
+            <View class="flex-row items-center justify-between">
+              <Button
+                variant="icon"
+                label="+"
+                onPress={() => {
+                  const cur = draft();
+                  if (!cur.startsWith("/")) draft.set(`/${cur}`);
+                }}
+              />
+              {isRunning() ? (
+                <Button
+                  variant="accent"
+                  class="w-8 h-8 rounded-lg flex-row items-center justify-center"
+                  label="■"
+                  onPress={cancelTurn}
+                />
+              ) : (
+                <Button
+                  variant="accent"
+                  class="w-8 h-8 rounded-lg flex-row items-center justify-center"
+                  style={{ opacity: hasDraft ? 1 : 0.45 }}
+                  label="↑"
+                  onPress={sendMessage}
+                />
+              )}
+            </View>
+          </View>
+        )}
+
+        <View class="flex-row items-center justify-between px-1 pt-0.5 gap-2">
+          {!docked ? (
+            <Select
+              items={projectOptions()}
+              value={selectedProjectId() ?? null}
+              placeholder="Project or folder"
+              onChange={(val: string | null) => selectedProjectId.set(val || null)}
+            />
+          ) : (
+            <View class="flex-1" />
+          )}
+          <View class="flex-row items-center gap-2.5">
+            <Select
+              items={modelOptions()}
+              value={selectedBotTag() ?? null}
+              placeholder="Default model"
+              onChange={(val: string | null) => selectedBotTag.set(val || null)}
+            />
+            {docked ? renderPermissionSwitch() : null}
+          </View>
         </View>
       </View>
-    </View>
-  );
+    );
+  };
+
+  const renderMessage = (m: ChatMessage) => {
+    if (m.role === "user") {
+      return (
+        <View class="w-full flex-row justify-end">
+          <View
+            class="px-4 py-2.5 rounded-2xl border"
+            style={{
+              maxWidth: 560,
+              backgroundColor: colors.raised,
+              borderColor: colors.border,
+            }}
+          >
+            <Text class="text-sm" style={{ color: colors.foreground, lineHeight: 22 }}>
+              {m.content}
+            </Text>
+          </View>
+        </View>
+      );
+    }
+
+    const traceOpen = Boolean(expandedTraces()[m.id]);
+
+    return (
+      <View class="w-full flex-col gap-2">
+        {m.steps && m.steps.length > 0 ? (
+          <View class="flex-col gap-1">
+            <Button
+              variant="ghost"
+              class="px-1.5 py-1 rounded-md flex-row items-center justify-start gap-1.5"
+              onPress={() => toggleTrace(m.id)}
+            >
+              <Text class="text-xs" style={{ color: colors.muted }}>
+                {summarizeToolSteps(m.steps)} {traceOpen ? "⌄" : "›"}
+              </Text>
+            </Button>
+
+            {traceOpen ? (
+              <View
+                class="flex-col gap-1.5 ml-1.5 pl-3.5 py-1 border-l"
+                style={{ borderColor: colors.border }}
+              >
+                {m.steps.map((st, idx) => {
+                  const stepKey = `${m.id}:${idx}`;
+                  const hasPanel = Boolean(st.command || st.output || st.detail);
+                  const stepExpanded = hasPanel && Boolean(expandedSteps()[stepKey]);
+                  const status = (st.status || "done").toLowerCase();
+                  const statusColor =
+                    status === "failed" || status === "error"
+                      ? colors.blocked
+                      : status === "running"
+                        ? colors.working
+                        : colors.dim;
+
+                  return (
+                    <View
+                      class={
+                        stepExpanded
+                          ? "flex-col rounded-lg border p-2.5 gap-2"
+                          : "flex-col"
+                      }
+                      style={
+                        stepExpanded
+                          ? {
+                              backgroundColor: colors.surface,
+                              borderColor:
+                                status === "failed" || status === "error"
+                                  ? colors.blocked
+                                  : colors.border,
+                            }
+                          : {}
+                      }
+                    >
+                      <Button
+                        variant="ghost"
+                        class="px-1.5 py-0.5 rounded-md flex-row items-center justify-start gap-1.5 flex-wrap"
+                        onPress={() => {
+                          if (hasPanel) toggleStep(stepKey);
+                        }}
+                      >
+                        <Text class="text-xs" style={{ color: colors.dim }}>
+                          {st.label}
+                        </Text>
+                        {st.target ? (
+                          <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                            {st.target}
+                          </Text>
+                        ) : null}
+                        {st.meta ? (
+                          <Text class="text-xs" style={{ color: colors.dim }}>
+                            {st.meta.startsWith("(") ? st.meta : `· ${st.meta}`}
+                          </Text>
+                        ) : null}
+                        {status === "failed" || status === "error" ? (
+                          <Text class="text-xs font-medium" style={{ color: statusColor }}>
+                            Failed
+                          </Text>
+                        ) : status === "blocked" ? (
+                          <Text class="text-xs" style={{ color: statusColor }}>
+                            Blocked
+                          </Text>
+                        ) : status === "running" ? (
+                          <Text class="text-xs font-medium" style={{ color: statusColor }}>
+                            Running…
+                          </Text>
+                        ) : null}
+                        {hasPanel ? (
+                          <Text class="text-xs" style={{ color: colors.dim }}>
+                            {stepExpanded ? "⌄" : "›"}
+                          </Text>
+                        ) : null}
+                      </Button>
+
+                      {stepExpanded ? (
+                        <View class="flex-col gap-1.5">
+                          {st.command ? (
+                            <View
+                              class="px-3 py-2 rounded-lg border flex-row items-start gap-2"
+                              style={{
+                                backgroundColor: colors.background,
+                                borderColor: colors.border,
+                              }}
+                            >
+                              <Text class="text-xs font-mono" style={{ color: colors.dim }}>
+                                $
+                              </Text>
+                              <Text class="text-xs font-mono flex-1" style={{ color: colors.foreground }}>
+                                {st.command}
+                              </Text>
+                            </View>
+                          ) : null}
+                          {st.output ? (
+                            <Text class="text-xs font-mono px-1" style={{ color: colors.muted }}>
+                              {st.output}
+                            </Text>
+                          ) : null}
+                          {st.detail ? (
+                            <Text class="text-xs px-1" style={{ color: colors.muted }}>
+                              {st.detail}
+                            </Text>
+                          ) : null}
+                        </View>
+                      ) : null}
+                    </View>
+                  );
+                })}
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
+        <TextView markdown={m.content} selectable styles={markdownStyles()} />
+      </View>
+    );
+  };
 
   refresh();
 
@@ -331,12 +619,13 @@ function ChatboxMod() {
       {/* Top chrome when sidebar is collapsed or session active */}
       {sidebarHidden() || conversation().messages.length > 0 ? (
         <View
-          class="flex-row items-center justify-between px-4 py-2.5 border-b"
+          class="h-11 flex-row items-center justify-between px-4 border-b"
           style={{ borderColor: colors.border }}
         >
           <View class="flex-row items-center gap-2">
             {sidebarHidden() ? (
               <Button
+                variant="icon"
                 label="◫"
                 onPress={() =>
                   host.call("v1.command.run", {
@@ -352,7 +641,8 @@ function ChatboxMod() {
           </View>
           {conversation().messages.length > 0 ? (
             <Button
-              label={inspectorOpen() ? "Hide Panel" : "Show Panel"}
+              variant="icon"
+              label={inspectorOpen() ? "◨" : "◧"}
               onPress={() => inspectorOpen.update((v) => !v)}
             />
           ) : null}
@@ -360,7 +650,7 @@ function ChatboxMod() {
       ) : null}
 
       {conversation().messages.length === 0 ? (
-        <View class="flex-1 flex-col items-center justify-center px-6">
+        <View class="flex-1 flex-col items-center justify-center px-6 pb-12">
           <View class="flex-col items-center w-full gap-6" style={{ maxWidth: 680 }}>
             <View class="flex-row items-center gap-3">
               <Text class="text-3xl font-bold" style={{ color: colors.accent }}>
@@ -376,144 +666,194 @@ function ChatboxMod() {
       ) : (
         <View class="flex-1 flex-row">
           {/* Left chat thread */}
-          <View class="flex-1 flex-col items-center px-6 pb-4">
+          <View class="flex-1 flex-col items-center">
             <Scroll class="flex-1 w-full">
-              <View class="flex-col w-full gap-3 py-3" style={{ maxWidth: 760 }}>
-                {conversation().messages.map((m) => (
-                  <View
-                    class="p-3 rounded-xl gap-1"
-                    style={{
-                      backgroundColor: m.role === "user" ? colors.raised : colors.background,
-                    }}
-                  >
-                    {m.steps && m.steps.length > 0 ? (
-                      <View class="flex-col gap-1">
-                        <Text class="text-xs" style={{ color: colors.dim }}>
-                          {summarizeToolSteps(m.steps)} ›
-                        </Text>
-                        {m.steps.map((st) => (
-                          <Text class="text-xs" style={{ color: colors.muted }}>
-                            {st.label}
-                            {st.target ? ` ${st.target}` : ""}
-                            {st.meta ? (st.meta.startsWith("(") ? ` ${st.meta}` : ` · ${st.meta}`) : ""}
-                            {st.status === "failed" ? " Failed" : st.status === "blocked" ? " Blocked" : ""}
-                          </Text>
-                        ))}
-                      </View>
-                    ) : null}
-                    <Text class="text-sm" style={{ color: colors.foreground }}>
-                      {m.content}
-                    </Text>
-                  </View>
-                ))}
+              <View class="w-full flex-col items-center px-7 pt-5 pb-8">
+                <View class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
+                  {conversation().messages.map((m) => renderMessage(m))}
 
-                {conversation().pending_permissions.map((perm) => (
-                  <View
-                    class="p-3 rounded-xl border gap-2"
-                    style={{
-                      backgroundColor: colors.popover,
-                      borderColor: colors.accent,
-                    }}
-                  >
-                    <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
-                      Permission required: {perm.summary}
-                    </Text>
-                    <View class="flex-row gap-2">
-                      <Button label="Allow" onPress={() => approve(perm.request_id, true)} />
-                      <Button label="Deny" onPress={() => approve(perm.request_id, false)} />
+                  {conversation().pending_permissions.map((perm) => (
+                    <View
+                      class="p-3.5 rounded-xl border gap-2.5"
+                      style={{
+                        backgroundColor: colors.popover,
+                        borderColor: colors.accent,
+                      }}
+                    >
+                      <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+                        Permission required: {perm.summary}
+                      </Text>
+                      <View class="flex-row gap-2">
+                        <Button
+                          variant="accent"
+                          label="Allow"
+                          onPress={() => approve(perm.request_id, true)}
+                        />
+                        <Button
+                          variant="surface"
+                          label="Deny"
+                          onPress={() => approve(perm.request_id, false)}
+                        />
+                      </View>
                     </View>
-                  </View>
-                ))}
+                  ))}
+                </View>
               </View>
             </Scroll>
 
-            <View class="w-full" style={{ maxWidth: 760 }}>
-              {renderComposer(true)}
+            <View class="w-full px-7 pt-1 pb-3 items-center">
+              <View class="w-full" style={{ maxWidth: 760 }}>
+                {renderComposer(true)}
+              </View>
             </View>
           </View>
 
           {/* Right Environment / Context / Changes inspector panel */}
           {inspectorOpen() ? (
             <View
-              class="flex-col p-4 gap-4 border-l"
+              class="flex-col border-l"
               style={{
                 width: 268,
                 borderColor: colors.border,
                 backgroundColor: colors.background,
               }}
             >
-              <View class="flex-col gap-1.5">
-                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
-                  Environment
-                </Text>
-                <Text class="text-xs" style={{ color: colors.foreground }}>
-                  This computer
-                </Text>
-                <Text class="text-xs" style={{ color: colors.muted }}>
-                  Branch: {conversation().branch || "main"}
-                </Text>
-                <Button
-                  label="Instructions (AGENTS.md)"
-                  onPress={() => {
-                    const proj = projects().find((p) => p.id === selectedProjectId());
-                    instructionsDraft.set(proj?.instructions || "");
-                    instructionsOpen.update((v) => !v);
-                  }}
-                />
-                {instructionsOpen() ? (
-                  <View
-                    class="flex-col p-2.5 gap-2 rounded-lg border"
-                    style={{
-                      backgroundColor: colors.surface,
-                      borderColor: colors.border,
-                    }}
-                  >
-                    <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
-                      Instructions · AGENTS.md
+              <Scroll class="flex-1">
+                <View class="flex-col p-4 gap-4">
+                  <View class="flex-col gap-2">
+                    <Text class="text-xs font-medium" style={{ color: colors.dim }}>
+                      Environment
                     </Text>
-                    <Input
-                      multiline
-                      value={instructionsDraft()}
-                      placeholder="# AGENTS.md"
-                      onChangeText={(t: string) => instructionsDraft.set(t)}
-                    />
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-xs" style={{ color: colors.muted }}>
+                        ⌘
+                      </Text>
+                      <Text class="text-xs" style={{ color: colors.foreground }}>
+                        This computer
+                      </Text>
+                    </View>
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-xs" style={{ color: colors.muted }}>
+                        ⎇
+                      </Text>
+                      <Text class="text-xs" style={{ color: colors.foreground }}>
+                        {conversation().branch || "main"}
+                      </Text>
+                    </View>
                     <Button
-                      label="Save"
-                      onPress={async () => {
-                        const existing = projects().find((p) => p.id === selectedProjectId());
-                        const id = existing ? existing.id : `proj-${Date.now()}`;
-                        await host.call("v1.projects.upsert", {
-                          id,
-                          name: existing ? existing.name : (conversation().branch || "Workspace"),
-                          description: "",
-                          instructions: instructionsDraft(),
-                          workspace_path: existing?.workspace_path ?? null,
-                          knowledge_refs: ["AGENTS.md"],
-                        });
-                        selectedProjectId.set(id);
-                        instructionsOpen.set(false);
-                        await refresh();
+                      variant="ghost"
+                      class="w-full px-1.5 py-1 rounded-md flex-row items-center justify-between"
+                      onPress={() => {
+                        const proj = projects().find((p) => p.id === selectedProjectId());
+                        instructionsDraft.set(proj?.instructions || "");
+                        instructionsOpen.update((v) => !v);
                       }}
-                    />
+                    >
+                      <Text class="text-xs" style={{ color: colors.foreground }}>
+                        Instructions
+                      </Text>
+                      <Text class="text-xs" style={{ color: colors.dim }}>
+                        AGENTS.md ›
+                      </Text>
+                    </Button>
+                    {instructionsOpen() ? (
+                      <View
+                        class="flex-col p-2.5 gap-2 rounded-lg border"
+                        style={{
+                          backgroundColor: colors.surface,
+                          borderColor: colors.border,
+                        }}
+                      >
+                        <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+                          AGENTS.md
+                        </Text>
+                        <Input
+                          multiline
+                          value={instructionsDraft()}
+                          placeholder="# AGENTS.md"
+                          class="px-2 py-1.5 rounded-md border text-xs min-h-16"
+                          style={{
+                            backgroundColor: colors.background,
+                            borderColor: colors.border,
+                            color: colors.foreground,
+                          }}
+                          onChangeText={(t: string) => instructionsDraft.set(t)}
+                        />
+                        <View class="flex-row justify-end gap-1.5">
+                          <Button
+                            variant="ghost"
+                            label="Cancel"
+                            onPress={() => instructionsOpen.set(false)}
+                          />
+                          <Button
+                            variant="accent"
+                            label="Save"
+                            onPress={async () => {
+                              const existing = projects().find((p) => p.id === selectedProjectId());
+                              const id = existing ? existing.id : `proj-${Date.now()}`;
+                              await host.call("v1.projects.upsert", {
+                                id,
+                                name: existing ? existing.name : (conversation().branch || "Workspace"),
+                                description: "",
+                                instructions: instructionsDraft(),
+                                workspace_path: existing?.workspace_path ?? null,
+                                knowledge_refs: ["AGENTS.md"],
+                              });
+                              selectedProjectId.set(id);
+                              instructionsOpen.set(false);
+                              await refresh();
+                            }}
+                          />
+                        </View>
+                      </View>
+                    ) : null}
                   </View>
-                ) : null}
-              </View>
-              <View class="flex-col gap-1 border-t pt-3" style={{ borderColor: colors.border }}>
-                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
-                  Context
-                </Text>
-                <Text class="text-xs" style={{ color: colors.muted }}>
-                  ~{conversation().context_tokens || 0} tokens · {conversation().messages.length} msgs
-                </Text>
-              </View>
-              <View class="flex-col gap-1.5 border-t pt-3" style={{ borderColor: colors.border }}>
-                <Text class="text-xs font-semibold" style={{ color: colors.dim }}>
-                  Changes
-                </Text>
-                <Text class="text-xs" style={{ color: colors.muted }}>
-                  +{conversation().diff_added || 0} / -{conversation().diff_removed || 0}
-                </Text>
-              </View>
+
+                  <View
+                    class="flex-col gap-2 border-t pt-4"
+                    style={{ borderColor: colors.border }}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.dim }}>
+                      Context
+                    </Text>
+                    <View
+                      class="w-full h-1.5 rounded-full overflow-hidden"
+                      style={{ backgroundColor: colors.raised }}
+                    >
+                      <View
+                        class="h-1.5 rounded-full"
+                        style={{
+                          backgroundColor: colors.accent,
+                          width: `${Math.min(
+                            100,
+                            Math.max(4, Math.round(((conversation().context_tokens || 0) / 200000) * 100)),
+                          )}%`,
+                        }}
+                      />
+                    </View>
+                    <Text class="text-xs" style={{ color: colors.muted }}>
+                      ~{conversation().context_tokens || 0} tokens · {conversation().messages.length} msgs
+                    </Text>
+                  </View>
+
+                  <View
+                    class="flex-col gap-2 border-t pt-4"
+                    style={{ borderColor: colors.border }}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.dim }}>
+                      Changes
+                    </Text>
+                    <View class="flex-row items-center gap-2">
+                      <Text class="text-xs font-mono font-medium" style={{ color: colors.done }}>
+                        +{conversation().diff_added || 0}
+                      </Text>
+                      <Text class="text-xs font-mono font-medium" style={{ color: colors.blocked }}>
+                        -{conversation().diff_removed || 0}
+                      </Text>
+                    </View>
+                  </View>
+                </View>
+              </Scroll>
             </View>
           ) : null}
         </View>

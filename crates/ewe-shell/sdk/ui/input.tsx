@@ -42,6 +42,7 @@ export function Input(props: InputProps) {
         backgroundColor: colors.input,
         color: colors.foreground,
         borderColor: colors.border,
+        placeholderColor: colors.dim,
         ...local.style,
       }}
     />
