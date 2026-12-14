@@ -72,8 +72,9 @@ declare module "ewe" {
     multiline?: boolean;
     className?: string;
     style?: Record<string, any>;
+    onChange?: (event: { value: string }) => void;
     onChangeText?: (text: string) => void;
-    onSubmit?: () => void;
+    onSubmit?: (event?: { text: string }) => void;
     [key: string]: any;
   }
 
@@ -114,7 +115,7 @@ declare module "ewe" {
     [key: string]: any;
   }
 
-  /** Themed text input wrapping `nsh` `<Input />`. */
+  /** Themed text input wrapping `nsh/base` `<Input />`. */
   export function Input(props: InputProps): any;
 
   /** Themed hyperlink wrapping `nsh/base` `<Link />`. */
@@ -197,8 +198,9 @@ declare module "ewe/ui" {
     multiline?: boolean;
     className?: string;
     style?: Record<string, any>;
+    onChange?: (event: { value: string }) => void;
     onChangeText?: (text: string) => void;
-    onSubmit?: () => void;
+    onSubmit?: (event?: { text: string }) => void;
     [key: string]: any;
   }
 
@@ -239,7 +241,7 @@ declare module "ewe/ui" {
     [key: string]: any;
   }
 
-  /** Themed text input wrapping `nsh` `<Input />`. */
+  /** Themed text input wrapping `nsh/base` `<Input />`. */
   export function Input(props: InputProps): any;
 
   /** Themed hyperlink wrapping `nsh/base` `<Link />`. */
