@@ -10,7 +10,7 @@ use ewe_shell::{
     layout::{BlockContent, FloatingBlock, LayoutDocument, LayoutNode, NodeSize, PaneFrame, node_id},
     theme::ResolvedTheme,
 };
-use nsh_core::element::Root;
+use nsh_core::element::{Root, desktop as nsh_desktop};
 use nsh_core::prelude::*;
 use serde_json::json;
 use std::cell::RefCell;
@@ -115,11 +115,18 @@ impl Component for HostShellComponent {
                 .into_element();
         };
 
-        let initial_sig = {
+        let (initial_sig, initial_title) = {
             let guard = state.ctx.shell.lock().unwrap();
-            capture_signature(&guard)
+            let raw_title = guard.active_layout().title.trim().to_string();
+            let title = if raw_title.is_empty() {
+                "ewe".to_string()
+            } else {
+                raw_title
+            };
+            (capture_signature(&guard), title)
         };
         set_color_scheme(appearance_for(initial_sig.is_dark));
+        nsh_desktop::set_quit_mode(nsh_core::desktop::QuitMode::LastWindowClosed);
 
         // 绑定 keys.json 全局快捷键
         let global_keys: Vec<(String, CommandInvocation)> = {
@@ -164,17 +171,32 @@ impl Component for HostShellComponent {
         }
 
         let version = signal(0u64);
+        let title_sig = signal(initial_title);
+        let open = signal(true);
         let last_sig = RefCell::new(initial_sig);
+
+        nsh_desktop::on_reopen(move || {
+            open.set(true);
+        });
 
         // 仅在布局、主题、焦点分屏或 Frame Screen 发生结构性变化时重排宿主树，
         // 避免高频流式消息增量导致 Mod 槽位反复卸载/重挂。
         {
             let ctx = state.ctx.clone();
             on_host_event(HOST_REFRESH_EVENT, move |_| {
-                let next_sig = {
+                let (next_sig, next_title) = {
                     let guard = ctx.shell.lock().unwrap();
-                    capture_signature(&guard)
+                    let raw_title = guard.active_layout().title.trim().to_string();
+                    let title = if raw_title.is_empty() {
+                        "ewe".to_string()
+                    } else {
+                        raw_title
+                    };
+                    (capture_signature(&guard), title)
                 };
+                if title_sig.get_untracked() != next_title {
+                    title_sig.set(next_title);
+                }
                 let mut prev = last_sig.borrow_mut();
                 if *prev != next_sig {
                     if prev.is_dark != next_sig.is_dark {
@@ -187,21 +209,31 @@ impl Component for HostShellComponent {
         }
 
         let shell = Arc::clone(&state.ctx.shell);
-        view()
-            .size_full()
-            .child(dynamic(move || {
-                let _ = version.get();
-                let (doc, theme, focused, frame) = {
-                    let guard = shell.lock().unwrap();
-                    (
-                        guard.effective_layout(),
-                        guard.resolve_theme(),
-                        guard.focused_pane_id.clone(),
-                        guard.active_frame_screen.clone(),
-                    )
-                };
-                render_layout(&doc, &theme, focused.as_deref(), frame.as_deref())
-            }))
+        nsh_desktop::window()
+            .id("main")
+            .title(title_sig)
+            .default_size(size(px(1280.0), px(820.0)))
+            .restore_bounds(true)
+            .open(open)
+            .on_open_change(move |ev| {
+                open.set(ev.open);
+            })
+            .content(move || {
+                let shell = Arc::clone(&shell);
+                view().size_full().child(dynamic(move || {
+                    let _ = version.get();
+                    let (doc, theme, focused, frame) = {
+                        let guard = shell.lock().unwrap();
+                        (
+                            guard.effective_layout(),
+                            guard.resolve_theme(),
+                            guard.focused_pane_id.clone(),
+                            guard.active_frame_screen.clone(),
+                        )
+                    };
+                    render_layout(&doc, &theme, focused.as_deref(), frame.as_deref())
+                }))
+            })
             .into_element()
     }
 }
