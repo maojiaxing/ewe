@@ -6,6 +6,7 @@
 use crate::mods::signer::LocalSigner;
 use anyhow::{Context, Result, bail};
 use nsh_bundler::{AppInfo, BundleOptions, bundle_async, capabilities};
+use nsh_core::element::description::SetDescription;
 use serde::Deserialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,10 @@ pub async fn bundle_mod_dir(
     let mut opts = BundleOptions::default();
     opts.entry = stage_dir.join(&entry);
     opts.app = app;
+    opts.ui_sets = vec![
+        SetDescription::from(nsh_base::registry()),
+        SetDescription::from(nsh_base::plot::registry()),
+    ];
 
     let bundle_res = bundle_async(&opts).await;
     let _ = fs::remove_dir_all(&stage_dir);
@@ -177,4 +182,44 @@ pub async fn build_mod_dir(
         pkg_path,
         declared_caps: bundled.declared_caps,
     })
+}
+
+#[cfg(all(test, feature = "nshpkg"))]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn bundles_and_signs_all_shipped_mods_and_frames() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base = std::env::temp_dir().join(format!("ewe-build-test-{}-{nanos}", std::process::id()));
+        let keys_dir = base.join("keys");
+        let out_dir = base.join("packages");
+        let signer = LocalSigner::load_or_init(&keys_dir).unwrap();
+
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("defaults");
+
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        for (sub, name) in [
+            ("mods", "sidebar"),
+            ("mods", "chatbox"),
+            ("frame", "search"),
+            ("frame", "palette"),
+            ("frame", "settings"),
+        ] {
+            let src = defaults_dir.join(sub).join(name);
+            let built = rt
+                .block_on(build_mod_dir(name, &src, &out_dir, &signer, 1))
+                .unwrap_or_else(|e| panic!("failed to build {sub}/{name}: {e}"));
+            assert!(built.pkg_path.is_file(), "missing pkg for {sub}/{name}");
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

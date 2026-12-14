@@ -1380,10 +1380,13 @@ dependencies = [
  "ewe-core",
  "log",
  "notify",
+ "nsh-base",
  "nsh-bundler",
+ "nsh-core",
  "nsh-package",
  "serde",
  "serde_json",
+ "tokio",
  "wasm-bindgen",
 ]
 
