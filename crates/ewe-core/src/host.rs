@@ -49,10 +49,18 @@ pub mod host_methods {
     pub const AGENT_ACTIVE_SET: &str = "v1.agent.active.set";
     pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
+    pub const AGENT_PROFILES_LIST: &str = "v1.agent.profiles.list";
 
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
+    pub const TERMINAL_RUN: &str = "v1.terminal.run";
+    pub const TERMINAL_KILL: &str = "v1.terminal.kill";
 
-    // 外部桥接通用原语（由具体 Bridge 实现按需注册）
+    pub const CONNECTION_GET: &str = "v1.connection.get";
+
+    // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
+    pub const CLOUD_RPC: &str = "v1.cloud.rpc";
+    pub const CLOUD_STREAM_SEND: &str = "v1.cloud.stream.send";
+    pub const CLOUD_EVENTS_POLL: &str = "v1.cloud.events.poll";
     pub const HUB_RPC: &str = "v1.hub.rpc";
     pub const HUB_STREAM_SEND: &str = "v1.hub.stream.send";
     pub const HUB_EVENTS_POLL: &str = "v1.hub.events.poll";
@@ -65,6 +73,9 @@ pub mod host_events {
     pub const LAYOUT_CHANGED: &str = "v1.layout.changed";
     pub const KEYS_CHANGED: &str = "v1.keys.changed";
     pub const AGENT_CHANGED: &str = "v1.agent.changed";
+    pub const AGENT_PROFILES_CHANGED: &str = "v1.agent.profiles.changed";
+    pub const TERMINALS_CHANGED: &str = "v1.terminals.changed";
+    pub const CONNECTION_CHANGED: &str = "v1.connection.changed";
     pub const PROJECTS_CHANGED: &str = "v1.projects.changed";
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表

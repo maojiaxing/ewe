@@ -71,6 +71,9 @@ pub fn push_full_state(channel: &HostChannel, ctx: &AppContext) {
     let agent_state = ctx.agents.lock().unwrap().active_state_json();
     let projects = json!(ctx.projects.lock().unwrap().list());
     let bots = json!(ctx.bots.lock().unwrap().list());
+    let terminals = json!(ctx.terminals.lock().unwrap().list());
+    let connection = json!(ctx.connection.lock().unwrap().clone());
+    let agent_profiles = ctx.agent_profiles.lock().unwrap().clone();
 
     let _ = channel.send(host_events::THEME_CHANGED, json!(resolved_theme));
     let _ = channel.send(host_events::SETTINGS_CHANGED, json!(settings));
@@ -79,6 +82,9 @@ pub fn push_full_state(channel: &HostChannel, ctx: &AppContext) {
     let _ = channel.send(host_events::AGENT_CHANGED, agent_state);
     let _ = channel.send(host_events::PROJECTS_CHANGED, projects);
     let _ = channel.send(host_events::BOTS_CHANGED, bots);
+    let _ = channel.send(host_events::TERMINALS_CHANGED, terminals);
+    let _ = channel.send(host_events::CONNECTION_CHANGED, connection);
+    let _ = channel.send(host_events::AGENT_PROFILES_CHANGED, agent_profiles);
 }
 
 /// 增量精准推送：仅当该副本 `LiveReads` 里读过的主题发生变更时才发送 `v1.topics.changed`。

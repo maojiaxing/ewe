@@ -7,7 +7,12 @@ license.workspace = true
 
 [features]
 default = ["sheepcote"]
-sheepcote = []
+sheepcote = [
+    "dep:sheepcote-proto",
+    "dep:sheepcote-core",
+    "dep:sheepcote-runtime",
+    "dep:sheepcote-transport",
+]
 
 [dependencies]
 ewe-core = { path = "../ewe-core" }
@@ -17,3 +22,12 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 log.workspace = true
+bytes = "1"
+ulid = "1"
+toml = "0.8"
+async-trait = "0.1"
+
+sheepcote-proto = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, optional = true }
+sheepcote-core = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", optional = true }
+sheepcote-runtime = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["worker"], optional = true }
+sheepcote-transport = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["websocket-client"], optional = true }

@@ -1,26 +1,31 @@
 //! Rust 内置 Web 宿主服务（axum + WebSocket）：
 //! - 薄协议适配层：所有 `v1.*` RPC 直接委派给 `ewe-core::HostRegistry`，与 Desktop 共享同一套实现；
 //! - 共享同一份 `ShellEngine` 与领域状态，消除前端与 Rust 内核的双份逻辑分裂；
-//! - 默认从编译期内嵌的 `assets/web/` 提供页面，传 `--web-dir <dir>` 时可切换为磁盘目录热调试。
+//! - 默认从编译期内嵌的 `assets/web/` 提供页面，传 `--web-dir <dir>` 时可切换为磁盘目录热调试；
+//! - 安全加固：绑定非 loopback 地址时强制要求 Bearer / `?token=` 鉴权并收紧 CORS，防止跨站未认证调用本机 Worker。
 
 use crate::bootstrap::AppContext;
 use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{
-        State,
+        Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::StatusCode,
-    response::{Html, IntoResponse},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use ewe_core::host::{CommandInvocation, host_events, host_methods};
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use tower_http::{cors::CorsLayer, services::ServeDir};
+use tower_http::{
+    cors::{AllowOrigin, CorsLayer},
+    services::ServeDir,
+};
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../assets/web/index.html");
 const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../assets/web/mod-frame.html");
@@ -28,6 +33,7 @@ const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../assets/web/mod-frame.h
 #[derive(Clone)]
 struct WebState {
     ctx: AppContext,
+    required_token: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -44,8 +50,45 @@ struct UpdateLayoutRequest {
     raw: String,
 }
 
-pub fn router(ctx: AppContext, web_dir: Option<PathBuf>) -> Router {
-    let state = WebState { ctx };
+fn is_authorized(
+    required_token: Option<&str>,
+    headers: &HeaderMap,
+    query: &HashMap<String, String>,
+) -> bool {
+    let Some(expected) = required_token else {
+        return true;
+    };
+    if let Some(auth) = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Some(tok) = auth.strip_prefix("Bearer ").map(str::trim) {
+            if tok == expected {
+                return true;
+            }
+        }
+    }
+    query.get("token").map(String::as_str) == Some(expected)
+}
+
+fn unauthorized_response() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        Json(json!({ "ok": false, "error": "unauthorized: valid bearer token or ?token= required" })),
+    )
+        .into_response()
+}
+
+pub fn router(
+    ctx: AppContext,
+    web_dir: Option<PathBuf>,
+    required_token: Option<String>,
+    is_loopback: bool,
+) -> Router {
+    let state = WebState {
+        ctx,
+        required_token,
+    };
     let base = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
@@ -54,26 +97,66 @@ pub fn router(ctx: AppContext, web_dir: Option<PathBuf>) -> Router {
         .route("/ws", get(ws_handler));
 
     let app = match web_dir {
-        Some(dir) => base.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true)),
+        Some(dir) => {
+            base.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))
+        }
         None => base
             .route("/", get(embedded_index))
             .route("/index.html", get(embedded_index))
             .route("/mod-frame.html", get(embedded_mod_frame)),
     };
 
-    app.layer(CorsLayer::permissive()).with_state(state)
+    // 非 loopback 绑定禁止 permissive CORS；loopback 仅放行 localhost / 127.0.0.1 来源
+    let cors = if is_loopback {
+        CorsLayer::new()
+            .allow_origin(AllowOrigin::predicate(|origin, _| {
+                let s = origin.to_str().unwrap_or("");
+                s.starts_with("http://127.0.0.1")
+                    || s.starts_with("http://localhost")
+                    || s.starts_with("http://[::1]")
+            }))
+            .allow_methods(tower_http::cors::Any)
+            .allow_headers(tower_http::cors::Any)
+    } else {
+        CorsLayer::new()
+    };
+
+    app.layer(cors).with_state(state)
 }
 
-pub async fn serve(addr: SocketAddr, ctx: AppContext, web_dir: Option<PathBuf>) -> Result<()> {
-    let app = router(ctx, web_dir.clone());
+pub async fn serve(
+    addr: SocketAddr,
+    ctx: AppContext,
+    web_dir: Option<PathBuf>,
+    auth_token: Option<String>,
+) -> Result<()> {
+    let is_loopback = addr.ip().is_loopback();
+    let required_token = match auth_token.filter(|t| !t.trim().is_empty()) {
+        Some(tok) => Some(tok),
+        None if !is_loopback => {
+            let generated = format!("ewe_{}", ulid::Ulid::new());
+            log::warn!(
+                "[web-security] 监听非 loopback 地址 {addr} 且未配置 --web-token / EWE_WEB_TOKEN，已自动生成一次性访问令牌: {generated}"
+            );
+            Some(generated)
+        }
+        None => None,
+    };
+
+    let app = router(ctx, web_dir.clone(), required_token.clone(), is_loopback);
     let listener = tokio::net::TcpListener::bind(addr).await?;
     match &web_dir {
         Some(dir) => log::info!(
-            "ewe web 服务已启动: http://{}（静态目录: {}）",
+            "ewe web 服务已启动: http://{}（静态目录: {}，鉴权: {}）",
             addr,
-            dir.display()
+            dir.display(),
+            if required_token.is_some() { "已开启" } else { "仅本机免鉴权" }
         ),
-        None => log::info!("ewe web 服务已启动: http://{}（使用内嵌 assets/web 资源）", addr),
+        None => log::info!(
+            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 资源，鉴权: {}）",
+            addr,
+            if required_token.is_some() { "已开启" } else { "仅本机免鉴权" }
+        ),
     }
     axum::serve(listener, app).await?;
     Ok(())
@@ -91,8 +174,18 @@ async fn api_health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "ewe-web" }))
 }
 
-async fn api_state(State(state): State<WebState>) -> Json<Value> {
+async fn api_state(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
     let guard = state.ctx.shell.lock().unwrap();
+    let connection = state.ctx.connection.lock().unwrap().clone();
+    let agent_profiles = state.ctx.agent_profiles.lock().unwrap().clone();
+    let terminals = state.ctx.terminals.lock().unwrap().list();
     Json(json!({
         "state": guard.snapshot(),
         "theme": guard.resolve_theme(),
@@ -100,44 +193,68 @@ async fn api_state(State(state): State<WebState>) -> Json<Value> {
         "keys": guard.keys,
         "layout": guard.effective_layout(),
         "authored_layout": guard.active_layout(),
+        "connection": connection,
+        "agent_profiles": agent_profiles,
+        "terminals": terminals,
         "methods": state.ctx.registry.method_names(),
     }))
+    .into_response()
 }
 
 async fn api_command(
     State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(cmd): Json<CommandInvocation>,
-) -> impl IntoResponse {
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
     match state
         .ctx
         .registry
         .call(host_methods::COMMAND_RUN, json!(cmd))
         .await
     {
-        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "data": val }))),
+        Ok(val) => (StatusCode::OK, Json(json!({ "ok": true, "data": val }))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
 async fn api_update_layout(
     State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
     Json(body): Json<UpdateLayoutRequest>,
-) -> impl IntoResponse {
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
     let res = state.ctx.shell.lock().unwrap().apply_layout_json(&body.raw);
     state.ctx.notify_state_changed();
     match res {
-        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))),
+        Ok(()) => (StatusCode::OK, Json(json!({ "ok": true }))).into_response(),
         Err(err) => (
             StatusCode::BAD_REQUEST,
             Json(json!({ "ok": false, "error": err.to_string() })),
-        ),
+        )
+            .into_response(),
     }
 }
 
-async fn ws_handler(ws: WebSocketUpgrade, State(state): State<WebState>) -> impl IntoResponse {
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
@@ -199,6 +316,9 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(),
     let agent_state = ctx.agents.lock().unwrap().active_state_json();
     let projects = json!(ctx.projects.lock().unwrap().list());
     let bots = json!(ctx.bots.lock().unwrap().list());
+    let terminals = json!(ctx.terminals.lock().unwrap().list());
+    let connection = json!(ctx.connection.lock().unwrap().clone());
+    let agent_profiles = ctx.agent_profiles.lock().unwrap().clone();
     let events = [
         (
             host_events::LAYOUT_CHANGED,
@@ -211,6 +331,9 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(),
         (host_events::AGENT_CHANGED, agent_state),
         (host_events::PROJECTS_CHANGED, projects),
         (host_events::BOTS_CHANGED, bots),
+        (host_events::TERMINALS_CHANGED, terminals),
+        (host_events::CONNECTION_CHANGED, connection),
+        (host_events::AGENT_PROFILES_CHANGED, agent_profiles),
     ];
     for (name, payload) in events {
         let frame = json!({

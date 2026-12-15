@@ -1,12 +1,13 @@
 //! 通用终端会话与状态机（后端无关，由任意 `Bridge` 驱动更新并同步到 `LiveSnapshotStore`）。
 
 use crate::{
-    bridge::TerminalStatus,
+    bridge::{Bridge, TerminalStatus},
     host::{HostModule, HostRegistry, host_methods},
     snapshot::{LiveSnapshotStore, topics},
 };
+use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -60,6 +61,17 @@ impl TerminalManager {
         entry.turn = turn;
     }
 
+    pub fn remove(&mut self, terminal_id: &str) -> bool {
+        self.sessions.remove(terminal_id).is_some()
+    }
+
+    pub fn replace_from_list(&mut self, items: Vec<TerminalSession>) {
+        self.sessions.clear();
+        for item in items {
+            self.sessions.insert(item.id.clone(), item);
+        }
+    }
+
     pub fn sync_snapshot(&self, snapshots: &mut LiveSnapshotStore) {
         snapshots.publish(topics::TERMINALS, json!(self.list()));
     }
@@ -67,11 +79,24 @@ impl TerminalManager {
 
 pub struct TerminalModule {
     manager: Arc<Mutex<TerminalManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    bridge: Option<Arc<dyn Bridge>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl TerminalModule {
-    pub fn new(manager: Arc<Mutex<TerminalManager>>) -> Self {
-        Self { manager }
+    pub fn new(
+        manager: Arc<Mutex<TerminalManager>>,
+        snapshots: Arc<Mutex<LiveSnapshotStore>>,
+        bridge: Option<Arc<dyn Bridge>>,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            manager,
+            snapshots,
+            bridge,
+            on_changed,
+        }
     }
 }
 
@@ -81,13 +106,91 @@ impl HostModule for TerminalModule {
     }
 
     fn register(&self, reg: &mut HostRegistry) {
-        let manager = Arc::clone(&self.manager);
-        reg.register_method(
-            host_methods::TERMINAL_LIST,
-            Arc::new(move |_| {
-                let manager = Arc::clone(&manager);
-                Box::pin(async move { Ok(json!(manager.lock().unwrap().list())) })
-            }),
-        );
+        {
+            let manager = Arc::clone(&self.manager);
+            reg.register_method(
+                host_methods::TERMINAL_LIST,
+                Arc::new(move |_| {
+                    let manager = Arc::clone(&manager);
+                    Box::pin(async move { Ok(json!(manager.lock().unwrap().list())) })
+                }),
+            );
+        }
+
+        {
+            let manager = Arc::clone(&self.manager);
+            let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TERMINAL_RUN,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let Some(br) = bridge else {
+                            bail!("当前未挂载终端后端 Bridge");
+                        };
+                        let params = if payload.is_object() {
+                            payload
+                        } else {
+                            Value::Object(Default::default())
+                        };
+                        let res = br.rpc("terminal.run", params).await?;
+                        if let Some(tid) = res.get("terminal_id").and_then(Value::as_str) {
+                            let mid = res
+                                .get("machine_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or_default()
+                                .to_string();
+                            let mut guard = manager.lock().unwrap();
+                            guard.upsert_status(mid, tid, TerminalStatus::Idle, 0);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                            drop(guard);
+                            on_changed();
+                        }
+                        Ok(res)
+                    })
+                }),
+            );
+        }
+
+        {
+            let manager = Arc::clone(&self.manager);
+            let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TERMINAL_KILL,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let Some(br) = bridge else {
+                            bail!("当前未挂载终端后端 Bridge");
+                        };
+                        let terminal_id = payload["terminal_id"]
+                            .as_str()
+                            .or_else(|| payload["terminalId"].as_str())
+                            .context("缺少 terminal_id")?
+                            .to_string();
+                        let res = br
+                            .rpc("terminal.kill", json!({ "terminal_id": terminal_id }))
+                            .await?;
+                        {
+                            let mut guard = manager.lock().unwrap();
+                            guard.remove(&terminal_id);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                        on_changed();
+                        Ok(res)
+                    })
+                }),
+            );
+        }
     }
 }

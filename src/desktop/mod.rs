@@ -20,10 +20,11 @@ pub struct DesktopOptions {
     pub web_addr: Option<SocketAddr>,
     /// 可选：覆盖内置 `assets/web/` 资源的磁盘静态目录（用于本地开发调试）
     pub web_dir: Option<PathBuf>,
+    /// 可选：当 `--web-addr` 绑定非 loopback 地址时的鉴权 Token
+    pub web_token: Option<String>,
 }
 
-pub fn run(ctx: AppContext, opts: DesktopOptions) -> Result<()> {
-    let rt = tokio::runtime::Runtime::new()?;
+pub fn run(ctx: AppContext, opts: DesktopOptions, rt: tokio::runtime::Runtime) -> Result<()> {
     let _enter = rt.enter();
     ctx.spawn_bridge_projector();
 
@@ -67,9 +68,10 @@ pub fn run(ctx: AppContext, opts: DesktopOptions) -> Result<()> {
         if let Some(addr) = opts.web_addr {
             let web_ctx = ctx.clone();
             let web_dir = opts.web_dir.clone();
+            let web_token = opts.web_token.clone();
             log::info!("桌面端同时在后台开启外部 Web 服务: http://{addr}");
             rt.spawn(async move {
-                if let Err(err) = crate::web::serve(addr, web_ctx, web_dir).await {
+                if let Err(err) = crate::web::serve(addr, web_ctx, web_dir, web_token).await {
                     log::error!("内置 Web 服务异常退出: {err}");
                 }
             });
@@ -90,7 +92,8 @@ pub fn run(ctx: AppContext, opts: DesktopOptions) -> Result<()> {
         #[cfg(feature = "web")]
         if let Some(addr) = opts.web_addr {
             log::info!("桌面端同时开启外部 Web 服务: http://{addr}");
-            rt.block_on(crate::web::serve(addr, ctx, opts.web_dir))?;
+            drop(_enter);
+            rt.block_on(crate::web::serve(addr, ctx, opts.web_dir, opts.web_token))?;
             return Ok(());
         }
 

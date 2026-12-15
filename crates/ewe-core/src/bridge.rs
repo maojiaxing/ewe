@@ -2,7 +2,7 @@
 //! `ewe-core` 只依赖这里的通用类型与 `Bridge` trait，
 //! 具体实现由 `ewe-bridges`（如 `sheepcote`、未来 `herdr`）提供。
 
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
@@ -51,15 +51,131 @@ pub enum TurnControlDecision {
     },
 }
 
+/// 桥接层连接运行模式（单机本地 / 云端建连协调中 / 云端在线 / 云端断网降级）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeMode {
+    LocalOnly,
+    CloudConnecting,
+    CloudConnected,
+    CloudDegraded,
+}
+
+/// 暴露给 UI / `LiveSnapshotStore` 的桥接连接状态快照
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionSnapshot {
+    pub mode: BridgeMode,
+    #[serde(default)]
+    pub cloud_url: Option<String>,
+    pub endpoint: String,
+    #[serde(default)]
+    pub machine_id: Option<String>,
+}
+
+/// 通过 `BridgeStream` 向后端发送的上行帧
+#[derive(Debug, Clone)]
+pub enum BridgeStreamOutgoing {
+    Data(Vec<u8>),
+    Resize { cols: u16, rows: u16 },
+    TurnDecision(TurnControlDecision),
+    Close,
+}
+
+/// 从 `BridgeStream` 接收的下行帧
+#[derive(Debug, Clone)]
+pub enum BridgeStreamFrame {
+    Data(Vec<u8>),
+    Stderr(Vec<u8>),
+    Closed,
+}
+
+/// 与具体底层会话绑定的全双工流句柄（消除跨会话 channel 号碰撞并支持 PTY / Agent / Exec 流）
+pub struct BridgeStream {
+    channel: u32,
+    tx: mpsc::UnboundedSender<BridgeStreamOutgoing>,
+    rx: mpsc::UnboundedReceiver<BridgeStreamFrame>,
+}
+
+impl BridgeStream {
+    pub fn new(
+        channel: u32,
+        tx: mpsc::UnboundedSender<BridgeStreamOutgoing>,
+        rx: mpsc::UnboundedReceiver<BridgeStreamFrame>,
+    ) -> Self {
+        Self { channel, tx, rx }
+    }
+
+    pub fn channel(&self) -> u32 {
+        self.channel
+    }
+
+    pub fn sender(&self) -> mpsc::UnboundedSender<BridgeStreamOutgoing> {
+        self.tx.clone()
+    }
+
+    pub fn send_data(&self, bytes: Vec<u8>) -> Result<()> {
+        self.tx
+            .send(BridgeStreamOutgoing::Data(bytes))
+            .map_err(|_| anyhow!("流通道 {} 已关闭", self.channel))
+    }
+
+    pub fn send_resize(&self, cols: u16, rows: u16) -> Result<()> {
+        self.tx
+            .send(BridgeStreamOutgoing::Resize { cols, rows })
+            .map_err(|_| anyhow!("流通道 {} 已关闭", self.channel))
+    }
+
+    pub fn send_turn_decision(&self, decision: TurnControlDecision) -> Result<()> {
+        self.tx
+            .send(BridgeStreamOutgoing::TurnDecision(decision))
+            .map_err(|_| anyhow!("流通道 {} 已关闭", self.channel))
+    }
+
+    pub fn close(&self) {
+        let _ = self.tx.send(BridgeStreamOutgoing::Close);
+    }
+
+    pub async fn recv(&mut self) -> Option<BridgeStreamFrame> {
+        self.rx.recv().await
+    }
+
+    pub fn into_split(
+        self,
+    ) -> (
+        u32,
+        mpsc::UnboundedSender<BridgeStreamOutgoing>,
+        mpsc::UnboundedReceiver<BridgeStreamFrame>,
+    ) {
+        (self.channel, self.tx, self.rx)
+    }
+}
+
 /// 桥接层向上投递的后端无关领域事件
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum DomainEvent {
+    ConnectionStateChanged {
+        mode: BridgeMode,
+        #[serde(default)]
+        cloud_url: Option<String>,
+    },
+    AgentProfilesChanged {
+        machine_id: String,
+        profiles: Value,
+    },
     TerminalStatusChanged {
         machine_id: String,
         terminal_id: String,
         status: TerminalStatus,
         turn: u64,
+    },
+    TerminalExited {
+        machine_id: String,
+        terminal_id: String,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        signal: Option<String>,
     },
     AgentTurnUpdated {
         conversation_id: String,
@@ -82,19 +198,30 @@ pub enum DomainEvent {
 /// 统一桥接接口：Sheepcote / Herdr / 本地模式均实现该 trait
 pub trait Bridge: Send + Sync + 'static {
     fn name(&self) -> &'static str;
-    fn endpoint(&self) -> &str;
+    fn endpoint(&self) -> String;
+
+    fn machine_id(&self) -> Option<String> {
+        None
+    }
+
+    fn mode(&self) -> BridgeMode {
+        BridgeMode::LocalOnly
+    }
 
     /// 通用控制面 RPC 调用
     fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, Result<Value>>;
 
-    /// 向流式通道发送 Turn 控制决策（审批/取消）
+    /// 在同一底层会话上原子执行流式 RPC（如 `agent.turn_attach` / `terminal.attach`）并绑定流通道
+    fn open_stream(&self, method: &str, params: Value) -> BoxFuture<'_, Result<BridgeStream>>;
+
+    /// 向流式通道发送 Turn 控制决策（审批/取消；优先使用 `BridgeStream::send_turn_decision`）
     fn send_turn_decision(
         &self,
         channel: u32,
         decision: TurnControlDecision,
     ) -> BoxFuture<'_, Result<()>>;
 
-    /// 挂载指定二进制流通道（PTY / Agent Turn / Exec）
+    /// 挂载指定二进制流通道（PTY / Agent Turn / Exec；优先使用 `open_stream`）
     fn attach_stream(&self, channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)>;
 
     /// 订阅规范化后的领域事件

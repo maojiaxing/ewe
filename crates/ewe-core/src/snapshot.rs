@@ -23,6 +23,8 @@ pub mod topics {
     pub const BOTS: &str = "domain.bots";
     pub const TERMINALS: &str = "domain.terminals";
     pub const AGENTS: &str = "domain.agents";
+    pub const AGENT_PROFILES: &str = "domain.agent_profiles";
+    pub const CONNECTION: &str = "domain.connection";
 }
 
 #[derive(Debug, Default)]
