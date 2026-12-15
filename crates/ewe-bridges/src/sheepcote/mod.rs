@@ -7,4 +7,7 @@ pub mod transport;
 
 pub use client::Sheepcote;
 pub use module::SheepcoteModule;
-pub use transport::run_internal_worker;
+pub use transport::{
+    EXIT_WITH_PARENT_FLAG, OwnedChildProcess, is_worker_scoped_to_parent, run_internal_worker,
+    run_internal_worker_with_options,
+};

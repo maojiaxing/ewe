@@ -10,8 +10,9 @@ use super::protocol::{
     HelloResult, event_envelope_to_domain_event, turn_decision_to_client_frame,
 };
 use super::transport::{
-    connect_cloud_websocket, connect_local_ipc_framed, ensure_local_worker_connected,
-    load_client_token, load_node_token, load_or_create_machine_id, spawn_detached_worker,
+    OwnedChildProcess, connect_cloud_websocket, connect_local_ipc_framed,
+    ensure_local_worker_connected, load_client_token, load_node_token, load_or_create_machine_id,
+    spawn_worker_for_current_profile,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use ewe_core::bridge::{
@@ -24,6 +25,7 @@ use sheepcote_runtime::{
     SessionConfig, SessionHandle, SessionHandler, SessionRegistry, spawn_framed_session,
 };
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{broadcast, mpsc};
@@ -63,6 +65,8 @@ pub struct Sheepcote {
     local_cursor: Mutex<Option<EventCursor>>,
     cloud_cursor: Mutex<Option<EventCursor>>,
     cloud_reconnect_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
+    owned_worker: Mutex<Option<OwnedChildProcess>>,
+    shutdown_requested: AtomicBool,
 }
 
 impl Sheepcote {
@@ -110,6 +114,8 @@ impl Sheepcote {
             local_cursor: Mutex::new(None),
             cloud_cursor: Mutex::new(None),
             cloud_reconnect_cancel: Mutex::new(None),
+            owned_worker: Mutex::new(None),
+            shutdown_requested: AtomicBool::new(false),
         }))
     }
 
@@ -130,11 +136,11 @@ impl Sheepcote {
     }
 
     /// 在 Tokio 运行时内启动异步初始化：
-    /// 1) 附着已有独立 Worker（或 detached 自动拉起 `ewe --internal-worker`）并升级为 Framed `LocalIpc` 会话
+    /// 1) 附着已有独立 Worker（或按当前构建模式自动拉起 `ewe --internal-worker`：release 为 detached，非 release 随宿主进程一起销毁）并升级为 Framed `LocalIpc` 会话
     /// 2) 订阅本地事件流（推进 `local_cursor`）
     /// 3) 若配置了 `--cloud-url`，触发独立 Worker 上行并启动 Cloud 连接 + 指数退避自动重连循环
     pub async fn start_async(self: &Arc<Self>, bearer_token: Option<String>) -> Result<()> {
-        self.start_async_with_spawner(bearer_token, spawn_detached_worker)
+        self.start_async_with_spawner(bearer_token, spawn_worker_for_current_profile)
             .await
     }
 
@@ -145,10 +151,28 @@ impl Sheepcote {
         spawner: F,
     ) -> Result<()>
     where
-        F: FnOnce(&Path) -> Result<()>,
+        F: FnOnce(&Path) -> Result<Option<OwnedChildProcess>>,
     {
-        let (transport, hello) =
+        if self.shutdown_requested.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        let (transport, hello, owned_worker) =
             ensure_local_worker_connected(&self.sheepcote_dir, "ewe-local", spawner).await?;
+
+        if let Some(child) = owned_worker {
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                drop(child);
+                return Ok(());
+            }
+            *self.owned_worker.lock().unwrap() = Some(child);
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                if let Some(mut c) = self.owned_worker.lock().unwrap().take() {
+                    c.terminate();
+                }
+                return Ok(());
+            }
+        }
 
         let local_sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
@@ -665,11 +689,26 @@ impl Sheepcote {
     pub fn handshake_info(&self) -> Option<HelloResult> {
         self.handshake.lock().unwrap().clone()
     }
+
+    /// 显式关闭本地/云端会话，并在非 release 托管模式下同步销毁由本进程拉起的 Worker 子进程。
+    pub fn shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.stop_cloud_supervisor();
+        if let Some(sess) = self.cloud_session.lock().unwrap().take() {
+            sess.close();
+        }
+        if let Some(sess) = self.local_session.lock().unwrap().take() {
+            sess.close();
+        }
+        if let Some(mut child) = self.owned_worker.lock().unwrap().take() {
+            child.terminate();
+        }
+    }
 }
 
 impl Drop for Sheepcote {
     fn drop(&mut self) {
-        self.stop_cloud_supervisor();
+        self.shutdown();
     }
 }
 
@@ -777,7 +816,7 @@ mod tests {
         let first_id = sc1.machine_id().to_string();
         assert!(first_id.starts_with("m_"));
 
-        sc1.start_async_with_spawner(None, |_| Ok(())).await.unwrap();
+        sc1.start_async_with_spawner(None, |_| Ok(None)).await.unwrap();
         assert_eq!(sc1.mode(), BridgeMode::LocalOnly);
         assert!(sc1.handshake_info().is_some());
 
@@ -829,7 +868,7 @@ mod tests {
 
         let sc2 = Sheepcote::new_local_ipc(&dir, None).unwrap();
         assert_eq!(sc2.machine_id(), first_id);
-        sc2.start_async_with_spawner(None, |_| Ok(())).await.unwrap();
+        sc2.start_async_with_spawner(None, |_| Ok(None)).await.unwrap();
 
         // 之前创建的 Agent 会话仍在独立 Worker 中存活！
         let listed = sc2.rpc_call("agent.session_list", json!({})).await.unwrap();

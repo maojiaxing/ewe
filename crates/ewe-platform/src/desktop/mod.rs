@@ -76,7 +76,12 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
         if let Some(addr) = opts.web_addr {
             log::info!("桌面端同时开启外部 Web 服务: http://{addr}");
             drop(_enter);
-            rt.block_on(crate::web::serve(addr, ctx, opts.web_dir, opts.web_token))?;
+            rt.block_on(async move {
+                tokio::select! {
+                    res = crate::web::serve(addr, ctx, opts.web_dir, opts.web_token) => res,
+                    _ = wait_desktop_shutdown_signal() => Ok(()),
+                }
+            })?;
             return Ok(());
         }
 
@@ -89,6 +94,29 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
             "当前平台尚未接入原生窗口事件循环；可使用 `ewe web` 或 `--web-addr 127.0.0.1:8080` 打开 Web 界面。"
         );
         Ok(())
+    }
+}
+
+#[cfg(all(not(target_os = "macos"), feature = "web"))]
+async fn wait_desktop_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
     }
 }
 

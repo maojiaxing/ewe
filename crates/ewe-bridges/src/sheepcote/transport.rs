@@ -216,6 +216,100 @@ pub fn load_or_default_worker_config(
     Ok(cfg)
 }
 
+/// 内部子进程随父进程退出的命令行标记（非 release 调试模式默认启用）。
+pub const EXIT_WITH_PARENT_FLAG: &str = "--exit-with-parent";
+
+/// 非 release（debug/dev）构建下，本地拉起的 Sheepcote Worker 应随 `ewe` 窗口/进程一起销毁，便于调试；
+/// release 构建下保持 detached 独立守护模式，误关窗口不中断终端 PTY / Agent / Cloud 隧道。
+pub const fn is_worker_scoped_to_parent() -> bool {
+    cfg!(debug_assertions)
+}
+
+/// 由当前宿主进程托管的内部子进程句柄（非 release 调试模式下用于随宿主窗口/进程一起销毁）。
+///
+/// 通过保持子进程 `stdin` 管道写端打开实现跨平台（macOS / Linux / Windows）父进程退出感知：
+/// - 正常退出：`terminate()` 主动关闭 `stdin` 触发子进程优雅关闭，短暂等待后兜底 `kill` + `wait`；
+/// - 异常退出 / `SIGKILL` / 崩溃：OS 内核自动关闭管道写端，子进程读到 EOF 后自动优雅退出。
+pub struct OwnedChildProcess {
+    child: Option<std::process::Child>,
+    label: &'static str,
+}
+
+impl OwnedChildProcess {
+    pub fn new(child: std::process::Child, label: &'static str) -> Self {
+        Self {
+            child: Some(child),
+            label,
+        }
+    }
+
+    pub fn id(&self) -> Option<u32> {
+        self.child.as_ref().map(std::process::Child::id)
+    }
+
+    pub fn try_wait(&mut self) -> std::io::Result<Option<std::process::ExitStatus>> {
+        match self.child.as_mut() {
+            Some(child) => child.try_wait(),
+            None => Ok(None),
+        }
+    }
+
+    /// 优雅关闭并回收子进程：
+    /// 1. 关闭 `stdin` 管道写端，通知 `--exit-with-parent` 子进程优雅退出；
+    /// 2. 最多等待 1.5s 完成锁/Socket 清理；
+    /// 3. 超时仍未退出则强制 `kill()` + `wait()` 回收。
+    pub fn terminate(&mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let pid = child.id();
+        drop(child.stdin.take());
+
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    log::info!(
+                        "[{}] 托管子进程已随宿主退出 (pid={}, status={})",
+                        self.label,
+                        pid,
+                        status
+                    );
+                    return;
+                }
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(err) => {
+                    log::warn!(
+                        "[{}] 查询托管子进程状态失败 (pid={}): {err}",
+                        self.label,
+                        pid
+                    );
+                    break;
+                }
+            }
+        }
+
+        log::warn!(
+            "[{}] 托管子进程优雅退出超时，执行强制终止 (pid={})",
+            self.label,
+            pid
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+impl Drop for OwnedChildProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
 /// 构造拉起 `ewe --internal-holder --state-dir <dir>` 的 detached `HolderSpawner`。
 pub fn make_internal_holder_spawner() -> HolderSpawner {
     Arc::new(|state_dir: &Path| {
@@ -227,13 +321,85 @@ pub fn make_internal_holder_spawner() -> HolderSpawner {
     })
 }
 
-/// 以 detached 方式拉起 `ewe --internal-worker --state-dir <dir>` 独立守护进程。
+fn make_scoped_holder_spawner(
+    owned_holders: Arc<std::sync::Mutex<Vec<OwnedChildProcess>>>,
+) -> HolderSpawner {
+    Arc::new(move |state_dir: &Path| {
+        let child = spawn_scoped_self(
+            &[
+                "--internal-holder".into(),
+                "--state-dir".into(),
+                state_dir.to_string_lossy().into_owned(),
+                EXIT_WITH_PARENT_FLAG.into(),
+            ],
+            "internal-holder",
+        )?;
+        log::info!(
+            "[internal-worker] 非 release/托管模式：已拉起随 Worker 销毁的 PTY holder (pid={:?}, state_dir={})",
+            child.id(),
+            state_dir.display()
+        );
+        owned_holders.lock().unwrap().push(child);
+        Ok(())
+    })
+}
+
+/// 以 detached 方式拉起 `ewe --internal-worker --state-dir <dir>` 独立守护进程（release 模式）。
 pub fn spawn_detached_worker(state_dir: &Path) -> Result<()> {
     spawn_detached_self(&[
         "--internal-worker".into(),
         "--state-dir".into(),
         state_dir.to_string_lossy().into_owned(),
     ])
+}
+
+/// 以父进程托管方式拉起 `ewe --internal-worker --state-dir <dir> --exit-with-parent`（非 release 调试模式）。
+pub fn spawn_scoped_worker(state_dir: &Path) -> Result<OwnedChildProcess> {
+    spawn_scoped_self(
+        &[
+            "--internal-worker".into(),
+            "--state-dir".into(),
+            state_dir.to_string_lossy().into_owned(),
+            EXIT_WITH_PARENT_FLAG.into(),
+        ],
+        "internal-worker",
+    )
+}
+
+/// 按当前构建模式拉起本机 Sheepcote Worker：
+/// - 非 release 模式（`cfg!(debug_assertions)`）：随当前 `ewe` 窗口/进程一起销毁，返回托管句柄；
+/// - release 模式：以 detached 独立守护进程方式拉起，返回 `Ok(None)`。
+pub fn spawn_worker_for_current_profile(state_dir: &Path) -> Result<Option<OwnedChildProcess>> {
+    if is_worker_scoped_to_parent() {
+        let child = spawn_scoped_worker(state_dir)?;
+        log::info!(
+            "[sheepcote] 非 release 模式：已拉起随宿主进程销毁的本地 Worker (pid={:?}, state_dir={})",
+            child.id(),
+            state_dir.display()
+        );
+        Ok(Some(child))
+    } else {
+        spawn_detached_worker(state_dir)?;
+        Ok(None)
+    }
+}
+
+fn spawn_scoped_self(args: &[String], label: &'static str) -> Result<OwnedChildProcess> {
+    let exe = std::env::current_exe().context("无法定位当前 ewe 可执行文件")?;
+    let mut cmd = std::process::Command::new(&exe);
+    cmd.args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let child = cmd.spawn().with_context(|| {
+        format!(
+            "拉起托管子进程失败: {} {:?}",
+            exe.display(),
+            args
+        )
+    })?;
+    Ok(OwnedChildProcess::new(child, label))
 }
 
 fn spawn_detached_self(args: &[String]) -> Result<()> {
@@ -334,8 +500,23 @@ impl ConfigReloader for InternalWorkerReloader {
 pub async fn run_internal_worker(
     state_dir: &Path,
     config_path: Option<&Path>,
-    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    run_internal_worker_with_options(state_dir, config_path, false, shutdown_rx).await
+}
+
+/// 同 `run_internal_worker`，当 `exit_with_parent = true`（非 release 调试模式）时，
+/// 同步托管由本 Worker 拉起的 `--internal-holder`，并在 Worker 退出时一并销毁。
+pub async fn run_internal_worker_with_options(
+    state_dir: &Path,
+    config_path: Option<&Path>,
+    exit_with_parent: bool,
+    shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) -> Result<()> {
+    if *shutdown_rx.borrow() {
+        return Ok(());
+    }
+
     std::fs::create_dir_all(state_dir)
         .with_context(|| format!("创建 sheepcote state 目录失败: {}", state_dir.display()))?;
 
@@ -353,12 +534,22 @@ pub async fn run_internal_worker(
         _ => load_or_create_machine_id(state_dir)?,
     };
 
+    let owned_holders = if exit_with_parent {
+        Some(Arc::new(std::sync::Mutex::new(Vec::<OwnedChildProcess>::new())))
+    } else {
+        None
+    };
+    let holder_spawner = match &owned_holders {
+        Some(holders) => make_scoped_holder_spawner(Arc::clone(holders)),
+        None => make_internal_holder_spawner(),
+    };
+
     let worker_cfg = load_or_default_worker_config(state_dir, config_path)?;
     let worker = WorkerRuntime::new(
         machine_id.clone(),
         worker_cfg,
         None,
-        Some(make_internal_holder_spawner()),
+        Some(holder_spawner),
     )?;
 
     let initial_sig = InternalWorkerReloader::current_token_sig(state_dir);
@@ -379,19 +570,31 @@ pub async fn run_internal_worker(
         worker.connect_cloud(dialer);
     }
 
+    if *shutdown_rx.borrow() {
+        log::info!("[internal-worker] 启动完成前已收到关闭信号，直接退出");
+        worker.shutdown();
+        if let Some(holders) = owned_holders {
+            holders.lock().unwrap().clear();
+        }
+        return Ok(());
+    }
+
     log::info!(
-        "[internal-worker] 独立 Sheepcote Worker 已启动 (machine_id={}, state_dir={})",
+        "[internal-worker] Sheepcote Worker 已启动 (machine_id={}, state_dir={}, exit_with_parent={})",
         machine_id,
-        state_dir.display()
+        state_dir.display(),
+        exit_with_parent
     );
 
     let dispatcher: Arc<dyn sheepcote_core::ports::RpcDispatcher> = worker.clone();
     let acceptor: Arc<dyn sheepcote_core::ports::SessionAcceptor> = worker.clone();
-    let ipc_res = serve_local_ipc(state_dir, dispatcher, acceptor, shutdown_rx.clone()).await;
+    let ipc_res = serve_local_ipc(state_dir, dispatcher, acceptor, shutdown_rx).await;
 
-    // 优雅退出（注：holder 独立进程中的 PTY 仍会继续保活）
-    let _ = *shutdown_rx.borrow_and_update();
+    // 优雅退出：release 模式下 detached holder 中的 PTY 继续保活；非 release 托管模式下连同 holder 一并清理
     worker.shutdown();
+    if let Some(holders) = owned_holders {
+        holders.lock().unwrap().clear();
+    }
     ipc_res
 }
 
@@ -468,22 +671,33 @@ pub async fn ensure_local_worker_connected<F>(
     state_dir: &Path,
     client_name: &str,
     spawner: F,
-) -> Result<(Box<dyn SessionTransport>, HelloResult)>
+) -> Result<(
+    Box<dyn SessionTransport>,
+    HelloResult,
+    Option<OwnedChildProcess>,
+)>
 where
-    F: FnOnce(&Path) -> Result<()>,
+    F: FnOnce(&Path) -> Result<Option<OwnedChildProcess>>,
 {
-    if let Ok(ok) = connect_local_ipc_framed(state_dir, client_name).await {
-        return Ok(ok);
+    if let Ok((transport, hello)) = connect_local_ipc_framed(state_dir, client_name).await {
+        return Ok((transport, hello, None));
     }
 
-    spawner(state_dir)?;
+    let mut owned_child = spawner(state_dir)?;
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut delay = Duration::from_millis(50);
     loop {
         match connect_local_ipc_framed(state_dir, client_name).await {
-            Ok(ok) => return Ok(ok),
+            Ok((transport, hello)) => return Ok((transport, hello, owned_child)),
             Err(err) => {
+                if let Some(child) = owned_child.as_mut() {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return Err(anyhow!(
+                            "Sheepcote Worker 子进程在 LocalIpc 就绪前已退出 ({status}): {err}"
+                        ));
+                    }
+                }
                 if Instant::now() >= deadline {
                     return Err(anyhow!(
                         "等待独立 Sheepcote Worker LocalIpc 就绪超时 (5s): {err}"
@@ -550,5 +764,26 @@ mod tests {
 
         drop(guard3);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_scoping_matches_build_profile() {
+        assert_eq!(is_worker_scoped_to_parent(), cfg!(debug_assertions));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn owned_child_process_closes_stdin_and_exits_on_drop() {
+        let child = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat >/dev/null"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut owned = OwnedChildProcess::new(child, "test-child");
+        assert!(owned.try_wait().unwrap().is_none());
+        owned.terminate();
+        assert!(owned.id().is_none());
     }
 }

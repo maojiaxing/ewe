@@ -150,10 +150,17 @@ impl AppContext {
             let sheepcote_mod =
                 ewe_bridges::sheepcote::SheepcoteModule::new(Arc::clone(&client));
             registry.register_module(&sheepcote_mod);
-            log::info!(
-                "[bridge] 已装配 Sheepcote 客户端（LocalIpc 独立 Worker 模式，machine_id={}）",
-                client.machine_id()
-            );
+            if ewe_bridges::sheepcote::is_worker_scoped_to_parent() {
+                log::info!(
+                    "[bridge] 已装配 Sheepcote 客户端（非 release 调试模式：LocalIpc Worker 随宿主窗口/进程一起销毁，machine_id={}）",
+                    client.machine_id()
+                );
+            } else {
+                log::info!(
+                    "[bridge] 已装配 Sheepcote 客户端（LocalIpc 独立 Worker 模式，machine_id={}）",
+                    client.machine_id()
+                );
+            }
             (
                 Some(Arc::clone(&client) as Arc<dyn Bridge>),
                 Some(client),
@@ -463,6 +470,14 @@ impl AppContext {
     /// 通知桌面端与所有已连接的 Web 客户端刷新状态
     pub fn notify_state_changed(&self) {
         let _ = self.state_tx.send(());
+    }
+
+    /// 显式关闭桥接会话与非 release 模式下由当前宿主拉起的本地 Worker 进程。
+    pub fn shutdown(&self) {
+        #[cfg(feature = "bridge-sheepcote")]
+        if let Some(sc) = &self.sheepcote {
+            sc.shutdown();
+        }
     }
 
     /// 导出供 `ewe-platform`（macOS / Windows / Web 宿主）使用的平台上下文
