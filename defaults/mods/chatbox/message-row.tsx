@@ -39,8 +39,7 @@ export function MessageRow(props: MessageRowProps) {
     );
   }
 
-  const thinkingOverride = signal<boolean | null>(null);
-  const traceOpen = signal(false);
+  const processOverride = signal<boolean | null>(null);
   const expandedSteps = signal<Record<number, boolean>>({});
 
   const toggleStep = (idx: number) => {
@@ -65,15 +64,27 @@ export function MessageRow(props: MessageRowProps) {
     );
   };
 
-  const thinkingOpen = () => {
-    const manual = thinkingOverride();
+  const processOpen = () => {
+    const manual = processOverride();
     return manual !== null ? manual : isThinkingLive();
   };
 
-  const thinkingHeading = () => {
+  const processHeading = () => {
     if (isThinkingLive()) return "Thinking...";
-    const durationLabel = formatThinkingDuration(props.msg().thinking_duration_ms);
-    return durationLabel ? `Thought for ${durationLabel}` : "Thought process";
+    const parts: string[] = [];
+    if (hasThinking()) {
+      const durationLabel = formatThinkingDuration(props.msg().thinking_duration_ms);
+      parts.push(durationLabel ? `Thought for ${durationLabel}` : "Thought process");
+    }
+    if (hasSteps()) {
+      const summary = summarizeToolSteps(props.msg().steps || []);
+      if (summary) {
+        parts.push(
+          parts.length > 0 ? summary.charAt(0).toLowerCase() + summary.slice(1) : summary,
+        );
+      }
+    }
+    return parts.join(", ");
   };
 
   const markdownStyles = () => ({
@@ -139,34 +150,34 @@ export function MessageRow(props: MessageRowProps) {
     <View class="w-full flex-col gap-2.5">
       <If when={hasThinking() || hasSteps()}>
         <View class="w-full flex-col items-start gap-1">
-          <If when={hasThinking()}>
-            <View class="w-full flex-col items-start gap-1">
-              <Button
-                variant="ghost"
-                class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
-                onPress={() => thinkingOverride.set(!thinkingOpen())}
-              >
-                <If when={isThinkingLive()}>
-                  <Icon name="spark" size={14} color={colors.accent} />
-                </If>
-                <Text
-                  class="text-sm"
-                  style={{ color: isThinkingLive() ? colors.foreground : colors.muted }}
-                >
-                  {thinkingHeading()}
-                </Text>
-                <Icon
-                  name={thinkingOpen() ? "chevronDown" : "chevronRight"}
-                  size={14}
-                  color={colors.dim}
-                />
-              </Button>
+          <Button
+            variant="ghost"
+            class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
+            onPress={() => processOverride.set(!processOpen())}
+          >
+            <If when={isThinkingLive()}>
+              <Icon name="spark" size={14} color={colors.accent} />
+            </If>
+            <Text
+              class="text-sm"
+              style={{ color: isThinkingLive() ? colors.foreground : colors.muted }}
+            >
+              {processHeading()}
+            </Text>
+            <Icon
+              name={processOpen() ? "chevronDown" : "chevronRight"}
+              size={14}
+              color={colors.dim}
+            />
+          </Button>
 
-              <If when={thinkingOpen()}>
-                <View
-                  class="w-full ml-1 pl-3.5 py-1 border-l"
-                  style={{ borderColor: isThinkingLive() ? colors.accent : colors.border }}
-                >
+          <If when={processOpen()}>
+            <View
+              class="w-full flex-col items-start gap-2 ml-1 pl-3.5 py-1 border-l"
+              style={{ borderColor: isThinkingLive() ? colors.accent : colors.border }}
+            >
+              <If when={hasThinking()}>
+                <View class="w-full">
                   <TextView
                     markdown={props.msg().thinking || ""}
                     selectable
@@ -174,31 +185,9 @@ export function MessageRow(props: MessageRowProps) {
                   />
                 </View>
               </If>
-            </View>
-          </If>
 
-          <If when={hasSteps()}>
-            <View class="w-full flex-col items-start gap-1">
-              <Button
-                variant="ghost"
-                class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
-                onPress={() => traceOpen.update((v) => !v)}
-              >
-                <Text class="text-sm" style={{ color: colors.muted }}>
-                  {summarizeToolSteps(props.msg().steps || [])}
-                </Text>
-                <Icon
-                  name={traceOpen() ? "chevronDown" : "chevronRight"}
-                  size={14}
-                  color={colors.dim}
-                />
-              </Button>
-
-              <If when={traceOpen()}>
-                <View
-                  class="w-full flex-col items-start gap-1.5 ml-1 pl-3.5 py-1 border-l"
-                  style={{ borderColor: colors.border }}
-                >
+              <If when={hasSteps()}>
+                <View class="w-full flex-col items-start gap-1.5">
                   <Each of={props.msg().steps || []} key="index">
                     {(step, idx) => {
                       const hasPanel = () => {
