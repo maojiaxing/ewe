@@ -144,6 +144,14 @@ pub struct AgentModelOption {
     pub description: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentEffortOption {
+    pub value: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
@@ -161,6 +169,8 @@ pub struct Conversation {
     pub available_models: Vec<AgentModelOption>,
     #[serde(default)]
     pub effort: Option<String>,
+    #[serde(default)]
+    pub available_efforts: Vec<AgentEffortOption>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     #[serde(default)]
@@ -202,6 +212,7 @@ impl Conversation {
             model: None,
             available_models: Vec::new(),
             effort: None,
+            available_efforts: Vec::new(),
             permission_mode: default_permission_mode(),
             branch: Some("main".to_string()),
             context_tokens: 0,
@@ -615,6 +626,25 @@ impl AgentManager {
         self.save_to_disk();
     }
 
+    pub fn set_session_efforts(
+        &mut self,
+        conversation_id: &str,
+        current_effort: Option<String>,
+        available_efforts: Vec<AgentEffortOption>,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        if !available_efforts.is_empty() {
+            conv.available_efforts = available_efforts;
+        }
+        if let Some(cur) = current_effort.filter(|s| !s.trim().is_empty()) {
+            if conv.effort.is_none() {
+                conv.effort = Some(cur);
+            }
+        }
+        conv.updated_at = next_update_seq();
+        self.save_to_disk();
+    }
+
     /// 向指定 Turn 的助手消息追加一条结构化工具/动作执行步骤（供 Bridge 流式事件或本地执行调用）。
     pub fn append_tool_step(&mut self, conversation_id: &str, turn_id: &str, step: ToolStep) {
         let conv = self.get_or_create(conversation_id);
@@ -683,6 +713,7 @@ impl AgentManager {
             if conv.machine_id != mid {
                 conv.backend_session_id = None;
                 conv.available_models.clear();
+                conv.available_efforts.clear();
             }
             conv.machine_id = mid;
         }
@@ -690,6 +721,7 @@ impl AgentManager {
             if conv.profile_id != prof {
                 conv.backend_session_id = None;
                 conv.available_models.clear();
+                conv.available_efforts.clear();
             }
             conv.profile_id = prof;
         }
@@ -1209,6 +1241,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             model: None,
             available_models: vec![],
             effort: None,
+            available_efforts: vec![],
             permission_mode: "manual".into(),
             branch: Some("test".into()),
             context_tokens: tokens,
@@ -1377,6 +1410,63 @@ fn extract_models_from_event(event: &Value) -> (Option<String>, Vec<AgentModelOp
     (None, Vec::new())
 }
 
+fn extract_efforts_from_event(event: &Value) -> (Option<String>, Vec<AgentEffortOption>) {
+    let Some(opts) = event.get("config_options").and_then(Value::as_array) else {
+        return (None, Vec::new());
+    };
+    for opt in opts {
+        let category = opt.get("category").and_then(Value::as_str);
+        let id = opt.get("id").and_then(Value::as_str);
+        let is_effort = category == Some("thought_level")
+            || matches!(id, Some("thought_level" | "effort" | "reasoning_effort"));
+        if !is_effort {
+            continue;
+        }
+        let current = opt
+            .get("current_value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let available: Vec<AgentEffortOption> = opt
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let value = item
+                            .get("value")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&value)
+                            .to_string();
+                        let description = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Some(AgentEffortOption {
+                            value,
+                            name,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if current.is_some() || !available.is_empty() {
+            return (current, available);
+        }
+    }
+    (None, Vec::new())
+}
+
 /// 启动后台流消费任务：将 `agent.turn_attach` 下行的 `AgentTurnStreamEnvelope`
 /// 实时投影到 `AgentManager`、`LiveSnapshotStore` 与 `on_changed`。
 pub fn spawn_turn_stream_consumer(
@@ -1425,6 +1515,16 @@ pub fn spawn_turn_stream_consumer(
                                         &conversation_id,
                                         current_model,
                                         available_models,
+                                    );
+                                    changed = true;
+                                }
+                                let (current_effort, available_efforts) =
+                                    extract_efforts_from_event(event);
+                                if current_effort.is_some() || !available_efforts.is_empty() {
+                                    guard.set_session_efforts(
+                                        &conversation_id,
+                                        current_effort,
+                                        available_efforts,
                                     );
                                     changed = true;
                                 }
@@ -2748,7 +2848,21 @@ mod tests {
                             { "model_id": "claude-sonnet-4", "name": "Claude Sonnet 4" },
                             { "model_id": "claude-opus-4", "name": "Claude Opus 4" }
                         ]
-                    }
+                    },
+                    "config_options": [
+                        {
+                            "id": "thought_level",
+                            "name": "Thought Level",
+                            "category": "thought_level",
+                            "current_value": "medium",
+                            "options": [
+                                { "value": "low", "name": "Low" },
+                                { "value": "medium", "name": "Medium" },
+                                { "value": "high", "name": "High" },
+                                { "value": "max", "name": "Max" }
+                            ]
+                        }
+                    ]
                 }
             }),
             json!({ "seq": 2, "timestamp_ms": 2, "event": { "type": "thought_delta", "text": "Inspecting workspace..." } }),
@@ -2769,6 +2883,9 @@ mod tests {
             assert_eq!(conv.model.as_deref(), Some("claude-sonnet-4"));
             assert_eq!(conv.available_models.len(), 2);
             assert_eq!(conv.available_models[1].model_id, "claude-opus-4");
+            assert_eq!(conv.available_efforts.len(), 4);
+            assert_eq!(conv.available_efforts[3].value, "max");
+            assert_eq!(conv.effort.as_deref(), Some("medium"));
             assert_eq!(
                 conv.messages[1].thinking.as_deref(),
                 Some("Inspecting workspace...")

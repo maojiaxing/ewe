@@ -91,6 +91,12 @@ type AgentModelOption = {
   description?: string | null;
 };
 
+type AgentEffortOption = {
+  value: string;
+  name: string;
+  description?: string | null;
+};
+
 type Conversation = {
   id: string;
   title?: string;
@@ -102,6 +108,7 @@ type Conversation = {
   model?: string | null;
   available_models?: AgentModelOption[];
   effort?: string | null;
+  available_efforts?: AgentEffortOption[];
   permission_mode?: string;
   branch?: string | null;
   context_tokens?: number;
@@ -431,28 +438,75 @@ function ChatboxMod() {
     }
   };
 
-  const modelOptions = () => {
-    const list = conversation().available_models ?? [];
-    const items = [
-      { value: "", title: "Default model" },
-      ...list.map((m) => ({
-        value: m.model_id,
-        title: m.name || m.model_id,
+  const modelAndEffortOptions = () => {
+    const models = conversation().available_models ?? [];
+    const efforts = conversation().available_efforts ?? [];
+    const curModel = selectedModel() ?? "";
+    const curEffort = selectedEffort() ?? "";
+
+    const modelItems = [
+      {
+        value: "model:",
+        title: `${curModel === "" ? "✓ " : ""}Default model`,
+        group: "Models",
+      },
+      ...models.map((m) => ({
+        value: `model:${m.model_id}`,
+        title: `${curModel === m.model_id ? "✓ " : ""}${m.name || m.model_id}`,
+        group: "Models",
       })),
     ];
-    const cur = selectedModel();
-    if (cur && !items.some((i) => i.value === cur)) {
-      items.push({ value: cur, title: cur });
+    if (curModel && !models.some((m) => m.model_id === curModel)) {
+      modelItems.push({
+        value: `model:${curModel}`,
+        title: `✓ ${curModel}`,
+        group: "Models",
+      });
     }
-    return items;
+
+    if (efforts.length === 0) return modelItems;
+
+    const effortItems = efforts.map((e) => ({
+      value: `effort:${e.value}`,
+      title: `${curEffort === e.value ? "✓ " : ""}${e.name || e.value}`,
+      group: "Effort",
+    }));
+
+    return [...modelItems, ...effortItems];
   };
 
-  const effortOptions = [
-    { value: "", title: "Thinking: Auto" },
-    { value: "low", title: "Thinking: Low" },
-    { value: "medium", title: "Thinking: Medium" },
-    { value: "high", title: "Thinking: High" },
-  ];
+  const modelAndEffortLabel = () => {
+    const curModel = selectedModel();
+    const matchedModel = (conversation().available_models ?? []).find(
+      (m) => m.model_id === curModel,
+    );
+    const modelName = curModel ? matchedModel?.name || curModel : "Default model";
+    const curEffort = selectedEffort();
+    const matchedEffort = (conversation().available_efforts ?? []).find(
+      (e) => e.value === curEffort,
+    );
+    const effortName = curEffort ? matchedEffort?.name || curEffort : "";
+    return effortName ? `${modelName} · ${effortName}` : modelName;
+  };
+
+  const onSelectModelOrEffort = async (val: string | null) => {
+    if (!val) return;
+    if (val.startsWith("model:")) {
+      const next = val.slice("model:".length) || null;
+      selectedModel.set(next);
+      await host.call("v1.agent.update", {
+        conversationId: conversation().id,
+        model: next,
+      }).catch(() => {});
+    } else if (val.startsWith("effort:")) {
+      const next = val.slice("effort:".length) || null;
+      selectedEffort.set(next);
+      await host.call("v1.agent.update", {
+        conversationId: conversation().id,
+        effort: next,
+      }).catch(() => {});
+    }
+  };
 
   const isRunning = () => sending() || conversation().turn_state === "running";
 
@@ -700,38 +754,26 @@ function ChatboxMod() {
             </View>
           </View>
           <View class="flex-row items-center gap-2.5">
-            <View class="flex-row items-center gap-1">
-              <Icon
-                name="spark"
-                size={13}
-                color={selectedEffort() ? colors.accent : colors.muted}
-              />
-              <Select
-                items={effortOptions}
-                value={selectedEffort() ?? ""}
-                placeholder="Thinking: Auto"
-                onChange={async (val: string | null) => {
-                  const next = val || null;
-                  selectedEffort.set(next);
-                  await host.call("v1.agent.update", {
-                    conversationId: conversation().id,
-                    effort: next,
-                  }).catch(() => {});
-                }}
-              />
-            </View>
             <Select
-              items={modelOptions()}
-              value={selectedModel() ?? ""}
-              placeholder="Default model"
-              onChange={async (val: string | null) => {
-                const next = val || null;
-                selectedModel.set(next);
-                await host.call("v1.agent.update", {
-                  conversationId: conversation().id,
-                  model: next,
-                }).catch(() => {});
-              }}
+              items={modelAndEffortOptions()}
+              value={`model:${selectedModel() ?? ""}`}
+              onChange={onSelectModelOrEffort}
+              trigger={
+                <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-md">
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color:
+                        selectedModel() || selectedEffort()
+                          ? colors.foreground
+                          : colors.muted,
+                    }}
+                  >
+                    {modelAndEffortLabel()}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
             {props.docked ? renderPermissionSwitch() : null}
           </View>
@@ -779,175 +821,189 @@ function ChatboxMod() {
         : "Thought process";
 
     return (
-      <View class="w-full flex-col gap-2">
-        {hasThinking ? (
+      <View class="w-full flex-col gap-2.5">
+        {hasThinking || (m.steps && m.steps.length > 0) ? (
           <View class="w-full flex-col items-start gap-1">
-            <Button
-              variant="ghost"
-              class="self-start px-0 py-1 rounded-md flex-row items-center justify-start gap-1.5"
-              onPress={() => toggleThinking(m.id, thinkingOpen)}
-            >
-              <Icon
-                name="spark"
-                size={14}
-                color={isThinkingLive ? colors.accent : colors.dim}
-              />
-              <Text
-                class="text-sm"
-                style={{ color: isThinkingLive ? colors.foreground : colors.muted }}
-              >
-                {thinkingHeading}
-              </Text>
-              <Icon
-                name={thinkingOpen ? "chevronDown" : "chevronRight"}
-                size={14}
-                color={colors.dim}
-              />
-            </Button>
+            {hasThinking ? (
+              <View class="w-full flex-col items-start gap-1">
+                <Button
+                  variant="ghost"
+                  class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
+                  onPress={() => toggleThinking(m.id, thinkingOpen)}
+                >
+                  {isThinkingLive ? (
+                    <Icon name="spark" size={14} color={colors.accent} />
+                  ) : null}
+                  <Text
+                    class="text-sm"
+                    style={{ color: isThinkingLive ? colors.foreground : colors.muted }}
+                  >
+                    {thinkingHeading}
+                  </Text>
+                  <Icon
+                    name={thinkingOpen ? "chevronDown" : "chevronRight"}
+                    size={14}
+                    color={colors.dim}
+                  />
+                </Button>
 
-            {thinkingOpen ? (
-              <View
-                class="w-full ml-1.5 pl-3.5 py-1 border-l"
-                style={{ borderColor: isThinkingLive ? colors.accent : colors.border }}
-              >
-                <TextView
-                  markdown={m.thinking || ""}
-                  selectable
-                  styles={thinkingMarkdownStyles()}
-                />
+                {thinkingOpen ? (
+                  <View
+                    class="w-full ml-1 pl-3.5 py-1 border-l"
+                    style={{ borderColor: isThinkingLive ? colors.accent : colors.border }}
+                  >
+                    <TextView
+                      markdown={m.thinking || ""}
+                      selectable
+                      styles={thinkingMarkdownStyles()}
+                    />
+                  </View>
+                ) : null}
               </View>
             ) : null}
-          </View>
-        ) : null}
 
-        {m.steps && m.steps.length > 0 ? (
-          <View class="flex-col gap-1">
-            <Button
-              variant="ghost"
-              class="px-1.5 py-1 rounded-md flex-row items-center justify-start gap-1.5"
-              onPress={() => toggleTrace(m.id)}
-            >
-              <Text class="text-xs" style={{ color: colors.muted }}>
-                {summarizeToolSteps(m.steps)}
-              </Text>
-              <Icon
-                name={traceOpen ? "chevronDown" : "chevronRight"}
-                size={13}
-                color={colors.dim}
-              />
-            </Button>
+            {m.steps && m.steps.length > 0 ? (
+              <View class="w-full flex-col items-start gap-1">
+                <Button
+                  variant="ghost"
+                  class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
+                  onPress={() => toggleTrace(m.id)}
+                >
+                  <Text class="text-sm" style={{ color: colors.muted }}>
+                    {summarizeToolSteps(m.steps)}
+                  </Text>
+                  <Icon
+                    name={traceOpen ? "chevronDown" : "chevronRight"}
+                    size={14}
+                    color={colors.dim}
+                  />
+                </Button>
 
-            {traceOpen ? (
-              <View
-                class="flex-col gap-1.5 ml-1.5 pl-3.5 py-1 border-l"
-                style={{ borderColor: colors.border }}
-              >
-                {m.steps.map((st, idx) => {
-                  const stepKey = `${m.id}:${idx}`;
-                  const hasPanel = Boolean(st.command || st.output || st.detail);
-                  const stepExpanded = hasPanel && Boolean(expandedSteps()[stepKey]);
-                  const status = (st.status || "done").toLowerCase();
-                  const statusColor =
-                    status === "failed" || status === "error"
-                      ? colors.blocked
-                      : status === "running"
-                        ? colors.working
-                        : colors.dim;
+                {traceOpen ? (
+                  <View
+                    class="w-full flex-col items-start gap-1.5 ml-1 pl-3.5 py-1 border-l"
+                    style={{ borderColor: colors.border }}
+                  >
+                    {m.steps.map((st, idx) => {
+                      const stepKey = `${m.id}:${idx}`;
+                      const hasPanel = Boolean(st.command || st.output || st.detail);
+                      const stepExpanded = hasPanel && Boolean(expandedSteps()[stepKey]);
+                      const status = (st.status || "done").toLowerCase();
+                      const statusColor =
+                        status === "failed" || status === "error"
+                          ? colors.blocked
+                          : status === "running"
+                            ? colors.working
+                            : colors.dim;
 
-                  return (
-                    <View
-                      class={
-                        stepExpanded
-                          ? "flex-col rounded-lg border p-2.5 gap-2"
-                          : "flex-col"
-                      }
-                      style={
-                        stepExpanded
-                          ? {
-                              backgroundColor: colors.surface,
-                              borderColor:
-                                status === "failed" || status === "error"
-                                  ? colors.blocked
-                                  : colors.border,
-                            }
-                          : {}
-                      }
-                    >
-                      <Button
-                        variant="ghost"
-                        class="px-1.5 py-0.5 rounded-md flex-row items-center justify-start gap-1.5 flex-wrap"
-                        onPress={() => {
-                          if (hasPanel) toggleStep(stepKey);
-                        }}
-                      >
-                        <Text class="text-xs" style={{ color: colors.dim }}>
-                          {st.label}
-                        </Text>
-                        {st.target ? (
-                          <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
-                            {st.target}
-                          </Text>
-                        ) : null}
-                        {st.meta ? (
-                          <Text class="text-xs" style={{ color: colors.dim }}>
-                            {st.meta.startsWith("(") ? st.meta : `· ${st.meta}`}
-                          </Text>
-                        ) : null}
-                        {status === "failed" || status === "error" ? (
-                          <Text class="text-xs font-medium" style={{ color: statusColor }}>
-                            Failed
-                          </Text>
-                        ) : status === "blocked" ? (
-                          <Text class="text-xs" style={{ color: statusColor }}>
-                            Blocked
-                          </Text>
-                        ) : status === "running" ? (
-                          <Text class="text-xs font-medium" style={{ color: statusColor }}>
-                            Running…
-                          </Text>
-                        ) : null}
-                        {hasPanel ? (
-                          <Icon
-                            name={stepExpanded ? "chevronDown" : "chevronRight"}
-                            size={12}
-                            color={colors.dim}
-                          />
-                        ) : null}
-                      </Button>
-
-                      {stepExpanded ? (
-                        <View class="flex-col gap-1.5">
-                          {st.command ? (
-                            <View
-                              class="px-3 py-2 rounded-lg border flex-row items-start gap-2"
-                              style={{
-                                backgroundColor: colors.background,
-                                borderColor: colors.border,
-                              }}
-                            >
-                              <Text class="text-xs font-mono" style={{ color: colors.dim }}>
-                                $
+                      return (
+                        <View
+                          class={
+                            stepExpanded
+                              ? "w-full flex-col items-start rounded-lg border p-3 gap-2"
+                              : "w-full flex-col items-start"
+                          }
+                          style={
+                            stepExpanded
+                              ? {
+                                  backgroundColor: colors.surface,
+                                  borderColor:
+                                    status === "failed" || status === "error"
+                                      ? colors.blocked
+                                      : colors.border,
+                                }
+                              : {}
+                          }
+                        >
+                          <Button
+                            variant="ghost"
+                            class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5 flex-wrap"
+                            onPress={() => {
+                              if (hasPanel) toggleStep(stepKey);
+                            }}
+                          >
+                            <Text class="text-sm" style={{ color: colors.muted }}>
+                              {st.label}
+                            </Text>
+                            {st.target ? (
+                              <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                                {st.target}
                               </Text>
-                              <Text class="text-xs font-mono flex-1" style={{ color: colors.foreground }}>
-                                {st.command}
+                            ) : null}
+                            {st.meta ? (
+                              <Text class="text-sm" style={{ color: colors.dim }}>
+                                {st.meta.startsWith("(") ? st.meta : `· ${st.meta}`}
                               </Text>
+                            ) : null}
+                            {status === "failed" || status === "error" ? (
+                              <Text class="text-sm font-medium" style={{ color: statusColor }}>
+                                Failed
+                              </Text>
+                            ) : status === "blocked" ? (
+                              <Text class="text-sm font-medium" style={{ color: statusColor }}>
+                                Blocked
+                              </Text>
+                            ) : status === "running" ? (
+                              <Text class="text-sm font-medium" style={{ color: statusColor }}>
+                                Running…
+                              </Text>
+                            ) : null}
+                            {hasPanel ? (
+                              <Icon
+                                name={stepExpanded ? "chevronDown" : "chevronRight"}
+                                size={13}
+                                color={colors.dim}
+                              />
+                            ) : null}
+                          </Button>
+
+                          {stepExpanded ? (
+                            <View class="w-full flex-col gap-1.5">
+                              {st.command ? (
+                                <View
+                                  class="w-full px-3 py-2 rounded-lg border flex-row items-start gap-2"
+                                  style={{
+                                    backgroundColor: colors.background,
+                                    borderColor: colors.border,
+                                  }}
+                                >
+                                  <Text
+                                    class="font-mono"
+                                    style={{ color: colors.dim, fontSize: 13, lineHeight: 20 }}
+                                  >
+                                    $
+                                  </Text>
+                                  <Text
+                                    class="font-mono flex-1"
+                                    style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}
+                                  >
+                                    {st.command}
+                                  </Text>
+                                </View>
+                              ) : null}
+                              {st.output ? (
+                                <Text
+                                  class="font-mono px-1"
+                                  style={{ color: colors.muted, fontSize: 13, lineHeight: 20 }}
+                                >
+                                  {st.output}
+                                </Text>
+                              ) : null}
+                              {st.detail ? (
+                                <Text
+                                  class="px-1"
+                                  style={{ color: colors.muted, fontSize: 13, lineHeight: 20 }}
+                                >
+                                  {st.detail}
+                                </Text>
+                              ) : null}
                             </View>
                           ) : null}
-                          {st.output ? (
-                            <Text class="text-xs font-mono px-1" style={{ color: colors.muted }}>
-                              {st.output}
-                            </Text>
-                          ) : null}
-                          {st.detail ? (
-                            <Text class="text-xs px-1" style={{ color: colors.muted }}>
-                              {st.detail}
-                            </Text>
-                          ) : null}
                         </View>
-                      ) : null}
-                    </View>
-                  );
-                })}
+                      );
+                    })}
+                  </View>
+                ) : null}
               </View>
             ) : null}
           </View>
