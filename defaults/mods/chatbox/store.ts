@@ -9,6 +9,7 @@ import type {
   MachineItem,
   PendingPermission,
   ProjectItem,
+  QueuedMessage,
 } from "./types";
 
 function setIfChanged<T>(sig: { (): T; set(v: T): void }, next: T): boolean {
@@ -93,12 +94,16 @@ export function createChatboxStore() {
 
   const draft = signal("");
   const sending = signal(false);
+  const queuedByConv = signal<Record<string, QueuedMessage[]>>({});
 
   let threadScroll: any = null;
   let stickToBottom = true;
   let scrollRafId: number | null = null;
+  let steering = false;
+  let nextQueueSeq = 1;
 
   const isRunning = () => sending() || turnState() === "running";
+  const queuedMessages = () => queuedByConv()[conversationId()] ?? [];
 
   const scrollToBottom = (animated = false) => {
     if (!stickToBottom) return;
@@ -146,6 +151,7 @@ export function createChatboxStore() {
 
     const nextId = conv.id || conversationId();
     const switched = nextId !== conversationId();
+    const prevTurnState = turnState();
     setIfChanged(conversationId, nextId);
     setIfChanged(title, conv.title || "");
     setIfChanged(branch, conv.branch || "main");
@@ -196,6 +202,16 @@ export function createChatboxStore() {
 
     if (switched) stickToBottom = true;
     if (switched || msgsChanged) scrollToBottom(false);
+
+    if (
+      !switched &&
+      !steering &&
+      !sending() &&
+      prevTurnState === "running" &&
+      nextTurnState !== "running"
+    ) {
+      drainNextQueued(nextId);
+    }
   };
 
   const loadMachines = async () => {
@@ -356,16 +372,14 @@ export function createChatboxStore() {
     }
   };
 
-  const sendMessage = async () => {
-    const raw = draft().trim();
-    if (!raw || sending()) return;
+  const dispatchText = async (rawText: string) => {
+    const raw = rawText.trim();
+    if (!raw) return;
     if (raw === "/clear") {
-      draft.set("");
       await host.call("v1.agent.active.set", { conversationId: null });
       return;
     }
     if (raw === "/mode") {
-      draft.set("");
       await togglePermissionMode();
       return;
     }
@@ -374,7 +388,6 @@ export function createChatboxStore() {
     const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
     if (!text.trim()) return;
 
-    draft.set("");
     sending.set(true);
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
@@ -396,6 +409,84 @@ export function createChatboxStore() {
       sending.set(false);
       syncWaitingFlag(messages(), turnState(), activeTurnId(), false);
     }
+  };
+
+  // shortcut: steer cancels the active turn then starts a new one; upgrade when sheepcote adds native mid-turn steer
+  const steerWithText = async (rawText: string) => {
+    const text = rawText.trim();
+    if (!text) return;
+    steering = true;
+    try {
+      if (turnState() === "running") {
+        await host
+          .call("v1.agent.cancel", {
+            conversationId: conversationId(),
+            reason: "steered",
+          })
+          .catch(() => {});
+      }
+      await dispatchText(text);
+    } finally {
+      steering = false;
+    }
+  };
+
+  const drainNextQueued = (convId: string) => {
+    const list = queuedByConv()[convId] ?? [];
+    if (list.length === 0) return;
+    const [head, ...rest] = list;
+    queuedByConv.update((prev) => ({ ...prev, [convId]: rest }));
+    void dispatchText(head.text);
+  };
+
+  const submitMessage = async () => {
+    const raw = draft().trim();
+    if (!raw) return;
+    draft.set("");
+    if (isRunning()) {
+      await steerWithText(raw);
+    } else {
+      await dispatchText(raw);
+    }
+  };
+
+  const queueMessage = async () => {
+    const raw = draft().trim();
+    if (!raw) return;
+    draft.set("");
+    if (!isRunning()) {
+      await dispatchText(raw);
+      return;
+    }
+    const cid = conversationId();
+    const item: QueuedMessage = {
+      id: `q-${Date.now()}-${nextQueueSeq++}`,
+      text: raw,
+    };
+    queuedByConv.update((prev) => ({
+      ...prev,
+      [cid]: [...(prev[cid] ?? []), item],
+    }));
+  };
+
+  const removeQueued = (id: string) => {
+    const cid = conversationId();
+    queuedByConv.update((prev) => ({
+      ...prev,
+      [cid]: (prev[cid] ?? []).filter((item) => item.id !== id),
+    }));
+  };
+
+  const sendQueuedNow = async (id: string) => {
+    const cid = conversationId();
+    const list = queuedByConv()[cid] ?? [];
+    const target = list.find((item) => item.id === id);
+    if (!target) return;
+    queuedByConv.update((prev) => ({
+      ...prev,
+      [cid]: (prev[cid] ?? []).filter((item) => item.id !== id),
+    }));
+    await steerWithText(target.text);
   };
 
   const approve = async (requestId: string, allow: boolean) => {
@@ -457,6 +548,7 @@ export function createChatboxStore() {
     draft,
     sending,
     isRunning,
+    queuedMessages,
     attachThreadScroll,
     handleThreadScroll,
     refresh,
@@ -465,7 +557,10 @@ export function createChatboxStore() {
     selectProfile,
     selectFolder,
     selectModelOrEffort,
-    sendMessage,
+    submitMessage,
+    queueMessage,
+    removeQueued,
+    sendQueuedNow,
     approve,
     cancelTurn,
     saveProjectInstructions,

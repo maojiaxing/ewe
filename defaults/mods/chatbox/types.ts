@@ -25,6 +25,11 @@ export type PendingPermission = {
   summary: string;
 };
 
+export type QueuedMessage = {
+  id: string;
+  text: string;
+};
+
 export type AgentModelOption = {
   model_id: string;
   name: string;

@@ -1,4 +1,4 @@
-import { Text, View } from "nsh";
+import { keymap, Text, View } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select } from "ewe/ui";
 import type { ChatboxStore } from "./store";
@@ -107,9 +107,58 @@ export function Composer(props: ComposerProps) {
   };
 
   const isAuto = () => s.permissionMode() === "auto";
+  const hasDraft = () => s.draft().trim().length > 0;
+
+  keymap.bind(
+    "ctrl+enter",
+    () => {
+      if (hasDraft()) void s.queueMessage();
+    },
+    { when: "always", overFocused: true },
+  );
 
   return (
     <View class="flex-col w-full gap-1.5">
+      <If when={s.queuedMessages().length > 0}>
+        <View
+          class="flex-col w-full rounded-xl border px-3 py-2 gap-1.5"
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          }}
+        >
+          <Each of={s.queuedMessages()} key={(q) => q.id}>
+            {(item) => (
+              <View class="w-full flex-row items-center justify-between gap-2">
+                <Text
+                  class="flex-1 text-xs"
+                  style={{ color: colors.foreground, numberOfLines: 1 }}
+                >
+                  {item().text}
+                </Text>
+                <View class="flex-row items-center gap-1">
+                  <Button
+                    variant="surface"
+                    class="px-2 py-0.5 rounded-md border flex-row items-center justify-center"
+                    onPress={() => s.sendQueuedNow(item().id)}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      Send now
+                    </Text>
+                  </Button>
+                  <Button
+                    variant="icon"
+                    onPress={() => s.removeQueued(item().id)}
+                  >
+                    <Icon name="close" size={13} color={colors.muted} />
+                  </Button>
+                </View>
+              </View>
+            )}
+          </Each>
+        </View>
+      </If>
+
       {props.docked ? (
         <View
           class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
@@ -124,10 +173,15 @@ export function Composer(props: ComposerProps) {
           <Input
             multiline
             autoFocus
+            submitBehavior="submit"
             value={s.draft()}
-            placeholder="Type / for commands"
+            placeholder={
+              s.isRunning()
+                ? "Enter to steer · Ctrl+Enter to queue"
+                : "Type / for commands"
+            }
             onChangeText={(t: string) => s.draft.set(t)}
-            onSubmit={s.sendMessage}
+            onSubmit={s.submitMessage}
             class="flex-1 text-sm py-0.5"
             style={{
               backgroundColor: "transparent",
@@ -142,20 +196,44 @@ export function Composer(props: ComposerProps) {
               <Button
                 variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-                style={{ opacity: s.draft().trim().length > 0 ? 1 : 0.45 }}
-                onPress={s.sendMessage}
+                style={{ opacity: hasDraft() ? 1 : 0.45 }}
+                onPress={s.submitMessage}
               >
                 <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
               </Button>
             }
           >
-            <Button
-              variant="accent"
-              class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-              onPress={s.cancelTurn}
-            >
-              <Icon name="stop" size={13} color={colors.accent_foreground} />
-            </Button>
+            <View class="flex-row items-center gap-1.5">
+              <If when={hasDraft()}>
+                <View class="flex-row items-center gap-1.5">
+                  <Button
+                    variant="surface"
+                    class="h-7 px-2 rounded-lg border flex-row items-center justify-center"
+                    onPress={s.queueMessage}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                      Queue
+                    </Text>
+                  </Button>
+                  <Button
+                    variant="accent"
+                    class="h-7 px-2 rounded-lg flex-row items-center justify-center"
+                    onPress={s.submitMessage}
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                      Steer
+                    </Text>
+                  </Button>
+                </View>
+              </If>
+              <Button
+                variant="surface"
+                class="w-7 h-7 rounded-lg border flex-row items-center justify-center"
+                onPress={s.cancelTurn}
+              >
+                <Icon name="stop" size={12} color={colors.foreground} />
+              </Button>
+            </View>
           </If>
         </View>
       ) : (
@@ -169,10 +247,11 @@ export function Composer(props: ComposerProps) {
           <Input
             multiline
             autoFocus
+            submitBehavior="submit"
             value={s.draft()}
             placeholder="How can I help you today? (@bot to mention)"
             onChangeText={(t: string) => s.draft.set(t)}
-            onSubmit={s.sendMessage}
+            onSubmit={s.submitMessage}
             class="w-full text-sm min-h-11"
             style={{
               backgroundColor: "transparent",
@@ -191,8 +270,8 @@ export function Composer(props: ComposerProps) {
                 <Button
                   variant="accent"
                   class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                  style={{ opacity: s.draft().trim().length > 0 ? 1 : 0.45 }}
-                  onPress={s.sendMessage}
+                  style={{ opacity: hasDraft() ? 1 : 0.45 }}
+                  onPress={s.submitMessage}
                 >
                   <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
                 </Button>
