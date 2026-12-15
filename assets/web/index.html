@@ -668,6 +668,14 @@
               entry.iframe.src = `mod-frame.html?${qs.toString()}`;
             }
           }
+        } else if (msg.name === "v1.web_runtime.ready") {
+          // 后台自动构建 Web WASM 运行时完成后，自动刷新所有槽位以挂载 Mod
+          for (const [id, entry] of iframePool.entries()) {
+            entry.ready = false;
+            entry.loadedFingerprint = null;
+            const qs = new URLSearchParams({ instanceId: id, mod: entry.modName, rev: String(Date.now()) });
+            entry.iframe.src = `mod-frame.html?${qs.toString()}`;
+          }
         }
         return;
       }

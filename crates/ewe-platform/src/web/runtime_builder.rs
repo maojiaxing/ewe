@@ -12,7 +12,12 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{
+    Mutex, OnceLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tokio::sync::broadcast;
 
 pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
     "runtime.js",
@@ -295,6 +300,133 @@ pub fn detect_workspace_root(start: &Path) -> Option<PathBuf> {
         if !cur.pop() {
             return None;
         }
+    }
+}
+
+/// 读取指定目录中的 `manifest.json`（若存在）。
+pub fn read_manifest(dir: &Path) -> Option<WebRuntimeManifest> {
+    let raw = fs::read_to_string(dir.join("manifest.json")).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// 检查指定目录是否具备完整的官方 Web 运行时资产（`nsh.wasm.gz`/`nsh.wasm` + 7 个 JS）。
+pub fn is_runtime_dir_complete(dir: &Path) -> bool {
+    let has_wasm = dir.join("nsh.wasm.gz").is_file() || dir.join("nsh.wasm").is_file();
+    let has_entry = dir.join("nsh.js").is_file();
+    let has_browser = OFFICIAL_BROWSER_JS_FILES
+        .iter()
+        .all(|f| dir.join("browser").join(f).is_file());
+    has_wasm && has_entry && has_browser
+}
+
+static RUNTIME_BUILDING: AtomicBool = AtomicBool::new(false);
+static LAST_BUILD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+pub fn is_runtime_building() -> bool {
+    RUNTIME_BUILDING.load(Ordering::Acquire)
+}
+
+pub fn last_build_error() -> Option<String> {
+    LAST_BUILD_ERROR
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap()
+        .clone()
+}
+
+/// 判断是否需要自动构建/升级 Web WASM 运行时：
+/// - 若已存在可用运行时且（在源码工作区内）`manifest.json` 版本与 `Cargo.lock` 一致，则返回 `false`；
+/// - 否则若当前可定位到源码工作区，在后台自动触发构建并同步到 `cache_dir/nsh-web/`，完成后通过 `ready_tx` 广播通知浏览器自动刷新。
+pub fn ensure_web_runtime_auto(
+    search_dirs: &[PathBuf],
+    cache_dir: &Path,
+    ready_tx: broadcast::Sender<()>,
+) -> bool {
+    #[cfg(feature = "embed-web-wasm")]
+    {
+        let _ = (search_dirs, cache_dir, ready_tx);
+        return true;
+    }
+
+    #[cfg(not(feature = "embed-web-wasm"))]
+    {
+        let cwd = std::env::current_dir().ok();
+        let workspace_root = cwd.as_deref().and_then(detect_workspace_root);
+        let locked_ver = workspace_root
+            .as_ref()
+            .and_then(|root| fs::read_to_string(root.join("Cargo.lock")).ok())
+            .and_then(|s| parse_locked_nsh_platform_web_version(&s));
+
+        // 检查现有查找目录是否已有完整且版本一致的运行时
+        for dir in search_dirs {
+            if !is_runtime_dir_complete(dir) {
+                continue;
+            }
+            if let (Some(expected), Some(manifest)) = (locked_ver.as_deref(), read_manifest(dir)) {
+                if manifest.nsh_platform_web_version != expected {
+                    log::info!(
+                        "[web-runtime] 检测到 nsh-platform-web 版本变更 ({} -> {})，将自动重建缓存",
+                        manifest.nsh_platform_web_version,
+                        expected
+                    );
+                    continue;
+                }
+            }
+            return true;
+        }
+
+        // 未命中完整缓存：若在源码工作区内且尚未有构建任务运行，则自动后台构建
+        let Some(workspace_root) = workspace_root else {
+            log::warn!(
+                "[web-runtime] 未找到已构建的 nsh-platform-web 运行时（nsh.wasm.gz / nsh.js），且当前不在源码工作区"
+            );
+            return false;
+        };
+
+        if RUNTIME_BUILDING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return false;
+        }
+        *LAST_BUILD_ERROR
+            .get_or_init(|| Mutex::new(None))
+            .lock()
+            .unwrap() = None;
+
+        let out_dir = cache_dir.join("nsh-web");
+        log::info!(
+            "[web-runtime] 未检测到就绪的 Web WASM 运行时，已自动启动后台构建 -> {}",
+            out_dir.display()
+        );
+
+        let opts = WebRuntimeBuildOptions {
+            workspace_root,
+            out_dir,
+            release: true,
+        };
+        tokio::task::spawn_blocking(move || {
+            let res = build_and_sync_web_runtime(&opts);
+            match res {
+                Ok(_) => {
+                    *LAST_BUILD_ERROR
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .unwrap() = None;
+                    RUNTIME_BUILDING.store(false, Ordering::Release);
+                    let _ = ready_tx.send(());
+                }
+                Err(err) => {
+                    log::error!("[web-runtime] 自动构建 Web WASM 运行时失败: {err:#}");
+                    *LAST_BUILD_ERROR
+                        .get_or_init(|| Mutex::new(None))
+                        .lock()
+                        .unwrap() = Some(err.to_string());
+                    RUNTIME_BUILDING.store(false, Ordering::Release);
+                }
+            }
+        });
+        false
     }
 }
 

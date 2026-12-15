@@ -1,6 +1,7 @@
 //! 桌面原生宿主模块（macOS + Windows），支持同时挂载内置 Web 服务供外部访问。
 
 pub mod bridge;
+pub mod mod_registry;
 pub mod renderer;
 #[cfg(target_os = "macos")]
 pub mod slot_macos;
@@ -8,12 +9,12 @@ pub mod slot_macos;
 pub mod slot_windows;
 
 use crate::context::PlatformContext;
+use crate::desktop::mod_registry::DesktopModRegistry;
 use anyhow::Result;
-use ewe_shell::mods::{builder::build_mod_dir, signer::LocalSigner};
-use std::collections::HashMap;
-use std::fs;
+use ewe_shell::mods::signer::LocalSigner;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 pub struct DesktopOptions {
     /// 若指定，则在桌面进程内同步拉起 Web 服务（共享同一份 PlatformContext / HostRegistry）
@@ -27,37 +28,20 @@ pub struct DesktopOptions {
 pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runtime) -> Result<()> {
     let _enter = rt.enter();
 
-    // 1. 初始化本机密钥（XDG data）并从同步后的目录构建 `mods/*` 与 `frame/*` 到 XDG cache
-    let signer = LocalSigner::load_or_init(&ctx.paths.signer_keys_dir())?;
-    let packages_cache_dir = ctx.paths.packages_cache_dir();
-    let mut built_mods = HashMap::new();
-    for (dir, prefix) in [(&ctx.user_mods_dir, ""), (&ctx.user_frame_dir, "frame/")] {
-        if dir.is_dir() {
-            for entry in fs::read_dir(dir)? {
-                let path = entry?.path();
-                if path.is_dir() {
-                    let name = path.file_name().unwrap().to_string_lossy().to_string();
-                    if name.starts_with('.') {
-                        continue;
-                    }
-                    let key = format!("{prefix}{name}");
-                    let built = rt.block_on(build_mod_dir(
-                        &key.replace('/', "-"),
-                        &path,
-                        &packages_cache_dir,
-                        &signer,
-                        1,
-                    ))?;
-                    log::info!("已本地构建 `{}` -> {}", key, built.pkg_path.display());
-                    built_mods.insert(key, built);
-                }
-            }
-        }
-    }
+    // 1. 初始化本机密钥（XDG data）、编译初始 `mods/*` 与 `frame/*` 为 `.nshpkg`，并启动 `notify` 动态发现/热重编
+    let signer = Arc::new(LocalSigner::load_or_init(&ctx.paths.signer_keys_dir())?);
+    let mods = DesktopModRegistry::new(
+        ctx.user_mods_dir.clone(),
+        ctx.user_frame_dir.clone(),
+        ctx.paths.packages_cache_dir(),
+        Arc::clone(&signer),
+    );
+    let built_count = rt.block_on(mods.build_all())?;
+    mods.start_watcher(ctx.state_tx.clone());
 
     log::info!(
-        "桌面宿主就绪：共构建 {} 个 Mod（已统一接入 HostRegistry、LiveReads 脏检测与 COPY_SEQ 隔离）",
-        built_mods.len()
+        "桌面宿主就绪：共构建 {} 个 Mod（已接入 HostRegistry、LiveReads 脏检测、COPY_SEQ 隔离与 notify 动态 .nshpkg 热重编）",
+        built_count
     );
 
     // 2. macOS 端启动原生 AppKit 窗口与主事件循环，同时支持后台挂载内置 Web 服务
@@ -81,7 +65,7 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
             log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
         }
 
-        run_macos_window(ctx, built_mods, signer, rt.handle().clone())?;
+        run_macos_window(ctx, mods, signer, rt.handle().clone())?;
         return Ok(());
     }
 
@@ -111,8 +95,8 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
 #[cfg(target_os = "macos")]
 fn run_macos_window(
     ctx: PlatformContext,
-    built_mods: HashMap<String, ewe_shell::mods::builder::BuiltMod>,
-    signer: LocalSigner,
+    mods: Arc<DesktopModRegistry>,
+    signer: Arc<LocalSigner>,
     tokio_handle: tokio::runtime::Handle,
 ) -> Result<()> {
     use nsh_engine::HostChannel;
@@ -121,8 +105,9 @@ fn run_macos_window(
     };
     use serde_json::json;
     use slot_macos::{ActiveModChannels, MacSlotRuntime, register_mod_slot_macos};
+    use std::collections::HashMap;
     use std::rc::Rc;
-    use std::sync::{Arc, Mutex};
+    use std::sync::Mutex;
 
     // 让每个子 Mod 的 QuickJS 引擎都具备完整 `nsh/base` 组件集
     set_ui_sets(vec![nsh_base::registry()]);
@@ -158,7 +143,7 @@ fn run_macos_window(
 
     let slot_runtime = Rc::new(MacSlotRuntime::new(
         ctx.clone(),
-        built_mods,
+        Arc::clone(&mods),
         trust_store,
         tokio_handle.clone(),
         active_channels,
@@ -179,7 +164,7 @@ fn run_macos_window(
         (title, is_dark)
     };
 
-    let root = renderer::build_host_root(ctx.clone(), tokio_handle);
+    let root = renderer::build_host_root(ctx.clone(), mods, tokio_handle);
     let options = AppOptions {
         app_id: "dev.ewe.desktop".to_string(),
         title,

@@ -26,6 +26,8 @@ web = [
     "dep:flate2",
     "dep:ulid",
 ]
+# 发布单文件 Release 时按需开启：把预先构建好的 assets/web/nsh/* 内嵌到二进制中
+embed-web-wasm = []
 
 # 原生宿主目标（macOS / Windows / Linux）共享依赖；编译 wasm32 时完全跳过
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

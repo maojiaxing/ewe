@@ -4,6 +4,7 @@
 //! - 自动绑定 `keys.json` 全局快捷键与 `Escape` 关闭当前 Frame Screen。
 
 use crate::context::PlatformContext;
+use crate::desktop::mod_registry::DesktopModRegistry;
 use ewe_core::host::{CommandInvocation, host_methods};
 use ewe_shell::{
     engine::ShellEngine,
@@ -22,15 +23,23 @@ pub const HOST_REFRESH_EVENT: &str = "ewe.shell.refresh";
 
 struct HostShellState {
     ctx: PlatformContext,
+    mods: Arc<DesktopModRegistry>,
     tokio_handle: Handle,
 }
 
 static HOST_SHELL_STATE: RwLock<Option<Arc<HostShellState>>> = RwLock::new(None);
 
 /// 构造桌面端原生主窗口的响应式 `Root` 组件。
-pub fn build_host_root(ctx: PlatformContext, tokio_handle: Handle) -> Root {
-    *HOST_SHELL_STATE.write().unwrap_or_else(|e| e.into_inner()) =
-        Some(Arc::new(HostShellState { ctx, tokio_handle }));
+pub fn build_host_root(
+    ctx: PlatformContext,
+    mods: Arc<DesktopModRegistry>,
+    tokio_handle: Handle,
+) -> Root {
+    *HOST_SHELL_STATE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(HostShellState {
+        ctx,
+        mods,
+        tokio_handle,
+    }));
     Root::new::<HostShellComponent>(|| ()).app_id("dev.ewe.desktop")
 }
 
@@ -44,9 +53,10 @@ struct LayoutSignature {
     focused_pane_id: Option<String>,
     active_frame_screen: Option<String>,
     effective_layout_json: String,
+    mods_revision: u64,
 }
 
-fn capture_signature(shell: &ShellEngine) -> LayoutSignature {
+fn capture_signature(shell: &ShellEngine, mods_revision: u64) -> LayoutSignature {
     let theme = shell.resolve_theme();
     let effective = shell.effective_layout();
     let effective_layout_json = serde_json::to_string(&effective).unwrap_or_default();
@@ -57,6 +67,7 @@ fn capture_signature(shell: &ShellEngine) -> LayoutSignature {
         focused_pane_id: shell.focused_pane_id.clone(),
         active_frame_screen: shell.active_frame_screen.clone(),
         effective_layout_json,
+        mods_revision,
     }
 }
 
@@ -123,7 +134,7 @@ impl Component for HostShellComponent {
             } else {
                 raw_title
             };
-            (capture_signature(&guard), title)
+            (capture_signature(&guard, state.mods.revision()), title)
         };
         set_color_scheme(appearance_for(initial_sig.is_dark));
         nsh_desktop::set_quit_mode(nsh_core::desktop::QuitMode::LastWindowClosed);
@@ -183,6 +194,7 @@ impl Component for HostShellComponent {
         // 避免高频流式消息增量导致 Mod 槽位反复卸载/重挂。
         {
             let ctx = state.ctx.clone();
+            let mods = Arc::clone(&state.mods);
             on_host_event(HOST_REFRESH_EVENT, move |_| {
                 let (next_sig, next_title) = {
                     let guard = ctx.shell.lock().unwrap();
@@ -192,7 +204,7 @@ impl Component for HostShellComponent {
                     } else {
                         raw_title
                     };
-                    (capture_signature(&guard), title)
+                    (capture_signature(&guard, mods.revision()), title)
                 };
                 if title_sig.get_untracked() != next_title {
                     title_sig.set(next_title);
@@ -209,6 +221,7 @@ impl Component for HostShellComponent {
         }
 
         let shell = Arc::clone(&state.ctx.shell);
+        let mods = Arc::clone(&state.mods);
         nsh_desktop::window()
             .id("main")
             .title(title_sig)
@@ -220,6 +233,7 @@ impl Component for HostShellComponent {
             })
             .content(move || {
                 let shell = Arc::clone(&shell);
+                let mods = Arc::clone(&mods);
                 view().size_full().child(dynamic(move || {
                     let _ = version.get();
                     let (doc, theme, focused, frame) = {
@@ -231,7 +245,7 @@ impl Component for HostShellComponent {
                             guard.active_frame_screen.clone(),
                         )
                     };
-                    render_layout(&doc, &theme, focused.as_deref(), frame.as_deref())
+                    render_layout(&doc, &theme, focused.as_deref(), frame.as_deref(), &mods)
                 }))
             })
             .into_element()
@@ -280,6 +294,7 @@ pub fn render_layout(
     theme: &ResolvedTheme,
     focused_pane_id: Option<&str>,
     active_frame_screen: Option<&str>,
+    mods: &DesktopModRegistry,
 ) -> AnyElement {
     let mut root = apply_bg(view().relative().size_full(), "background", theme).child(
         render_node(
@@ -289,14 +304,16 @@ pub fn render_layout(
             None,
             focused_pane_id,
             true,
+            mods,
         ),
     );
 
     for fl in &doc.floating {
-        root = root.child(render_floating(fl, theme));
+        root = root.child(render_floating(fl, theme, mods));
     }
 
     if let Some(screen) = active_frame_screen {
+        let frame_key = format!("frame/{screen}");
         let (card_w, card_h) = if screen == "settings" {
             (900.0, 640.0)
         } else {
@@ -322,7 +339,8 @@ pub fn render_layout(
                 .prop("propsJson", json!("{}"))
                 .prop("isFrameScreen", json!(true))
                 .prop("themeName", json!(theme.name))
-                .prop("modName", json!(format!("frame/{screen}"))),
+                .prop("modBuild", json!(mods.build_number(&frame_key)))
+                .prop("modName", json!(frame_key)),
         );
 
         let backdrop = view()
@@ -348,6 +366,7 @@ fn render_node(
     parent_pane_frame: Option<&PaneFrame>,
     focused_pane_id: Option<&str>,
     is_root: bool,
+    mods: &DesktopModRegistry,
 ) -> AnyElement {
     match node {
         LayoutNode::Row {
@@ -397,6 +416,7 @@ fn render_node(
                     child_pf,
                     focused_pane_id,
                     false,
+                    mods,
                 ));
             }
             el.into_element()
@@ -448,6 +468,7 @@ fn render_node(
                     child_pf,
                     focused_pane_id,
                     false,
+                    mods,
                 ));
             }
             el.into_element()
@@ -489,6 +510,7 @@ fn render_node(
                     parent_pane_frame,
                     focused_pane_id,
                     false,
+                    mods,
                 ));
             }
             el.into_element()
@@ -511,6 +533,7 @@ fn render_node(
                     .prop("instanceId", json!(id))
                     .prop("propsJson", json!(props.to_string()))
                     .prop("themeName", json!(theme.name))
+                    .prop("modBuild", json!(mods.build_number(mod_name)))
                     .prop("modName", json!(mod_name)),
                 BlockContent::Tab { tab, pane } => native("host.tab_pane_host")
                     .prop("instanceId", json!(id))
@@ -570,7 +593,11 @@ fn render_node(
     }
 }
 
-fn render_floating(fl: &FloatingBlock, theme: &ResolvedTheme) -> AnyElement {
+fn render_floating(
+    fl: &FloatingBlock,
+    theme: &ResolvedTheme,
+    mods: &DesktopModRegistry,
+) -> AnyElement {
     let (mod_name, props_json) = match &fl.content {
         BlockContent::Mod { mod_name, props } => (mod_name.clone(), props.to_string()),
         BlockContent::Tab { tab, .. } => (format!("tab:{tab}"), "{}".to_string()),
@@ -588,6 +615,7 @@ fn render_floating(fl: &FloatingBlock, theme: &ResolvedTheme) -> AnyElement {
         .prop("floatingAlign", json!(fl.align))
         .prop("floatingPeek", json!(fl.peek.unwrap_or(0.0)))
         .prop("themeName", json!(theme.name))
+        .prop("modBuild", json!(mods.build_number(&mod_name)))
         .prop("modName", json!(mod_name));
 
     slot = match fl.edge.as_str() {

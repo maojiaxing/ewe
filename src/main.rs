@@ -2,9 +2,9 @@
 //! - `ewe [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--worker-state-dir <dir>] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
 //!   启动桌面宿主，并可同时在进程内开启 Web 服务供外部访问
 //! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--worker-state-dir <dir>] [--web-dir ./assets/web]`
-//!   以纯 Web 服务模式运行（适合服务器或无头环境；不传 `--web-dir` 时使用编译期内嵌资源）
-//! - `ewe web build-runtime|upgrade-runtime [--out-dir <dir>] [--debug]`
-//!   原生构建/升级官方 `nsh-platform-web` WASM 运行时与浏览器 JS 资产（跨平台无 shell 脚本依赖）
+//!   以纯 Web 服务模式运行（缺少或升级 Web WASM 运行时时自动在后台构建并缓存到 XDG `cache_dir/nsh-web/`）
+//! - `ewe web build-runtime [--out-dir <dir>] [--debug]`
+//!   CI 发布打包专用入口：显式输出 `nsh.wasm.gz` 与官方浏览器 JS 到指定目录（如 `--out-dir ./assets/web/nsh`）
 
 use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
@@ -76,12 +76,9 @@ fn main() -> Result<()> {
         ));
     log_builder.init();
 
-    // 原生 Web WASM 运行时构建/升级子命令（无需启动 Worker 或 Web 服务）
+    // CI 发布打包专用子命令：显式构建官方 Web WASM 运行时到指定目录
     if args.first().map(String::as_str) == Some("web")
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("build-runtime" | "upgrade-runtime")
-        )
+        && args.get(1).map(String::as_str) == Some("build-runtime")
     {
         #[cfg(feature = "web")]
         {
@@ -92,13 +89,7 @@ fn main() -> Result<()> {
                 .context("未找到工作区根目录（需包含 crates/ewe-platform/Cargo.toml），请通过 --workspace 指定")?;
             let out_dir = arg_value(&args, "--out-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if args.get(1).map(String::as_str) == Some("upgrade-runtime") {
-                        EwePaths::resolve().cache_dir.join("nsh-web")
-                    } else {
-                        workspace_root.join("assets/web/nsh")
-                    }
-                });
+                .unwrap_or_else(|| EwePaths::resolve().cache_dir.join("nsh-web"));
             let release = !args.iter().any(|a| a == "--debug");
             let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
                 &ewe::web::runtime_builder::WebRuntimeBuildOptions {
@@ -146,12 +137,9 @@ fn main() -> Result<()> {
         ));
     log_builder.init();
 
-    // 原生 Web WASM 运行时构建/升级子命令（无需启动 Worker 或 Web 服务）
+    // CI 发布打包专用子命令：显式构建官方 Web WASM 运行时到指定目录
     if args.first().map(String::as_str) == Some("web")
-        && matches!(
-            args.get(1).map(String::as_str),
-            Some("build-runtime" | "upgrade-runtime")
-        )
+        && args.get(1).map(String::as_str) == Some("build-runtime")
     {
         #[cfg(feature = "web")]
         {
@@ -162,13 +150,7 @@ fn main() -> Result<()> {
                 .context("未找到工作区根目录（需包含 crates/ewe-platform/Cargo.toml），请通过 --workspace 指定")?;
             let out_dir = arg_value(&args, "--out-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    if args.get(1).map(String::as_str) == Some("upgrade-runtime") {
-                        EwePaths::resolve().cache_dir.join("nsh-web")
-                    } else {
-                        workspace_root.join("assets/web/nsh")
-                    }
-                });
+                .unwrap_or_else(|| EwePaths::resolve().cache_dir.join("nsh-web"));
             let release = !args.iter().any(|a| a == "--debug");
             let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
                 &ewe::web::runtime_builder::WebRuntimeBuildOptions {

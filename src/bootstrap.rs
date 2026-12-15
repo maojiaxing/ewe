@@ -489,10 +489,51 @@ impl AppContext {
         }
     }
 
-    /// 在 Tokio 运行时内启动桥接连接与事件投影循环：
-    /// 1. 附着或拉起本机独立 `ewe --internal-worker`，同步存量终端、Agent Profile 与运行中 Turn；
-    /// 2. 将 `DomainEvent` 实时同步到 `ewe-core` 领域状态与 `LiveSnapshotStore`。
+    /// 在 Tokio 运行时内启动桥接连接、事件投影与 `config_dir` 配置文件热监听循环：
+    /// 1. 监听 `config_dir`（`layouts/`、`themes/`、`settings.json`、`keys.json`）变更自动热重载；
+    /// 2. 附着或拉起本机独立 `ewe --internal-worker`，同步存量终端、Agent Profile 与运行中 Turn；
+    /// 3. 将 `DomainEvent` 实时同步到 `ewe-core` 领域状态与 `LiveSnapshotStore`。
     pub fn spawn_bridge_projector(&self) {
+        // 启动 config_dir 配置文件热重载监听（layouts / themes / settings / keys）
+        {
+            let config_dir = self.config_dir.clone();
+            let shell = Arc::clone(&self.shell);
+            let state_tx = self.state_tx.clone();
+            std::thread::Builder::new()
+                .name("ewe-config-watcher".to_string())
+                .spawn(move || {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    let _watcher = match ewe_shell::watcher::start_config_watcher(&config_dir, tx) {
+                        Ok(w) => w,
+                        Err(err) => {
+                            log::warn!("[config-watcher] 启动 config_dir 监听失败: {err}");
+                            return;
+                        }
+                    };
+                    while let Ok(first) = rx.recv() {
+                        let mut paths = first.paths;
+                        std::thread::sleep(std::time::Duration::from_millis(150));
+                        while let Ok(more) = rx.try_recv() {
+                            paths.extend(more.paths);
+                        }
+                        let mut changed = false;
+                        {
+                            let mut guard = shell.lock().unwrap();
+                            for p in paths {
+                                if guard.reload_config_path(&p) {
+                                    log::info!("[config-watcher] 已热重载配置: {}", p.display());
+                                    changed = true;
+                                }
+                            }
+                        }
+                        if changed {
+                            let _ = state_tx.send(());
+                        }
+                    }
+                })
+                .ok();
+        }
+
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
             let sc = Arc::clone(sc);

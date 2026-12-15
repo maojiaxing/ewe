@@ -84,6 +84,8 @@ pub mod host_events {
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
     /// Mod 源码热重载完成通知（Web / Desktop 壳层据此局部重载对应槽位）
     pub const MOD_RELOADED: &str = "v1.mod.reloaded";
+    /// Web WASM 运行时后台自动构建完成通知（Web 壳层据此自动重试挂载）
+    pub const WEB_RUNTIME_READY: &str = "v1.web_runtime.ready";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

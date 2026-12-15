@@ -135,6 +135,18 @@
             : "";
 
         try {
+          const probe = await fetch(`${nshBase}/nsh.js`, { cache: "no-cache" });
+          if (probe.status === 503) {
+            const msgText = await probe.text().catch(() => "");
+            rootEl.innerHTML = "";
+            const statusEl = document.createElement("div");
+            statusEl.className = "nsh-mod-status";
+            statusEl.textContent = msgText.includes("building")
+              ? "正在后台自动构建 Web 运行时（首次编译完成后将自动加载）…"
+              : (msgText || "Web 运行时尚未就绪…");
+            rootEl.appendChild(statusEl);
+            return;
+          }
           const { createPlayer } = await import(`${nshBase}/nsh.js`);
           rootEl.innerHTML = "";
           player = await createPlayer(rootEl, {

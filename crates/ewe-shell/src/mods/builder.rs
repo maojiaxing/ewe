@@ -49,6 +49,7 @@ pub struct BundledMod {
 }
 
 #[cfg(feature = "nshpkg")]
+#[derive(Debug, Clone)]
 pub struct BuiltMod {
     pub folder_name: String,
     pub mod_id: String,

@@ -214,6 +214,53 @@ impl ShellEngine {
         self.sync_live_snapshot();
     }
 
+    /// 响应 `config_dir` 中单个配置文件变更（`layouts/*.json` / `themes/*.json` / `settings.json` / `keys.json`）。
+    pub fn reload_config_path(&mut self, path: &Path) -> bool {
+        if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.config_dir) else {
+            return false;
+        };
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        if rel_str.starts_with("layouts/") {
+            self.reload_layout_file(path);
+            return true;
+        }
+        if rel_str.starts_with("themes/") {
+            if let Some(stem) = path.file_stem().and_then(|s| s.to_str())
+                && let Ok(raw) = fs::read_to_string(path)
+                && let Ok(tf) = serde_json::from_str::<ThemeFile>(&raw)
+            {
+                self.themes.insert(stem.to_string(), tf);
+                self.sync_live_snapshot();
+                return true;
+            }
+            return false;
+        }
+        if rel_str == "settings.json" {
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(parsed) = serde_json::from_str::<SettingsConfig>(&raw)
+            {
+                self.settings = parsed;
+                self.sync_live_snapshot();
+                return true;
+            }
+            return false;
+        }
+        if rel_str == "keys.json" {
+            if let Ok(raw) = fs::read_to_string(path)
+                && let Ok(parsed) = serde_json::from_str::<KeysConfig>(&raw)
+            {
+                self.keys = parsed;
+                self.sync_live_snapshot();
+                return true;
+            }
+            return false;
+        }
+        false
+    }
+
     pub fn apply_layout_json(&mut self, raw: &str) -> Result<()> {
         let attempt = (|| -> Result<LayoutDocument> {
             let doc: LayoutDocument = serde_json::from_str(raw)?;

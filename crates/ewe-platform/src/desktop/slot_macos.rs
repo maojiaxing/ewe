@@ -8,7 +8,8 @@
 
 use crate::context::PlatformContext;
 use crate::desktop::bridge;
-use ewe_core::{copy_store::CopyId, host::host_methods};
+use crate::desktop::mod_registry::DesktopModRegistry;
+use ewe_core::copy_store::CopyId;
 use ewe_shell::mods::{builder::BuiltMod, pool::ModInstancePool};
 use nsh_engine::{HostChannel, verify_package};
 use nsh_package::TrustStore;
@@ -33,12 +34,13 @@ pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel)>>>;
 pub struct MacModView {
     pub app_view: Rc<AppView>,
     pub channel: HostChannel,
+    pub build_number: u64,
 }
 
 /// 主线程共享的 Mod 槽位运行时上下文。
 pub struct MacSlotRuntime {
     pub ctx: PlatformContext,
-    pub built_mods: HashMap<String, BuiltMod>,
+    pub mods: Arc<DesktopModRegistry>,
     pub trust_store: TrustStore,
     pub assets_root: PathBuf,
     pub tokio_handle: Handle,
@@ -49,7 +51,7 @@ pub struct MacSlotRuntime {
 impl MacSlotRuntime {
     pub fn new(
         ctx: PlatformContext,
-        built_mods: HashMap<String, BuiltMod>,
+        mods: Arc<DesktopModRegistry>,
         trust_store: TrustStore,
         tokio_handle: Handle,
         active_channels: ActiveModChannels,
@@ -58,7 +60,7 @@ impl MacSlotRuntime {
         let pool = ModInstancePool::new(ctx.paths.mods_data_dir());
         Self {
             ctx,
-            built_mods,
+            mods,
             trust_store,
             assets_root,
             tokio_handle,
@@ -98,8 +100,9 @@ struct MacModSlot {
     container: Retained<NSView>,
     instance_id: Option<String>,
     mod_name: Option<String>,
+    mod_build: u64,
     props: Value,
-    mounted_key: Option<(String, String)>,
+    mounted_key: Option<(String, String, u64)>,
     attached_view: Option<Retained<NSView>>,
 }
 
@@ -111,6 +114,7 @@ impl MacModSlot {
             container: make_container_view(mtm),
             instance_id: None,
             mod_name: None,
+            mod_build: 0,
             props: Value::Object(Default::default()),
             mounted_key: None,
             attached_view: None,
@@ -124,9 +128,27 @@ impl MacModSlot {
             return;
         };
 
-        let target_key = (instance_id.clone(), mod_name.clone());
+        let latest_build = self.runtime.mods.build_number(&mod_name).max(self.mod_build);
+        let target_key = (instance_id.clone(), mod_name.clone(), latest_build);
         if self.mounted_key.as_ref() == Some(&target_key) {
             return;
+        }
+
+        // 若该 Mod 已热重编出新 build_number，先停止并驱逐旧池化实例再加载新 .nshpkg
+        if let Some((_, _, prev_build)) = &self.mounted_key
+            && *prev_build != latest_build
+        {
+            let mut snaps = self.runtime.ctx.snapshots.lock().unwrap();
+            let mut router = self.runtime.ctx.command_router.lock().unwrap();
+            if let Some(old) = self.runtime.pool.remove(&instance_id, &mut snaps, &mut router) {
+                old.view.app_view.stop();
+                self.runtime.active_channels.lock().unwrap().remove(&instance_id);
+                log::info!(
+                    "[mod-slot] 热重载 `{mod_name}` (instanceId={instance_id}, build {} -> {})",
+                    prev_build,
+                    latest_build
+                );
+            }
         }
 
         // 若旧槽位挂载了其他视图，先 detach
@@ -144,10 +166,11 @@ impl MacModSlot {
             &mod_name,
             props.clone(),
             |copy_id, storage| {
-                let built = runtime
-                    .built_mods
+                let entry = runtime
+                    .mods
                     .get(&mod_name)
                     .ok_or_else(|| anyhow::anyhow!("未找到已构建 Mod `{mod_name}`"))?;
+                let built = &entry.built;
                 let pkg_bytes = fs::read(&built.pkg_path)?;
                 let loaded = verify_package(&runtime.trust_store, &pkg_bytes, &runtime.assets_root)
                     .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
@@ -198,7 +221,11 @@ impl MacModSlot {
                     copy_id.0
                 );
 
-                Ok(MacModView { app_view, channel })
+                Ok(MacModView {
+                    app_view,
+                    channel,
+                    build_number: entry.build_number,
+                })
             },
         ) {
             Ok(inst) => inst,
@@ -234,6 +261,10 @@ impl NativeComponent for MacModSlot {
             }
             "modName" => {
                 self.mod_name = value.and_then(|v| v.as_str()).map(str::to_owned);
+                self.ensure_mounted();
+            }
+            "modBuild" => {
+                self.mod_build = value.and_then(|v| v.as_u64()).unwrap_or(0);
                 self.ensure_mounted();
             }
             "propsJson" => {

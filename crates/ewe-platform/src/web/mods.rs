@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 use ewe_core::host::approved_host_methods;
 use ewe_shell::mods::{builder::bundle_mod_dir, sync::fingerprint_dir};
-use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -248,10 +248,14 @@ impl WebModRegistry {
         }
         let (fs_tx, mut fs_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
         let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
-            if let Ok(event) = res {
-                if !event.paths.is_empty() {
-                    let _ = fs_tx.send(event.paths);
-                }
+            if let Ok(event) = res
+                && matches!(
+                    event.kind,
+                    EventKind::Create(_) | EventKind::Modify(_) | EventKind::Remove(_)
+                )
+                && !event.paths.is_empty()
+            {
+                let _ = fs_tx.send(event.paths);
             }
         });
         let Ok(mut watcher) = watcher_res else {

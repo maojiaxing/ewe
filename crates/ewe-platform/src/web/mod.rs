@@ -44,18 +44,26 @@ use tower_http::{
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../../../assets/web/index.html");
 const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../../../assets/web/mod-frame.html");
 
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_WASM_GZ: &[u8] = include_bytes!("../../../../assets/web/nsh/nsh.wasm.gz");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_JS: &str = include_str!("../../../../assets/web/nsh/nsh.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_RUNTIME_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/runtime.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_BOOTSTRAP_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/bootstrap.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_PAGE_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/page.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_REALM_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/realm.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_LOADER_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/loader.js");
+#[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/web-bridge.js");
 
@@ -66,6 +74,7 @@ struct WebState {
     web_dir: Option<PathBuf>,
     required_token: Option<String>,
     copy_storages: Arc<Mutex<HashMap<String, Arc<Mutex<CopyStorage>>>>>,
+    runtime_ready_tx: tokio::sync::broadcast::Sender<()>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,12 +158,21 @@ pub fn router(
     );
     mods.start_watcher();
 
+    let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(16);
+    let search_dirs = nsh_runtime_search_dirs(&ctx.cache_dir, web_dir.as_deref());
+    let _ = runtime_builder::ensure_web_runtime_auto(
+        &search_dirs,
+        &ctx.cache_dir,
+        runtime_ready_tx.clone(),
+    );
+
     let state = WebState {
         ctx,
         mods,
         web_dir: web_dir.clone(),
         required_token,
         copy_storages: Arc::new(Mutex::new(HashMap::new())),
+        runtime_ready_tx,
     };
     let base = Router::new()
         .route("/api/health", get(api_health))
@@ -250,20 +268,65 @@ async fn serve_mod_frame(State(state): State<WebState>) -> Html<String> {
     ))
 }
 
+/// 统一的官方 `nsh-platform-web` 运行时资产查找目录优先级：
+/// 1. `--web-dir/nsh/`（开发覆盖）
+/// 2. XDG `cache_dir/nsh-web/`（`ewe web build-runtime` / `upgrade-runtime` 默认输出）
+/// 3. 可执行文件同级 `nsh/` 与 macOS `.app/Contents/Resources/nsh/`（Release 伴随分发）
+/// 4. 当前工作目录 `./assets/web/nsh/`（本地源码构建目录）
+fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = web_dir {
+        dirs.push(d.join("nsh"));
+    }
+    dirs.push(cache_dir.join("nsh-web"));
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            dirs.push(bin_dir.join("nsh"));
+            if let Some(parent) = bin_dir.parent() {
+                dirs.push(parent.join("Resources").join("nsh"));
+            }
+        }
+    }
+    dirs.push(PathBuf::from("assets/web/nsh"));
+    dirs
+}
+
+fn web_runtime_missing_response() -> Response {
+    if runtime_builder::is_runtime_building() {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                (header::RETRY_AFTER, "3"),
+            ],
+            "ewe web runtime (nsh.wasm) is building automatically in the background; retrying shortly...",
+        )
+            .into_response();
+    }
+    let detail = runtime_builder::last_build_error()
+        .map(|e| format!("nsh-platform-web runtime auto-build failed: {e}"))
+        .unwrap_or_else(|| {
+            "nsh-platform-web runtime (nsh.wasm.gz / nsh.js) is unavailable.".to_string()
+        });
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+        ],
+        detail,
+    )
+        .into_response()
+}
+
 async fn serve_nsh_wasm(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let accepts_gzip = headers
         .get(header::ACCEPT_ENCODING)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
 
-    // 查找优先级：1. --web-dir/nsh/（本地调试） -> 2. XDG cache_dir/nsh-web/（原生升级产物） -> 3. 编译期内嵌
-    for base in [
-        state.web_dir.as_deref().map(|d| d.join("nsh")),
-        Some(state.ctx.cache_dir.join("nsh-web")),
-    ]
-    .into_iter()
-    .flatten()
-    {
+    for base in nsh_runtime_search_dirs(&state.ctx.cache_dir, state.web_dir.as_deref()) {
         let raw_path = base.join("nsh.wasm");
         if let Ok(bytes) = fs::read(&raw_path) {
             return Response::builder()
@@ -280,7 +343,14 @@ async fn serve_nsh_wasm(State(state): State<WebState>, headers: HeaderMap) -> Re
         }
     }
 
-    serve_gzipped_wasm(EMBEDDED_NSH_WASM_GZ.to_vec(), accepts_gzip)
+    #[cfg(feature = "embed-web-wasm")]
+    {
+        serve_gzipped_wasm(EMBEDDED_NSH_WASM_GZ.to_vec(), accepts_gzip)
+    }
+    #[cfg(not(feature = "embed-web-wasm"))]
+    {
+        web_runtime_missing_response()
+    }
 }
 
 fn serve_gzipped_wasm(gz_bytes: Vec<u8>, accepts_gzip: bool) -> Response {
@@ -313,27 +383,37 @@ fn serve_gzipped_wasm(gz_bytes: Vec<u8>, accepts_gzip: bool) -> Response {
 fn read_nsh_asset_with_fallback(
     state: &WebState,
     rel_under_nsh: &str,
-    embedded: &'static str,
-) -> String {
-    if let Some(dir) = state.web_dir.as_deref() {
-        if let Ok(content) = fs::read_to_string(dir.join("nsh").join(rel_under_nsh)) {
-            return content;
+    embedded: Option<&'static str>,
+) -> Option<String> {
+    for base in nsh_runtime_search_dirs(&state.ctx.cache_dir, state.web_dir.as_deref()) {
+        if let Ok(content) = fs::read_to_string(base.join(rel_under_nsh)) {
+            return Some(content);
         }
     }
-    if let Ok(content) = fs::read_to_string(state.ctx.cache_dir.join("nsh-web").join(rel_under_nsh)) {
-        return content;
-    }
-    embedded.to_string()
+    embedded.map(str::to_string)
 }
 
 async fn serve_nsh_js(State(state): State<WebState>) -> Response {
-    public_js_response(read_nsh_asset_with_fallback(&state, "nsh.js", EMBEDDED_NSH_JS))
+    #[cfg(feature = "embed-web-wasm")]
+    let embedded = Some(EMBEDDED_NSH_JS);
+    #[cfg(not(feature = "embed-web-wasm"))]
+    let embedded = None;
+
+    match read_nsh_asset_with_fallback(&state, "nsh.js", embedded) {
+        Some(content) => public_js_response(content),
+        None => web_runtime_missing_response(),
+    }
 }
 
 async fn serve_nsh_browser_js(
     State(state): State<WebState>,
     AxumPath(file): AxumPath<String>,
 ) -> Response {
+    if !runtime_builder::OFFICIAL_BROWSER_JS_FILES.contains(&file.as_str()) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+
+    #[cfg(feature = "embed-web-wasm")]
     let embedded = match file.as_str() {
         "runtime.js" => Some(EMBEDDED_NSH_BROWSER_RUNTIME_JS),
         "bootstrap.js" => Some(EMBEDDED_NSH_BROWSER_BOOTSTRAP_JS),
@@ -343,11 +423,14 @@ async fn serve_nsh_browser_js(
         "web-bridge.js" => Some(EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS),
         _ => None,
     };
-    let Some(fallback) = embedded else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
+    #[cfg(not(feature = "embed-web-wasm"))]
+    let embedded = None;
+
     let rel = format!("browser/{file}");
-    public_js_response(read_nsh_asset_with_fallback(&state, &rel, fallback))
+    match read_nsh_asset_with_fallback(&state, &rel, embedded) {
+        Some(content) => public_js_response(content),
+        None => web_runtime_missing_response(),
+    }
 }
 
 async fn api_health() -> Json<Value> {
@@ -501,6 +584,7 @@ async fn ws_handler(
 async fn handle_ws(mut socket: WebSocket, state: WebState) {
     let mut state_rx = state.ctx.state_tx.subscribe();
     let mut mod_rx = state.mods.subscribe_reload();
+    let mut runtime_ready_rx = state.runtime_ready_tx.subscribe();
 
     if send_full_state(&mut socket, &state.ctx).await.is_err() {
         return;
@@ -537,6 +621,18 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                }
+            }
+            ready = runtime_ready_rx.recv() => {
+                if ready.is_ok() {
+                    let frame = json!({
+                        "type": "nsh:host:event",
+                        "name": host_events::WEB_RUNTIME_READY,
+                        "payload": json!({ "ready": true }),
+                    });
+                    if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
+                        break;
+                    }
                 }
             }
             incoming = socket.recv() => {
