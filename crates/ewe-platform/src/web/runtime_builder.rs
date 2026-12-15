@@ -1,7 +1,8 @@
 //! 原生跨平台 Web WASM 运行时构建与升级器（macOS / Windows / Linux 通用，无 shell 脚本依赖）：
 //! - 直接通过 `cargo rustc -p ewe-platform --lib --target wasm32-unknown-unknown --release --crate-type cdylib`
 //!   编译完整版 `nsh-platform-web`；
-//! - 若系统未安装 `clang`，自动使用 `zig cc -target wasm32-freestanding` 与 `zig ar` 完成 `zstd-sys` 交叉编译；
+//! - 实际探测 `clang` 是否支持 `wasm32-unknown-unknown`（规避 macOS 系统 Apple Clang 无 wasm32 后端问题），
+//!   按序回退到 Homebrew LLVM `clang`/`llvm-ar` 或 `zig cc -target wasm32-freestanding` + `zig ar`；
 //! - 使用纯 Rust `flate2` 将产物压缩为 `nsh.wasm.gz`，并从 Cargo registry 同步同版本 7 个官方浏览器 JS 文件；
 //! - 生成 `manifest.json` 记录版本与体积信息，供 `ewe web build-runtime` / `ewe web upgrade-runtime` 原生调用。
 
@@ -11,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::{
     Mutex, OnceLock,
     atomic::{AtomicBool, Ordering},
@@ -82,16 +83,65 @@ fn ensure_wasm32_target_installed() -> Result<()> {
     Ok(())
 }
 
-/// 当系统缺少 `clang` 但具备 `zig` 时，创建临时跨平台包装脚本将 `--target=wasm32-unknown-unknown` 映射到 `wasm32-freestanding`。
-fn maybe_create_zig_wasm_shims() -> Result<Option<(TempShimDir, PathBuf, PathBuf)>> {
-    if command_exists("clang") {
-        return Ok(None);
+#[derive(Default)]
+struct WasmCToolchain {
+    _temp_dir: Option<TempShimDir>,
+    cc: Option<PathBuf>,
+    ar: Option<PathBuf>,
+}
+
+/// 实际探测指定 `clang` 是否具备 `wasm32-unknown-unknown` 后端目标。
+/// macOS 系统自带 Apple Clang 虽存在于 `/usr/bin/clang`，但不包含 wasm32 target，
+/// 若仅判断 `clang --version` 会导致编译 `zstd-sys` 时报 `No available targets are compatible with triple "wasm32-unknown-unknown"`。
+fn clang_supports_wasm32(clang_bin: &Path) -> bool {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let probe_obj = std::env::temp_dir().join(format!(
+        "ewe-wasm-probe-{}-{nanos}.o",
+        std::process::id()
+    ));
+    let Ok(mut child) = Command::new(clang_bin)
+        .args(["--target=wasm32-unknown-unknown", "-x", "c", "-c", "-", "-o"])
+        .arg(&probe_obj)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(b"int _ewe_wasm_probe(void) { return 0; }\n");
     }
-    if !command_exists("zig") {
-        bail!(
-            "编译 nsh-platform-web (zstd-sys) 到 wasm32 需要 `clang` 或 `zig`，当前环境均未找到"
-        );
+    let ok = child.wait().map(|s| s.success()).unwrap_or(false);
+    let _ = fs::remove_file(&probe_obj);
+    ok
+}
+
+fn find_homebrew_or_llvm_clang() -> Option<(PathBuf, Option<PathBuf>)> {
+    let candidates = [
+        PathBuf::from("/opt/homebrew/opt/llvm/bin/clang"),
+        PathBuf::from("/usr/local/opt/llvm/bin/clang"),
+    ];
+    for cc in candidates {
+        if cc.is_file() && clang_supports_wasm32(&cc) {
+            let sibling_ar = cc.with_file_name("llvm-ar");
+            let ar = if sibling_ar.is_file() {
+                Some(sibling_ar)
+            } else if command_exists("llvm-ar") {
+                Some(PathBuf::from("llvm-ar"))
+            } else {
+                None
+            };
+            return Some((cc, ar));
+        }
     }
+    None
+}
+
+fn create_zig_wasm_shims() -> Result<WasmCToolchain> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -118,7 +168,7 @@ fn maybe_create_zig_wasm_shims() -> Result<Option<(TempShimDir, PathBuf, PathBuf
         let ar = dir.join("zig-wasm-ar");
         fs::write(
             &cc,
-            "#!/usr/bin/env bash\nargs=()\nfor a in \"$@\"; do\n  case \"$a\" in\n    --target=wasm32-unknown-unknown) args+=(\"-target\" \"wasm32-freestanding\") ;;\n    *) args+=(\"$a\") ;;\n  esac\ndone\nexec zig cc \"${args[@]}\"\n",
+            "#!/usr/bin/env bash\nargs=()\nprev_target=0\nfor a in \"$@\"; do\n  if [ \"$prev_target\" = \"1\" ]; then\n    prev_target=0\n    case \"$a\" in\n      wasm32-unknown-unknown) args+=(\"wasm32-freestanding\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  else\n    case \"$a\" in\n      --target=wasm32-unknown-unknown) args+=(\"-target\" \"wasm32-freestanding\") ;;\n      -target|--target) prev_target=1; args+=(\"-target\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  fi\ndone\nexec zig cc \"${args[@]}\"\n",
         )?;
         fs::write(&ar, "#!/usr/bin/env bash\nexec zig ar \"$@\"\n")?;
         fs::set_permissions(&cc, fs::Permissions::from_mode(0o755))?;
@@ -126,8 +176,70 @@ fn maybe_create_zig_wasm_shims() -> Result<Option<(TempShimDir, PathBuf, PathBuf
         (cc, ar)
     };
 
-    log::info!("[web-runtime] 未检测到 clang，已自动启用 zig cc / zig ar 进行 wasm32 编译");
-    Ok(Some((TempShimDir(dir), cc_path, ar_path)))
+    Ok(WasmCToolchain {
+        _temp_dir: Some(TempShimDir(dir)),
+        cc: Some(cc_path),
+        ar: Some(ar_path),
+    })
+}
+
+/// 解析可用的 `wasm32-unknown-unknown` C 工具链：
+/// 1. 若用户显式设置了 `CC_wasm32_unknown_unknown`，尊重用户配置；
+/// 2. 探测 `PATH` 中的 `clang` 是否真正支持 `--target=wasm32-unknown-unknown`；
+/// 3. 若不支持（如 macOS 系统 Apple Clang），自动查找 Homebrew LLVM `clang`/`llvm-ar`；
+/// 4. 若仍不可用，自动回退到 `zig cc -target wasm32-freestanding` 与 `zig ar`。
+fn resolve_wasm32_c_toolchain() -> Result<WasmCToolchain> {
+    if std::env::var_os("CC_wasm32_unknown_unknown")
+        .is_some_and(|v| !v.is_empty())
+    {
+        return Ok(WasmCToolchain::default());
+    }
+
+    let ar_already_set = std::env::var_os("AR_wasm32_unknown_unknown")
+        .is_some_and(|v| !v.is_empty());
+
+    if clang_supports_wasm32(Path::new("clang")) {
+        let ar = if !ar_already_set && command_exists("llvm-ar") {
+            Some(PathBuf::from("llvm-ar"))
+        } else {
+            None
+        };
+        return Ok(WasmCToolchain {
+            _temp_dir: None,
+            cc: None,
+            ar,
+        });
+    }
+
+    if let Some((cc, ar)) = find_homebrew_or_llvm_clang() {
+        let ar = if ar_already_set { None } else { ar };
+        log::info!(
+            "[web-runtime] 系统默认 clang 不支持 wasm32-unknown-unknown，已自动使用 LLVM clang: {} (ar={:?})",
+            cc.display(),
+            ar
+        );
+        return Ok(WasmCToolchain {
+            _temp_dir: None,
+            cc: Some(cc),
+            ar,
+        });
+    }
+
+    if command_exists("zig") {
+        let mut shims = create_zig_wasm_shims()?;
+        if ar_already_set {
+            shims.ar = None;
+        }
+        log::info!(
+            "[web-runtime] 未检测到支持 wasm32-unknown-unknown 的 clang（如 macOS Apple Clang），已自动启用 zig cc / zig ar 进行 wasm32 编译"
+        );
+        return Ok(shims);
+    }
+
+    bail!(
+        "编译 nsh-platform-web (zstd-sys) 到 wasm32-unknown-unknown 需要支持 wasm32 目标的 `clang`（macOS 系统自带 Apple Clang 不含 wasm32 后端）或 `zig`。\n\
+         请安装 LLVM（macOS: `brew install llvm`）或 Zig（`brew install zig`），或通过 CC_wasm32_unknown_unknown / AR_wasm32_unknown_unknown 指定工具链后重试。"
+    );
 }
 
 /// 从 `Cargo.lock` 解析当前锁定的 `nsh-platform-web` 版本号。
@@ -184,7 +296,7 @@ fn find_cargo_registry_npw_dir(version_hint: Option<&str>) -> Option<PathBuf> {
 /// 编译完整版 `ewe-platform` (`wasm32-unknown-unknown`) 并同步官方浏览器 JS 到 `opts.out_dir`。
 pub fn build_and_sync_web_runtime(opts: &WebRuntimeBuildOptions) -> Result<WebRuntimeManifest> {
     ensure_wasm32_target_installed()?;
-    let _shims = maybe_create_zig_wasm_shims()?;
+    let _toolchain = resolve_wasm32_c_toolchain()?;
 
     let mut cmd = Command::new("cargo");
     cmd.current_dir(&opts.workspace_root);
@@ -205,8 +317,10 @@ pub fn build_and_sync_web_runtime(opts: &WebRuntimeBuildOptions) -> Result<WebRu
         cmd.env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "1");
         cmd.env("CARGO_PROFILE_RELEASE_STRIP", "true");
     }
-    if let Some((_, ref cc, ref ar)) = _shims {
+    if let Some(ref cc) = _toolchain.cc {
         cmd.env("CC_wasm32_unknown_unknown", cc);
+    }
+    if let Some(ref ar) = _toolchain.ar {
         cmd.env("AR_wasm32_unknown_unknown", ar);
     }
 
@@ -450,5 +564,68 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             parse_locked_nsh_platform_web_version(sample).as_deref(),
             Some("0.9.0")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clang_probe_rejects_compiler_without_wasm32_target() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("ewe-fake-apple-clang-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let fake_clang = dir.join("clang");
+        fs::write(
+            &fake_clang,
+            "#!/usr/bin/env bash\necho \"error: unable to create target: 'No available targets are compatible with triple \\\"wasm32-unknown-unknown\\\"'\" >&2\nexit 1\n",
+        )
+        .unwrap();
+        fs::set_permissions(&fake_clang, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!clang_supports_wasm32(&fake_clang));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn zig_wasm_shims_compile_and_archive_wasm32_object() {
+        if !command_exists("zig") {
+            return;
+        }
+        let toolchain = create_zig_wasm_shims().unwrap();
+        let cc = toolchain.cc.as_ref().unwrap();
+        let ar = toolchain.ar.as_ref().unwrap();
+
+        let dir = std::env::temp_dir().join(format!("ewe-zig-shim-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let c_file = dir.join("sample.c");
+        let o_file = dir.join("sample.o");
+        let a_file = dir.join("libsample.a");
+        fs::write(&c_file, "int add(int a, int b) { return a + b; }\n").unwrap();
+
+        let cc_status = Command::new(cc)
+            .args([
+                "-Os",
+                "-ffunction-sections",
+                "-fdata-sections",
+                "--target=wasm32-unknown-unknown",
+                "-c",
+            ])
+            .arg(&c_file)
+            .arg("-o")
+            .arg(&o_file)
+            .status()
+            .unwrap();
+        assert!(cc_status.success(), "zig-wasm-cc 应成功编译 wasm32 目标文件");
+        assert!(o_file.is_file());
+
+        let ar_status = Command::new(ar)
+            .arg("crs")
+            .arg(&a_file)
+            .arg(&o_file)
+            .status()
+            .unwrap();
+        assert!(ar_status.success(), "zig-wasm-ar 应成功打包静态库");
+        assert!(a_file.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
