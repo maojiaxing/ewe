@@ -470,11 +470,9 @@ function ChatboxMod() {
     );
   };
 
-  const renderComposer = (docked: boolean) => {
-    const hasDraft = draft().trim().length > 0;
-    return (
-      <View class="flex-col w-full gap-1.5">
-        {docked ? (
+  const Composer = (props: { docked: boolean }) => (
+    <View class="flex-col w-full gap-1.5">
+      {props.docked ? (
           <View
             class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
             style={{
@@ -518,7 +516,7 @@ function ChatboxMod() {
               <Button
                 variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-                style={{ opacity: hasDraft ? 1 : 0.45 }}
+                style={{ opacity: draft().trim().length > 0 ? 1 : 0.45 }}
                 onPress={sendMessage}
               >
                 <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
@@ -570,7 +568,7 @@ function ChatboxMod() {
                 <Button
                   variant="accent"
                   class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                  style={{ opacity: hasDraft ? 1 : 0.45 }}
+                  style={{ opacity: draft().trim().length > 0 ? 1 : 0.45 }}
                   onPress={sendMessage}
                 >
                   <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
@@ -633,12 +631,11 @@ function ChatboxMod() {
               placeholder="Default model"
               onChange={(val: string | null) => selectedBotTag.set(val || null)}
             />
-            {docked ? renderPermissionSwitch() : null}
+            {props.docked ? renderPermissionSwitch() : null}
           </View>
         </View>
       </View>
-    );
-  };
+  );
 
   const renderMessage = (m: ChatMessage) => {
     if (m.role === "user") {
@@ -857,7 +854,7 @@ function ChatboxMod() {
                 {getGreeting()}
               </Text>
             </View>
-            {renderComposer(false)}
+            <Composer docked={false} />
           </View>
         </View>
       ) : (
@@ -900,7 +897,7 @@ function ChatboxMod() {
 
             <View class="w-full px-7 pt-1 pb-3 items-center">
               <View class="w-full" style={{ maxWidth: 760 }}>
-                {renderComposer(true)}
+                <Composer docked={true} />
               </View>
             </View>
           </View>
