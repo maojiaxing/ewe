@@ -210,9 +210,28 @@ function ChatboxMod() {
     expandedSteps.update((prev) => ({ ...prev, [stepKey]: !prev[stepKey] }));
   };
 
+  let threadScroll: any = null;
+  let stickToBottom = true;
+
+  const scrollToBottom = (animated = false) => {
+    if (!stickToBottom) return;
+    setTimeout(() => {
+      threadScroll?.scrollToEnd?.({ animated });
+    }, 0);
+  };
+
+  const handleThreadScroll = (e: any) => {
+    const contentH = e?.contentSize?.height ?? 0;
+    const viewH = e?.size?.height ?? 0;
+    const offsetY = e?.offset?.y ?? 0;
+    if (contentH <= 0 || viewH <= 0) return;
+    stickToBottom = contentH - offsetY - viewH <= 48;
+  };
+
   const applyAgentState = (payload: any) => {
     const conv = payload?.conversation ?? (payload?.id ? payload : null);
     if (conv) {
+      const switched = conv.id !== conversation().id;
       conversation.set({
         permission_mode: "manual",
         branch: "main",
@@ -229,6 +248,8 @@ function ChatboxMod() {
       if (conv.cwd !== undefined) selectedCwd.set(conv.cwd || null);
       if (conv.model !== undefined) selectedModel.set(conv.model || null);
       if (conv.effort !== undefined) selectedEffort.set(conv.effort || null);
+      if (switched) stickToBottom = true;
+      scrollToBottom(false);
     }
   };
 
@@ -331,6 +352,7 @@ function ChatboxMod() {
 
     draft.set("");
     sending.set(true);
+    stickToBottom = true;
     try {
       const res = await host.call<any>("v1.agent.send", {
         conversationId: conversation().id,
@@ -344,6 +366,7 @@ function ChatboxMod() {
         text,
       });
       if (res?.conversation) conversation.set(res.conversation);
+      scrollToBottom(false);
     } finally {
       sending.set(false);
     }
@@ -793,7 +816,10 @@ function ChatboxMod() {
               borderColor: colors.border,
             }}
           >
-            <Text class="text-sm" style={{ color: colors.foreground, lineHeight: 22 }}>
+            <Text
+              class="text-sm"
+              style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
+            >
               {m.content}
             </Text>
           </View>
@@ -975,7 +1001,12 @@ function ChatboxMod() {
                                   </Text>
                                   <Text
                                     class="font-mono flex-1"
-                                    style={{ color: colors.foreground, fontSize: 13, lineHeight: 20 }}
+                                    style={{
+                                      color: colors.foreground,
+                                      fontSize: 13,
+                                      lineHeight: 20,
+                                      userSelect: "text",
+                                    }}
                                   >
                                     {st.command}
                                   </Text>
@@ -984,7 +1015,12 @@ function ChatboxMod() {
                               {st.output ? (
                                 <Text
                                   class="font-mono px-1"
-                                  style={{ color: colors.muted, fontSize: 13, lineHeight: 20 }}
+                                  style={{
+                                    color: colors.muted,
+                                    fontSize: 13,
+                                    lineHeight: 20,
+                                    userSelect: "text",
+                                  }}
                                 >
                                   {st.output}
                                 </Text>
@@ -992,7 +1028,12 @@ function ChatboxMod() {
                               {st.detail ? (
                                 <Text
                                   class="px-1"
-                                  style={{ color: colors.muted, fontSize: 13, lineHeight: 20 }}
+                                  style={{
+                                    color: colors.muted,
+                                    fontSize: 13,
+                                    lineHeight: 20,
+                                    userSelect: "text",
+                                  }}
                                 >
                                   {st.detail}
                                 </Text>
@@ -1078,9 +1119,16 @@ function ChatboxMod() {
         <View class="flex-1 flex-row">
           {/* Left chat thread */}
           <View class="flex-1 flex-col items-center">
-            <Scroll class="flex-1 w-full">
+            <Scroll
+              ref={(el: any) => {
+                threadScroll = el;
+                if (el && stickToBottom) scrollToBottom(false);
+              }}
+              onScroll={handleThreadScroll}
+              class="flex-1 w-full"
+            >
               <View class="w-full flex-col items-center px-7 pt-5 pb-8">
-                <View class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
+                <View selectable class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
                   {conversation().messages.map((m) => renderMessage(m))}
 
                   {(() => {

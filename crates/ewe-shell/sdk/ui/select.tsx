@@ -23,6 +23,7 @@ export interface SelectProps {
   class?: string;
   className?: string;
   style?: Record<string, any>;
+  popupStyle?: Record<string, any>;
   onChange?: (value: string | null) => void;
   [key: string]: any;
 }
@@ -32,7 +33,14 @@ export interface SelectProps {
  */
 export function Select(props: SelectProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["class", "className", "style", "trigger", "onChange"]);
+  const [local, rest] = split(props, [
+    "class",
+    "className",
+    "style",
+    "popupStyle",
+    "trigger",
+    "onChange",
+  ]);
 
   const handleChange = local.onChange
     ? (event: any) => {
@@ -75,8 +83,10 @@ export function Select(props: SelectProps) {
       trigger={local.trigger ?? defaultTrigger}
       popupClass="rounded-lg border p-1"
       popupStyle={{
+        width: 240,
         backgroundColor: colors.popover,
         borderColor: colors.border,
+        ...local.popupStyle,
       }}
       itemClass="px-2.5 py-1.5 rounded-md"
       itemStyle={{
