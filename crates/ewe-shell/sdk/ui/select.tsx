@@ -32,7 +32,14 @@ export interface SelectProps {
  */
 export function Select(props: SelectProps) {
   const colors = theme();
-  const [local, rest] = split(props, ["class", "className", "style", "trigger"]);
+  const [local, rest] = split(props, ["class", "className", "style", "trigger", "onChange"]);
+
+  const handleChange = local.onChange
+    ? (event: any) => {
+        const raw = event && typeof event === "object" ? (event.value ?? null) : event;
+        local.onChange?.(raw == null ? null : String(raw));
+      }
+    : undefined;
 
   const selectedLabel = () => {
     const val = props.value;
@@ -64,6 +71,7 @@ export function Select(props: SelectProps) {
   return (
     <NshSelect
       {...rest}
+      onChange={handleChange}
       trigger={local.trigger ?? defaultTrigger}
       popupClass="rounded-lg border p-1"
       popupStyle={{
