@@ -56,6 +56,8 @@ pub mod host_methods {
     pub const TERMINAL_KILL: &str = "v1.terminal.kill";
 
     pub const CONNECTION_GET: &str = "v1.connection.get";
+    pub const MACHINES_LIST: &str = "v1.machines.list";
+    pub const FS_LIST_DIRS: &str = "v1.fs.list_dirs";
 
     // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
     pub const CLOUD_RPC: &str = "v1.cloud.rpc";

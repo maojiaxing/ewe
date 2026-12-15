@@ -233,21 +233,168 @@ impl AppContext {
                             .get("refresh")
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
+                        let machine = payload
+                            .get("machine")
+                            .or_else(|| payload.get("machineId"))
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty() && *s != "local")
+                            .map(str::to_string);
                         if let Some(br) = br {
-                            if let Ok(val) = br
-                                .rpc("agent.profile_list", json!({ "refresh": refresh }))
-                                .await
-                            {
-                                *profiles.lock().unwrap() = val.clone();
-                                snaps
-                                    .lock()
-                                    .unwrap()
-                                    .publish(topics::AGENT_PROFILES, val.clone());
-                                on_changed();
+                            let mut params = json!({ "refresh": refresh });
+                            if let Some(ref m) = machine {
+                                params["machine"] = json!(m);
+                            }
+                            if let Ok(val) = br.rpc("agent.profile_list", params).await {
+                                if machine.is_none() || machine == br.machine_id() {
+                                    *profiles.lock().unwrap() = val.clone();
+                                    snaps
+                                        .lock()
+                                        .unwrap()
+                                        .publish(topics::AGENT_PROFILES, val.clone());
+                                    on_changed();
+                                }
                                 return Ok(val);
                             }
                         }
                         Ok(profiles.lock().unwrap().clone())
+                    })
+                }),
+            );
+        }
+        {
+            let br = bridge.clone();
+            let profiles = Arc::clone(&agent_profiles);
+            registry.register_method(
+                host_methods::MACHINES_LIST,
+                Arc::new(move |_| {
+                    let br = br.clone();
+                    let profiles = Arc::clone(&profiles);
+                    Box::pin(async move {
+                        let local_id = br
+                            .as_ref()
+                            .and_then(|b| b.machine_id())
+                            .unwrap_or_else(|| "local".to_string());
+                        let local_profiles = profiles
+                            .lock()
+                            .unwrap()
+                            .get("items")
+                            .cloned()
+                            .unwrap_or_else(|| json!([]));
+                        let mut items: Vec<Value> = Vec::new();
+                        let mut seen_local = false;
+
+                        if let Some(ref b) = br {
+                            if b.mode() == BridgeMode::CloudConnected {
+                                if let Ok(res) = b.rpc("machine.list", json!({})).await {
+                                    if let Some(arr) = res.get("items").and_then(Value::as_array) {
+                                        for m in arr {
+                                            let mid = m
+                                                .get("machine_id")
+                                                .and_then(Value::as_str)
+                                                .unwrap_or_default();
+                                            let is_local = mid == local_id;
+                                            if is_local {
+                                                seen_local = true;
+                                            }
+                                            let label = if is_local {
+                                                "This computer".to_string()
+                                            } else {
+                                                m.get("labels")
+                                                    .and_then(|l| l.get("name"))
+                                                    .and_then(Value::as_str)
+                                                    .unwrap_or(mid)
+                                                    .to_string()
+                                            };
+                                            items.push(json!({
+                                                "machine_id": mid,
+                                                "name": label,
+                                                "os": m.get("os").cloned().unwrap_or(json!(std::env::consts::OS)),
+                                                "online": m.get("online").and_then(Value::as_bool).unwrap_or(is_local),
+                                                "is_local": is_local,
+                                                "agent_profiles": m.get("agent_profiles").cloned().unwrap_or_else(|| json!([])),
+                                            }));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !seen_local {
+                            items.insert(
+                                0,
+                                json!({
+                                    "machine_id": local_id,
+                                    "name": "This computer",
+                                    "os": std::env::consts::OS,
+                                    "online": true,
+                                    "is_local": true,
+                                    "agent_profiles": local_profiles,
+                                }),
+                            );
+                        }
+                        Ok(json!({
+                            "local_machine_id": local_id,
+                            "items": items,
+                        }))
+                    })
+                }),
+            );
+        }
+        {
+            registry.register_method(
+                host_methods::FS_LIST_DIRS,
+                Arc::new(move |payload| {
+                    Box::pin(async move {
+                        let raw_path = payload
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let show_hidden = payload
+                            .get("showHidden")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let target = match raw_path {
+                            Some(p) => PathBuf::from(p),
+                            None => std::env::var_os("HOME")
+                                .or_else(|| std::env::var_os("USERPROFILE"))
+                                .map(PathBuf::from)
+                                .or_else(|| std::env::current_dir().ok())
+                                .unwrap_or_else(|| PathBuf::from(".")),
+                        };
+                        let resolved = std::fs::canonicalize(&target).unwrap_or(target);
+                        let parent = resolved
+                            .parent()
+                            .map(|p| p.to_string_lossy().to_string());
+                        let mut dirs: Vec<Value> = Vec::new();
+                        if let Ok(entries) = std::fs::read_dir(&resolved) {
+                            for entry in entries.flatten() {
+                                let path = entry.path();
+                                if !path.is_dir() {
+                                    continue;
+                                }
+                                let name = entry.file_name().to_string_lossy().to_string();
+                                if !show_hidden && name.starts_with('.') {
+                                    continue;
+                                }
+                                dirs.push(json!({
+                                    "name": name,
+                                    "path": path.to_string_lossy().to_string(),
+                                }));
+                            }
+                        }
+                        dirs.sort_by(|a, b| {
+                            let an = a["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            let bn = b["name"].as_str().unwrap_or("").to_ascii_lowercase();
+                            an.cmp(&bn)
+                        });
+                        dirs.truncate(200);
+                        Ok(json!({
+                            "path": resolved.to_string_lossy().to_string(),
+                            "parent": parent,
+                            "dirs": dirs,
+                        }))
                     })
                 }),
             );

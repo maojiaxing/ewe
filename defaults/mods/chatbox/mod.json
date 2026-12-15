@@ -1,8 +1,8 @@
 {
   "id": "mod.local.chatbox",
   "name": "Agent Chatbox",
-  "version": "0.3.0",
-  "build": 3,
+  "version": "0.3.1",
+  "build": 4,
   "entry": "index.tsx",
   "capabilities": {
     "host": [
@@ -17,6 +17,10 @@
       "v1.agent.active.set",
       "v1.agent.update",
       "v1.agent.delete",
+      "v1.agent.profiles.list",
+      "v1.connection.get",
+      "v1.machines.list",
+      "v1.fs.list_dirs",
       "v1.projects.list",
       "v1.projects.upsert",
       "v1.bots.list",

@@ -76,6 +76,9 @@ type Conversation = {
   id: string;
   title?: string;
   project_id?: string | null;
+  machine_id?: string | null;
+  profile_id?: string | null;
+  cwd?: string | null;
   active_bot_tag?: string | null;
   model?: string | null;
   permission_mode?: string;
@@ -86,6 +89,27 @@ type Conversation = {
   turn_state?: string | null;
   messages: ChatMessage[];
   pending_permissions: PendingPermission[];
+};
+
+type MachineItem = {
+  machine_id: string;
+  name: string;
+  os?: string;
+  online?: boolean;
+  is_local?: boolean;
+};
+
+type AgentProfileItem = {
+  profile_id: string;
+  display_name?: string | null;
+  available?: boolean;
+  auth_status?: string;
+  version?: string | null;
+};
+
+type DirEntry = {
+  name: string;
+  path: string;
 };
 
 type ProjectItem = {
@@ -129,6 +153,15 @@ function ChatboxMod() {
   });
   const projects = signal<ProjectItem[]>([]);
   const bots = signal<BotItem[]>([]);
+  const machines = signal<MachineItem[]>([
+    { machine_id: "local", name: "This computer", online: true, is_local: true },
+  ]);
+  const localMachineId = signal<string>("local");
+  const agentProfiles = signal<AgentProfileItem[]>([]);
+  const localDirs = signal<DirEntry[]>([]);
+  const selectedMachineId = signal<string | null>(null);
+  const selectedProfileId = signal<string | null>(null);
+  const selectedCwd = signal<string | null>(null);
   const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
   const selectedBotTag = signal<string | null>(null);
   const draft = signal("");
@@ -153,8 +186,41 @@ function ChatboxMod() {
         diff_removed: 0,
         ...conv,
       });
-      if (conv.project_id) selectedProjectId.set(conv.project_id);
+      if (conv.project_id !== undefined) selectedProjectId.set(conv.project_id || null);
+      if (conv.machine_id !== undefined) {
+        selectedMachineId.set(conv.machine_id && conv.machine_id !== localMachineId() ? conv.machine_id : null);
+      }
+      if (conv.profile_id !== undefined) selectedProfileId.set(conv.profile_id || null);
+      if (conv.cwd !== undefined) selectedCwd.set(conv.cwd || null);
     }
+  };
+
+  const loadMachines = async () => {
+    try {
+      const res = await host.call<any>("v1.machines.list", {});
+      if (res?.local_machine_id) localMachineId.set(res.local_machine_id);
+      if (Array.isArray(res?.items) && res.items.length > 0) {
+        machines.set(res.items);
+      }
+    } catch {}
+  };
+
+  const loadProfiles = async (machineId?: string | null, refreshFlag = false) => {
+    try {
+      const target = machineId && machineId !== localMachineId() ? machineId : undefined;
+      const res = await host.call<any>("v1.agent.profiles.list", {
+        machine: target,
+        refresh: refreshFlag,
+      });
+      if (Array.isArray(res?.items)) agentProfiles.set(res.items);
+    } catch {}
+  };
+
+  const loadLocalDirs = async () => {
+    try {
+      const res = await host.call<any>("v1.fs.list_dirs", {});
+      if (Array.isArray(res?.dirs)) localDirs.set(res.dirs);
+    } catch {}
   };
 
   const refresh = async () => {
@@ -176,9 +242,16 @@ function ChatboxMod() {
       const list = await host.call<BotItem[]>("v1.bots.list", {});
       if (Array.isArray(list)) bots.set(list);
     } catch {}
+    await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
   };
 
   host.on("v1.agent.changed", applyAgentState);
+  host.on("v1.agent.profiles.changed", (payload: any) => {
+    if (Array.isArray(payload?.items)) agentProfiles.set(payload.items);
+  });
+  host.on("v1.connection.changed", () => {
+    loadMachines();
+  });
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
@@ -225,6 +298,9 @@ function ChatboxMod() {
       const res = await host.call<any>("v1.agent.send", {
         conversationId: conversation().id,
         projectId: selectedProjectId() || undefined,
+        machineId: selectedMachineId() || undefined,
+        profileId: selectedProfileId() || undefined,
+        cwd: selectedCwd() || undefined,
         botTag,
         text,
       });
@@ -248,13 +324,80 @@ function ChatboxMod() {
     await refresh();
   };
 
-  const projectOptions = () => [
-    { value: "", title: "Project or folder" },
+  const machineOptions = () =>
+    machines().map((m) => ({
+      value: m.is_local ? "" : m.machine_id,
+      title: m.name || m.machine_id,
+    }));
+
+  const agentOptions = () => [
+    { value: "", title: "Auto agent" },
+    ...agentProfiles().map((p) => {
+      const label = p.display_name || p.profile_id;
+      const suffix = !p.available
+        ? " (unavailable)"
+        : p.auth_status === "missing_credentials"
+          ? " (needs auth)"
+          : "";
+      return {
+        value: p.profile_id,
+        title: `${label}${suffix}`,
+      };
+    }),
+  ];
+
+  const folderOptions = () => [
+    { value: "", title: "Choose folder" },
     ...projects().map((p) => ({
-      value: p.id,
+      value: `project:${p.id}`,
       title: p.workspace_path ? `${p.name} (${p.workspace_path})` : p.name,
+      group: "Projects",
+    })),
+    ...localDirs().map((d) => ({
+      value: `dir:${d.path}`,
+      title: d.name,
+      group: "Folders",
     })),
   ];
+
+  const currentFolderValue = () => {
+    if (selectedProjectId()) return `project:${selectedProjectId()}`;
+    if (selectedCwd()) return `dir:${selectedCwd()}`;
+    return "";
+  };
+
+  const onSelectFolder = async (val: string | null) => {
+    if (!val) {
+      selectedProjectId.set(null);
+      selectedCwd.set(null);
+      await host.call("v1.agent.update", {
+        conversationId: conversation().id,
+        projectId: null,
+        cwd: null,
+      }).catch(() => {});
+      return;
+    }
+    if (val.startsWith("project:")) {
+      const pid = val.slice("project:".length);
+      const proj = projects().find((p) => p.id === pid);
+      selectedProjectId.set(pid);
+      selectedCwd.set(proj?.workspace_path || null);
+      await host.call("v1.agent.update", {
+        conversationId: conversation().id,
+        projectId: pid,
+        cwd: proj?.workspace_path || null,
+      }).catch(() => {});
+    } else if (val.startsWith("dir:")) {
+      const dirPath = val.slice("dir:".length);
+      selectedProjectId.set(null);
+      selectedCwd.set(dirPath);
+      await host.call("v1.agent.update", {
+        conversationId: conversation().id,
+        projectId: null,
+        cwd: dirPath,
+      }).catch(() => {});
+    }
+  };
 
   const modelOptions = () => [
     { value: "", title: "Default model" },
@@ -436,16 +579,51 @@ function ChatboxMod() {
         )}
 
         <View class="flex-row items-center justify-between px-1 pt-0.5 gap-2">
-          {!docked ? (
-            <Select
-              items={projectOptions()}
-              value={selectedProjectId() ?? null}
-              placeholder="Project or folder"
-              onChange={(val: string | null) => selectedProjectId.set(val || null)}
-            />
-          ) : (
-            <View class="flex-1" />
-          )}
+          <View class="flex-row items-center gap-2">
+            <View class="flex-row items-center gap-1">
+              <Icon name="monitor" size={14} color={colors.muted} />
+              <Select
+                items={machineOptions()}
+                value={selectedMachineId() ?? ""}
+                placeholder="This computer"
+                onChange={async (val: string | null) => {
+                  const next = val || null;
+                  selectedMachineId.set(next);
+                  await host.call("v1.agent.update", {
+                    conversationId: conversation().id,
+                    machineId: next,
+                  }).catch(() => {});
+                  loadProfiles(next);
+                }}
+              />
+            </View>
+            <View class="flex-row items-center gap-1">
+              <Icon name="spark" size={14} color={colors.muted} />
+              <Select
+                items={agentOptions()}
+                value={selectedProfileId() ?? ""}
+                placeholder="Auto agent"
+                onChange={async (val: string | null) => {
+                  const next = val || null;
+                  selectedProfileId.set(next);
+                  await host.call("v1.agent.update", {
+                    conversationId: conversation().id,
+                    profileId: next,
+                  }).catch(() => {});
+                }}
+              />
+            </View>
+            <View class="flex-row items-center gap-1">
+              <Icon name="folder" size={14} color={colors.muted} />
+              <Select
+                items={folderOptions()}
+                value={currentFolderValue()}
+                placeholder="Choose folder"
+                searchable
+                onChange={onSelectFolder}
+              />
+            </View>
+          </View>
           <View class="flex-row items-center gap-2.5">
             <Select
               items={modelOptions()}

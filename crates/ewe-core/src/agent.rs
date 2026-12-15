@@ -546,6 +546,7 @@ impl AgentManager {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_metadata(
         &mut self,
         conversation_id: &str,
@@ -554,6 +555,9 @@ impl AgentManager {
         project_id: Option<Option<String>>,
         model: Option<Option<String>>,
         branch: Option<String>,
+        machine_id: Option<Option<String>>,
+        profile_id: Option<Option<String>>,
+        cwd: Option<Option<String>>,
     ) -> Conversation {
         let conv = self.get_or_create(conversation_id);
         if let Some(t) = title {
@@ -580,8 +584,28 @@ impl AgentManager {
                 conv.branch = Some(trimmed.to_string());
             }
         }
+        if let Some(mid) = machine_id {
+            if conv.machine_id != mid {
+                conv.backend_session_id = None;
+            }
+            conv.machine_id = mid;
+        }
+        if let Some(prof) = profile_id {
+            if conv.profile_id != prof {
+                conv.backend_session_id = None;
+            }
+            conv.profile_id = prof;
+        }
+        if let Some(dir) = cwd {
+            if conv.cwd != dir {
+                conv.backend_session_id = None;
+            }
+            conv.cwd = dir;
+        }
         conv.updated_at = next_update_seq();
-        conv.clone()
+        let cloned = conv.clone();
+        self.save_to_disk();
+        cloned
     }
 
     pub fn set_turn_state(&mut self, conversation_id: &str, state: AgentTurnState) {
@@ -1536,6 +1560,24 @@ impl HostModule for AgentModule {
                             .get("branch")
                             .and_then(|v| v.as_str())
                             .map(str::to_string);
+                        let machine_id = payload.get("machineId").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        let profile_id = payload.get("profileId").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        let cwd = payload.get("cwd").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
 
                         let (conv, state) = {
                             let mut guard = manager.lock().unwrap();
@@ -1546,6 +1588,9 @@ impl HostModule for AgentModule {
                                 project_id,
                                 model,
                                 branch,
+                                machine_id,
+                                profile_id,
+                                cwd,
                             );
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             (conv, guard.active_state_json())
@@ -1649,6 +1694,16 @@ impl HostModule for AgentModule {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let requested_machine = payload["machineId"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let requested_cwd = payload["cwd"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
 
                         let project = project_id
                             .as_deref()
@@ -1672,20 +1727,25 @@ impl HostModule for AgentModule {
                         on_changed();
 
                         if let Some(br) = bridge {
-                            let target_cwd = project
-                                .as_ref()
-                                .and_then(|p| p.workspace_path.clone())
+                            let target_cwd = requested_cwd
+                                .or_else(|| conv.cwd.clone())
+                                .or_else(|| project.as_ref().and_then(|p| p.workspace_path.clone()))
                                 .filter(|p| Path::new(p).is_absolute());
-                            let target_machine = project
-                                .as_ref()
-                                .and_then(|p| p.machine_id.clone())
+                            let target_machine = requested_machine
+                                .or_else(|| conv.machine_id.clone())
+                                .or_else(|| project.as_ref().and_then(|p| p.machine_id.clone()))
                                 .filter(|m| !m.is_empty() && m != "local");
 
                             // 1) 解析目标 profile_id（显式指定 > 会话已绑定 > 自动扫描出的首个可用 ACP Agent）
-                            let mut resolved_profile = requested_profile.or_else(|| conv.profile_id.clone());
+                            let mut resolved_profile =
+                                requested_profile.or_else(|| conv.profile_id.clone());
                             let mut discovered_machine = target_machine.clone();
                             if resolved_profile.is_none() {
-                                match br.rpc("agent.profile_list", json!({})).await {
+                                let mut prof_params = json!({});
+                                if let Some(ref m) = discovered_machine {
+                                    prof_params["machine"] = json!(m);
+                                }
+                                match br.rpc("agent.profile_list", prof_params).await {
                                     Ok(list_val) => {
                                         if let Some((pid, mid)) = pick_ready_profile(&list_val) {
                                             resolved_profile = Some(pid);

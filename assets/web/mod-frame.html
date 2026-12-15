@@ -1173,12 +1173,21 @@
       padding: 8px 4px 0 4px;
       position: relative;
       gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .composer-footer-left {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-wrap: wrap;
+      min-width: 0;
     }
 
     .composer-footer-right {
       display: flex;
       align-items: center;
-      gap: 12px;
+      gap: 10px;
       margin-left: auto;
     }
 
@@ -1188,9 +1197,56 @@
       gap: 5px;
       font-size: 13px;
       color: var(--nsh-foreground);
-      padding: 3px 6px;
-      border-radius: 6px;
+      padding: 4px 8px;
+      border-radius: 7px;
       transition: background 0.12s ease, color 0.12s ease;
+      max-width: 210px;
+    }
+
+    .picker-trigger .picker-icon {
+      display: inline-flex;
+      align-items: center;
+      color: var(--nsh-muted);
+      flex-shrink: 0;
+    }
+
+    .picker-trigger .picker-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .picker-trigger .picker-chev {
+      display: inline-flex;
+      align-items: center;
+      color: var(--nsh-dim);
+      flex-shrink: 0;
+    }
+
+    .picker-status-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      display: inline-block;
+    }
+
+    .folder-browser-list {
+      max-height: 170px;
+      overflow-y: auto;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .folder-path-crumb {
+      font-size: 11px;
+      color: var(--nsh-dim);
+      padding: 4px 8px;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
 
     .picker-trigger:hover {
@@ -2638,13 +2694,22 @@
       };
       let projects = [];
       let bots = [];
+      let machines = [{ machine_id: "local", name: "This computer", os: "", online: true, is_local: true }];
+      let localMachineId = "local";
+      let agentProfiles = [];
+      let selectedMachineId = null;
+      let selectedProfileId = null;
+      let selectedCwd = null;
       let selectedProjectId = null;
       let selectedBotTag = null;
       let selectedModel = null;
+      let folderBrowsePath = null;
+      let folderBrowseParent = null;
+      let folderBrowseDirs = [];
       let sidebarHidden = false;
       let inspectorOpen = true;
       let sending = false;
-      let openPopover = null; // "project" | "model" | "plus" | "sessionMenu" | null
+      let openPopover = null; // "machine" | "agent" | "project" | "model" | "plus" | "sessionMenu" | null
       let slashSelectedIndex = 0;
       let renamingTitle = false;
       let envInstructionsOpen = false;
@@ -2891,7 +2956,7 @@
                 <div class="insp-row">
                   <div class="insp-row-btn" style="cursor:default">
                     <span class="insp-icon">${ICONS.monitor}</span>
-                    <span class="insp-label">This computer</span>
+                    <span class="insp-label" id="insp-machine-text">This computer</span>
                   </div>
                   <button class="insp-link" id="insp-save-env">Save</button>
                 </div>
@@ -3008,13 +3073,26 @@
         </div>
 
         <div class="composer-footer">
-          <button class="picker-trigger" id="cb-proj-btn">
-            <span id="cb-proj-label">Project or folder</span>
-            ${ICONS.chevronDown}
-          </button>
+          <div class="composer-footer-left">
+            <button class="picker-trigger" id="cb-machine-btn" title="Select machine">
+              <span class="picker-icon">${ICONS.monitor}</span>
+              <span class="picker-text" id="cb-machine-label">This computer</span>
+              <span class="picker-chev">${ICONS.chevronDown}</span>
+            </button>
+            <button class="picker-trigger" id="cb-agent-btn" title="Select agent">
+              <span class="picker-icon">${ICONS.spark}</span>
+              <span class="picker-text" id="cb-agent-label">Auto agent</span>
+              <span class="picker-chev">${ICONS.chevronDown}</span>
+            </button>
+            <button class="picker-trigger" id="cb-proj-btn" title="Choose folder or project">
+              <span class="picker-icon">${ICONS.folder}</span>
+              <span class="picker-text" id="cb-proj-label">Choose folder</span>
+              <span class="picker-chev">${ICONS.chevronDown}</span>
+            </button>
+          </div>
           <div class="composer-footer-right">
             <button class="picker-trigger dim" id="cb-model-btn">
-              <span id="cb-model-label">Default model</span>
+              <span class="picker-text" id="cb-model-label">Default model</span>
             </button>
             <button class="mode-pill-btn" id="cb-mode-toggle" style="display:none" title="Toggle Manual / Auto permission mode">
               <span id="cb-mode-label">Manual</span>
@@ -3022,7 +3100,9 @@
             </button>
           </div>
 
-          <div class="popover" id="pop-project" style="left:0;top:40px"></div>
+          <div class="popover" id="pop-machine" style="left:0;top:40px"></div>
+          <div class="popover" id="pop-agent" style="left:110px;top:40px;width:270px"></div>
+          <div class="popover" id="pop-project" style="left:210px;top:40px;width:300px"></div>
           <div class="popover" id="pop-model" style="right:0;top:40px"></div>
           <div class="popover" id="pop-plus" style="left:0;bottom:48px"></div>
         </div>
@@ -3034,6 +3114,8 @@
 
       const inputEl = composerWrap.querySelector("#cb-input");
       const sendBtn = composerWrap.querySelector("#cb-send");
+      const popMachine = composerWrap.querySelector("#pop-machine");
+      const popAgent = composerWrap.querySelector("#pop-agent");
       const popProject = composerWrap.querySelector("#pop-project");
       const popModel = composerWrap.querySelector("#pop-model");
       const popPlus = composerWrap.querySelector("#pop-plus");
@@ -3072,18 +3154,30 @@
 
       function closePopovers() {
         openPopover = null;
+        popMachine.classList.remove("open");
+        popAgent.classList.remove("open");
         popProject.classList.remove("open");
         popModel.classList.remove("open");
         popPlus.classList.remove("open");
         popSessionMenu.classList.remove("open");
       }
 
+      function alignPopoverToTrigger(popEl, btnEl) {
+        if (!popEl || !btnEl) return;
+        const footerRect = composerWrap.querySelector(".composer-footer").getBoundingClientRect();
+        const btnRect = btnEl.getBoundingClientRect();
+        const popWidth = parseInt(popEl.style.width || "240", 10) || 240;
+        const maxLeft = Math.max(0, footerRect.width - popWidth);
+        const left = Math.max(0, Math.min(maxLeft, Math.round(btnRect.left - footerRect.left)));
+        popEl.style.left = `${left}px`;
+      }
+
       function positionFooterPopovers(isDocked) {
-        const props = isDocked ? { top: "", bottom: "36px" } : { top: "40px", bottom: "" };
-        popProject.style.top = props.top;
-        popProject.style.bottom = props.bottom;
-        popModel.style.top = props.top;
-        popModel.style.bottom = props.bottom;
+        const props = isDocked ? { top: "", bottom: "38px" } : { top: "40px", bottom: "" };
+        for (const el of [popMachine, popAgent, popProject, popModel]) {
+          el.style.top = props.top;
+          el.style.bottom = props.bottom;
+        }
       }
 
       function matchingSlashCommands() {
@@ -3151,19 +3245,247 @@
         }).catch(() => {});
       }
 
+      function shortFolderName(pathStr) {
+        if (!pathStr) return "";
+        const cleaned = String(pathStr).replace(/[\\/]+$/, "");
+        if (!cleaned) return pathStr;
+        const parts = cleaned.split(/[\\/]/);
+        return parts[parts.length - 1] || cleaned;
+      }
+
+      async function loadMachines() {
+        try {
+          const res = await host.call("v1.machines.list", {});
+          if (res?.local_machine_id) localMachineId = res.local_machine_id;
+          if (Array.isArray(res?.items) && res.items.length > 0) {
+            machines = res.items;
+          }
+          renderLabels();
+          renderInspector();
+        } catch {}
+      }
+
+      async function loadAgentProfiles(refresh = false) {
+        try {
+          const targetMachine = selectedMachineId && selectedMachineId !== localMachineId ? selectedMachineId : undefined;
+          const res = await host.call("v1.agent.profiles.list", {
+            machine: targetMachine,
+            refresh
+          });
+          if (Array.isArray(res?.items)) {
+            agentProfiles = res.items;
+            renderLabels();
+            if (openPopover === "agent") renderAgentPopover();
+          }
+        } catch {}
+      }
+
+      async function browseFolder(targetPath) {
+        try {
+          const res = await host.call("v1.fs.list_dirs", { path: targetPath || undefined });
+          if (res?.path) {
+            folderBrowsePath = res.path;
+            folderBrowseParent = res.parent || null;
+            folderBrowseDirs = Array.isArray(res.dirs) ? res.dirs : [];
+            if (openPopover === "project") renderProjectPopover();
+          }
+        } catch {}
+      }
+
+      function renderMachinePopover() {
+        popMachine.innerHTML = "";
+        const activeId = selectedMachineId || localMachineId;
+        machines.forEach((m) => {
+          const btn = document.createElement("button");
+          btn.className = "menu-item";
+          const isSelected = m.machine_id === activeId || (m.is_local && !selectedMachineId);
+          const dotColor = m.online ? "var(--nsh-done)" : "var(--nsh-dim)";
+          const sub = isSelected ? "✓" : (m.os || (m.online ? "online" : "offline"));
+          btn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px"><i class="picker-status-dot" style="background:${dotColor}"></i>${escapeHtml(m.name || m.machine_id)}</span><span class="menu-item-dim">${escapeHtml(sub)}</span>`;
+          btn.onclick = async () => {
+            selectedMachineId = m.is_local ? null : m.machine_id;
+            closePopovers();
+            await host.call("v1.agent.update", {
+              conversationId: conversation.id,
+              machineId: selectedMachineId
+            }).catch(() => {});
+            renderLabels();
+            renderInspector();
+            loadAgentProfiles(false);
+          };
+          popMachine.appendChild(btn);
+        });
+
+        const sep = document.createElement("div");
+        sep.className = "popover-sep";
+        popMachine.appendChild(sep);
+
+        const refreshBtn = document.createElement("button");
+        refreshBtn.className = "menu-item";
+        refreshBtn.innerHTML = `<span>Refresh machines</span><span class="menu-item-dim">↻</span>`;
+        refreshBtn.onclick = async (e) => {
+          e.stopPropagation();
+          await loadMachines();
+          if (openPopover === "machine") renderMachinePopover();
+        };
+        popMachine.appendChild(refreshBtn);
+      }
+
+      function renderAgentPopover() {
+        popAgent.innerHTML = "";
+        const autoBtn = document.createElement("button");
+        autoBtn.className = "menu-item";
+        const firstReady = agentProfiles.find((p) => p.available && p.auth_status === "ready")
+          || agentProfiles.find((p) => p.available);
+        const autoSub = selectedProfileId
+          ? (firstReady ? (firstReady.display_name || firstReady.profile_id) : "auto")
+          : "✓";
+        autoBtn.innerHTML = `<span>Auto agent</span><span class="menu-item-dim">${escapeHtml(autoSub)}</span>`;
+        autoBtn.onclick = async () => {
+          selectedProfileId = null;
+          closePopovers();
+          await host.call("v1.agent.update", {
+            conversationId: conversation.id,
+            profileId: null
+          }).catch(() => {});
+          renderLabels();
+        };
+        popAgent.appendChild(autoBtn);
+
+        if (agentProfiles.length > 0) {
+          const sep = document.createElement("div");
+          sep.className = "popover-sep";
+          popAgent.appendChild(sep);
+
+          agentProfiles.forEach((p) => {
+            const btn = document.createElement("button");
+            btn.className = "menu-item";
+            const label = p.display_name || p.profile_id;
+            const dotColor = !p.available
+              ? "var(--nsh-dim)"
+              : (p.auth_status === "ready" ? "var(--nsh-done)" : "var(--nsh-blocked)");
+            const statusText = selectedProfileId === p.profile_id
+              ? "✓"
+              : (!p.available ? "unavailable" : (p.auth_status === "missing_credentials" ? "needs auth" : (p.version || "ready")));
+            btn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis"><i class="picker-status-dot" style="background:${dotColor}"></i>${escapeHtml(label)}</span><span class="menu-item-dim">${escapeHtml(statusText)}</span>`;
+            btn.onclick = async () => {
+              selectedProfileId = p.profile_id;
+              closePopovers();
+              await host.call("v1.agent.update", {
+                conversationId: conversation.id,
+                profileId: p.profile_id
+              }).catch(() => {});
+              renderLabels();
+            };
+            popAgent.appendChild(btn);
+          });
+        } else {
+          const sep = document.createElement("div");
+          sep.className = "popover-sep";
+          popAgent.appendChild(sep);
+          const empty = document.createElement("div");
+          empty.className = "folder-path-crumb";
+          empty.textContent = "No ACP agents discovered yet";
+          popAgent.appendChild(empty);
+        }
+
+        const sep2 = document.createElement("div");
+        sep2.className = "popover-sep";
+        popAgent.appendChild(sep2);
+
+        const refreshBtn = document.createElement("button");
+        refreshBtn.className = "menu-item";
+        refreshBtn.innerHTML = `<span>Rescan local agents</span><span class="menu-item-dim">↻</span>`;
+        refreshBtn.onclick = async (e) => {
+          e.stopPropagation();
+          refreshBtn.innerHTML = `<span>Scanning…</span><span class="menu-item-dim">…</span>`;
+          await loadAgentProfiles(true);
+        };
+        popAgent.appendChild(refreshBtn);
+      }
+
       function renderProjectPopover() {
         popProject.innerHTML = "";
-        const noneBtn = document.createElement("button");
-        noneBtn.className = "menu-item";
-        noneBtn.innerHTML = `<span>No project</span><span class="menu-item-dim">${selectedProjectId ? "" : "✓"}</span>`;
-        noneBtn.onclick = async () => {
+
+        const pathForm = document.createElement("div");
+        pathForm.className = "popover-form";
+        pathForm.innerHTML = `
+          <div style="display:flex;gap:6px">
+            <input class="sb-input" id="cb-folder-input" placeholder="Enter folder path..." value="${escapeHtml(selectedCwd || folderBrowsePath || "")}" />
+            <button class="btn-accent" id="cb-folder-apply" style="white-space:nowrap;padding:0 10px">Use</button>
+          </div>
+        `;
+        pathForm.onclick = (e) => e.stopPropagation();
+        const applyDirectFolder = async () => {
+          const val = pathForm.querySelector("#cb-folder-input").value.trim();
+          if (!val) return;
+          selectedCwd = val;
           selectedProjectId = null;
           closePopovers();
-          await host.call("v1.agent.update", { conversationId: conversation.id, projectId: null }).catch(() => {});
+          await host.call("v1.agent.update", {
+            conversationId: conversation.id,
+            projectId: null,
+            cwd: val
+          }).catch(() => {});
           renderLabels();
           renderInspector();
         };
-        popProject.appendChild(noneBtn);
+        pathForm.querySelector("#cb-folder-apply").onclick = applyDirectFolder;
+        pathForm.querySelector("#cb-folder-input").onkeydown = (e) => {
+          if (e.key === "Enter") applyDirectFolder();
+        };
+        popProject.appendChild(pathForm);
+
+        // Quick local folder browser
+        if (folderBrowsePath) {
+          const sepB = document.createElement("div");
+          sepB.className = "popover-sep";
+          popProject.appendChild(sepB);
+
+          const crumb = document.createElement("div");
+          crumb.className = "folder-path-crumb";
+          crumb.title = folderBrowsePath;
+          crumb.textContent = folderBrowsePath;
+          popProject.appendChild(crumb);
+
+          const useCurBtn = document.createElement("button");
+          useCurBtn.className = "menu-item";
+          useCurBtn.innerHTML = `<span>Select “${escapeHtml(shortFolderName(folderBrowsePath))}”</span><span class="menu-item-dim">${selectedCwd === folderBrowsePath ? "✓" : "Use"}</span>`;
+          useCurBtn.onclick = async () => {
+            selectedCwd = folderBrowsePath;
+            selectedProjectId = null;
+            closePopovers();
+            await host.call("v1.agent.update", {
+              conversationId: conversation.id,
+              projectId: null,
+              cwd: folderBrowsePath
+            }).catch(() => {});
+            renderLabels();
+            renderInspector();
+          };
+          popProject.appendChild(useCurBtn);
+
+          const listWrap = document.createElement("div");
+          listWrap.className = "folder-browser-list";
+          listWrap.onclick = (e) => e.stopPropagation();
+
+          if (folderBrowseParent) {
+            const upBtn = document.createElement("button");
+            upBtn.className = "menu-item";
+            upBtn.innerHTML = `<span>..</span><span class="menu-item-dim">parent</span>`;
+            upBtn.onclick = () => browseFolder(folderBrowseParent);
+            listWrap.appendChild(upBtn);
+          }
+
+          folderBrowseDirs.forEach((d) => {
+            const dBtn = document.createElement("button");
+            dBtn.className = "menu-item";
+            dBtn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis">${ICONS.folder}<span>${escapeHtml(d.name)}</span></span><span class="menu-item-dim">${ICONS.chevronRight}</span>`;
+            dBtn.onclick = () => browseFolder(d.path);
+            listWrap.appendChild(dBtn);
+          });
+          popProject.appendChild(listWrap);
+        }
 
         if (projects.length > 0) {
           const sep = document.createElement("div");
@@ -3175,8 +3497,13 @@
             btn.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${selectedProjectId === p.id ? "✓" : escapeHtml(p.workspace_path || "")}</span>`;
             btn.onclick = async () => {
               selectedProjectId = p.id;
+              selectedCwd = p.workspace_path || null;
               closePopovers();
-              await host.call("v1.agent.update", { conversationId: conversation.id, projectId: p.id }).catch(() => {});
+              await host.call("v1.agent.update", {
+                conversationId: conversation.id,
+                projectId: p.id,
+                cwd: selectedCwd
+              }).catch(() => {});
               renderLabels();
               renderInspector();
             };
@@ -3188,37 +3515,22 @@
         sep2.className = "popover-sep";
         popProject.appendChild(sep2);
 
-        const form = document.createElement("div");
-        form.className = "popover-form";
-        form.innerHTML = `
-          <input class="sb-input" id="new-proj-name" placeholder="Project or folder name..." />
-          <input class="sb-input" id="new-proj-path" placeholder="Workspace path (optional)" />
-          <button class="btn-accent" id="new-proj-submit" style="width:100%">+ Bind Project</button>
-        `;
-        form.onclick = (e) => e.stopPropagation();
-        const submitProj = async () => {
-          const name = form.querySelector("#new-proj-name").value.trim();
-          const path = form.querySelector("#new-proj-path").value.trim();
-          if (!name) return;
-          const id = `proj-${Date.now()}`;
-          await host.call("v1.projects.upsert", {
-            id,
-            name,
-            description: "",
-            instructions: "",
-            workspace_path: path || null
-          });
-          selectedProjectId = id;
-          await host.call("v1.agent.update", { conversationId: conversation.id, projectId: id }).catch(() => {});
-          const list = await host.call("v1.projects.list", {});
-          if (Array.isArray(list)) projects = list;
+        const noneBtn = document.createElement("button");
+        noneBtn.className = "menu-item";
+        noneBtn.innerHTML = `<span>Clear folder</span><span class="menu-item-dim">${(!selectedProjectId && !selectedCwd) ? "✓" : ""}</span>`;
+        noneBtn.onclick = async () => {
+          selectedProjectId = null;
+          selectedCwd = null;
           closePopovers();
+          await host.call("v1.agent.update", {
+            conversationId: conversation.id,
+            projectId: null,
+            cwd: null
+          }).catch(() => {});
           renderLabels();
           renderInspector();
         };
-        form.querySelector("#new-proj-submit").onclick = submitProj;
-        form.querySelector("#new-proj-name").onkeydown = (e) => { if (e.key === "Enter") submitProj(); };
-        popProject.appendChild(form);
+        popProject.appendChild(noneBtn);
       }
 
       function renderModelPopover() {
@@ -3355,10 +3667,27 @@
 
       function renderLabels() {
         const docked = isDockedMode();
+        const activeMachine = machines.find((m) =>
+          selectedMachineId ? m.machine_id === selectedMachineId : m.is_local
+        );
+        composerWrap.querySelector("#cb-machine-label").textContent = activeMachine
+          ? (activeMachine.name || activeMachine.machine_id)
+          : "This computer";
+
+        const activeProf = selectedProfileId
+          ? agentProfiles.find((p) => p.profile_id === selectedProfileId)
+          : (agentProfiles.find((p) => p.available && p.auth_status === "ready")
+            || agentProfiles.find((p) => p.available));
+        composerWrap.querySelector("#cb-agent-label").textContent = selectedProfileId
+          ? (activeProf ? (activeProf.display_name || activeProf.profile_id) : selectedProfileId)
+          : (activeProf ? (activeProf.display_name || activeProf.profile_id) : "Auto agent");
+
         const proj = projects.find((p) => p.id === selectedProjectId);
-        const projBtn = composerWrap.querySelector("#cb-proj-btn");
-        projBtn.style.display = docked ? "none" : "inline-flex";
-        composerWrap.querySelector("#cb-proj-label").textContent = proj ? proj.name : "Project or folder";
+        const folderLabel = proj
+          ? proj.name
+          : (selectedCwd ? shortFolderName(selectedCwd) : "Choose folder");
+        composerWrap.querySelector("#cb-proj-label").textContent = folderLabel;
+
         composerWrap.querySelector("#cb-model-label").textContent = selectedBotTag
           ? `@${selectedBotTag}`
           : (selectedModel || "Default model");
@@ -3385,14 +3714,24 @@
         panel.classList.toggle("hidden", !inspectorOpen);
         toggleBtn.classList.toggle("active", inspectorOpen);
 
+        const activeMachine = machines.find((m) =>
+          selectedMachineId ? m.machine_id === selectedMachineId : m.is_local
+        );
+        const machineText = document.getElementById("insp-machine-text");
+        if (machineText) {
+          machineText.textContent = activeMachine ? (activeMachine.name || activeMachine.machine_id) : "This computer";
+        }
+
         const proj = projects.find((p) => p.id === selectedProjectId);
         const projText = document.getElementById("insp-project-text");
         if (proj) {
           projText.innerHTML = proj.workspace_path
             ? `${escapeHtml(proj.name)} <span class="insp-label-dim">· ${escapeHtml(proj.workspace_path)}</span>`
             : escapeHtml(proj.name);
+        } else if (selectedCwd) {
+          projText.innerHTML = `${escapeHtml(shortFolderName(selectedCwd))} <span class="insp-label-dim">· ${escapeHtml(selectedCwd)}</span>`;
         } else {
-          projText.innerHTML = `<span class="insp-label-dim">Select project or folder</span>`;
+          projText.innerHTML = `<span class="insp-label-dim">Choose folder</span>`;
         }
 
         document.getElementById("insp-branch-text").textContent = conversation.branch || "main";
@@ -3599,6 +3938,9 @@
           const res = await host.call("v1.agent.send", {
             conversationId: conversation.id,
             projectId: selectedProjectId || undefined,
+            machineId: selectedMachineId || undefined,
+            profileId: selectedProfileId || undefined,
+            cwd: selectedCwd || undefined,
             botTag,
             model: selectedModel || undefined,
             text
@@ -3659,14 +4001,42 @@
 
       composerWrap.querySelector("#cb-mode-toggle").onclick = togglePermissionMode;
 
+      composerWrap.querySelector("#cb-machine-btn").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "machine";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "machine";
+          alignPopoverToTrigger(popMachine, composerWrap.querySelector("#cb-machine-btn"));
+          renderMachinePopover();
+          popMachine.classList.add("open");
+          loadMachines();
+        }
+      };
+
+      composerWrap.querySelector("#cb-agent-btn").onclick = (e) => {
+        e.stopPropagation();
+        const willOpen = openPopover !== "agent";
+        closePopovers();
+        if (willOpen) {
+          openPopover = "agent";
+          alignPopoverToTrigger(popAgent, composerWrap.querySelector("#cb-agent-btn"));
+          renderAgentPopover();
+          popAgent.classList.add("open");
+          if (agentProfiles.length === 0) loadAgentProfiles(false);
+        }
+      };
+
       composerWrap.querySelector("#cb-proj-btn").onclick = (e) => {
         e.stopPropagation();
         const willOpen = openPopover !== "project";
         closePopovers();
         if (willOpen) {
           openPopover = "project";
+          alignPopoverToTrigger(popProject, composerWrap.querySelector("#cb-proj-btn"));
           renderProjectPopover();
           popProject.classList.add("open");
+          browseFolder(selectedCwd || folderBrowsePath || undefined);
         }
       };
 
@@ -3955,12 +4325,25 @@
           diff_removed: 0,
           ...conv
         };
-        if (conv.project_id) selectedProjectId = conv.project_id;
+        if (conv.project_id !== undefined) selectedProjectId = conv.project_id || null;
+        if (conv.machine_id !== undefined) selectedMachineId = conv.machine_id && conv.machine_id !== localMachineId ? conv.machine_id : null;
+        if (conv.profile_id !== undefined) selectedProfileId = conv.profile_id || null;
+        if (conv.cwd !== undefined) selectedCwd = conv.cwd || null;
         if (conv.model !== undefined) selectedModel = conv.model;
         renderConversation();
       };
 
       host.on("v1.agent.changed", applyAgentState);
+      host.on("v1.agent.profiles.changed", (payload) => {
+        if (Array.isArray(payload?.items)) {
+          agentProfiles = payload.items;
+          renderLabels();
+          if (openPopover === "agent") renderAgentPopover();
+        }
+      });
+      host.on("v1.connection.changed", () => {
+        loadMachines();
+      });
       host.on("v1.projects.changed", (list) => {
         if (Array.isArray(list)) {
           projects = list;
@@ -3982,6 +4365,8 @@
       });
 
       host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
+      loadMachines();
+      loadAgentProfiles(false);
       host.call("v1.projects.list", {}).then((list) => { if (Array.isArray(list)) { projects = list; renderLabels(); renderInspector(); } }).catch(() => {});
       host.call("v1.bots.list", {}).then((list) => { if (Array.isArray(list)) { bots = list; renderLabels(); } }).catch(() => {});
       host.call("v1.state.get", {}).then((s) => {

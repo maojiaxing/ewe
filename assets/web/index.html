@@ -136,6 +136,10 @@
         "v1.agent.active.set",
         "v1.agent.update",
         "v1.agent.delete",
+        "v1.agent.profiles.list",
+        "v1.connection.get",
+        "v1.machines.list",
+        "v1.fs.list_dirs",
         "v1.projects.list",
         "v1.projects.upsert",
         "v1.bots.list",
@@ -182,6 +186,8 @@
       effectiveLayout: null,
       authoredLayout: null,
       agent: null,
+      agentProfiles: null,
+      connection: null,
       projects: null,
       bots: null
     };
@@ -277,6 +283,12 @@
       }
       if (store.bots) {
         iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.bots.changed", payload: store.bots }, "*");
+      }
+      if (store.agentProfiles) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.agent.profiles.changed", payload: store.agentProfiles }, "*");
+      }
+      if (store.connection) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.connection.changed", payload: store.connection }, "*");
       }
     }
 
@@ -543,6 +555,12 @@
         } else if (msg.name === "v1.bots.changed") {
           store.bots = msg.payload;
           broadcastEvent("v1.bots.changed", store.bots);
+        } else if (msg.name === "v1.agent.profiles.changed") {
+          store.agentProfiles = msg.payload;
+          broadcastEvent("v1.agent.profiles.changed", store.agentProfiles);
+        } else if (msg.name === "v1.connection.changed") {
+          store.connection = msg.payload;
+          broadcastEvent("v1.connection.changed", store.connection);
         }
         return;
       }
