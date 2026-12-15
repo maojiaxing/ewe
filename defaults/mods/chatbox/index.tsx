@@ -493,6 +493,7 @@ function ChatboxMod() {
             </Button>
             <Input
               multiline
+              autoFocus
               value={draft()}
               placeholder="Type / for commands"
               onChangeText={(t: string) => draft.set(t)}
@@ -534,6 +535,7 @@ function ChatboxMod() {
           >
             <Input
               multiline
+              autoFocus
               value={draft()}
               placeholder="How can I help you today? (@bot to mention)"
               onChangeText={(t: string) => draft.set(t)}

@@ -122,6 +122,7 @@ function SearchFrameMod() {
         <View class="flex-1">
           <Input
             value={query()}
+            autoFocus
             placeholder="Search"
             onChangeText={(t: string) => query.set(t)}
             class="w-full text-sm py-1"
@@ -193,7 +194,7 @@ function SearchFrameMod() {
                   </Text>
                 </View>
                 {item.subtitle ? (
-                  <Text class="text-xs" numberOfLines={1} style={{ color: colors.muted }}>
+                  <Text class="text-xs line-clamp-1" style={{ color: colors.muted }}>
                     {item.subtitle}
                   </Text>
                 ) : null}

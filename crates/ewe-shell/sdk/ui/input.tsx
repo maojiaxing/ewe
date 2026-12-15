@@ -8,6 +8,7 @@ export interface InputProps {
   placeholder?: string;
   disabled?: boolean;
   multiline?: boolean;
+  autoFocus?: boolean;
   class?: string;
   className?: string;
   style?: Record<string, any>;
