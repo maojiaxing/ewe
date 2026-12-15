@@ -440,7 +440,7 @@ function ChatboxMod() {
   const isRunning = () => sending() || conversation().turn_state === "running";
 
   const thinkingMarkdownStyles = () => ({
-    root: { color: colors.muted, fontSize: 12.5, lineHeight: 20 },
+    root: { color: colors.muted, fontSize: 13.5, lineHeight: 22 },
     paragraph: { color: colors.muted },
     strong: { color: colors.foreground, fontWeight: "600" },
     blockquote: { borderColor: colors.border, color: colors.dim },
@@ -451,7 +451,7 @@ function ChatboxMod() {
       color: colors.muted,
       borderRadius: 4,
       paddingHorizontal: 4,
-      fontSize: 11.5,
+      fontSize: 12.5,
     },
     codeBlock: {
       backgroundColor: colors.surface,
@@ -462,8 +462,8 @@ function ChatboxMod() {
     },
     codeBlockCode: {
       color: colors.muted,
-      fontSize: 11.5,
-      lineHeight: 18,
+      fontSize: 12.5,
+      lineHeight: 20,
     },
   });
 
@@ -757,33 +757,33 @@ function ChatboxMod() {
     return (
       <View class="w-full flex-col gap-2">
         {hasThinking ? (
-          <View class="flex-col gap-1">
+          <View class="w-full flex-col items-start gap-1">
             <Button
               variant="ghost"
-              class="px-1.5 py-1 rounded-md flex-row items-center justify-start gap-1.5"
+              class="self-start px-0 py-1 rounded-md flex-row items-center justify-start gap-1.5"
               onPress={() => toggleThinking(m.id, thinkingOpen)}
             >
               <Icon
                 name="spark"
-                size={12}
+                size={14}
                 color={isThinkingLive ? colors.accent : colors.dim}
               />
               <Text
-                class="text-xs"
+                class="text-sm"
                 style={{ color: isThinkingLive ? colors.foreground : colors.muted }}
               >
                 {thinkingHeading}
               </Text>
               <Icon
                 name={thinkingOpen ? "chevronDown" : "chevronRight"}
-                size={13}
+                size={14}
                 color={colors.dim}
               />
             </Button>
 
             {thinkingOpen ? (
               <View
-                class="ml-1.5 pl-3.5 py-1 border-l"
+                class="w-full ml-1.5 pl-3.5 py-1 border-l"
                 style={{ borderColor: isThinkingLive ? colors.accent : colors.border }}
               >
                 <TextView
@@ -1014,9 +1014,9 @@ function ChatboxMod() {
                         last.turn_id === conversation().active_turn_id);
                     if (hasActiveAssistant) return null;
                     return (
-                      <View class="flex-row items-center gap-1.5 px-1.5 py-1">
-                        <Icon name="spark" size={12} color={colors.accent} />
-                        <Text class="text-xs" style={{ color: colors.muted }}>
+                      <View class="flex-row items-center gap-1.5 px-0 py-1">
+                        <Icon name="spark" size={14} color={colors.accent} />
+                        <Text class="text-sm" style={{ color: colors.muted }}>
                           Thinking...
                         </Text>
                       </View>
