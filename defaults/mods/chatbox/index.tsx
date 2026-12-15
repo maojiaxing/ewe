@@ -59,11 +59,24 @@ function summarizeToolSteps(steps: ToolStep[]): string {
   return out ? out.charAt(0).toUpperCase() + out.slice(1) : "";
 }
 
+function formatThinkingDuration(ms?: number | null): string {
+  if (ms == null || ms < 0) return "";
+  if (ms < 1000) return "<1s";
+  const totalSec = Math.max(1, Math.round(ms / 1000));
+  if (totalSec < 60) return `${totalSec}s`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+}
+
 type ChatMessage = {
   id: string;
   role: "user" | "assistant" | "system";
   content: string;
+  thinking?: string | null;
+  thinking_duration_ms?: number | null;
   bot_tag?: string | null;
+  turn_id?: string | null;
   steps?: ToolStep[];
 };
 
@@ -81,12 +94,14 @@ type Conversation = {
   cwd?: string | null;
   active_bot_tag?: string | null;
   model?: string | null;
+  effort?: string | null;
   permission_mode?: string;
   branch?: string | null;
   context_tokens?: number;
   diff_added?: number;
   diff_removed?: number;
   turn_state?: string | null;
+  active_turn_id?: string | null;
   messages: ChatMessage[];
   pending_permissions: PendingPermission[];
 };
@@ -139,6 +154,7 @@ function ChatboxMod() {
   const inspectorOpen = signal(true);
   const instructionsOpen = signal(false);
   const instructionsDraft = signal("");
+  const expandedThinking = signal<Record<string, boolean>>({});
   const expandedTraces = signal<Record<string, boolean>>({});
   const expandedSteps = signal<Record<string, boolean>>({});
   const conversation = signal<Conversation>({
@@ -164,8 +180,13 @@ function ChatboxMod() {
   const selectedCwd = signal<string | null>(null);
   const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
   const selectedBotTag = signal<string | null>(null);
+  const selectedEffort = signal<string | null>(null);
   const draft = signal("");
   const sending = signal(false);
+
+  const toggleThinking = (msgId: string, currentOpen: boolean) => {
+    expandedThinking.update((prev) => ({ ...prev, [msgId]: !currentOpen }));
+  };
 
   const toggleTrace = (msgId: string) => {
     expandedTraces.update((prev) => ({ ...prev, [msgId]: !prev[msgId] }));
@@ -192,6 +213,7 @@ function ChatboxMod() {
       }
       if (conv.profile_id !== undefined) selectedProfileId.set(conv.profile_id || null);
       if (conv.cwd !== undefined) selectedCwd.set(conv.cwd || null);
+      if (conv.effort !== undefined) selectedEffort.set(conv.effort || null);
     }
   };
 
@@ -302,6 +324,7 @@ function ChatboxMod() {
         profileId: selectedProfileId() || undefined,
         cwd: selectedCwd() || undefined,
         botTag,
+        effort: selectedEffort() || undefined,
         text,
       });
       if (res?.conversation) conversation.set(res.conversation);
@@ -407,7 +430,42 @@ function ChatboxMod() {
     })),
   ];
 
+  const effortOptions = [
+    { value: "", title: "Thinking: Auto" },
+    { value: "low", title: "Thinking: Low" },
+    { value: "medium", title: "Thinking: Medium" },
+    { value: "high", title: "Thinking: High" },
+  ];
+
   const isRunning = () => sending() || conversation().turn_state === "running";
+
+  const thinkingMarkdownStyles = () => ({
+    root: { color: colors.muted, fontSize: 12.5, lineHeight: 20 },
+    paragraph: { color: colors.muted },
+    strong: { color: colors.foreground, fontWeight: "600" },
+    blockquote: { borderColor: colors.border, color: colors.dim },
+    listMarker: { color: colors.dim },
+    link: { color: colors.accent },
+    code: {
+      backgroundColor: colors.raised,
+      color: colors.muted,
+      borderRadius: 4,
+      paddingHorizontal: 4,
+      fontSize: 11.5,
+    },
+    codeBlock: {
+      backgroundColor: colors.surface,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 8,
+      padding: 10,
+    },
+    codeBlockCode: {
+      color: colors.muted,
+      fontSize: 11.5,
+      lineHeight: 18,
+    },
+  });
 
   const markdownStyles = () => ({
     root: { color: colors.foreground, fontSize: 14, lineHeight: 23 },
@@ -625,6 +683,26 @@ function ChatboxMod() {
             </View>
           </View>
           <View class="flex-row items-center gap-2.5">
+            <View class="flex-row items-center gap-1">
+              <Icon
+                name="spark"
+                size={13}
+                color={selectedEffort() ? colors.accent : colors.muted}
+              />
+              <Select
+                items={effortOptions}
+                value={selectedEffort() ?? ""}
+                placeholder="Thinking: Auto"
+                onChange={async (val: string | null) => {
+                  const next = val || null;
+                  selectedEffort.set(next);
+                  await host.call("v1.agent.update", {
+                    conversationId: conversation().id,
+                    effort: next,
+                  }).catch(() => {});
+                }}
+              />
+            </View>
             <Select
               items={modelOptions()}
               value={selectedBotTag() ?? null}
@@ -658,9 +736,66 @@ function ChatboxMod() {
     }
 
     const traceOpen = Boolean(expandedTraces()[m.id]);
+    const hasThinking = Boolean(m.thinking && m.thinking.trim().length > 0);
+    const isThinkingLive =
+      isRunning() &&
+      Boolean(m.turn_id) &&
+      m.turn_id === conversation().active_turn_id &&
+      !m.content &&
+      (!m.steps || m.steps.length === 0);
+    const thinkingOpen =
+      m.id in expandedThinking()
+        ? Boolean(expandedThinking()[m.id])
+        : isThinkingLive;
+    const durationLabel = formatThinkingDuration(m.thinking_duration_ms);
+    const thinkingHeading = isThinkingLive
+      ? "Thinking..."
+      : durationLabel
+        ? `Thought for ${durationLabel}`
+        : "Thought process";
 
     return (
       <View class="w-full flex-col gap-2">
+        {hasThinking ? (
+          <View class="flex-col gap-1">
+            <Button
+              variant="ghost"
+              class="px-1.5 py-1 rounded-md flex-row items-center justify-start gap-1.5"
+              onPress={() => toggleThinking(m.id, thinkingOpen)}
+            >
+              <Icon
+                name="spark"
+                size={12}
+                color={isThinkingLive ? colors.accent : colors.dim}
+              />
+              <Text
+                class="text-xs"
+                style={{ color: isThinkingLive ? colors.foreground : colors.muted }}
+              >
+                {thinkingHeading}
+              </Text>
+              <Icon
+                name={thinkingOpen ? "chevronDown" : "chevronRight"}
+                size={13}
+                color={colors.dim}
+              />
+            </Button>
+
+            {thinkingOpen ? (
+              <View
+                class="ml-1.5 pl-3.5 py-1 border-l"
+                style={{ borderColor: isThinkingLive ? colors.accent : colors.border }}
+              >
+                <TextView
+                  markdown={m.thinking || ""}
+                  selectable
+                  styles={thinkingMarkdownStyles()}
+                />
+              </View>
+            ) : null}
+          </View>
+        ) : null}
+
         {m.steps && m.steps.length > 0 ? (
           <View class="flex-col gap-1">
             <Button
@@ -794,7 +929,9 @@ function ChatboxMod() {
           </View>
         ) : null}
 
-        <TextView markdown={m.content} selectable styles={markdownStyles()} />
+        {m.content ? (
+          <TextView markdown={m.content} selectable styles={markdownStyles()} />
+        ) : null}
       </View>
     );
   };
@@ -865,6 +1002,26 @@ function ChatboxMod() {
               <View class="w-full flex-col items-center px-7 pt-5 pb-8">
                 <View class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
                   {conversation().messages.map((m) => renderMessage(m))}
+
+                  {(() => {
+                    if (!isRunning()) return null;
+                    const msgs = conversation().messages;
+                    const last = msgs[msgs.length - 1];
+                    const hasActiveAssistant =
+                      last &&
+                      last.role === "assistant" &&
+                      (!conversation().active_turn_id ||
+                        last.turn_id === conversation().active_turn_id);
+                    if (hasActiveAssistant) return null;
+                    return (
+                      <View class="flex-row items-center gap-1.5 px-1.5 py-1">
+                        <Icon name="spark" size={12} color={colors.accent} />
+                        <Text class="text-xs" style={{ color: colors.muted }}>
+                          Thinking...
+                        </Text>
+                      </View>
+                    );
+                  })()}
 
                   {conversation().pending_permissions.map((perm) => (
                     <View

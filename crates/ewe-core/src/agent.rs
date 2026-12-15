@@ -113,6 +113,10 @@ pub struct ChatMessage {
     pub id: String,
     pub role: MessageRole,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thinking_duration_ms: Option<u64>,
     #[serde(default)]
     pub bot_tag: Option<String>,
     #[serde(default)]
@@ -145,6 +149,8 @@ pub struct Conversation {
     pub active_bot_tag: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     #[serde(default)]
@@ -184,6 +190,7 @@ impl Conversation {
             project_id: None,
             active_bot_tag: None,
             model: None,
+            effort: None,
             permission_mode: default_permission_mode(),
             branch: Some("main".to_string()),
             context_tokens: 0,
@@ -353,6 +360,8 @@ impl AgentManager {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
             content: String::new(),
+            thinking: None,
+            thinking_duration_ms: None,
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: vec![step],
@@ -479,6 +488,8 @@ impl AgentManager {
             id: format!("msg-u-{}", conv.messages.len() + 1),
             role: MessageRole::User,
             content: text,
+            thinking: None,
+            thinking_duration_ms: None,
             bot_tag,
             turn_id: Some(turn_id.clone()),
             steps: Vec::new(),
@@ -519,11 +530,59 @@ impl AgentManager {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
             content: delta.to_string(),
+            thinking: None,
+            thinking_duration_ms: None,
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps,
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
+    }
+
+    /// 向指定 Turn 的助手消息追加流式思考增量（`thought_delta`）。
+    pub fn append_assistant_thinking(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        delta: &str,
+        duration_ms: Option<u64>,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        conv.updated_at = next_update_seq();
+        if let Some(last) = conv.messages.last_mut() {
+            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
+                last.thinking.get_or_insert_with(String::new).push_str(delta);
+                if let Some(ms) = duration_ms {
+                    last.thinking_duration_ms = Some(ms);
+                }
+                return;
+            }
+        }
+        conv.messages.push(ChatMessage {
+            id: format!("msg-a-{}", conv.messages.len() + 1),
+            role: MessageRole::Assistant,
+            content: String::new(),
+            thinking: Some(delta.to_string()),
+            thinking_duration_ms: duration_ms,
+            bot_tag: conv.active_bot_tag.clone(),
+            turn_id: Some(turn_id.to_string()),
+            steps: Vec::new(),
+        });
+    }
+
+    pub fn set_thinking_duration(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        duration_ms: u64,
+    ) {
+        if let Some(conv) = self.conversations.get_mut(conversation_id) {
+            if let Some(last) = conv.messages.last_mut() {
+                if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
+                    last.thinking_duration_ms = Some(duration_ms);
+                }
+            }
+        }
     }
 
     /// 向指定 Turn 的助手消息追加一条结构化工具/动作执行步骤（供 Bridge 流式事件或本地执行调用）。
@@ -540,6 +599,8 @@ impl AgentManager {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
             content: String::new(),
+            thinking: None,
+            thinking_duration_ms: None,
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: vec![step],
@@ -554,6 +615,7 @@ impl AgentManager {
         permission_mode: Option<String>,
         project_id: Option<Option<String>>,
         model: Option<Option<String>>,
+        effort: Option<Option<String>>,
         branch: Option<String>,
         machine_id: Option<Option<String>>,
         profile_id: Option<Option<String>>,
@@ -577,6 +639,9 @@ impl AgentManager {
         }
         if let Some(m) = model {
             conv.model = m;
+        }
+        if let Some(e) = effort {
+            conv.effort = e;
         }
         if let Some(br) = branch {
             let trimmed = br.trim();
@@ -1061,6 +1126,8 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 id: "msg-u-1".into(),
                 role: MessageRole::User,
                 content: "上一次合并为什么会存在冲突".into(),
+                thinking: None,
+                thinking_duration_ms: None,
                 bot_tag: None,
                 turn_id: Some("turn-demo-1".into()),
                 steps: vec![],
@@ -1069,6 +1136,11 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 id: "msg-a-2".into(),
                 role: MessageRole::Assistant,
                 content: turn1_reply.into(),
+                thinking: Some(
+                    "用户想定位上一次合并产生冲突的具体原因。\n\n先查看最近的 git merge 提交记录与双亲差异，确认冲突集中在哪些文件以及各自引入的改动。"
+                        .into(),
+                ),
+                thinking_duration_ms: Some(3200),
                 bot_tag: None,
                 turn_id: Some("turn-demo-1".into()),
                 steps: turn1_steps,
@@ -1077,6 +1149,8 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 id: "msg-u-3".into(),
                 role: MessageRole::User,
                 content: "再帮我检查一下本地配置和 Cube 迁移可行性".into(),
+                thinking: None,
+                thinking_duration_ms: None,
                 bot_tag: None,
                 turn_id: Some("turn-demo-2".into()),
                 steps: vec![],
@@ -1085,6 +1159,8 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 id: "msg-a-4".into(),
                 role: MessageRole::Assistant,
                 content: turn2_reply.into(),
+                thinking: None,
+                thinking_duration_ms: None,
                 bot_tag: None,
                 turn_id: Some("turn-demo-2".into()),
                 steps: turn2_steps,
@@ -1099,6 +1175,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             project_id: Some(proj_id),
             active_bot_tag: None,
             model: None,
+            effort: None,
             permission_mode: "manual".into(),
             branch: Some("test".into()),
             context_tokens: tokens,
@@ -1193,6 +1270,7 @@ pub fn spawn_turn_stream_consumer(
 
     tokio::spawn(async move {
         let mut saw_terminal = false;
+        let mut thinking_started_at: Option<std::time::Instant> = None;
         while let Some(frame) = rx.recv().await {
             match frame {
                 BridgeStreamFrame::Data(bytes) => {
@@ -1207,13 +1285,44 @@ pub fn spawn_turn_stream_consumer(
                     {
                         let mut guard = manager.lock().unwrap();
                         match ev_type {
+                            "thought_delta" | "thinking_delta" => {
+                                let text = event
+                                    .get("text")
+                                    .or_else(|| event.get("thinking"))
+                                    .and_then(Value::as_str);
+                                if let Some(text) = text {
+                                    let started = thinking_started_at
+                                        .get_or_insert_with(std::time::Instant::now);
+                                    guard.append_assistant_thinking(
+                                        &conversation_id,
+                                        &turn_id,
+                                        text,
+                                        Some(started.elapsed().as_millis() as u64),
+                                    );
+                                    changed = true;
+                                }
+                            }
                             "text_delta" => {
+                                if let Some(started) = thinking_started_at.take() {
+                                    guard.set_thinking_duration(
+                                        &conversation_id,
+                                        &turn_id,
+                                        started.elapsed().as_millis() as u64,
+                                    );
+                                }
                                 if let Some(text) = event.get("text").and_then(Value::as_str) {
                                     guard.append_assistant_delta(&conversation_id, &turn_id, text);
                                     changed = true;
                                 }
                             }
                             "tool_call" => {
+                                if let Some(started) = thinking_started_at.take() {
+                                    guard.set_thinking_duration(
+                                        &conversation_id,
+                                        &turn_id,
+                                        started.elapsed().as_millis() as u64,
+                                    );
+                                }
                                 let tool_id = event
                                     .get("tool_call_id")
                                     .and_then(Value::as_str)
@@ -1338,6 +1447,13 @@ pub fn spawn_turn_stream_consumer(
                                 }
                             }
                             "turn_completed" => {
+                                if let Some(started) = thinking_started_at.take() {
+                                    guard.set_thinking_duration(
+                                        &conversation_id,
+                                        &turn_id,
+                                        started.elapsed().as_millis() as u64,
+                                    );
+                                }
                                 let stop_reason = event
                                     .get("stop_reason")
                                     .and_then(Value::as_str)
@@ -1556,6 +1672,12 @@ impl HostModule for AgentModule {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
+                        let effort = payload.get("effort").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
                         let branch = payload
                             .get("branch")
                             .and_then(|v| v.as_str())
@@ -1587,6 +1709,7 @@ impl HostModule for AgentModule {
                                 permission_mode,
                                 project_id,
                                 model,
+                                effort,
                                 branch,
                                 machine_id,
                                 profile_id,
@@ -1685,6 +1808,11 @@ impl HostModule for AgentModule {
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
                         let model = payload["model"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        let effort = payload["effort"]
                             .as_str()
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
@@ -1882,6 +2010,9 @@ impl HostModule for AgentModule {
                             });
                             if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
                                 start_params["model"] = json!(m);
+                            }
+                            if let Some(ref e) = effort.as_ref().or(conv.effort.as_ref()) {
+                                start_params["effort"] = json!(e);
                             }
 
                             match br.rpc("agent.turn_start", start_params).await {
@@ -2171,11 +2302,15 @@ mod tests {
     fn coalesces_assistant_deltas_per_turn() {
         let mut mgr = AgentManager::new();
         let (turn_id, _) = mgr.record_user_turn("c1", None, Some("coder".into()), "hi".into());
+        mgr.append_assistant_thinking("c1", &turn_id, "Let me ", Some(120));
+        mgr.append_assistant_thinking("c1", &turn_id, "check.", Some(450));
         mgr.append_assistant_delta("c1", &turn_id, "Hello ");
         mgr.append_assistant_delta("c1", &turn_id, "world!");
 
         let conv = mgr.get("c1").unwrap();
         assert_eq!(conv.messages.len(), 2);
+        assert_eq!(conv.messages[1].thinking.as_deref(), Some("Let me check."));
+        assert_eq!(conv.messages[1].thinking_duration_ms, Some(450));
         assert_eq!(conv.messages[1].content, "Hello world!");
         assert_eq!(conv.title, "hi");
     }
@@ -2429,7 +2564,7 @@ mod tests {
         let sent = reg
             .call(
                 host_methods::AGENT_SEND,
-                json!({ "conversationId": "c_bridge", "text": "Run check" }),
+                json!({ "conversationId": "c_bridge", "text": "Run check", "effort": "high" }),
             )
             .await
             .unwrap();
@@ -2450,14 +2585,16 @@ mod tests {
             );
             assert_eq!(recorded[2].1["session_id"], "as_123");
             assert_eq!(recorded[2].1["prompt"][0]["type"], "text");
+            assert_eq!(recorded[2].1["effort"], "high");
         }
 
-        // Push streaming frames (text_delta, tool_call, permission_requested)
+        // Push streaming frames (thought_delta, text_delta, tool_call, permission_requested)
         let in_tx = stream_in_tx.lock().unwrap().clone().unwrap();
         for ev in [
-            json!({ "seq": 1, "timestamp_ms": 1, "event": { "type": "text_delta", "text": "Hello " } }),
-            json!({ "seq": 2, "timestamp_ms": 2, "event": { "type": "tool_call", "tool_call_id": "tc_1", "kind": "read", "title": "Read main.rs", "status": "completed" } }),
-            json!({ "seq": 3, "timestamp_ms": 3, "event": { "type": "permission_requested", "request_id": "perm_1", "title": "Run cargo test", "options": [{ "option_id": "allow", "name": "Allow" }] } }),
+            json!({ "seq": 1, "timestamp_ms": 1, "event": { "type": "thought_delta", "text": "Inspecting workspace..." } }),
+            json!({ "seq": 2, "timestamp_ms": 2, "event": { "type": "text_delta", "text": "Hello " } }),
+            json!({ "seq": 3, "timestamp_ms": 3, "event": { "type": "tool_call", "tool_call_id": "tc_1", "kind": "read", "title": "Read main.rs", "status": "completed" } }),
+            json!({ "seq": 4, "timestamp_ms": 4, "event": { "type": "permission_requested", "request_id": "perm_1", "title": "Run cargo test", "options": [{ "option_id": "allow", "name": "Allow" }] } }),
         ] {
             in_tx
                 .send(BridgeStreamFrame::Data(serde_json::to_vec(&ev).unwrap()))
@@ -2469,6 +2606,11 @@ mod tests {
             let conv = manager.lock().unwrap().get("c_bridge").unwrap();
             assert_eq!(conv.turn_state, Some(AgentTurnState::WaitingPermission));
             assert_eq!(conv.pending_permissions.len(), 1);
+            assert_eq!(
+                conv.messages[1].thinking.as_deref(),
+                Some("Inspecting workspace...")
+            );
+            assert!(conv.messages[1].thinking_duration_ms.is_some());
             assert_eq!(conv.messages[1].content, "Hello ");
             assert_eq!(conv.messages[1].steps.len(), 1);
             assert_eq!(conv.messages[1].steps[0].kind, "read");
