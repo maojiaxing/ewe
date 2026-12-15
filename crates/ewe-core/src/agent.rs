@@ -136,6 +136,14 @@ pub struct PendingPermission {
     pub options: Vec<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AgentModelOption {
+    pub model_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
@@ -149,6 +157,8 @@ pub struct Conversation {
     pub active_bot_tag: Option<String>,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default)]
+    pub available_models: Vec<AgentModelOption>,
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default = "default_permission_mode")]
@@ -190,6 +200,7 @@ impl Conversation {
             project_id: None,
             active_bot_tag: None,
             model: None,
+            available_models: Vec::new(),
             effort: None,
             permission_mode: default_permission_mode(),
             branch: Some("main".to_string()),
@@ -585,6 +596,25 @@ impl AgentManager {
         }
     }
 
+    pub fn set_session_models(
+        &mut self,
+        conversation_id: &str,
+        current_model: Option<String>,
+        available_models: Vec<AgentModelOption>,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        if !available_models.is_empty() {
+            conv.available_models = available_models;
+        }
+        if let Some(cur) = current_model.filter(|s| !s.trim().is_empty()) {
+            if conv.model.is_none() {
+                conv.model = Some(cur);
+            }
+        }
+        conv.updated_at = next_update_seq();
+        self.save_to_disk();
+    }
+
     /// 向指定 Turn 的助手消息追加一条结构化工具/动作执行步骤（供 Bridge 流式事件或本地执行调用）。
     pub fn append_tool_step(&mut self, conversation_id: &str, turn_id: &str, step: ToolStep) {
         let conv = self.get_or_create(conversation_id);
@@ -652,12 +682,14 @@ impl AgentManager {
         if let Some(mid) = machine_id {
             if conv.machine_id != mid {
                 conv.backend_session_id = None;
+                conv.available_models.clear();
             }
             conv.machine_id = mid;
         }
         if let Some(prof) = profile_id {
             if conv.profile_id != prof {
                 conv.backend_session_id = None;
+                conv.available_models.clear();
             }
             conv.profile_id = prof;
         }
@@ -1175,6 +1207,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             project_id: Some(proj_id),
             active_bot_tag: None,
             model: None,
+            available_models: vec![],
             effort: None,
             permission_mode: "manual".into(),
             branch: Some("test".into()),
@@ -1245,6 +1278,105 @@ fn pick_ready_profile(profiles_resp: &Value) -> Option<(String, Option<String>)>
     Some((pid, machine_id))
 }
 
+fn extract_models_from_event(event: &Value) -> (Option<String>, Vec<AgentModelOption>) {
+    if let Some(models) = event.get("models").and_then(Value::as_object) {
+        let current = models
+            .get("current_model_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let available: Vec<AgentModelOption> = models
+            .get("available_models")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        let model_id = item
+                            .get("model_id")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())?
+                            .to_string();
+                        let name = item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or(&model_id)
+                            .to_string();
+                        let description = item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        Some(AgentModelOption {
+                            model_id,
+                            name,
+                            description,
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        if current.is_some() || !available.is_empty() {
+            return (current, available);
+        }
+    }
+
+    if let Some(opts) = event.get("config_options").and_then(Value::as_array) {
+        for opt in opts {
+            let is_model = opt.get("id").and_then(Value::as_str) == Some("model")
+                || opt.get("category").and_then(Value::as_str) == Some("model");
+            if !is_model {
+                continue;
+            }
+            let current = opt
+                .get("current_value")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let available: Vec<AgentModelOption> = opt
+                .get("options")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|item| {
+                            let model_id = item
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())?
+                                .to_string();
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&model_id)
+                                .to_string();
+                            let description = item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(str::to_string);
+                            Some(AgentModelOption {
+                                model_id,
+                                name,
+                                description,
+                            })
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if current.is_some() || !available.is_empty() {
+                return (current, available);
+            }
+        }
+    }
+
+    (None, Vec::new())
+}
+
 /// 启动后台流消费任务：将 `agent.turn_attach` 下行的 `AgentTurnStreamEnvelope`
 /// 实时投影到 `AgentManager`、`LiveSnapshotStore` 与 `on_changed`。
 pub fn spawn_turn_stream_consumer(
@@ -1285,6 +1417,18 @@ pub fn spawn_turn_stream_consumer(
                     {
                         let mut guard = manager.lock().unwrap();
                         match ev_type {
+                            "session_bound" | "config_updated" => {
+                                let (current_model, available_models) =
+                                    extract_models_from_event(event);
+                                if current_model.is_some() || !available_models.is_empty() {
+                                    guard.set_session_models(
+                                        &conversation_id,
+                                        current_model,
+                                        available_models,
+                                    );
+                                    changed = true;
+                                }
+                            }
                             "thought_delta" | "thinking_delta" => {
                                 let text = event
                                     .get("text")
@@ -2588,13 +2732,29 @@ mod tests {
             assert_eq!(recorded[2].1["effort"], "high");
         }
 
-        // Push streaming frames (thought_delta, text_delta, tool_call, permission_requested)
+        // Push streaming frames (session_bound, thought_delta, text_delta, tool_call, permission_requested)
         let in_tx = stream_in_tx.lock().unwrap().clone().unwrap();
         for ev in [
-            json!({ "seq": 1, "timestamp_ms": 1, "event": { "type": "thought_delta", "text": "Inspecting workspace..." } }),
-            json!({ "seq": 2, "timestamp_ms": 2, "event": { "type": "text_delta", "text": "Hello " } }),
-            json!({ "seq": 3, "timestamp_ms": 3, "event": { "type": "tool_call", "tool_call_id": "tc_1", "kind": "read", "title": "Read main.rs", "status": "completed" } }),
-            json!({ "seq": 4, "timestamp_ms": 4, "event": { "type": "permission_requested", "request_id": "perm_1", "title": "Run cargo test", "options": [{ "option_id": "allow", "name": "Allow" }] } }),
+            json!({
+                "seq": 1,
+                "timestamp_ms": 1,
+                "event": {
+                    "type": "session_bound",
+                    "native_session_id": "ns_1",
+                    "capabilities": {},
+                    "models": {
+                        "current_model_id": "claude-sonnet-4",
+                        "available_models": [
+                            { "model_id": "claude-sonnet-4", "name": "Claude Sonnet 4" },
+                            { "model_id": "claude-opus-4", "name": "Claude Opus 4" }
+                        ]
+                    }
+                }
+            }),
+            json!({ "seq": 2, "timestamp_ms": 2, "event": { "type": "thought_delta", "text": "Inspecting workspace..." } }),
+            json!({ "seq": 3, "timestamp_ms": 3, "event": { "type": "text_delta", "text": "Hello " } }),
+            json!({ "seq": 4, "timestamp_ms": 4, "event": { "type": "tool_call", "tool_call_id": "tc_1", "kind": "read", "title": "Read main.rs", "status": "completed" } }),
+            json!({ "seq": 5, "timestamp_ms": 5, "event": { "type": "permission_requested", "request_id": "perm_1", "title": "Run cargo test", "options": [{ "option_id": "allow", "name": "Allow" }] } }),
         ] {
             in_tx
                 .send(BridgeStreamFrame::Data(serde_json::to_vec(&ev).unwrap()))
@@ -2606,6 +2766,9 @@ mod tests {
             let conv = manager.lock().unwrap().get("c_bridge").unwrap();
             assert_eq!(conv.turn_state, Some(AgentTurnState::WaitingPermission));
             assert_eq!(conv.pending_permissions.len(), 1);
+            assert_eq!(conv.model.as_deref(), Some("claude-sonnet-4"));
+            assert_eq!(conv.available_models.len(), 2);
+            assert_eq!(conv.available_models[1].model_id, "claude-opus-4");
             assert_eq!(
                 conv.messages[1].thinking.as_deref(),
                 Some("Inspecting workspace...")

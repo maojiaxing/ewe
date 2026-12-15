@@ -85,6 +85,12 @@ type PendingPermission = {
   summary: string;
 };
 
+type AgentModelOption = {
+  model_id: string;
+  name: string;
+  description?: string | null;
+};
+
 type Conversation = {
   id: string;
   title?: string;
@@ -94,6 +100,7 @@ type Conversation = {
   cwd?: string | null;
   active_bot_tag?: string | null;
   model?: string | null;
+  available_models?: AgentModelOption[];
   effort?: string | null;
   permission_mode?: string;
   branch?: string | null;
@@ -179,7 +186,7 @@ function ChatboxMod() {
   const selectedProfileId = signal<string | null>(null);
   const selectedCwd = signal<string | null>(null);
   const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
-  const selectedBotTag = signal<string | null>(null);
+  const selectedModel = signal<string | null>(null);
   const selectedEffort = signal<string | null>(null);
   const draft = signal("");
   const sending = signal(false);
@@ -213,6 +220,7 @@ function ChatboxMod() {
       }
       if (conv.profile_id !== undefined) selectedProfileId.set(conv.profile_id || null);
       if (conv.cwd !== undefined) selectedCwd.set(conv.cwd || null);
+      if (conv.model !== undefined) selectedModel.set(conv.model || null);
       if (conv.effort !== undefined) selectedEffort.set(conv.effort || null);
     }
   };
@@ -310,7 +318,7 @@ function ChatboxMod() {
       return;
     }
     const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
-    const botTag = tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
+    const botTag = tagMatch ? tagMatch[1] : undefined;
     const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
     if (!text.trim()) return;
 
@@ -324,6 +332,7 @@ function ChatboxMod() {
         profileId: selectedProfileId() || undefined,
         cwd: selectedCwd() || undefined,
         botTag,
+        model: selectedModel() || undefined,
         effort: selectedEffort() || undefined,
         text,
       });
@@ -422,13 +431,21 @@ function ChatboxMod() {
     }
   };
 
-  const modelOptions = () => [
-    { value: "", title: "Default model" },
-    ...bots().map((b) => ({
-      value: b.tag,
-      title: b.model ? `@${b.tag} · ${b.model}` : `@${b.tag} · ${b.name}`,
-    })),
-  ];
+  const modelOptions = () => {
+    const list = conversation().available_models ?? [];
+    const items = [
+      { value: "", title: "Default model" },
+      ...list.map((m) => ({
+        value: m.model_id,
+        title: m.name || m.model_id,
+      })),
+    ];
+    const cur = selectedModel();
+    if (cur && !items.some((i) => i.value === cur)) {
+      items.push({ value: cur, title: cur });
+    }
+    return items;
+  };
 
   const effortOptions = [
     { value: "", title: "Thinking: Auto" },
@@ -705,9 +722,16 @@ function ChatboxMod() {
             </View>
             <Select
               items={modelOptions()}
-              value={selectedBotTag() ?? null}
+              value={selectedModel() ?? ""}
               placeholder="Default model"
-              onChange={(val: string | null) => selectedBotTag.set(val || null)}
+              onChange={async (val: string | null) => {
+                const next = val || null;
+                selectedModel.set(next);
+                await host.call("v1.agent.update", {
+                  conversationId: conversation().id,
+                  model: next,
+                }).catch(() => {});
+              }}
             />
             {props.docked ? renderPermissionSwitch() : null}
           </View>
