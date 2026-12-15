@@ -1,27 +1,36 @@
 //! Rust 内置 Web 宿主服务（axum + WebSocket）：
 //! - 薄协议适配层：所有 `v1.*` RPC 直接委派给 `ewe-core::HostRegistry`，与 Desktop 共享同一套实现；
-//! - 共享同一份 `ShellEngine` 与领域状态，消除前端与 Rust 内核的双份逻辑分裂；
-//! - 默认从编译期内嵌的 `assets/web/` 提供页面，传 `--web-dir <dir>` 时可切换为磁盘目录热调试；
-//! - 安全加固：绑定非 loopback 地址时强制要求 Bearer / `?token=` 鉴权并收紧 CORS，防止跨站未认证调用本机 Worker。
+//! - 复用 `ewe-shell` 跨端 Bundler（`WebModRegistry`）直接编译并下发真实 Mod（`mods/*` 与 `frame/*`），
+//!   消除 Web 端重复手写 UI；
+//! - 默认从编译期内嵌的 `assets/web/` 提供页面与浏览器端 NSH 运行时，传 `--web-dir <dir>` 时支持磁盘热调试；
+//! - 安全加固：绑定非 loopback 地址时强制要求 Bearer / `?token=` 鉴权、收紧 CORS，并在服务端执行 Mod 能力白名单校验。
+
+pub mod mods;
 
 use crate::bootstrap::AppContext;
+use crate::web::mods::WebModRegistry;
 use anyhow::Result;
 use axum::{
     Json, Router,
     extract::{
-        Query, State,
+        Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
-use ewe_core::host::{CommandInvocation, host_events, host_methods};
+use ewe_core::{
+    copy_store::{CopyId, CopyStorage, fnv1a64},
+    host::{CommandInvocation, host_events, host_methods, is_host_method_allowed},
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fs;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::ServeDir,
@@ -30,10 +39,21 @@ use tower_http::{
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../assets/web/index.html");
 const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../assets/web/mod-frame.html");
 
+const EMBEDDED_RT_REACTIVE_JS: &str = include_str!("../../assets/web/runtime/reactive.js");
+const EMBEDDED_RT_TAILWIND_JS: &str = include_str!("../../assets/web/runtime/tailwind.js");
+const EMBEDDED_RT_NSH_RT_JS: &str = include_str!("../../assets/web/runtime/nsh-rt.js");
+const EMBEDDED_RT_NSH_JS: &str = include_str!("../../assets/web/runtime/nsh.js");
+const EMBEDDED_RT_NSH_BASE_JS: &str = include_str!("../../assets/web/runtime/nsh-base.js");
+
+const RUNTIME_PLACEHOLDER: &str = "/*__NSH_RUNTIME_SOURCES__*/";
+
 #[derive(Clone)]
 struct WebState {
     ctx: AppContext,
+    mods: Arc<WebModRegistry>,
+    web_dir: Option<PathBuf>,
     required_token: Option<String>,
+    copy_storages: Arc<Mutex<HashMap<String, Arc<Mutex<CopyStorage>>>>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,6 +63,10 @@ struct WsCallFrame {
     method: String,
     #[serde(default)]
     data: Value,
+    #[serde(default, rename = "modKey")]
+    mod_key: Option<String>,
+    #[serde(default, rename = "copyId")]
+    copy_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -79,21 +103,58 @@ fn unauthorized_response() -> Response {
         .into_response()
 }
 
+fn read_text_with_fallback(web_dir: Option<&Path>, rel: &str, embedded: &'static str) -> String {
+    if let Some(dir) = web_dir {
+        let p = dir.join(rel);
+        if let Ok(content) = fs::read_to_string(&p) {
+            return content;
+        }
+    }
+    embedded.to_string()
+}
+
+fn render_mod_frame_html(web_dir: Option<&Path>) -> String {
+    let template = read_text_with_fallback(web_dir, "mod-frame.html", EMBEDDED_MOD_FRAME_HTML);
+    let runtime_sources = json!({
+        "reactive.js": read_text_with_fallback(web_dir, "runtime/reactive.js", EMBEDDED_RT_REACTIVE_JS),
+        "tailwind.js": read_text_with_fallback(web_dir, "runtime/tailwind.js", EMBEDDED_RT_TAILWIND_JS),
+        "nsh-rt.js": read_text_with_fallback(web_dir, "runtime/nsh-rt.js", EMBEDDED_RT_NSH_RT_JS),
+        "nsh.js": read_text_with_fallback(web_dir, "runtime/nsh.js", EMBEDDED_RT_NSH_JS),
+        "nsh-base.js": read_text_with_fallback(web_dir, "runtime/nsh-base.js", EMBEDDED_RT_NSH_BASE_JS),
+    });
+    // 防止 JS 字符串中出现 `</script>` 提前闭合标签
+    let serialized = runtime_sources.to_string().replace("</", "<\\/");
+    template.replace(RUNTIME_PLACEHOLDER, &serialized)
+}
+
 pub fn router(
     ctx: AppContext,
     web_dir: Option<PathBuf>,
     required_token: Option<String>,
     is_loopback: bool,
 ) -> Router {
+    let mods = WebModRegistry::new(
+        ctx.user_mods_dir.clone(),
+        ctx.user_frame_dir.clone(),
+        ctx.cache_dir.clone(),
+    );
+    mods.start_watcher();
+
     let state = WebState {
         ctx,
+        mods,
+        web_dir: web_dir.clone(),
         required_token,
+        copy_storages: Arc::new(Mutex::new(HashMap::new())),
     };
     let base = Router::new()
         .route("/api/health", get(api_health))
         .route("/api/state", get(api_state))
         .route("/api/command", post(api_command))
         .route("/api/layout", post(api_update_layout))
+        .route("/api/mods", get(api_mods_list))
+        .route("/api/mods/{*key}", get(api_mod_bundle))
+        .route("/mod-frame.html", get(serve_mod_frame))
         .route("/ws", get(ws_handler));
 
     let app = match web_dir {
@@ -102,8 +163,7 @@ pub fn router(
         }
         None => base
             .route("/", get(embedded_index))
-            .route("/index.html", get(embedded_index))
-            .route("/mod-frame.html", get(embedded_mod_frame)),
+            .route("/index.html", get(embedded_index)),
     };
 
     // 非 loopback 绑定禁止 permissive CORS；loopback 仅放行 localhost / 127.0.0.1 来源
@@ -157,7 +217,7 @@ pub async fn serve(
             token_hint
         ),
         None => log::info!(
-            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 资源）{}",
+            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 与实时 Mod 编译服务）{}",
             addr,
             token_hint
         ),
@@ -170,12 +230,71 @@ async fn embedded_index() -> Html<&'static str> {
     Html(EMBEDDED_INDEX_HTML)
 }
 
-async fn embedded_mod_frame() -> Html<&'static str> {
-    Html(EMBEDDED_MOD_FRAME_HTML)
+async fn serve_mod_frame(State(state): State<WebState>) -> Html<String> {
+    Html(render_mod_frame_html(state.web_dir.as_deref()))
 }
 
 async fn api_health() -> Json<Value> {
     Json(json!({ "ok": true, "service": "ewe-web" }))
+}
+
+async fn api_mods_list(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
+    let items = state.mods.list_summaries().await;
+    Json(json!({ "ok": true, "mods": items })).into_response()
+}
+
+async fn api_mod_bundle(
+    State(state): State<WebState>,
+    AxumPath(key): AxumPath<String>,
+    headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    if !is_authorized(state.required_token.as_deref(), &headers, &query) {
+        return unauthorized_response();
+    }
+    match state.mods.get_or_compile(&key).await {
+        Ok(bundle) => {
+            let etag = format!("\"{}\"", bundle.fingerprint);
+            if headers
+                .get(header::IF_NONE_MATCH)
+                .and_then(|v| v.to_str().ok())
+                == Some(etag.as_str())
+            {
+                return StatusCode::NOT_MODIFIED.into_response();
+            }
+            let mut resp = Json(json!({
+                "ok": true,
+                "key": bundle.key,
+                "modId": bundle.mod_id,
+                "name": bundle.name,
+                "version": bundle.version,
+                "fingerprint": bundle.fingerprint,
+                "allowedMethods": bundle.allowed_methods,
+                "jsCode": bundle.js_code,
+            }))
+            .into_response();
+            if let Ok(val) = HeaderValue::from_str(&etag) {
+                resp.headers_mut().insert(header::ETAG, val);
+            }
+            resp.headers_mut().insert(
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("no-cache"),
+            );
+            resp
+        }
+        Err(err) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": err.to_string() })),
+        )
+            .into_response(),
+    }
 }
 
 async fn api_state(
@@ -264,6 +383,7 @@ async fn ws_handler(
 
 async fn handle_ws(mut socket: WebSocket, state: WebState) {
     let mut state_rx = state.ctx.state_tx.subscribe();
+    let mut mod_rx = state.mods.subscribe_reload();
 
     if send_full_state(&mut socket, &state.ctx).await.is_err() {
         return;
@@ -286,11 +406,27 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                 }
             }
+            reloaded = mod_rx.recv() => {
+                match reloaded {
+                    Ok(ev) => {
+                        let frame = json!({
+                            "type": "nsh:host:event",
+                            "name": host_events::MOD_RELOADED,
+                            "payload": ev,
+                        });
+                        if socket.send(Message::Text(frame.to_string().into())).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {}
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
                         if let Ok(req) = serde_json::from_str::<WsCallFrame>(&text) {
-                            let reply = dispatch_ws_call(&state.ctx, &req).await;
+                            let reply = dispatch_ws_call(&state, &req).await;
                             if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                                 break;
                             }
@@ -350,8 +486,125 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(),
     Ok(())
 }
 
-async fn dispatch_ws_call(ctx: &AppContext, req: &WsCallFrame) -> Value {
-    match ctx.registry.call(&req.method, req.data.clone()).await {
+fn get_or_open_copy_storage(
+    state: &WebState,
+    mod_key: &str,
+    copy_key: &str,
+) -> Result<Arc<Mutex<CopyStorage>>> {
+    let cache_key = format!("{mod_key}::{copy_key}");
+    let mut map = state.copy_storages.lock().unwrap();
+    if let Some(existing) = map.get(&cache_key) {
+        return Ok(Arc::clone(existing));
+    }
+    let storage = CopyStorage::open(
+        &state.ctx.data_dir,
+        mod_key,
+        &json!({ "copyId": copy_key }),
+    )?;
+    let arc = Arc::new(Mutex::new(storage));
+    map.insert(cache_key, Arc::clone(&arc));
+    Ok(arc)
+}
+
+async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> Value {
+    // 1. 服务端能力白名单二次校验（来自 Mod 自身的 mod.json capabilities）
+    if let Some(mod_key) = req.mod_key.as_deref().filter(|s| !s.is_empty()) {
+        match state.mods.allowed_methods_for(mod_key).await {
+            Ok(allowed) => {
+                if !is_host_method_allowed(&req.method, &allowed) {
+                    return json!({
+                        "type": "nsh:host:reply",
+                        "callId": req.call_id,
+                        "ok": false,
+                        "error": format!("ERR_ACCESS_DENIED: `{}` is not allowed for mod `{}`", req.method, mod_key),
+                    });
+                }
+            }
+            Err(err) => {
+                return json!({
+                    "type": "nsh:host:reply",
+                    "callId": req.call_id,
+                    "ok": false,
+                    "error": err.to_string(),
+                });
+            }
+        }
+    }
+
+    // 2. 副本级运行时能力（v1.snapshot.read / v1.storage.*），与 Desktop bridge 齐平
+    let copy_key = req
+        .copy_id
+        .as_deref()
+        .or(req.mod_key.as_deref())
+        .unwrap_or("web-shell");
+
+    if req.method == host_methods::SNAPSHOT_READ {
+        let topic = req.data["topic"].as_str().unwrap_or("");
+        if topic.is_empty() {
+            return json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": false,
+                "error": "missing topic",
+            });
+        }
+        let val = state
+            .ctx
+            .snapshots
+            .lock()
+            .unwrap()
+            .read(CopyId(fnv1a64(copy_key.as_bytes())), topic);
+        return json!({
+            "type": "nsh:host:reply",
+            "callId": req.call_id,
+            "ok": true,
+            "data": val,
+        });
+    }
+
+    if matches!(
+        req.method.as_str(),
+        host_methods::STORAGE_GET | host_methods::STORAGE_SET | host_methods::STORAGE_REMOVE
+    ) {
+        let mod_name = req.mod_key.as_deref().unwrap_or("web-shell");
+        let res = (|| -> Result<Value> {
+            let storage = get_or_open_copy_storage(state, mod_name, copy_key)?;
+            let mut guard = storage.lock().unwrap();
+            let key = req.data["key"].as_str().unwrap_or("");
+            if key.is_empty() {
+                anyhow::bail!("missing key");
+            }
+            match req.method.as_str() {
+                host_methods::STORAGE_GET => Ok(guard.get(key).unwrap_or(Value::Null)),
+                host_methods::STORAGE_SET => {
+                    guard.set(key, req.data["value"].clone())?;
+                    Ok(json!({ "ok": true }))
+                }
+                host_methods::STORAGE_REMOVE => {
+                    guard.remove(key)?;
+                    Ok(json!({ "ok": true }))
+                }
+                _ => unreachable!(),
+            }
+        })();
+        return match res {
+            Ok(data) => json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": true,
+                "data": data,
+            }),
+            Err(err) => json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": false,
+                "error": err.to_string(),
+            }),
+        };
+    }
+
+    // 3. 共享 HostRegistry RPC 透传
+    match state.ctx.registry.call(&req.method, req.data.clone()).await {
         Ok(data) => json!({
             "type": "nsh:host:reply",
             "callId": req.call_id,

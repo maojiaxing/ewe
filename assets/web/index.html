@@ -57,6 +57,20 @@
       max-height: 82vh;
       border-radius: 16px;
     }
+    #frame-overlay.screen-settings #frame-box {
+      width: 840px;
+      max-width: 92vw;
+      height: 600px;
+      max-height: 86vh;
+      border-radius: 16px;
+    }
+    #frame-overlay.screen-palette #frame-box {
+      width: 540px;
+      max-width: 92vw;
+      height: 400px;
+      max-height: 80vh;
+      border-radius: 14px;
+    }
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
     #parking { display: none; }
     #conn-banner {
@@ -111,65 +125,116 @@
   <div id="parking"></div>
 
   <script>
-    const allowedByMod = {
-      sidebar: [
-        "v1.state.get",
-        "v1.theme.get",
-        "v1.command.run",
-        "v1.agent.history",
-        "v1.agent.active.get",
-        "v1.agent.active.set",
-        "v1.agent.delete",
-        "v1.projects.list",
-        "v1.projects.upsert",
-        "v1.projects.delete"
-      ],
-      chatbox: [
-        "v1.state.get",
-        "v1.theme.get",
-        "v1.command.run",
-        "v1.agent.send",
-        "v1.agent.cancel",
-        "v1.agent.approve",
-        "v1.agent.history",
-        "v1.agent.active.get",
-        "v1.agent.active.set",
-        "v1.agent.update",
-        "v1.agent.delete",
-        "v1.agent.profiles.list",
-        "v1.connection.get",
-        "v1.machines.list",
-        "v1.fs.list_dirs",
-        "v1.projects.list",
-        "v1.projects.upsert",
-        "v1.bots.list",
-        "v1.bots.resolve_tag"
-      ],
-      "frame/search": [
-        "v1.state.get",
-        "v1.theme.get",
-        "v1.command.run",
-        "v1.agent.active.get",
-        "v1.agent.active.set",
-        "v1.agent.history",
-        "v1.projects.list",
-        "v1.bots.list"
-      ],
-      "frame/palette": [
-        "v1.state.get",
-        "v1.theme.get",
-        "v1.command.run",
-        "v1.agent.active.set"
-      ],
-      "frame/settings": [
-        "v1.state.get",
-        "v1.theme.get",
-        "v1.layout.options.get",
-        "v1.settings.get",
-        "v1.settings.set",
-        "v1.command.run"
-      ]
-    };
+    const modBundleCache = new Map();
+    const modFetchInFlight = new Map();
+
+    function isMethodAllowed(method, patterns) {
+      if (!method || !Array.isArray(patterns)) return false;
+      for (const p of patterns) {
+        if (p === "*") return true;
+        if (p.endsWith("*") && method.startsWith(p.slice(0, -1))) return true;
+        if (p === method) return true;
+      }
+      return false;
+    }
+
+    function flattenThemeTokens(themeObj) {
+      const tokens = themeObj?.tokens || {};
+      const flat = {};
+      for (const [k, v] of Object.entries(tokens)) {
+        if (typeof v === "string") flat[k] = v;
+      }
+      if (Array.isArray(tokens.ansi)) {
+        tokens.ansi.forEach((hex, idx) => {
+          if (typeof hex === "string") flat[`ansi${idx}`] = hex;
+        });
+      }
+      return flat;
+    }
+
+    function buildModLaunchParams(props) {
+      const params = props && typeof props === "object" ? { ...props } : {};
+      if (store.theme) {
+        params.__ewe_theme = flattenThemeTokens(store.theme);
+        params.__ewe_theme_meta = {
+          name: store.theme.name || "light",
+          is_dark: Boolean(store.theme.is_dark),
+          source: store.theme.source || "default",
+        };
+      }
+      return params;
+    }
+
+    async function fetchModBundle(modName, forceRefresh = false) {
+      if (!forceRefresh && modBundleCache.has(modName)) {
+        return modBundleCache.get(modName);
+      }
+      if (!forceRefresh && modFetchInFlight.has(modName)) {
+        return modFetchInFlight.get(modName);
+      }
+      const url = `/api/mods/${modName.split("/").map(encodeURIComponent).join("/")}`;
+      const headers = {};
+      const tok = getAuthToken();
+      if (tok) headers["Authorization"] = `Bearer ${tok}`;
+
+      const promise = (async () => {
+        const res = await fetch(url, { headers, cache: "no-store" });
+        if (res.status === 401) {
+          showAuthModal("访问令牌无效或已过期，请重新输入。");
+          throw new Error("unauthorized");
+        }
+        const payload = await res.json().catch(() => null);
+        if (!res.ok || !payload?.ok) {
+          throw new Error(payload?.error || `HTTP ${res.status} 加载 Mod 失败`);
+        }
+        modBundleCache.set(modName, payload);
+        return payload;
+      })();
+
+      modFetchInFlight.set(modName, promise);
+      try {
+        return await promise;
+      } finally {
+        modFetchInFlight.delete(modName);
+      }
+    }
+
+    async function deliverModToEntry(instanceId, forceRefresh = false) {
+      const entry = iframePool.get(instanceId);
+      if (!entry || !entry.ready || !store.theme) return;
+      if (!forceRefresh && entry.loadedFingerprint && modBundleCache.get(entry.modName)?.fingerprint === entry.loadedFingerprint) {
+        return;
+      }
+      try {
+        const bundle = await fetchModBundle(entry.modName, forceRefresh);
+        entry.allowedMethods = bundle.allowedMethods || [];
+        entry.loadedFingerprint = bundle.fingerprint;
+        entry.iframe.contentWindow?.postMessage(
+          {
+            type: forceRefresh ? "nsh:mod:reload" : "nsh:mod:load",
+            instanceId,
+            modName: entry.modName,
+            fingerprint: bundle.fingerprint,
+            jsCode: bundle.jsCode,
+            params: buildModLaunchParams(entry.props),
+          },
+          "*"
+        );
+        broadcastToIframe(entry.iframe);
+      } catch (err) {
+        console.error(`[shell] load mod ${entry.modName} failed:`, err);
+        entry.iframe.contentWindow?.postMessage(
+          {
+            type: "nsh:mod:load",
+            instanceId,
+            modName: entry.modName,
+            error: err?.message || String(err),
+            params: buildModLaunchParams(entry.props),
+          },
+          "*"
+        );
+      }
+    }
 
     const DEFAULT_GLOBAL_KEYS = {
       "mod+k": ["frame.open", { screen: "search" }],
@@ -188,6 +253,7 @@
       agent: null,
       agentProfiles: null,
       connection: null,
+      terminals: null,
       projects: null,
       bots: null
     };
@@ -290,6 +356,9 @@
       if (store.connection) {
         iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.connection.changed", payload: store.connection }, "*");
       }
+      if (store.terminals) {
+        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.terminals.changed", payload: store.terminals }, "*");
+      }
     }
 
     function broadcastEvent(name, payload) {
@@ -305,13 +374,23 @@
     }
 
     function getOrCreateFrame(instanceId, modName, props) {
-      if (iframePool.has(instanceId)) return iframePool.get(instanceId).iframe;
+      if (iframePool.has(instanceId)) {
+        const existing = iframePool.get(instanceId);
+        existing.props = props || {};
+        return existing.iframe;
+      }
       const iframe = document.createElement("iframe");
       iframe.sandbox = "allow-scripts";
-      const qs = new URLSearchParams({ instanceId, mod: modName, props: JSON.stringify(props || {}) });
+      const qs = new URLSearchParams({ instanceId, mod: modName });
       iframe.src = `mod-frame.html?${qs.toString()}`;
-      iframePool.set(instanceId, { iframe, modName });
-      iframe.addEventListener("load", () => broadcastToIframe(iframe));
+      iframePool.set(instanceId, {
+        iframe,
+        modName,
+        props: props || {},
+        ready: false,
+        loadedFingerprint: null,
+        allowedMethods: [],
+      });
       return iframe;
     }
 
@@ -450,6 +529,8 @@
       const box = document.getElementById("frame-box");
       if (tokens) box.style.border = `1px solid ${tokens.border}`;
       overlay.classList.toggle("screen-search", screen === "search");
+      overlay.classList.toggle("screen-settings", screen === "settings");
+      overlay.classList.toggle("screen-palette", screen === "palette");
       if (screen === lastFrameScreen) return;
       lastFrameScreen = screen;
 
@@ -536,6 +617,12 @@
           store.theme = msg.payload;
           applyThemeColorsToShell(store.theme?.tokens);
           broadcastEvent("v1.theme.changed", store.theme);
+          // 主题就绪后，向已就绪但尚未挂载的 iframe 注入首帧 Mod bundle
+          for (const [id, entry] of iframePool.entries()) {
+            if (entry.ready && !entry.loadedFingerprint) {
+              deliverModToEntry(id, false);
+            }
+          }
           scheduleRender();
         } else if (msg.name === "v1.settings.changed") {
           store.settings = msg.payload;
@@ -561,6 +648,17 @@
         } else if (msg.name === "v1.connection.changed") {
           store.connection = msg.payload;
           broadcastEvent("v1.connection.changed", store.connection);
+        } else if (msg.name === "v1.terminals.changed") {
+          store.terminals = msg.payload;
+          broadcastEvent("v1.terminals.changed", store.terminals);
+        } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
+          const reloadedKey = msg.payload.key;
+          modBundleCache.delete(reloadedKey);
+          for (const [id, entry] of iframePool.entries()) {
+            if (entry.modName === reloadedKey) {
+              deliverModToEntry(id, true);
+            }
+          }
         }
         return;
       }
@@ -753,12 +851,30 @@
         return;
       }
 
+      if (m.type === "nsh:mod:ready") {
+        const entry = iframePool.get(m.instanceId);
+        if (!entry || ev.source !== entry.iframe.contentWindow) return;
+        entry.ready = true;
+        deliverModToEntry(m.instanceId, false);
+        return;
+      }
+
+      if (m.type === "nsh:mod:mounted") {
+        const entry = iframePool.get(m.instanceId);
+        if (!entry || ev.source !== entry.iframe.contentWindow) return;
+        broadcastToIframe(entry.iframe);
+        return;
+      }
+
       if (m.type !== "nsh:host:call") return;
       const entry = iframePool.get(m.instanceId);
       if (!entry || ev.source !== entry.iframe.contentWindow) return;
       const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
 
-      if (!(allowedByMod[entry.modName] || []).includes(m.method)) {
+      const allowed = entry.allowedMethods?.length
+        ? entry.allowedMethods
+        : (modBundleCache.get(entry.modName)?.allowedMethods || []);
+      if (!isMethodAllowed(m.method, allowed)) {
         return reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
       }
 
@@ -768,7 +884,13 @@
         origCallId: m.callId,
         method: m.method
       });
-      sendWsFrame({ callId: wsCallId, method: m.method, data: m.data || {} });
+      sendWsFrame({
+        callId: wsCallId,
+        method: m.method,
+        data: m.data || {},
+        modKey: entry.modName,
+        copyId: m.instanceId,
+      });
     });
 
     function normalizeKeyName(e) {

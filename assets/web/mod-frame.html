@@ -3,4876 +3,588 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ewe Mod</title>
+  <title>ewe mod</title>
   <style>
-    :root {
-      --nsh-background: #151515;
-      --nsh-canvas: #0b0b0b;
-      --nsh-chrome: #131313;
-      --nsh-surface: #1a1a19;
-      --nsh-popover: #2c2c2a;
-      --nsh-raised: #20201f;
-      --nsh-hover: #262624;
-      --nsh-selected: #3a261f;
-      --nsh-border: #2c2c2a;
-      --nsh-input: #454442;
-      --nsh-foreground: #f0efec;
-      --nsh-muted: #c3c2b7;
-      --nsh-dim: #898781;
-      --nsh-accent: #d97757;
-      --nsh-accent_foreground: #ffffff;
-      --nsh-working: #d97757;
-      --nsh-blocked: #e05a5a;
-      --nsh-done: #34b887;
-      --nsh-font-size: 14px;
-      --nsh-line-height: 1.45;
+    *, *::before, *::after {
+      box-sizing: border-box;
     }
-
-    * { box-sizing: border-box; }
-
-    html, body {
+    html, body, #root {
       margin: 0;
+      padding: 0;
       width: 100%;
       height: 100%;
       overflow: hidden;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      font-size: var(--nsh-font-size);
-      line-height: var(--nsh-line-height);
-      background: var(--nsh-background);
-      color: var(--nsh-foreground);
+      background: transparent;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
       -webkit-font-smoothing: antialiased;
     }
-
     #root {
-      width: 100%;
-      height: 100%;
       display: flex;
       flex-direction: column;
-    }
-
-    button {
-      font-family: inherit;
-      font-size: inherit;
-      color: inherit;
-      background: transparent;
-      border: 0;
-      padding: 0;
-      cursor: pointer;
-    }
-
-    input, textarea {
-      font-family: inherit;
-      color: var(--nsh-foreground);
-    }
-
-    /* Scrollbars */
-    ::-webkit-scrollbar { width: 6px; height: 6px; }
-    ::-webkit-scrollbar-track { background: transparent; }
-    ::-webkit-scrollbar-thumb { background: var(--nsh-border); border-radius: 999px; }
-    ::-webkit-scrollbar-thumb:hover { background: var(--nsh-input); }
-
-    /* ==================== SIDEBAR ==================== */
-    .sb {
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      background: var(--nsh-chrome);
-      border-right: 1px solid var(--nsh-border);
-      user-select: none;
-    }
-
-    .sb-top {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 10px 10px 8px 10px;
-      gap: 6px;
-      flex-shrink: 0;
-    }
-
-    .sb-top-left {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-    }
-
-    .icon-btn {
-      width: 28px;
-      height: 28px;
-      border-radius: 7px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--nsh-muted);
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .icon-btn:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .icon-btn.dim {
-      color: var(--nsh-dim);
-    }
-
-    .icon-btn:disabled {
-      opacity: 0.35;
-      cursor: default;
-    }
-
-    .icon-btn:disabled:hover {
-      background: transparent;
-      color: var(--nsh-dim);
-    }
-
-    .mode-switch {
-      display: inline-flex;
-      align-items: center;
-      gap: 2px;
-      padding: 2px;
-      border-radius: 8px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-    }
-
-    .mode-btn {
-      width: 28px;
-      height: 24px;
-      border-radius: 6px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--nsh-dim);
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .mode-btn:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .mode-btn.active {
-      background: var(--nsh-popover);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-nav {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      padding: 4px 8px 6px 8px;
-      flex-shrink: 0;
-    }
-
-    .sb-new-btn {
-      height: 36px;
-      padding: 0 10px;
-      border-radius: 9px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 13.5px;
-      font-weight: 500;
-      color: var(--nsh-foreground);
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      margin-bottom: 4px;
-      transition: background 0.12s ease, border-color 0.12s ease;
-    }
-
-    .sb-new-btn:hover {
-      background: var(--nsh-hover);
-      border-color: var(--nsh-input);
-    }
-
-    .sb-nav-item {
-      height: 33px;
-      padding: 0 10px;
-      border-radius: 8px;
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      font-size: 13.5px;
-      color: var(--nsh-muted);
-      transition: background 0.12s ease, color 0.12s ease;
-      text-align: left;
-    }
-
-    .sb-nav-item:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-nav-item.active {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-panel {
-      padding: 6px 10px 8px 10px;
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      border-bottom: 1px solid var(--nsh-border);
-    }
-
-    .sb-panel.open {
-      display: flex;
-    }
-
-    .sb-input {
-      width: 100%;
-      padding: 6px 9px;
-      border-radius: 7px;
-      border: 1px solid var(--nsh-border);
-      background: var(--nsh-surface);
-      font-size: 12.5px;
-      outline: none;
-    }
-
-    .sb-input:focus {
-      border-color: var(--nsh-input);
-    }
-
-    .sb-mini-btn {
-      padding: 5px 9px;
-      border-radius: 6px;
-      font-size: 12px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-mini-btn:hover {
-      background: var(--nsh-hover);
-    }
-
-    .sb-recents {
-      flex: 1;
+      min-width: 0;
       min-height: 0;
+    }
+
+    /* NSH 基础原语默认样式（对齐 Flexbox / NSH-Core 语义） */
+    .nsh-view {
+      display: flex;
+      flex-direction: column;
+      min-width: 0;
+      min-height: 0;
+    }
+    .nsh-text {
+      display: inline;
+      min-width: 0;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .nsh-scroll {
+      display: block;
       overflow-y: auto;
-      padding: 14px 12px 10px 12px;
-      display: flex;
-      flex-direction: column;
-    }
-
-    .sb-recents-head {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      font-size: 12px;
-      color: var(--nsh-dim);
-      padding: 2px 2px;
-      width: fit-content;
-    }
-
-    .sb-recents-head:hover {
-      color: var(--nsh-muted);
-    }
-
-    .sb-view-all {
-      font-size: 13px;
-      color: var(--nsh-muted);
-      margin-top: 8px;
-      padding: 2px 2px;
-      width: fit-content;
-    }
-
-    .sb-view-all:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .sb-empty {
-      margin-top: 10px;
-      font-size: 12.5px;
-      color: var(--nsh-dim);
-      line-height: 1.45;
-      padding: 0 2px;
-    }
-
-    .sb-session-list {
-      display: flex;
-      flex-direction: column;
-      gap: 2px;
-      margin-top: 8px;
-    }
-
-    .sb-session {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      height: 32px;
-      padding: 0 8px;
-      border-radius: 7px;
-      font-size: 13px;
-      color: var(--nsh-muted);
-      cursor: pointer;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .sb-session:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-session.active {
-      background: var(--nsh-raised);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-session-title {
-      flex: 1;
+      overflow-x: hidden;
       min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      min-height: 0;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(140, 140, 140, 0.35) transparent;
     }
-
-    .sb-session-del {
-      opacity: 0;
-      width: 20px;
-      height: 20px;
-      border-radius: 4px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      font-size: 13px;
-      color: var(--nsh-dim);
-      flex-shrink: 0;
+    .nsh-scroll::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
     }
-
-    .sb-session:hover .sb-session-del {
-      opacity: 1;
-    }
-
-    .sb-session-del:hover {
-      background: var(--nsh-popover);
-      color: var(--nsh-foreground);
-    }
-
-    .sb-footer {
-      position: relative;
-      padding: 8px 10px;
-      border-top: 1px solid var(--nsh-border);
-      flex-shrink: 0;
-    }
-
-    .sb-user-btn {
-      width: 100%;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 6px 6px;
-      border-radius: 8px;
-      transition: background 0.12s ease;
-    }
-
-    .sb-user-btn:hover {
-      background: var(--nsh-hover);
-    }
-
-    .sb-user-left {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      min-width: 0;
-    }
-
-    .sb-avatar {
-      width: 22px;
-      height: 22px;
-      border-radius: 50%;
-      background: #2e8b7d;
-      color: #ffffff;
-      font-size: 11px;
-      font-weight: 600;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-    }
-
-    .sb-username {
-      font-size: 13.5px;
-      color: var(--nsh-foreground);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .sb-menu {
-      position: absolute;
-      left: 10px;
-      right: 10px;
-      bottom: 52px;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-border);
-      border-radius: 10px;
-      padding: 4px;
-      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.4);
-      display: none;
-      flex-direction: column;
-      gap: 2px;
-      z-index: 30;
-    }
-
-    .sb-menu.open {
-      display: flex;
-    }
-
-    .menu-item {
-      width: 100%;
-      text-align: left;
-      padding: 7px 10px;
-      border-radius: 7px;
-      font-size: 12.5px;
-      color: var(--nsh-foreground);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .menu-item:hover {
-      background: var(--nsh-hover);
-    }
-
-    .menu-item-dim {
-      font-size: 11px;
-      color: var(--nsh-dim);
-    }
-
-    /* ==================== CHATBOX ==================== */
-    .cb {
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      background: var(--nsh-background);
-      position: relative;
-    }
-
-    .cb-topbar {
-      height: 44px;
-      padding: 0 14px 0 18px;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      flex-shrink: 0;
-      border-bottom: 1px solid var(--nsh-border);
-      position: relative;
-    }
-
-    .cb-topbar-left {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-      min-width: 0;
-    }
-
-    .cb-topbar-right {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-shrink: 0;
-    }
-
-    .cb-title {
-      font-size: 13.5px;
-      font-weight: 500;
-      color: var(--nsh-foreground);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      max-width: 420px;
-    }
-
-    .cb-title-input {
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-input);
-      border-radius: 6px;
-      padding: 3px 8px;
-      font-size: 13px;
-      color: var(--nsh-foreground);
-      outline: none;
-      width: 220px;
-    }
-
-    .icon-btn.active {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .cb-badge {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
+    .nsh-scroll::-webkit-scrollbar-thumb {
+      background: rgba(140, 140, 140, 0.35);
       border-radius: 999px;
-      font-size: 11px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-muted);
     }
-
-    .cb-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--nsh-working);
+    .nsh-scroll::-webkit-scrollbar-track {
+      background: transparent;
     }
-
-    /* Empty centered welcome state */
-    .cb-welcome {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
+    .nsh-image {
+      display: inline-flex;
       align-items: center;
       justify-content: center;
-      padding: 0 24px 7vh 24px;
-    }
-
-    .cb-welcome-inner {
-      width: 100%;
-      max-width: 680px;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-    }
-
-    .cb-greeting {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 12px;
-      margin-bottom: 26px;
-      user-select: none;
-    }
-
-    .cb-greeting-icon {
-      width: 30px;
-      height: 30px;
-      color: var(--nsh-accent);
       flex-shrink: 0;
+      vertical-align: middle;
     }
-
-    .cb-greeting-text {
-      margin: 0;
-      font-family: Georgia, "Iowan Old Style", "Palatino Linotype", "Times New Roman", serif;
-      font-size: 34px;
-      font-weight: 400;
-      letter-spacing: -0.015em;
-      color: var(--nsh-foreground);
-      line-height: 1.2;
-    }
-
-    /* Active thread split layout (left chat + right inspector) */
-    .cb-active-split {
-      flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: row;
-    }
-
-    .cb-thread-col {
-      flex: 1;
-      min-width: 0;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
-      position: relative;
-    }
-
-    .cb-messages {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      padding: 20px 28px 36px 28px;
-    }
-
-    .cb-messages-inner {
+    .nsh-image-img {
       width: 100%;
-      max-width: 760px;
-      margin: 0 auto;
+      height: 100%;
+      object-fit: contain;
+      display: block;
+    }
+
+    /* Input / Textarea */
+    .nsh-input-box {
       display: flex;
-      flex-direction: column;
-      gap: 22px;
+      align-items: stretch;
+      min-width: 0;
     }
-
-    .msg-user-row {
-      display: flex;
-      justify-content: flex-end;
-    }
-
-    .msg-user-bubble {
-      max-width: 78%;
-      padding: 10px 16px;
-      border-radius: 14px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-      font-size: 14px;
-      line-height: 1.55;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-
-    .msg-assistant-row {
-      display: flex;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    /* Collapsible action / tool trace timeline (matches all 4 reference views) */
-    .trace-toggle {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 13.5px;
-      color: var(--nsh-muted);
-      width: fit-content;
-      padding: 3px 6px;
-      margin: -3px -6px;
-      border-radius: 7px;
-      transition: color 0.12s ease, background 0.12s ease;
-    }
-
-    .trace-toggle:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .trace-toggle:focus-visible {
-      outline: 1.5px solid #3b82f6;
-      outline-offset: 2px;
-    }
-
-    .trace-list {
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      margin: 4px 0 4px 4px;
-      padding: 4px 0 4px 14px;
-      border-left: 1px solid var(--nsh-border);
-    }
-
-    .trace-list.open {
-      display: flex;
-    }
-
-    .trace-step-item {
-      display: flex;
-      flex-direction: column;
-      border-radius: 10px;
-      transition: background 0.12s ease, border-color 0.12s ease;
-    }
-
-    .trace-step-item.expanded.has-panel {
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-      padding: 10px 12px;
-      margin: 2px 0;
-      gap: 10px;
-    }
-
-    .trace-step-item.expanded.has-panel.status-failed {
-      border-color: rgba(224, 90, 90, 0.35);
-    }
-
-    .trace-step-head {
-      display: inline-flex;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-      font-size: 13.5px;
-      line-height: 1.45;
-      text-align: left;
-      padding: 3px 6px;
-      margin: 0 -6px;
-      border-radius: 6px;
-      color: var(--nsh-muted);
-      width: fit-content;
-      max-width: 100%;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .trace-step-item.expanded.has-panel .trace-step-head {
+    .nsh-input-field {
+      width: 100%;
+      min-width: 0;
+      border: 0;
+      outline: none;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      line-height: inherit;
       padding: 0;
       margin: 0;
+      resize: none;
+    }
+    .nsh-input-field::placeholder {
+      color: var(--nsh-placeholder, rgba(148, 148, 148, 0.72));
     }
 
-    .trace-step-head.clickable:hover {
-      background: var(--nsh-hover);
-    }
-
-    .trace-step-item.expanded.has-panel .trace-step-head.clickable:hover {
+    /* Button */
+    .nsh-button {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      border: 0;
+      margin: 0;
+      padding: 0;
       background: transparent;
-      color: var(--nsh-foreground);
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      outline: none;
+      text-align: left;
+      transition: filter 0.12s ease, opacity 0.12s ease, background-color 0.12s ease;
     }
-
-    .trace-step-head.static {
+    .nsh-button:hover:not(:disabled) {
+      filter: brightness(1.06);
+    }
+    .nsh-button:active:not(:disabled) {
+      filter: brightness(0.96);
+    }
+    .nsh-button:disabled {
       cursor: default;
     }
 
-    .trace-verb {
-      color: var(--nsh-dim);
+    /* Link */
+    .nsh-link {
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .nsh-link:hover {
+      text-decoration: underline;
     }
 
-    .trace-verb.standalone {
-      color: var(--nsh-muted);
-    }
-
-    .trace-target {
-      color: var(--nsh-foreground);
-      font-weight: 450;
-      word-break: break-word;
-    }
-
-    .trace-meta {
-      color: var(--nsh-dim);
-      font-size: 13px;
-    }
-
-    .trace-status-failed {
-      color: var(--nsh-blocked);
-      font-weight: 500;
-    }
-
-    .trace-status-blocked {
-      color: var(--nsh-dim);
-    }
-
-    .trace-status-running {
-      color: var(--nsh-working);
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-    }
-
-    .trace-chev {
-      color: var(--nsh-dim);
-      display: inline-flex;
-      align-items: center;
-      flex-shrink: 0;
-    }
-
-    .trace-step-body {
-      display: none;
-      flex-direction: column;
-      gap: 8px;
-    }
-
-    .trace-step-item.expanded .trace-step-body {
+    /* Select */
+    .nsh-select-wrap {
       display: flex;
-    }
-
-    .trace-cmd-bar {
       position: relative;
+      max-width: 100%;
+    }
+    .nsh-select-trigger {
       display: flex;
-      align-items: flex-start;
-      gap: 8px;
-      padding: 8px 36px 8px 12px;
-      border-radius: 8px;
-      background: var(--nsh-background);
-      border: 1px solid var(--nsh-border);
-      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      line-height: 1.5;
-      overflow-x: auto;
-      white-space: pre;
-    }
-
-    .trace-cmd-prompt {
-      color: var(--nsh-dim);
-      user-select: none;
-      flex-shrink: 0;
-    }
-
-    .trace-cmd-copy {
-      position: absolute;
-      top: 5px;
-      right: 6px;
-      width: 24px;
-      height: 24px;
-      border-radius: 5px;
-      display: inline-flex;
       align-items: center;
-      justify-content: center;
-      color: var(--nsh-dim);
-      opacity: 0;
-      transition: opacity 0.12s ease, background 0.12s ease, color 0.12s ease;
-    }
-
-    .trace-cmd-bar:hover .trace-cmd-copy {
-      opacity: 1;
-    }
-
-    .trace-cmd-copy:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .sh-bin { color: #7dd3fc; }
-    .sh-flag { color: #94a3b8; }
-    .sh-str { color: #a3c995; }
-    .sh-num { color: #93c5fd; }
-    .sh-arg { color: var(--nsh-foreground); }
-
-    .trace-output-wrap {
-      position: relative;
-      border-radius: 8px;
-      overflow: hidden;
-    }
-
-    .trace-output {
-      margin: 0;
-      padding: 4px 6px 10px 4px;
-      max-height: 260px;
-      overflow-y: auto;
-      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
-      font-size: 12px;
-      line-height: 1.55;
-      color: var(--nsh-muted);
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-
-    .trace-output-wrap.scrollable::after {
-      content: "";
-      position: absolute;
-      left: 0;
-      right: 10px;
-      bottom: 0;
-      height: 28px;
-      pointer-events: none;
-      background: linear-gradient(to bottom, transparent, var(--nsh-surface));
-    }
-
-    .trace-detail-text {
-      font-size: 12.5px;
-      color: var(--nsh-muted);
-      line-height: 1.5;
-      padding: 4px 2px;
-      white-space: pre-wrap;
-      word-break: break-word;
-    }
-
-    /* Editorial Markdown prose */
-    .msg-assistant-body {
-      font-size: 14.5px;
-      line-height: 1.68;
-      color: var(--nsh-foreground);
-      word-break: break-word;
-    }
-
-    .msg-assistant-body p {
-      margin: 0 0 12px 0;
-    }
-
-    .msg-assistant-body p:last-child {
-      margin-bottom: 0;
-    }
-
-    .msg-assistant-body h1,
-    .msg-assistant-body h2,
-    .msg-assistant-body h3 {
-      margin: 16px 0 8px 0;
-      font-weight: 600;
-      color: var(--nsh-foreground);
-      line-height: 1.4;
-    }
-
-    .msg-assistant-body h1 { font-size: 17px; }
-    .msg-assistant-body h2 { font-size: 15.5px; }
-    .msg-assistant-body h3 { font-size: 14.5px; }
-
-    .msg-assistant-body ul,
-    .msg-assistant-body ol {
-      margin: 6px 0 12px 0;
-      padding-left: 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-    }
-
-    .msg-assistant-body blockquote {
-      margin: 8px 0 12px 0;
-      padding: 4px 12px;
-      border-left: 2px solid var(--nsh-input);
-      color: var(--nsh-muted);
-    }
-
-    .msg-assistant-body strong {
-      font-weight: 600;
-      color: var(--nsh-foreground);
-    }
-
-    .inline-code {
-      display: inline-block;
-      padding: 1px 6px;
-      margin: 0 1px;
-      border-radius: 5px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
-      font-size: 0.86em;
-      line-height: 1.4;
-      color: var(--nsh-foreground);
-    }
-
-    .code-block {
-      position: relative;
-      margin: 10px 0 14px 0;
-      border-radius: 10px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-      overflow: hidden;
-    }
-
-    .code-block pre {
-      margin: 0;
-      padding: 14px 42px 14px 16px;
-      overflow-x: auto;
-      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
-      font-size: 12.5px;
-      line-height: 1.58;
-      color: var(--nsh-foreground);
-      white-space: pre;
-    }
-
-    .code-copy-btn {
-      position: absolute;
-      top: 9px;
-      right: 9px;
-      width: 28px;
-      height: 28px;
-      border-radius: 6px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--nsh-dim);
-      background: transparent;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .code-copy-btn:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .msg-meta {
-      font-size: 11px;
-      color: var(--nsh-dim);
-      margin-bottom: 4px;
-    }
-
-    .perm-card {
-      padding: 12px 14px;
-      border-radius: 12px;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-accent);
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .perm-actions {
-      display: flex;
-      gap: 8px;
-    }
-
-    .btn-accent {
-      padding: 6px 12px;
-      border-radius: 7px;
-      background: var(--nsh-accent);
-      color: var(--nsh-accent_foreground);
-      font-size: 12.5px;
-      font-weight: 500;
-    }
-
-    .btn-ghost {
-      padding: 6px 12px;
-      border-radius: 7px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-      font-size: 12.5px;
-    }
-
-    .btn-ghost:hover {
-      background: var(--nsh-hover);
-    }
-
-    /* Floating scroll-to-bottom button */
-    .scroll-bottom-btn {
-      position: absolute;
-      left: 50%;
-      bottom: 92px;
-      transform: translateX(-50%);
-      width: 32px;
-      height: 32px;
-      border-radius: 50%;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
-      z-index: 20;
-      transition: background 0.12s ease, transform 0.12s ease;
-    }
-
-    .scroll-bottom-btn.visible {
-      display: inline-flex;
-    }
-
-    .scroll-bottom-btn:hover {
-      background: var(--nsh-hover);
-    }
-
-    .cb-dock {
       width: 100%;
-      max-width: 760px;
-      margin: 0 auto;
-      padding: 4px 28px 12px 28px;
-      flex-shrink: 0;
-    }
-
-    /* Composer Card (welcome mode vs docked active-thread pill mode) */
-    .composer-wrap {
-      width: 100%;
-      position: relative;
-    }
-
-    .composer-card {
-      width: 100%;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      border-radius: 16px;
-      padding: 14px 14px 11px 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-      transition: border-color 0.14s ease, box-shadow 0.14s ease;
-    }
-
-    .composer-card:focus-within {
-      border-color: var(--nsh-input);
-    }
-
-    .composer-textarea {
-      width: 100%;
-      min-height: 44px;
-      max-height: 200px;
-      background: transparent;
       border: 0;
-      outline: none;
-      resize: none;
-      font-size: 14.5px;
-      line-height: 1.5;
-      color: var(--nsh-foreground);
+      margin: 0;
       padding: 0;
+      background: transparent;
+      color: inherit;
+      font: inherit;
+      cursor: pointer;
+      outline: none;
+      text-align: left;
     }
-
-    .composer-textarea::placeholder {
-      color: var(--nsh-dim);
+    .nsh-select-trigger:disabled {
+      cursor: default;
     }
-
-    .composer-actions {
+    .nsh-select-popup {
+      position: fixed;
+      z-index: 9999;
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-    }
-
-    .composer-left {
-      display: flex;
-      align-items: center;
-      gap: 6px;
-    }
-
-    /* Compact single-line pill style when docked inside active conversation */
-    .composer-wrap.docked .composer-card {
-      flex-direction: row;
-      align-items: center;
-      gap: 8px;
-      padding: 7px 10px 7px 10px;
-      border-radius: 13px;
-    }
-
-    .composer-wrap.docked .composer-textarea {
-      flex: 1;
-      min-height: 24px;
-      padding: 2px 2px;
-      font-size: 14px;
-      line-height: 1.45;
-      order: 2;
-    }
-
-    .composer-wrap.docked .composer-actions {
-      display: contents;
-    }
-
-    .composer-wrap.docked .composer-left {
-      order: 1;
-      flex-shrink: 0;
-    }
-
-    .composer-wrap.docked .composer-send {
-      order: 3;
-      flex-shrink: 0;
-      width: 28px;
-      height: 28px;
-    }
-
-    .composer-plus {
-      width: 28px;
-      height: 28px;
-      border-radius: 7px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--nsh-muted);
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .composer-plus:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .composer-send {
-      width: 30px;
-      height: 30px;
-      border-radius: 8px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      background: var(--nsh-accent);
-      color: var(--nsh-accent_foreground);
-      transition: opacity 0.12s ease, transform 0.08s ease;
-    }
-
-    .composer-send:hover {
-      opacity: 0.92;
-    }
-
-    .composer-send:active {
-      transform: scale(0.96);
-    }
-
-    .composer-send.empty {
-      opacity: 0.45;
-    }
-
-    .composer-footer {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      padding: 8px 4px 0 4px;
-      position: relative;
-      gap: 10px;
-      flex-wrap: wrap;
-    }
-
-    .composer-footer-left {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-wrap: wrap;
-      min-width: 0;
-    }
-
-    .composer-footer-right {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      margin-left: auto;
-    }
-
-    .picker-trigger {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 13px;
-      color: var(--nsh-foreground);
-      padding: 4px 8px;
-      border-radius: 7px;
-      transition: background 0.12s ease, color 0.12s ease;
-      max-width: 210px;
-    }
-
-    .picker-trigger .picker-icon {
-      display: inline-flex;
-      align-items: center;
-      color: var(--nsh-muted);
-      flex-shrink: 0;
-    }
-
-    .picker-trigger .picker-text {
+      flex-direction: column;
+      gap: 2px;
+      max-height: 280px;
       overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.34);
     }
-
-    .picker-trigger .picker-chev {
-      display: inline-flex;
-      align-items: center;
-      color: var(--nsh-dim);
-      flex-shrink: 0;
+    .nsh-select-search {
+      width: 100%;
+      padding: 6px 8px;
+      margin-bottom: 4px;
+      border-radius: 6px;
+      border: 1px solid rgba(128, 128, 128, 0.28);
+      background: rgba(128, 128, 128, 0.08);
+      font-size: 12.5px;
+      outline: none;
     }
-
-    .picker-status-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      flex-shrink: 0;
-      display: inline-block;
-    }
-
-    .folder-browser-list {
-      max-height: 170px;
-      overflow-y: auto;
+    .nsh-select-list {
       display: flex;
       flex-direction: column;
       gap: 1px;
+      overflow-y: auto;
+      max-height: 224px;
     }
-
-    .folder-path-crumb {
+    .nsh-select-group {
+      padding: 5px 8px 2px;
       font-size: 11px;
-      color: var(--nsh-dim);
-      padding: 4px 8px;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-
-    .picker-trigger:hover {
-      background: var(--nsh-hover);
-    }
-
-    .picker-trigger.dim {
-      color: var(--nsh-dim);
-      font-size: 12.5px;
-    }
-
-    .picker-trigger.dim:hover {
-      color: var(--nsh-muted);
-    }
-
-    /* Manual / Auto mode switch (matches screenshot) */
-    .mode-pill-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 7px;
-      font-size: 12.5px;
-      font-weight: 500;
-      padding: 2px 4px;
-      border-radius: 6px;
-      color: var(--nsh-accent);
-      transition: opacity 0.12s ease;
-    }
-
-    .mode-pill-btn.auto {
-      color: var(--nsh-done);
-    }
-
-    .toggle-track {
-      width: 28px;
-      height: 15px;
-      border-radius: 999px;
-      background: var(--nsh-input);
-      position: relative;
-      display: inline-block;
-      transition: background 0.15s ease;
-    }
-
-    .toggle-thumb {
-      width: 11px;
-      height: 11px;
-      border-radius: 50%;
-      background: var(--nsh-muted);
-      position: absolute;
-      top: 2px;
-      left: 2px;
-      transition: transform 0.15s ease, background 0.15s ease;
-    }
-
-    .mode-pill-btn.auto .toggle-track {
-      background: var(--nsh-done);
-    }
-
-    .mode-pill-btn.auto .toggle-thumb {
-      transform: translateX(13px);
-      background: #ffffff;
-    }
-
-    /* Slash command menu */
-    .slash-menu {
-      position: absolute;
-      left: 0;
-      right: 0;
-      bottom: calc(100% + 8px);
-      max-width: 340px;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-border);
-      border-radius: 11px;
-      padding: 5px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-      display: none;
-      flex-direction: column;
-      gap: 2px;
-      z-index: 45;
-    }
-
-    .slash-menu.open {
-      display: flex;
-    }
-
-    .slash-item {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 7px 10px;
-      border-radius: 7px;
-      font-size: 12.5px;
-      color: var(--nsh-foreground);
-      text-align: left;
-    }
-
-    .slash-item:hover,
-    .slash-item.selected {
-      background: var(--nsh-hover);
-    }
-
-    .slash-cmd {
-      font-family: ui-monospace, "JetBrains Mono", monospace;
-      color: var(--nsh-accent);
-      font-size: 12px;
-    }
-
-    /* ==================== RIGHT INSPECTOR PANEL ==================== */
-    .cb-inspector {
-      width: 268px;
-      flex-shrink: 0;
-      border-left: 1px solid var(--nsh-border);
-      background: var(--nsh-background);
-      overflow-y: auto;
-      padding: 14px 16px;
-      display: flex;
-      flex-direction: column;
-      gap: 18px;
-      user-select: none;
-    }
-
-    .cb-inspector.hidden {
-      display: none;
-    }
-
-    .insp-section {
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .insp-section + .insp-section {
-      padding-top: 16px;
-      border-top: 1px solid var(--nsh-border);
-    }
-
-    .insp-heading {
-      font-size: 12px;
-      font-weight: 500;
-      color: var(--nsh-dim);
-      letter-spacing: 0.01em;
-    }
-
-    .insp-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      min-height: 24px;
-      font-size: 13px;
-      color: var(--nsh-foreground);
-    }
-
-    .insp-row-btn {
-      display: flex;
-      align-items: center;
-      gap: 9px;
-      min-width: 0;
-      flex: 1;
-      text-align: left;
-      padding: 3px 4px;
-      margin: -3px -4px;
-      border-radius: 6px;
-      color: var(--nsh-foreground);
-      transition: background 0.12s ease;
-    }
-
-    .insp-row-btn:hover {
-      background: var(--nsh-hover);
-    }
-
-    .insp-icon {
-      color: var(--nsh-muted);
-      display: inline-flex;
-      flex-shrink: 0;
-    }
-
-    .insp-label {
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      min-width: 0;
-    }
-
-    .insp-label-dim {
-      color: var(--nsh-dim);
-    }
-
-    .insp-link {
-      font-size: 12.5px;
-      color: var(--nsh-muted);
-      text-decoration: underline;
-      text-underline-offset: 3px;
-      flex-shrink: 0;
-    }
-
-    .insp-link:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .insp-subpanel {
-      display: none;
-      flex-direction: column;
-      gap: 6px;
-      padding: 8px;
-      border-radius: 8px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-    }
-
-    .insp-subpanel.open {
-      display: flex;
-    }
-
-    .insp-textarea {
-      width: 100%;
-      min-height: 64px;
-      background: var(--nsh-background);
-      border: 1px solid var(--nsh-border);
-      border-radius: 6px;
-      padding: 6px 8px;
-      font-size: 12px;
-      color: var(--nsh-foreground);
-      resize: vertical;
-      outline: none;
-    }
-
-    .insp-note {
-      font-size: 12.5px;
-      color: var(--nsh-dim);
-      line-height: 1.45;
-    }
-
-    .ctx-bar-track {
-      width: 100%;
-      height: 5px;
-      border-radius: 999px;
-      background: var(--nsh-raised);
-      overflow: hidden;
-    }
-
-    .ctx-bar-fill {
-      height: 100%;
-      border-radius: 999px;
-      background: var(--nsh-accent);
-      transition: width 0.2s ease;
-    }
-
-    .diff-stats {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-family: ui-monospace, "JetBrains Mono", monospace;
-      font-size: 12.5px;
-    }
-
-    .diff-add { color: var(--nsh-done); }
-    .diff-del { color: var(--nsh-blocked); }
-
-    .insp-action-btn {
-      padding: 5px 10px;
-      border-radius: 7px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-      font-size: 12px;
-      font-weight: 500;
-      flex-shrink: 0;
-      transition: background 0.12s ease;
-    }
-
-    .insp-action-btn:hover {
-      background: var(--nsh-hover);
-    }
-
-    /* ==================== INSTRUCTIONS MODAL (AGENTS.md) ==================== */
-    .inst-backdrop {
-      position: absolute;
-      inset: 0;
-      z-index: 60;
-      background: rgba(0, 0, 0, 0.42);
-      display: none;
-      align-items: center;
-      justify-content: center;
-      padding: 20px;
-    }
-
-    .inst-backdrop.open {
-      display: flex;
-    }
-
-    .inst-modal {
-      width: 560px;
-      max-width: 100%;
-      max-height: 86%;
-      border-radius: 16px;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-border);
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.45);
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-      color: var(--nsh-foreground);
-    }
-
-    .inst-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 18px 18px 12px 18px;
-    }
-
-    .inst-header-left {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      min-width: 0;
-    }
-
-    .inst-title {
-      margin: 0;
-      font-size: 17px;
       font-weight: 600;
-      color: var(--nsh-foreground);
+      opacity: 0.6;
+      user-select: none;
+    }
+    .nsh-select-item {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      text-align: left;
+      font: inherit;
+    }
+    .nsh-select-item:hover:not(:disabled),
+    .nsh-select-item.is-selected {
+      background: rgba(128, 128, 128, 0.14);
+    }
+    .nsh-select-item:disabled {
+      opacity: 0.45;
+      cursor: default;
+    }
+    .nsh-select-item-label {
       overflow: hidden;
       text-overflow: ellipsis;
       white-space: nowrap;
-    }
-
-    .inst-scope-wrap {
-      padding: 0 20px 10px 20px;
-      display: flex;
-      flex-direction: column;
-      gap: 10px;
-    }
-
-    .inst-segment {
-      display: inline-flex;
-      align-items: center;
-      padding: 3px;
-      border-radius: 9px;
-      background: var(--nsh-raised);
-      border: 1px solid var(--nsh-border);
-      width: fit-content;
-      gap: 2px;
-    }
-
-    .inst-seg-btn {
-      padding: 5px 12px;
-      border-radius: 6px;
-      font-size: 13px;
-      color: var(--nsh-muted);
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .inst-seg-btn:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .inst-seg-btn.active {
-      background: var(--nsh-surface);
-      color: var(--nsh-foreground);
-      font-weight: 500;
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.14);
-    }
-
-    .inst-subtitle {
-      font-size: 12.5px;
-      color: var(--nsh-dim);
-    }
-
-    .inst-editor-wrap {
-      padding: 0 20px;
       flex: 1;
-      min-height: 0;
-      display: flex;
-      flex-direction: column;
     }
-
-    .inst-editor {
-      width: 100%;
-      height: 290px;
-      min-height: 180px;
-      max-height: 46vh;
-      padding: 14px 16px;
-      border-radius: 10px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-      color: var(--nsh-foreground);
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      font-size: 13.5px;
-      line-height: 1.58;
-      resize: vertical;
-      outline: none;
-    }
-
-    .inst-editor:focus {
-      border-color: var(--nsh-input);
-    }
-
-    .inst-meta-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 20px 14px 20px;
-    }
-
-    .inst-filename {
-      font-family: ui-monospace, "JetBrains Mono", SFMono-Regular, Menlo, monospace;
+    .nsh-select-check {
       font-size: 12px;
-      color: var(--nsh-dim);
-    }
-
-    .inst-personal-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 5px 11px;
-      border-radius: 8px;
-      border: 1px solid var(--nsh-border);
-      background: var(--nsh-surface);
-      color: var(--nsh-foreground);
-      font-size: 12.5px;
-      transition: background 0.12s ease, border-color 0.12s ease;
-    }
-
-    .inst-personal-btn:hover {
-      background: var(--nsh-hover);
-      border-color: var(--nsh-input);
-    }
-
-    .inst-personal-btn:focus-visible {
-      outline: 1.5px solid #3b82f6;
-      outline-offset: 2px;
-    }
-
-    .inst-footer {
-      display: flex;
-      align-items: center;
-      justify-content: flex-end;
-      gap: 10px;
-      padding: 4px 20px 18px 20px;
-    }
-
-    .inst-save-btn {
-      padding: 7px 16px;
-      border-radius: 8px;
-      font-size: 13px;
-      font-weight: 500;
-      background: var(--nsh-accent);
-      color: var(--nsh-accent_foreground);
-      transition: opacity 0.12s ease, background 0.12s ease;
-    }
-
-    .inst-save-btn:hover:not(:disabled) {
-      opacity: 0.92;
-    }
-
-    .inst-save-btn:disabled {
-      background: var(--nsh-raised);
-      color: var(--nsh-dim);
-      cursor: default;
-      opacity: 0.75;
-    }
-
-    .popover {
-      position: absolute;
-      z-index: 40;
-      min-width: 230px;
-      max-width: 300px;
-      background: var(--nsh-popover);
-      border: 1px solid var(--nsh-border);
-      border-radius: 10px;
-      padding: 5px;
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-      display: none;
-      flex-direction: column;
-      gap: 2px;
-    }
-
-    .popover.open {
-      display: flex;
-    }
-
-    .popover-sep {
-      height: 1px;
-      background: var(--nsh-border);
-      margin: 4px 2px;
-    }
-
-    .popover-form {
-      display: flex;
-      flex-direction: column;
-      gap: 6px;
-      padding: 6px;
-    }
-
-    /* ==================== FRAME SCREENS (PALETTE & SETTINGS) ==================== */
-    .frame-page {
-      padding: 16px;
-      height: 100%;
-      background: var(--nsh-popover);
-      display: flex;
-      flex-direction: column;
-      gap: 12px;
-      font-size: 13px;
-      overflow-y: auto;
-    }
-
-    .frame-head {
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-    }
-
-    .palette-input {
-      width: 100%;
-      padding: 9px 12px;
-      border-radius: 8px;
-      border: 1px solid var(--nsh-border);
-      background: var(--nsh-surface);
-      color: var(--nsh-foreground);
-      outline: none;
-      font-size: 13px;
-    }
-
-    .palette-input:focus {
-      border-color: var(--nsh-input);
-    }
-
-    .palette-item {
-      width: 100%;
-      text-align: left;
-      padding: 9px 11px;
-      border-radius: 7px;
-      background: var(--nsh-surface);
-      color: var(--nsh-foreground);
-      border: 1px solid var(--nsh-border);
-      font-size: 13px;
-    }
-
-    .palette-item:hover {
-      background: var(--nsh-hover);
-    }
-
-    .row-between {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 8px 0;
-      border-bottom: 1px solid var(--nsh-border);
-    }
-
-    .muted {
-      color: var(--nsh-muted);
-      font-size: 12px;
-    }
-
-    /* ==================== FRAME: SEARCH MODAL ==================== */
-    .search-modal {
-      height: 100%;
-      display: flex;
-      flex-direction: column;
-      background: var(--nsh-popover);
-      color: var(--nsh-foreground);
-      user-select: none;
-    }
-
-    .search-top {
-      display: flex;
-      flex-direction: column;
-      border-bottom: 1px solid var(--nsh-border);
+      opacity: 0.8;
       flex-shrink: 0;
     }
-
-    .search-input-row {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 15px 16px 8px 20px;
-    }
-
-    .search-input {
-      flex: 1;
-      min-width: 0;
-      background: transparent;
-      border: 0;
-      outline: none;
-      font-size: 15.5px;
-      line-height: 1.4;
-      color: var(--nsh-foreground);
-      padding: 2px 0;
-    }
-
-    .search-input::placeholder {
-      color: var(--nsh-dim);
-    }
-
-    .search-close {
-      width: 28px;
-      height: 28px;
-      border-radius: 7px;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      color: var(--nsh-muted);
-      flex-shrink: 0;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .search-close:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .search-tabs {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      padding: 4px 16px 13px 16px;
-      overflow-x: auto;
-    }
-
-    .search-tab {
-      padding: 5px 11px;
-      border-radius: 8px;
-      font-size: 13.5px;
-      line-height: 1.3;
-      color: var(--nsh-foreground);
-      background: transparent;
-      white-space: nowrap;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-
-    .search-tab:hover {
-      background: var(--nsh-hover);
-    }
-
-    .search-tab.active {
-      background: var(--nsh-input);
-      color: var(--nsh-foreground);
-      font-weight: 500;
-    }
-
-    .search-filters {
-      display: none;
-      align-items: center;
-      flex-wrap: wrap;
-      gap: 6px;
-      padding: 8px 18px;
-      border-top: 1px solid var(--nsh-border);
-      background: rgba(0, 0, 0, 0.08);
+    .nsh-select-empty {
+      padding: 10px 8px;
       font-size: 12px;
-    }
-
-    .search-filters.open {
-      display: flex;
-    }
-
-    .filter-pill {
-      padding: 3px 9px;
-      border-radius: 999px;
-      border: 1px solid var(--nsh-border);
-      background: var(--nsh-surface);
-      color: var(--nsh-muted);
-      font-size: 12px;
-      transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
-    }
-
-    .filter-pill:hover {
-      background: var(--nsh-hover);
-      color: var(--nsh-foreground);
-    }
-
-    .filter-pill.active {
-      background: var(--nsh-selected);
-      border-color: var(--nsh-accent);
-      color: var(--nsh-foreground);
-    }
-
-    .search-body {
-      flex: 1;
-      min-height: 0;
-      overflow-y: auto;
-      display: flex;
-      flex-direction: column;
-    }
-
-    .search-empty {
-      flex: 1;
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      justify-content: center;
-      gap: 14px;
-      padding: 24px;
+      opacity: 0.6;
       text-align: center;
     }
 
-    .search-empty-text {
+    /* TextView Markdown */
+    .nsh-text-view {
+      width: 100%;
+      min-width: 0;
       font-size: 14px;
-      color: var(--nsh-muted);
+      line-height: 23px;
+      word-break: break-word;
     }
-
-    .search-all-btn {
-      padding: 7px 14px;
-      border-radius: 8px;
-      background: var(--nsh-input);
-      color: var(--nsh-foreground);
-      font-size: 13px;
-      font-weight: 500;
-      transition: opacity 0.12s ease, background 0.12s ease;
+    .nsh-text-view > :first-child { margin-top: 0; }
+    .nsh-text-view > :last-child { margin-bottom: 0; }
+    .nsh-md-p { margin: 0 0 8px; }
+    .nsh-md-h1 { margin: 12px 0 6px; font-size: 17px; font-weight: 600; }
+    .nsh-md-h2 { margin: 10px 0 6px; font-size: 15.5px; font-weight: 600; }
+    .nsh-md-h3 { margin: 8px 0 4px; font-size: 14.5px; font-weight: 600; }
+    .nsh-md-strong { font-weight: 600; }
+    .nsh-md-ul { margin: 4px 0 8px; padding-left: 20px; }
+    .nsh-md-li { margin: 2px 0; }
+    .nsh-md-bq {
+      margin: 6px 0 8px;
+      padding: 2px 0 2px 12px;
+      border-left: 3px solid var(--md-bq-border, rgba(140, 140, 140, 0.45));
+      color: var(--md-bq-color, inherit);
     }
-
-    .search-all-btn:hover {
-      opacity: 0.9;
+    .nsh-md-code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      padding: 1px 5px;
+      border-radius: 5px;
+      background: var(--md-code-bg, rgba(128, 128, 128, 0.16));
     }
-
-    .search-list {
-      display: flex;
-      flex-direction: column;
-      padding: 10px 12px;
-      gap: 3px;
+    .nsh-md-codeblock {
+      margin: 8px 0;
+      border-radius: 10px;
+      border: 1px solid var(--md-pre-border, rgba(128, 128, 128, 0.25));
+      background: var(--md-pre-bg, rgba(128, 128, 128, 0.08));
+      overflow: hidden;
     }
-
-    .search-row {
+    .nsh-md-codebar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 9px 12px;
-      border-radius: 9px;
-      text-align: left;
-      transition: background 0.1s ease;
-    }
-
-    .search-row:hover,
-    .search-row.selected {
-      background: var(--nsh-hover);
-    }
-
-    .search-row-left {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-      flex: 1;
-    }
-
-    .search-row-icon {
-      color: var(--nsh-dim);
-      display: inline-flex;
-      flex-shrink: 0;
-    }
-
-    .search-row-text {
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-      flex: 1;
-      gap: 2px;
-    }
-
-    .search-row-title {
-      font-size: 13.5px;
-      color: var(--nsh-foreground);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .search-row-sub {
-      font-size: 12px;
-      color: var(--nsh-dim);
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .search-row-tag {
+      padding: 4px 10px;
       font-size: 11px;
-      color: var(--nsh-dim);
-      padding: 2px 7px;
-      border-radius: 6px;
-      background: var(--nsh-surface);
-      border: 1px solid var(--nsh-border);
-      flex-shrink: 0;
+      opacity: 0.8;
+      border-bottom: 1px solid var(--md-pre-border, rgba(128, 128, 128, 0.18));
+    }
+    .nsh-md-lang {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      text-transform: lowercase;
+    }
+    .nsh-md-copy {
+      border: 0;
+      background: transparent;
+      color: inherit;
+      font-size: 11px;
+      cursor: pointer;
+      padding: 2px 6px;
+      border-radius: 4px;
+      margin-left: auto;
+    }
+    .nsh-md-copy:hover {
+      background: rgba(128, 128, 128, 0.18);
+    }
+    .nsh-md-pre {
+      margin: 0;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12.5px;
+      line-height: 20px;
+    }
+    .nsh-md-link {
+      color: var(--md-link-color, #d97757);
+      text-decoration: underline;
     }
 
-    .search-footer {
+    /* Mod 加载态与错误边界 */
+    .nsh-mod-status {
+      flex: 1;
       display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      padding: 10px 18px;
-      border-top: 1px solid var(--nsh-border);
-      flex-shrink: 0;
-      font-size: 12px;
-      color: var(--nsh-dim);
-    }
-
-    .search-footer-left {
-      display: flex;
-      align-items: center;
-      gap: 16px;
-      flex-wrap: wrap;
-    }
-
-    .hint-btn {
-      display: inline-flex;
-      align-items: center;
-      gap: 6px;
-      font-size: 12px;
-      color: var(--nsh-dim);
-      transition: color 0.12s ease;
-    }
-
-    .hint-btn:hover {
-      color: var(--nsh-foreground);
-    }
-
-    .kbd-group {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-    }
-
-    .kbd {
-      display: inline-flex;
+      flex-direction: column;
       align-items: center;
       justify-content: center;
-      min-width: 20px;
-      height: 20px;
-      padding: 0 5px;
-      border-radius: 5px;
-      border: 1px solid var(--nsh-border);
-      background: rgba(255, 255, 255, 0.04);
-      font-size: 11px;
-      line-height: 1;
-      color: var(--nsh-muted);
+      padding: 24px;
+      gap: 10px;
+      color: #a7a6a1;
+      font-size: 13px;
+    }
+    .nsh-mod-error {
+      width: 100%;
+      max-width: 560px;
+      padding: 16px;
+      border-radius: 12px;
+      border: 1px solid rgba(248, 113, 113, 0.4);
+      background: rgba(248, 113, 113, 0.08);
+      color: #fca5a5;
+      font-size: 12.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+    .nsh-mod-error pre {
+      margin: 0;
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 11.5px;
+      opacity: 0.9;
     }
   </style>
 </head>
 <body>
-  <div id="root"></div>
+  <div id="root"><div class="nsh-mod-status">Loading mod…</div></div>
 
   <script>
-    const q = new URLSearchParams(location.search);
-    const instanceId = q.get("instanceId") || "block";
-    const modName = q.get("mod") || "chatbox";
+    (function bootstrapModFrame() {
+      const RUNTIME_SOURCES = /*__NSH_RUNTIME_SOURCES__*/;
+      const qs = new URLSearchParams(location.search);
+      const instanceId = qs.get("instanceId") || "default";
+      const modName = qs.get("mod") || "";
+      const rootEl = document.getElementById("root");
 
-    let seq = 0;
-    const pending = new Map();
-    const listeners = new Map();
+      // 1. 构建帧内 Blob ESM 运行时（零外部网络请求，完全兼容 sandbox="allow-scripts"）
+      function makeBlobUrl(code) {
+        return URL.createObjectURL(new Blob([code], { type: "text/javascript;charset=utf-8" }));
+      }
 
-    const host = {
-      call(method, data = {}) {
-        return new Promise((resolve, reject) => {
-          const callId = `${instanceId}-${++seq}`;
-          pending.set(callId, { resolve, reject });
-          parent.postMessage({ type: "nsh:host:call", callId, instanceId, modName, method, data }, "*");
+      function rewriteRelativeImports(code, map) {
+        return code.replace(/((?:from|import)\s*)(["'])(\.\/[^"']+)\2/g, (full, kw, q, spec) => {
+          return map[spec] ? `${kw}${q}${map[spec]}${q}` : full;
         });
-      },
-      on(name, cb) {
-        if (!listeners.has(name)) listeners.set(name, new Set());
-        listeners.get(name).add(cb);
       }
-    };
 
-    function applyThemeTokens(resolved) {
-      if (!resolved?.tokens) return;
-      const rootStyle = document.documentElement.style;
-      for (const [k, v] of Object.entries(resolved.tokens)) {
-        if (typeof v === "string") rootStyle.setProperty(`--nsh-${k}`, v);
-      }
-    }
+      const reactiveUrl = makeBlobUrl(RUNTIME_SOURCES["reactive.js"]);
+      const tailwindUrl = makeBlobUrl(RUNTIME_SOURCES["tailwind.js"]);
+      const nshRtUrl = makeBlobUrl(
+        rewriteRelativeImports(RUNTIME_SOURCES["nsh-rt.js"], {
+          "./reactive.js": reactiveUrl,
+          "./tailwind.js": tailwindUrl,
+        })
+      );
+      const nshUrl = makeBlobUrl(
+        rewriteRelativeImports(RUNTIME_SOURCES["nsh.js"], {
+          "./reactive.js": reactiveUrl,
+          "./nsh-rt.js": nshRtUrl,
+        })
+      );
+      const nshBaseUrl = makeBlobUrl(
+        rewriteRelativeImports(RUNTIME_SOURCES["nsh-base.js"], {
+          "./reactive.js": reactiveUrl,
+          "./nsh-rt.js": nshRtUrl,
+          "./tailwind.js": tailwindUrl,
+        })
+      );
 
-    function applySettingsCss(s) {
-      if (!s) return;
-      if (s.font_size) document.documentElement.style.setProperty("--nsh-font-size", `${s.font_size}px`);
-      if (s.line_height) document.documentElement.style.setProperty("--nsh-line-height", String(s.line_height));
-    }
-
-    const DEFAULT_GLOBAL_KEYS = {
-      "mod+k": ["frame.open", { screen: "search" }],
-      "mod+shift+p": ["frame.open", { screen: "palette" }],
-      "mod+,": ["frame.open", { screen: "settings" }],
-      "mod+b": ["layout.toggle", { id: "sidebar" }]
-    };
-
-    let globalKeyMap = { ...DEFAULT_GLOBAL_KEYS };
-    let activeFrameScreen = null;
-
-    function normalizeKeyName(e) {
-      const code = e.code || "";
-      if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
-      if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
-      const codeMap = {
-        Comma: ",",
-        Period: ".",
-        Slash: "/",
-        Backslash: "\\",
-        Semicolon: ";",
-        Quote: "'",
-        BracketLeft: "[",
-        BracketRight: "]",
-        Minus: "-",
-        Equal: "=",
-        Backquote: "`",
-        Space: "space",
-        Escape: "escape",
-        Tab: "tab",
-        Enter: "enter",
-        ArrowLeft: "arrowleft",
-        ArrowRight: "arrowright",
-        ArrowUp: "arrowup",
-        ArrowDown: "arrowdown"
+      const PUBLIC_SPECIFIERS = {
+        "nsh:rt": nshRtUrl,
+        nsh: nshUrl,
+        "nsh/base": nshBaseUrl,
       };
-      if (codeMap[code]) return codeMap[code];
-      const key = (e.key || "").toLowerCase();
-      if (!key || ["meta", "control", "alt", "shift", "process", "dead", "unidentified"].includes(key)) return null;
-      return key;
-    }
 
-    function formatKeyChord(e) {
-      const parts = [];
-      if (e.metaKey || e.ctrlKey) parts.push("mod");
-      if (e.altKey) parts.push("alt");
-      if (e.shiftKey) parts.push("shift");
-      const key = normalizeKeyName(e);
-      if (!key) return null;
-      parts.push(key);
-      return parts.join("+");
-    }
-
-    window.addEventListener("message", (ev) => {
-      const m = ev.data;
-      if (!m) return;
-      if (m.type === "nsh:host:reply" && pending.has(m.callId)) {
-        const { resolve, reject } = pending.get(m.callId);
-        pending.delete(m.callId);
-        m.ok ? resolve(m.data) : reject(m.error);
-      } else if (m.type === "nsh:host:event") {
-        if (m.name === "v1.theme.changed") applyThemeTokens(m.payload);
-        if (m.name === "v1.settings.changed") applySettingsCss(m.payload);
-        if (m.name === "v1.keys.changed" && m.payload?.global) {
-          globalKeyMap = { ...DEFAULT_GLOBAL_KEYS, ...m.payload.global };
-        }
-        if (m.name === "v1.state.changed") {
-          activeFrameScreen = m.payload?.active_frame_screen || null;
-        }
-        listeners.get(m.name)?.forEach((cb) => cb(m.payload));
-      }
-    });
-
-    // Capture-phase global shortcut bridge from inside sandboxed iframes
-    window.addEventListener("keydown", (e) => {
-      const isEsc = e.key === "Escape" || e.code === "Escape";
-      if (isEsc && (activeFrameScreen || modName.startsWith("frame/"))) {
-        e.preventDefault();
-        e.stopPropagation();
-        parent.postMessage({ type: "nsh:host:keydown", chord: "escape", key: "Escape", code: "Escape" }, "*");
-        return;
-      }
-
-      const chord = formatKeyChord(e);
-      if (chord) {
-        const hasMatch = Object.keys(globalKeyMap).some((k) => k.toLowerCase() === chord);
-        if (hasMatch) {
-          e.preventDefault();
-          e.stopPropagation();
-          if (!e.repeat) {
-            parent.postMessage({ type: "nsh:host:keydown", chord, key: e.key, code: e.code }, "*");
+      function rewriteModImports(jsCode) {
+        return jsCode.replace(
+          /((?:from|import)\s*)(["'])(nsh:rt|nsh|nsh\/base)\2/g,
+          (full, kw, q, spec) => {
+            const target = PUBLIC_SPECIFIERS[spec];
+            return target ? `${kw}${q}${target}${q}` : full;
           }
-          return;
+        );
+      }
+
+      // 2. Host Bridge（与父壳 index.html 通过 postMessage 通信）
+      const pendingCalls = new Map();
+      const eventHandlers = new Map();
+      const latestEventPayload = new Map();
+      let callSeq = 0;
+      let currentDisposer = null;
+      let currentParams = {};
+
+      function cleanupCurrentMod() {
+        if (typeof currentDisposer === "function") {
+          try {
+            currentDisposer();
+          } catch (err) {
+            console.error("[mod-frame] dispose error:", err);
+          }
+        }
+        currentDisposer = null;
+        eventHandlers.clear();
+        // 清理残留的 Select 浮层
+        for (const el of document.querySelectorAll(".nsh-select-popup")) {
+          el.remove();
         }
       }
 
-      // If a frame overlay (e.g. search) is open while focus is still in sidebar/chatbox, relay modal keys
-      if (activeFrameScreen && modName !== `frame/${activeFrameScreen}`) {
-        const relayKey = e.code === "Slash" ? "/" : e.key;
-        if (["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "/", "Enter"].includes(relayKey)) {
-          e.preventDefault();
-          e.stopPropagation();
-          parent.postMessage({ type: "nsh:host:framekey", key: relayKey, code: e.code }, "*");
-        }
-      }
-    }, true);
-
-    const run = (name, args = {}) => host.call("v1.command.run", { name, args });
-    const root = document.getElementById("root");
-
-    function escapeHtml(str) {
-      return String(str ?? "")
-        .replace(/&/g, "&amp;")
-        .replace(/</g, "&lt;")
-        .replace(/>/g, "&gt;")
-        .replace(/"/g, "&quot;");
-    }
-
-    const ICONS = {
-      menu: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>`,
-      sidebar: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
-      back: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>`,
-      forward: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`,
-      chatMode: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>`,
-      codeMode: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="8 6 2 12 8 18"/><polyline points="16 6 22 12 16 18"/><line x1="14" y1="4" x2="10" y2="20"/></svg>`,
-      plus: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`,
-      search: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="20" y1="20" x2="16.2" y2="16.2"/></svg>`,
-      projects: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="7" width="18" height="13" rx="2"/><path d="M5 7V5a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v2"/><line x1="9" y1="12" x2="15" y2="12"/></svg>`,
-      artifacts: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="8" y="4" width="12" height="14" rx="2"/><path d="M16 18v2a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2h2"/></svg>`,
-      scheduled: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15.5 14"/></svg>`,
-      plugins: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22v-5"/><path d="M9 8V2"/><path d="M15 8V2"/><path d="M18 8v4a6 6 0 0 1-12 0V8z"/></svg>`,
-      chevronDown: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>`,
-      chevronRight: `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>`,
-      arrowUp: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>`,
-      arrowDown: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="6 13 12 19 18 13"/></svg>`,
-      stop: `<svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor"><rect x="5" y="5" width="14" height="14" rx="2.5"/></svg>`,
-      close: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`,
-      dots: `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="1.6"/><circle cx="12" cy="12" r="1.6"/><circle cx="19" cy="12" r="1.6"/></svg>`,
-      listCheck: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><line x1="9" y1="7" x2="20" y2="7"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="17" x2="20" y2="17"/><circle cx="4.5" cy="7" r="1" fill="currentColor"/><circle cx="4.5" cy="12" r="1" fill="currentColor"/><circle cx="4.5" cy="17" r="1" fill="currentColor"/></svg>`,
-      panelRight: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>`,
-      monitor: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2"/><line x1="8" y1="20" x2="16" y2="20"/><line x1="12" y1="16" x2="12" y2="20"/></svg>`,
-      folder: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>`,
-      gitBranch: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7"/><path d="M18 8.5a6 6 0 0 1-6 6H6"/></svg>`,
-      fileText: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M14 3H6a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V9z"/><polyline points="14 3 14 9 20 9"/><line x1="8" y1="13" x2="16" y2="13"/><line x1="8" y1="17" x2="13" y2="17"/></svg>`,
-      memory: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M12 5a3 3 0 0 0-5.9.8A3 3 0 0 0 5 11.5a3 3 0 0 0 1.2 5.4A3 3 0 0 0 12 19a3 3 0 0 0 5.8-2.1A3 3 0 0 0 19 11.5a3 3 0 0 0-1.1-5.7A3 3 0 0 0 12 5z"/><line x1="12" y1="5" x2="12" y2="19"/></svg>`,
-      diff: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2.5"/><line x1="12" y1="8" x2="12" y2="13"/><line x1="9.5" y1="10.5" x2="14.5" y2="10.5"/><line x1="9.5" y1="16" x2="14.5" y2="16"/></svg>`,
-      copy: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
-      check: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>`,
-      spark: `<svg viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.3" stroke-linecap="round"><line x1="16" y1="3" x2="16" y2="11.5"/><line x1="16" y1="20.5" x2="16" y2="29"/><line x1="3" y1="16" x2="11.5" y2="16"/><line x1="20.5" y1="16" x2="29" y2="16"/><line x1="6.8" y1="6.8" x2="12.8" y2="12.8"/><line x1="19.2" y1="19.2" x2="25.2" y2="25.2"/><line x1="25.2" y1="6.8" x2="19.2" y2="12.8"/><line x1="12.8" y1="19.2" x2="6.8" y2="25.2"/><line x1="10.2" y1="4.4" x2="13.8" y2="12"/><line x1="18.2" y1="20" x2="21.8" y2="27.6"/><line x1="4.4" y1="21.8" x2="12" y2="18.2"/><line x1="20" y1="13.8" x2="27.6" y2="10.2"/></svg>`
-    };
-
-    /* ================================================================
-       1. SIDEBAR MOD
-       ================================================================ */
-    if (modName === "sidebar") {
-      root.innerHTML = `
-        <div class="sb">
-          <div class="sb-top">
-            <div class="sb-top-left">
-              <button class="icon-btn" id="sb-menu-btn" title="Command Palette (⌘⇧P)">${ICONS.menu}</button>
-              <button class="icon-btn" id="sb-toggle-btn" title="Toggle Sidebar (⌘B)">${ICONS.sidebar}</button>
-              <button class="icon-btn dim" id="sb-back-btn" title="Back" disabled>${ICONS.back}</button>
-              <button class="icon-btn dim" id="sb-fwd-btn" title="Forward" disabled>${ICONS.forward}</button>
-            </div>
-            <div class="mode-switch">
-              <button class="mode-btn active" id="mode-chat" title="Chat Mode">${ICONS.chatMode}</button>
-              <button class="mode-btn" id="mode-code" title="Code Mode">${ICONS.codeMode}</button>
-            </div>
-          </div>
-
-          <div class="sb-nav">
-            <button class="sb-new-btn" id="nav-new">${ICONS.plus}<span>New</span></button>
-            <button class="sb-nav-item" id="nav-search">${ICONS.search}<span>Search</span></button>
-            <button class="sb-nav-item" id="nav-projects">${ICONS.projects}<span>Projects</span></button>
-            <button class="sb-nav-item" id="nav-artifacts">${ICONS.artifacts}<span>Artifacts</span></button>
-            <button class="sb-nav-item" id="nav-scheduled">${ICONS.scheduled}<span>Scheduled</span></button>
-            <button class="sb-nav-item" id="nav-plugins">${ICONS.plugins}<span>Plugins</span></button>
-          </div>
-
-          <div class="sb-panel" id="panel-projects">
-            <div style="display:flex;gap:6px">
-              <input class="sb-input" id="proj-name-input" placeholder="New project name..." />
-              <button class="sb-mini-btn" id="proj-add-btn">Add</button>
-            </div>
-            <div id="proj-list" style="display:flex;flex-direction:column;gap:3px;max-height:130px;overflow:auto"></div>
-          </div>
-
-          <div class="sb-recents">
-            <button class="sb-recents-head" id="recents-toggle">
-              <span>Recents</span>
-              <span id="recents-chev">${ICONS.chevronDown}</span>
-            </button>
-            <button class="sb-view-all" id="recents-view-all">View all</button>
-            <div id="recents-body">
-              <div class="sb-empty">Sessions you start will show up here.</div>
-            </div>
-          </div>
-
-          <div class="sb-footer">
-            <div class="sb-menu" id="user-menu">
-              <button class="menu-item" id="um-settings"><span>Settings</span><span class="menu-item-dim">⌘,</span></button>
-              <button class="menu-item" id="um-palette"><span>Command Palette</span><span class="menu-item-dim">⌘⇧P</span></button>
-              <button class="menu-item" id="um-theme"><span>Toggle Light / Dark</span><span class="menu-item-dim" id="um-theme-label">night</span></button>
-            </div>
-            <button class="sb-user-btn" id="user-btn">
-              <div class="sb-user-left">
-                <span class="sb-avatar">E</span>
-                <span class="sb-username">ewe</span>
-              </div>
-              <span style="color:var(--nsh-dim);display:inline-flex">${ICONS.chevronDown}</span>
-            </button>
-          </div>
-        </div>
-      `;
-
-      let sessions = [];
-      let activeConversationId = "";
-      let projects = [];
-      let recentsExpanded = true;
-      let projectsOpen = false;
-      const navHistory = [];
-      let navCursor = -1;
-
-      const pushHistory = (id) => {
-        if (!id) return;
-        if (navHistory[navCursor] === id) return;
-        navHistory.splice(navCursor + 1);
-        navHistory.push(id);
-        navCursor = navHistory.length - 1;
-        updateHistoryButtons();
-      };
-
-      const updateHistoryButtons = () => {
-        document.getElementById("sb-back-btn").disabled = navCursor <= 0;
-        document.getElementById("sb-fwd-btn").disabled = navCursor < 0 || navCursor >= navHistory.length - 1;
-      };
-
-      const renderRecents = () => {
-        const body = document.getElementById("recents-body");
-        document.getElementById("recents-chev").innerHTML = recentsExpanded ? ICONS.chevronDown : ICONS.chevronRight;
-        if (!recentsExpanded) {
-          body.innerHTML = "";
-          return;
-        }
-        if (sessions.length === 0) {
-          body.innerHTML = `<div class="sb-empty">Sessions you start will show up here.</div>`;
-          return;
-        }
-
-        const list = document.createElement("div");
-        list.className = "sb-session-list";
-        sessions.forEach((s) => {
-          const item = document.createElement("div");
-          item.className = `sb-session${s.id === activeConversationId ? " active" : ""}`;
-          const title = document.createElement("span");
-          title.className = "sb-session-title";
-          title.textContent = s.title || s.id;
-          const del = document.createElement("button");
-          del.className = "sb-session-del";
-          del.title = "Delete session";
-          del.textContent = "×";
-          del.onclick = async (ev) => {
-            ev.stopPropagation();
-            const res = await host.call("v1.agent.delete", { conversationId: s.id });
-            applyAgentState(res);
-          };
-          item.onclick = async () => {
-            pushHistory(s.id);
-            const res = await host.call("v1.agent.active.set", { conversationId: s.id });
-            applyAgentState(res);
-          };
-          item.append(title, del);
-          list.appendChild(item);
-        });
-        body.innerHTML = "";
-        body.appendChild(list);
-      };
-
-      const renderProjects = () => {
-        const box = document.getElementById("proj-list");
-        if (projects.length === 0) {
-          box.innerHTML = `<div class="sb-empty" style="margin-top:2px">No projects yet.</div>`;
-          return;
-        }
-        box.innerHTML = "";
-        projects.forEach((p) => {
-          const row = document.createElement("button");
-          row.className = "menu-item";
-          row.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${escapeHtml(p.workspace_path || "")}</span>`;
-          row.onclick = async () => {
-            const res = await host.call("v1.agent.active.set", { conversationId: null, projectId: p.id });
-            applyAgentState(res);
-          };
-          box.appendChild(row);
-        });
-      };
-
-      const applyAgentState = (payload) => {
-        if (!payload) return;
-        if (typeof payload.activeConversationId === "string") {
-          activeConversationId = payload.activeConversationId;
-          pushHistory(activeConversationId);
-        }
-        if (Array.isArray(payload.sessions)) {
-          sessions = payload.sessions;
-        }
-        renderRecents();
-      };
-
-      document.getElementById("sb-menu-btn").onclick = () => run("frame.open", { screen: "palette" });
-      document.getElementById("sb-toggle-btn").onclick = () => run("layout.toggle", { id: "sidebar" });
-
-      document.getElementById("sb-back-btn").onclick = async () => {
-        if (navCursor <= 0) return;
-        navCursor -= 1;
-        updateHistoryButtons();
-        const res = await host.call("v1.agent.active.set", { conversationId: navHistory[navCursor] });
-        applyAgentState(res);
-      };
-      document.getElementById("sb-fwd-btn").onclick = async () => {
-        if (navCursor >= navHistory.length - 1) return;
-        navCursor += 1;
-        updateHistoryButtons();
-        const res = await host.call("v1.agent.active.set", { conversationId: navHistory[navCursor] });
-        applyAgentState(res);
-      };
-
-      document.getElementById("mode-chat").onclick = () => {
-        document.getElementById("mode-chat").classList.add("active");
-        document.getElementById("mode-code").classList.remove("active");
-      };
-      document.getElementById("mode-code").onclick = () => {
-        document.getElementById("mode-code").classList.add("active");
-        document.getElementById("mode-chat").classList.remove("active");
-      };
-
-      document.getElementById("nav-new").onclick = async () => {
-        const res = await host.call("v1.agent.active.set", { conversationId: null });
-        applyAgentState(res);
-      };
-
-      document.getElementById("nav-search").onclick = () => {
-        run("frame.open", { screen: "search" });
-      };
-
-      document.getElementById("nav-projects").onclick = () => {
-        projectsOpen = !projectsOpen;
-        document.getElementById("panel-projects").classList.toggle("open", projectsOpen);
-        document.getElementById("nav-projects").classList.toggle("active", projectsOpen);
-        if (projectsOpen) renderProjects();
-      };
-
-      const createProject = async () => {
-        const input = document.getElementById("proj-name-input");
-        const name = input.value.trim();
-        if (!name) return;
-        await host.call("v1.projects.upsert", {
-          id: `proj-${Date.now()}`,
-          name,
-          description: "",
-          instructions: ""
-        });
-        input.value = "";
-        const list = await host.call("v1.projects.list", {});
-        if (Array.isArray(list)) {
-          projects = list;
-          renderProjects();
-        }
-      };
-
-      document.getElementById("proj-add-btn").onclick = createProject;
-      document.getElementById("proj-name-input").onkeydown = (e) => {
-        if (e.key === "Enter") createProject();
-      };
-
-      document.getElementById("recents-toggle").onclick = () => {
-        recentsExpanded = !recentsExpanded;
-        renderRecents();
-      };
-      document.getElementById("recents-view-all").onclick = () => {
-        run("frame.open", { screen: "search" });
-      };
-
-      const userMenu = document.getElementById("user-menu");
-      document.getElementById("user-btn").onclick = (e) => {
-        e.stopPropagation();
-        userMenu.classList.toggle("open");
-      };
-      document.addEventListener("click", () => userMenu.classList.remove("open"));
-      document.getElementById("um-settings").onclick = () => {
-        userMenu.classList.remove("open");
-        run("frame.open", { screen: "settings" });
-      };
-      document.getElementById("um-palette").onclick = () => {
-        userMenu.classList.remove("open");
-        run("frame.open", { screen: "palette" });
-      };
-      document.getElementById("um-theme").onclick = () => {
-        userMenu.classList.remove("open");
-        run("theme.toggle", {});
-      };
-
-      host.on("v1.agent.changed", applyAgentState);
-      host.on("v1.projects.changed", (list) => {
-        if (Array.isArray(list)) {
-          projects = list;
-          renderProjects();
-        }
-      });
-      host.on("v1.theme.changed", (t) => {
-        if (t?.name) document.getElementById("um-theme-label").textContent = t.name;
-      });
-
-      host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
-      host.call("v1.projects.list", {}).then((list) => {
-        if (Array.isArray(list)) {
-          projects = list;
-          renderProjects();
-        }
-      }).catch(() => {});
-    }
-
-    /* ================================================================
-       2. AGENT CHATBOX MOD
-       ================================================================ */
-    else if (modName === "chatbox") {
-      function getGreeting() {
-        const h = new Date().getHours();
-        if (h < 12) return "Good morning";
-        if (h < 18) return "Good afternoon";
-        return "Good evening";
-      }
-
-      function renderInlineMarkdown(escapedLine) {
-        const codes = [];
-        let out = escapedLine.replace(/`([^`]+)`/g, (_m, inner) => {
-          const idx = codes.length;
-          codes.push(`<code class="inline-code">${inner}</code>`);
-          return `\u0000C${idx}\u0000`;
-        });
-        out = out.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-        out = out.replace(/\u0000C(\d+)\u0000/g, (_m, idx) => codes[Number(idx)] || "");
-        return out;
-      }
-
-      function renderMarkdown(raw) {
-        const text = String(raw ?? "").replace(/\r\n/g, "\n");
-        const lines = text.split("\n");
-        const html = [];
-        let i = 0;
-
-        while (i < lines.length) {
-          const line = lines[i];
-
-          // Fenced code block
-          if (line.trim().startsWith("```")) {
-            const codeLines = [];
-            i += 1;
-            while (i < lines.length && !lines[i].trim().startsWith("```")) {
-              codeLines.push(lines[i]);
-              i += 1;
-            }
-            if (i < lines.length) i += 1;
-            const codeRaw = codeLines.join("\n");
-            html.push(
-              `<div class="code-block"><button class="code-copy-btn" data-copy="${encodeURIComponent(codeRaw)}" title="Copy">${ICONS.copy}</button><pre><code>${escapeHtml(codeRaw)}</code></pre></div>`
+      window.__EWE_NSH_BRIDGE__ = {
+        get params() {
+          return currentParams;
+        },
+        rootEl,
+        registerDisposer(fn) {
+          currentDisposer = fn;
+        },
+        call(method, data = {}) {
+          return new Promise((resolve, reject) => {
+            const callId = `${instanceId}:${++callSeq}`;
+            pendingCalls.set(callId, { resolve, reject });
+            parent.postMessage(
+              { type: "nsh:host:call", callId, instanceId, modName, method, data },
+              "*"
             );
-            continue;
+          });
+        },
+        on(name, handler) {
+          if (typeof handler !== "function") return () => {};
+          if (!eventHandlers.has(name)) eventHandlers.set(name, new Set());
+          eventHandlers.get(name).add(handler);
+          // 若在 Mod 订阅前已收到最新快照事件，异步回放一次避免首帧丢状态
+          if (latestEventPayload.has(name)) {
+            const payload = latestEventPayload.get(name);
+            queueMicrotask(() => {
+              if (eventHandlers.get(name)?.has(handler)) {
+                try {
+                  handler(payload);
+                } catch (err) {
+                  console.error(`[mod-frame] replay ${name} error:`, err);
+                }
+              }
+            });
           }
-
-          // Blank line
-          if (line.trim() === "") {
-            i += 1;
-            continue;
-          }
-
-          // Heading
-          const hMatch = line.match(/^(#{1,3})\s+(.+)$/);
-          if (hMatch) {
-            const level = hMatch[1].length;
-            html.push(`<h${level}>${renderInlineMarkdown(escapeHtml(hMatch[2]))}</h${level}>`);
-            i += 1;
-            continue;
-          }
-
-          // Blockquote
-          if (line.trim().startsWith(">")) {
-            const qLines = [];
-            while (i < lines.length && lines[i].trim().startsWith(">")) {
-              qLines.push(lines[i].trim().replace(/^>\s?/, ""));
-              i += 1;
-            }
-            html.push(`<blockquote>${qLines.map((l) => renderInlineMarkdown(escapeHtml(l))).join("<br/>")}</blockquote>`);
-            continue;
-          }
-
-          // Unordered list
-          if (/^\s*[-*•]\s+/.test(line)) {
-            const items = [];
-            while (i < lines.length && /^\s*[-*•]\s+/.test(lines[i])) {
-              items.push(lines[i].replace(/^\s*[-*•]\s+/, ""));
-              i += 1;
-            }
-            html.push(`<ul>${items.map((it) => `<li>${renderInlineMarkdown(escapeHtml(it))}</li>`).join("")}</ul>`);
-            continue;
-          }
-
-          // Ordered list
-          if (/^\s*\d+\.\s+/.test(line)) {
-            const items = [];
-            while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-              items.push(lines[i].replace(/^\s*\d+\.\s+/, ""));
-              i += 1;
-            }
-            html.push(`<ol>${items.map((it) => `<li>${renderInlineMarkdown(escapeHtml(it))}</li>`).join("")}</ol>`);
-            continue;
-          }
-
-          // Paragraph
-          const pLines = [];
-          while (
-            i < lines.length &&
-            lines[i].trim() !== "" &&
-            !lines[i].trim().startsWith("```") &&
-            !/^#{1,3}\s+/.test(lines[i]) &&
-            !lines[i].trim().startsWith(">") &&
-            !/^\s*[-*•]\s+/.test(lines[i]) &&
-            !/^\s*\d+\.\s+/.test(lines[i])
-          ) {
-            pLines.push(lines[i]);
-            i += 1;
-          }
-          html.push(`<p>${pLines.map((l) => renderInlineMarkdown(escapeHtml(l))).join("<br/>")}</p>`);
-        }
-
-        return html.join("");
-      }
-
-      const SLASH_COMMANDS = [
-        { cmd: "/clear", desc: "Start a new session" },
-        { cmd: "/model", desc: "Switch model or @bot" },
-        { cmd: "/project", desc: "Select or create project" },
-        { cmd: "/mode", desc: "Toggle Manual / Auto permission mode" },
-        { cmd: "/inspector", desc: "Toggle Environment / Context panel" },
-        { cmd: "/search", desc: "Open Search modal (⌘K)" },
-        { cmd: "/settings", desc: "Open Settings (⌘,)" }
-      ];
-
-      let conversation = {
-        id: "session-1",
-        title: "",
-        permission_mode: "manual",
-        branch: "main",
-        context_tokens: 0,
-        diff_added: 0,
-        diff_removed: 0,
-        messages: [],
-        pending_permissions: []
+          return () => {
+            eventHandlers.get(name)?.delete(handler);
+          };
+        },
       };
-      let projects = [];
-      let bots = [];
-      let machines = [{ machine_id: "local", name: "This computer", os: "", online: true, is_local: true }];
-      let localMachineId = "local";
-      let agentProfiles = [];
-      let selectedMachineId = null;
-      let selectedProfileId = null;
-      let selectedCwd = null;
-      let selectedProjectId = null;
-      let selectedBotTag = null;
-      let selectedModel = null;
-      let folderBrowsePath = null;
-      let folderBrowseParent = null;
-      let folderBrowseDirs = [];
-      let sidebarHidden = false;
-      let inspectorOpen = true;
-      let sending = false;
-      let openPopover = null; // "machine" | "agent" | "project" | "model" | "plus" | "sessionMenu" | null
-      let slashSelectedIndex = 0;
-      let renamingTitle = false;
-      let envInstructionsOpen = false;
-      let envMemoryOpen = false;
-      let envBranchOpen = false;
-      let envMemoryNote = "";
-      const expandedTraces = new Set();
-      const expandedSteps = new Set();
 
-      function summarizeToolSteps(steps) {
-        if (!Array.isArray(steps) || steps.length === 0) return "";
-        const order = [];
-        const counts = new Map();
-        let failed = 0;
-        let blocked = 0;
-
-        for (const st of steps) {
-          const kind = (st.kind || "command").toLowerCase();
-          if (!counts.has(kind)) {
-            counts.set(kind, 0);
-            order.push(kind);
-          }
-          counts.set(kind, counts.get(kind) + 1);
-          const status = (st.status || "done").toLowerCase();
-          if (status === "failed" || status === "error") failed += 1;
-          else if (status === "blocked") blocked += 1;
-        }
-
-        const phraseFor = (kind, n) => {
-          switch (kind) {
-            case "command": return n === 1 ? "ran a command" : `ran ${n} commands`;
-            case "skill": return n === 1 ? "ran a skill" : `ran skill ${n} times`;
-            case "subagent": return n === 1 ? "ran a subagent" : `ran ${n} subagents`;
-            case "fetch": return n === 1 ? "fetched a page" : `fetched ${n} pages`;
-            case "search_files": return "searched for files";
-            case "search_text": return "searched code";
-            case "search_web": return "searched the web";
-            case "read": return n === 1 ? "read a file" : `read ${n} files`;
-            case "edit": return n === 1 ? "edited a file" : `edited ${n} files`;
-            default: return n === 1 ? "ran an action" : `ran ${n} actions`;
-          }
-        };
-
-        const primaryKinds = order.slice(0, 3);
-        const restKinds = order.slice(3);
-        const phrases = primaryKinds.map((k) => phraseFor(k, counts.get(k)));
-        if (restKinds.length > 0) {
-          const restTotal = restKinds.reduce((sum, k) => sum + counts.get(k), 0);
-          phrases.push(`and ${restTotal} more action${restTotal > 1 ? "s" : ""}`);
-        }
-
-        let summary = phrases.join(", ");
-        if (failed > 0) summary += `, ${failed} failed`;
-        if (blocked > 0) summary += `, ${blocked} blocked`;
-        return summary ? summary.charAt(0).toUpperCase() + summary.slice(1) : "";
+      function renderError(title, err) {
+        const detail = err?.stack || err?.message || String(err);
+        rootEl.innerHTML = "";
+        const wrap = document.createElement("div");
+        wrap.className = "nsh-mod-status";
+        const card = document.createElement("div");
+        card.className = "nsh-mod-error";
+        const heading = document.createElement("strong");
+        heading.textContent = title;
+        const pre = document.createElement("pre");
+        pre.textContent = detail;
+        card.appendChild(heading);
+        card.appendChild(pre);
+        wrap.appendChild(card);
+        rootEl.appendChild(wrap);
       }
 
-      function highlightShellCommand(cmd) {
-        const tokens = String(cmd ?? "").match(/'[^']*'|"[^"]*"|\S+|\s+/g) || [];
-        let seenBinary = false;
-        return tokens
-          .map((tok) => {
-            if (/^\s+$/.test(tok)) return tok;
-            const esc = escapeHtml(tok);
-            if ((tok.startsWith("'") && tok.endsWith("'")) || (tok.startsWith('"') && tok.endsWith('"'))) {
-              return `<span class="sh-str">${esc}</span>`;
-            }
-            if (!seenBinary) {
-              seenBinary = true;
-              return `<span class="sh-bin">${esc}</span>`;
-            }
-            if (tok.startsWith("-")) {
-              const eqIdx = tok.indexOf("=");
-              if (eqIdx > 0) {
-                const flagPart = escapeHtml(tok.slice(0, eqIdx + 1));
-                const valPart = tok.slice(eqIdx + 1);
-                const valHtml = (valPart.startsWith("'") || valPart.startsWith('"'))
-                  ? `<span class="sh-str">${escapeHtml(valPart)}</span>`
-                  : `<span class="sh-arg">${escapeHtml(valPart)}</span>`;
-                return `<span class="sh-flag">${flagPart}</span>${valHtml}`;
-              }
-              return `<span class="sh-flag">${esc}</span>`;
-            }
-            if (/^\d+$/.test(tok)) {
-              return `<span class="sh-num">${esc}</span>`;
-            }
-            return `<span class="sh-arg">${esc}</span>`;
-          })
-          .join("");
-      }
+      let loadToken = 0;
+      async function loadModBundle(msg) {
+        const myToken = ++loadToken;
+        cleanupCurrentMod();
+        currentParams = msg.params && typeof msg.params === "object" ? msg.params : {};
+        rootEl.innerHTML = "";
 
-      function renderToolTraceGroup(convId, msgId, steps) {
-        const frag = document.createDocumentFragment();
-        const traceKey = `${convId}:${msgId}`;
-        const isOpen = expandedTraces.has(traceKey);
-        const summaryText = summarizeToolSteps(steps);
-
-        const toggle = document.createElement("button");
-        toggle.className = "trace-toggle";
-        toggle.innerHTML = `<span>${escapeHtml(summaryText)}</span><span class="trace-chev">${isOpen ? ICONS.chevronDown : ICONS.chevronRight}</span>`;
-
-        const traceBox = document.createElement("div");
-        traceBox.className = `trace-list${isOpen ? " open" : ""}`;
-
-        steps.forEach((st, idx) => {
-          const stepKey = `${traceKey}:${idx}`;
-          const status = (st.status || "done").toLowerCase();
-          const hasExpandable = Boolean(st.command || st.output || st.detail);
-          const stepOpen = hasExpandable && expandedSteps.has(stepKey);
-
-          const itemEl = document.createElement("div");
-          itemEl.className = `trace-step-item${stepOpen ? " expanded" : ""}${hasExpandable ? " has-panel" : ""}${status === "failed" || status === "error" ? " status-failed" : ""}`;
-
-          const headEl = document.createElement(hasExpandable ? "button" : "div");
-          headEl.className = `trace-step-head ${hasExpandable ? "clickable" : "static"}`;
-
-          const renderHeadHtml = (openNow) => {
-            const parts = [];
-            const hasTarget = Boolean(st.target && st.target.trim().length > 0);
-            parts.push(`<span class="trace-verb${hasTarget ? "" : " standalone"}">${escapeHtml(st.label)}</span>`);
-            if (hasTarget) {
-              parts.push(`<span class="trace-target">${escapeHtml(st.target)}</span>`);
-            }
-            if (st.meta && st.meta.trim().length > 0) {
-              const metaStr = st.meta.trim();
-              const formattedMeta = metaStr.startsWith("(") ? metaStr : `· ${metaStr}`;
-              parts.push(`<span class="trace-meta">${escapeHtml(formattedMeta)}</span>`);
-            }
-            if (status === "failed" || status === "error") {
-              parts.push(`<span class="trace-status-failed">Failed</span>`);
-            } else if (status === "blocked") {
-              parts.push(`<span class="trace-status-blocked">Blocked</span>`);
-            } else if (status === "running") {
-              parts.push(`<span class="trace-status-running"><i class="cb-dot"></i>Running</span>`);
-            }
-            if (hasExpandable) {
-              parts.push(`<span class="trace-chev">${openNow ? ICONS.chevronDown : ICONS.chevronRight}</span>`);
-            }
-            return parts.join("");
-          };
-
-          headEl.innerHTML = renderHeadHtml(stepOpen);
-          itemEl.appendChild(headEl);
-
-          if (hasExpandable) {
-            const bodyEl = document.createElement("div");
-            bodyEl.className = "trace-step-body";
-
-            if (st.command) {
-              const cmdBar = document.createElement("div");
-              cmdBar.className = "trace-cmd-bar";
-              cmdBar.innerHTML = `<span class="trace-cmd-prompt">$</span><code>${highlightShellCommand(st.command)}</code><button class="trace-cmd-copy" title="Copy command">${ICONS.copy}</button>`;
-              const copyBtn = cmdBar.querySelector(".trace-cmd-copy");
-              copyBtn.onclick = (e) => {
-                e.stopPropagation();
-                navigator.clipboard?.writeText(st.command).catch(() => {});
-                copyBtn.innerHTML = ICONS.check;
-                setTimeout(() => { copyBtn.innerHTML = ICONS.copy; }, 1400);
-              };
-              bodyEl.appendChild(cmdBar);
-            }
-
-            if (st.output) {
-              const outWrap = document.createElement("div");
-              const lineCount = st.output.split("\n").length;
-              outWrap.className = `trace-output-wrap${lineCount > 10 ? " scrollable" : ""}`;
-              const pre = document.createElement("pre");
-              pre.className = "trace-output";
-              pre.textContent = st.output;
-              outWrap.appendChild(pre);
-              bodyEl.appendChild(outWrap);
-            } else if (st.detail) {
-              const det = document.createElement("div");
-              det.className = "trace-detail-text";
-              det.textContent = st.detail;
-              bodyEl.appendChild(det);
-            }
-
-            itemEl.appendChild(bodyEl);
-
-            headEl.onclick = () => {
-              if (expandedSteps.has(stepKey)) expandedSteps.delete(stepKey);
-              else expandedSteps.add(stepKey);
-              const openNow = expandedSteps.has(stepKey);
-              itemEl.classList.toggle("expanded", openNow);
-              headEl.innerHTML = renderHeadHtml(openNow);
-            };
-          }
-
-          traceBox.appendChild(itemEl);
-        });
-
-        toggle.onclick = () => {
-          if (expandedTraces.has(traceKey)) expandedTraces.delete(traceKey);
-          else expandedTraces.add(traceKey);
-          const openNow = expandedTraces.has(traceKey);
-          traceBox.classList.toggle("open", openNow);
-          toggle.innerHTML = `<span>${escapeHtml(summaryText)}</span><span class="trace-chev">${openNow ? ICONS.chevronDown : ICONS.chevronRight}</span>`;
-        };
-
-        frag.append(toggle, traceBox);
-        return frag;
-      }
-
-      root.innerHTML = `
-        <div class="cb">
-          <div class="cb-topbar" id="cb-topbar" style="display:none">
-            <div class="cb-topbar-left">
-              <button class="icon-btn" id="cb-open-sidebar" title="Show Sidebar (⌘B)" style="display:none">${ICONS.sidebar}</button>
-              <span class="cb-title" id="cb-session-title"></span>
-              <input class="cb-title-input" id="cb-title-input" style="display:none" />
-              <button class="icon-btn" id="cb-more-btn" title="Session actions" style="display:none">${ICONS.dots}</button>
-              <span class="cb-badge" id="cb-status-badge" style="display:none"><i class="cb-dot"></i><span id="cb-status-text">Working</span></span>
-            </div>
-            <div class="cb-topbar-right">
-              <button class="icon-btn" id="cb-tasks-btn" title="Context & Tasks" style="display:none">${ICONS.listCheck}</button>
-              <button class="icon-btn active" id="cb-inspector-btn" title="Toggle Inspector Panel" style="display:none">${ICONS.panelRight}</button>
-            </div>
-            <div class="popover" id="pop-session-menu" style="left:16px;top:40px"></div>
-          </div>
-
-          <div class="cb-welcome" id="cb-welcome">
-            <div class="cb-welcome-inner">
-              <div class="cb-greeting">
-                <span class="cb-greeting-icon">${ICONS.spark}</span>
-                <h1 class="cb-greeting-text" id="cb-greeting-text">${getGreeting()}</h1>
-              </div>
-              <div id="composer-slot-welcome" style="width:100%"></div>
-            </div>
-          </div>
-
-          <div class="cb-active-split" id="cb-active-split" style="display:none">
-            <div class="cb-thread-col">
-              <div class="cb-messages" id="cb-messages">
-                <div class="cb-messages-inner" id="cb-messages-inner"></div>
-              </div>
-              <button class="scroll-bottom-btn" id="cb-scroll-bottom" title="Scroll to bottom">${ICONS.arrowDown}</button>
-              <div class="cb-dock" id="composer-slot-dock"></div>
-            </div>
-
-            <aside class="cb-inspector" id="cb-inspector">
-              <div class="insp-section">
-                <div class="insp-heading">Environment</div>
-                <div class="insp-row">
-                  <div class="insp-row-btn" style="cursor:default">
-                    <span class="insp-icon">${ICONS.monitor}</span>
-                    <span class="insp-label" id="insp-machine-text">This computer</span>
-                  </div>
-                  <button class="insp-link" id="insp-save-env">Save</button>
-                </div>
-
-                <div class="insp-row">
-                  <button class="insp-row-btn" id="insp-project-btn" title="Change project or folder">
-                    <span class="insp-icon">${ICONS.folder}</span>
-                    <span class="insp-label" id="insp-project-text">Select folder</span>
-                  </button>
-                </div>
-
-                <div class="insp-row">
-                  <button class="insp-row-btn" id="insp-branch-btn" title="Set git branch">
-                    <span class="insp-icon">${ICONS.gitBranch}</span>
-                    <span class="insp-label" id="insp-branch-text">main</span>
-                  </button>
-                </div>
-                <div class="insp-subpanel" id="insp-branch-panel">
-                  <input class="sb-input" id="insp-branch-input" placeholder="Branch name..." />
-                  <button class="insp-action-btn" id="insp-branch-save">Update branch</button>
-                </div>
-
-                <div class="insp-row">
-                  <button class="insp-row-btn" id="insp-instructions-btn">
-                    <span class="insp-icon">${ICONS.fileText}</span>
-                    <span class="insp-label">Instructions</span>
-                  </button>
-                </div>
-
-                <div class="insp-row">
-                  <button class="insp-row-btn" id="insp-memory-btn">
-                    <span class="insp-icon">${ICONS.memory}</span>
-                    <span class="insp-label">Memory</span>
-                  </button>
-                </div>
-                <div class="insp-subpanel" id="insp-memory-panel">
-                  <textarea class="insp-textarea" id="insp-memory-input" placeholder="Session memory & notes..."></textarea>
-                </div>
-              </div>
-
-              <div class="insp-section">
-                <div class="insp-heading">Context</div>
-                <div id="insp-context-body" class="insp-note">Send a message to see context usage.</div>
-              </div>
-
-              <div class="insp-section">
-                <div class="insp-heading">Changes</div>
-                <div class="insp-row">
-                  <div style="display:flex;align-items:center;gap:8px;min-width:0">
-                    <span class="insp-icon">${ICONS.diff}</span>
-                    <span class="diff-stats" id="insp-diff-stats">
-                      <span class="insp-note">No changes</span>
-                    </span>
-                  </div>
-                  <button class="insp-action-btn" id="insp-commit-btn">Commit changes</button>
-                </div>
-              </div>
-            </aside>
-          </div>
-
-          <!-- Instructions Modal (AGENTS.md) -->
-          <div class="inst-backdrop" id="inst-backdrop">
-            <div class="inst-modal" id="inst-modal" role="dialog" aria-modal="true">
-              <div class="inst-header">
-                <div class="inst-header-left">
-                  <button class="icon-btn" id="inst-back-btn" title="Back">${ICONS.back}</button>
-                  <h2 class="inst-title" id="inst-title">Instructions</h2>
-                </div>
-                <button class="icon-btn" id="inst-close-btn" title="Close (Esc)">${ICONS.close}</button>
-              </div>
-
-              <div class="inst-scope-wrap">
-                <div class="inst-segment" id="inst-segment">
-                  <button class="inst-seg-btn active" id="inst-seg-shared">Everyone on this project</button>
-                  <button class="inst-seg-btn" id="inst-seg-local">Only me</button>
-                </div>
-                <div class="inst-subtitle" id="inst-subtitle">Shared with teammates once committed.</div>
-              </div>
-
-              <div class="inst-editor-wrap">
-                <textarea class="inst-editor" id="inst-editor" placeholder="# AGENTS.md&#10;&#10;Add repository guidance for agents..."></textarea>
-              </div>
-
-              <div class="inst-meta-row">
-                <span class="inst-filename" id="inst-filename">AGENTS.md</span>
-                <button class="inst-personal-btn" id="inst-personal-btn">
-                  <span id="inst-personal-label">Personal instructions</span>
-                  ${ICONS.chevronRight}
-                </button>
-              </div>
-
-              <div class="inst-footer">
-                <button class="inst-save-btn" id="inst-save-btn" disabled>Save</button>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-
-      // Single reusable composer node (welcome card <-> docked single-line pill)
-      const composerWrap = document.createElement("div");
-      composerWrap.className = "composer-wrap";
-      composerWrap.innerHTML = `
-        <div class="slash-menu" id="slash-menu"></div>
-        <div class="composer-card">
-          <textarea class="composer-textarea" id="cb-input" rows="1" placeholder="How can I help you today?"></textarea>
-          <div class="composer-actions">
-            <div class="composer-left">
-              <button class="composer-plus" id="cb-plus" title="Commands, @bot, or context">${ICONS.plus}</button>
-              <span class="cb-badge" id="cb-bot-chip" style="display:none"></span>
-            </div>
-            <button class="composer-send empty" id="cb-send" title="Send (Enter)">${ICONS.arrowUp}</button>
-          </div>
-        </div>
-
-        <div class="composer-footer">
-          <div class="composer-footer-left">
-            <button class="picker-trigger" id="cb-machine-btn" title="Select machine">
-              <span class="picker-icon">${ICONS.monitor}</span>
-              <span class="picker-text" id="cb-machine-label">This computer</span>
-              <span class="picker-chev">${ICONS.chevronDown}</span>
-            </button>
-            <button class="picker-trigger" id="cb-agent-btn" title="Select agent">
-              <span class="picker-icon">${ICONS.spark}</span>
-              <span class="picker-text" id="cb-agent-label">Auto agent</span>
-              <span class="picker-chev">${ICONS.chevronDown}</span>
-            </button>
-            <button class="picker-trigger" id="cb-proj-btn" title="Choose folder or project">
-              <span class="picker-icon">${ICONS.folder}</span>
-              <span class="picker-text" id="cb-proj-label">Choose folder</span>
-              <span class="picker-chev">${ICONS.chevronDown}</span>
-            </button>
-          </div>
-          <div class="composer-footer-right">
-            <button class="picker-trigger dim" id="cb-model-btn">
-              <span class="picker-text" id="cb-model-label">Default model</span>
-            </button>
-            <button class="mode-pill-btn" id="cb-mode-toggle" style="display:none" title="Toggle Manual / Auto permission mode">
-              <span id="cb-mode-label">Manual</span>
-              <span class="toggle-track"><span class="toggle-thumb"></span></span>
-            </button>
-          </div>
-
-          <div class="popover" id="pop-machine" style="left:0;top:40px"></div>
-          <div class="popover" id="pop-agent" style="left:110px;top:40px;width:270px"></div>
-          <div class="popover" id="pop-project" style="left:210px;top:40px;width:300px"></div>
-          <div class="popover" id="pop-model" style="right:0;top:40px"></div>
-          <div class="popover" id="pop-plus" style="left:0;bottom:48px"></div>
-        </div>
-      `;
-
-      const slotWelcome = document.getElementById("composer-slot-welcome");
-      const slotDock = document.getElementById("composer-slot-dock");
-      slotWelcome.appendChild(composerWrap);
-
-      const inputEl = composerWrap.querySelector("#cb-input");
-      const sendBtn = composerWrap.querySelector("#cb-send");
-      const popMachine = composerWrap.querySelector("#pop-machine");
-      const popAgent = composerWrap.querySelector("#pop-agent");
-      const popProject = composerWrap.querySelector("#pop-project");
-      const popModel = composerWrap.querySelector("#pop-model");
-      const popPlus = composerWrap.querySelector("#pop-plus");
-      const popSessionMenu = document.getElementById("pop-session-menu");
-      const slashMenuEl = composerWrap.querySelector("#slash-menu");
-      const messagesScroller = document.getElementById("cb-messages");
-      const scrollBottomBtn = document.getElementById("cb-scroll-bottom");
-
-      function isDockedMode() {
-        return (conversation.messages || []).length > 0;
-      }
-
-      function autoResizeInput() {
-        const minH = isDockedMode() ? 24 : 44;
-        inputEl.style.height = "auto";
-        inputEl.style.height = `${Math.min(180, Math.max(minH, inputEl.scrollHeight))}px`;
-        updateSendButton();
-        renderSlashMenu();
-      }
-
-      function isRunning() {
-        return sending || conversation.turn_state === "running";
-      }
-
-      function updateSendButton() {
-        if (isRunning()) {
-          sendBtn.innerHTML = ICONS.stop;
-          sendBtn.title = "Stop";
-          sendBtn.classList.remove("empty");
-        } else {
-          sendBtn.innerHTML = ICONS.arrowUp;
-          sendBtn.title = "Send (Enter)";
-          sendBtn.classList.toggle("empty", inputEl.value.trim().length === 0);
-        }
-      }
-
-      function closePopovers() {
-        openPopover = null;
-        popMachine.classList.remove("open");
-        popAgent.classList.remove("open");
-        popProject.classList.remove("open");
-        popModel.classList.remove("open");
-        popPlus.classList.remove("open");
-        popSessionMenu.classList.remove("open");
-      }
-
-      function alignPopoverToTrigger(popEl, btnEl) {
-        if (!popEl || !btnEl) return;
-        const footerRect = composerWrap.querySelector(".composer-footer").getBoundingClientRect();
-        const btnRect = btnEl.getBoundingClientRect();
-        const popWidth = parseInt(popEl.style.width || "240", 10) || 240;
-        const maxLeft = Math.max(0, footerRect.width - popWidth);
-        const left = Math.max(0, Math.min(maxLeft, Math.round(btnRect.left - footerRect.left)));
-        popEl.style.left = `${left}px`;
-      }
-
-      function positionFooterPopovers(isDocked) {
-        const props = isDocked ? { top: "", bottom: "38px" } : { top: "40px", bottom: "" };
-        for (const el of [popMachine, popAgent, popProject, popModel]) {
-          el.style.top = props.top;
-          el.style.bottom = props.bottom;
-        }
-      }
-
-      function matchingSlashCommands() {
-        const raw = inputEl.value;
-        if (!raw.startsWith("/") || raw.includes("\n")) return [];
-        const needle = raw.trim().toLowerCase();
-        return SLASH_COMMANDS.filter((c) => c.cmd.startsWith(needle));
-      }
-
-      function executeSlashCommand(cmd) {
-        inputEl.value = "";
-        slashMenuEl.classList.remove("open");
-        autoResizeInput();
-        if (cmd === "/clear") {
-          host.call("v1.agent.active.set", { conversationId: null });
-        } else if (cmd === "/search") {
-          run("frame.open", { screen: "search" });
-        } else if (cmd === "/settings") {
-          run("frame.open", { screen: "settings" });
-        } else if (cmd === "/inspector") {
-          inspectorOpen = !inspectorOpen;
-          renderInspector();
-        } else if (cmd === "/mode") {
-          togglePermissionMode();
-        } else if (cmd === "/model") {
-          openPopover = "model";
-          renderModelPopover();
-          popModel.classList.add("open");
-        } else if (cmd === "/project") {
-          openPopover = "project";
-          renderProjectPopover();
-          popProject.classList.add("open");
-        }
-      }
-
-      function renderSlashMenu() {
-        const matches = matchingSlashCommands();
-        if (matches.length === 0) {
-          slashMenuEl.classList.remove("open");
-          slashMenuEl.innerHTML = "";
+        if (msg.error) {
+          renderError(`加载 Mod「${modName}」失败`, msg.error);
           return;
         }
-        if (slashSelectedIndex >= matches.length) slashSelectedIndex = 0;
-        slashMenuEl.innerHTML = "";
-        matches.forEach((m, idx) => {
-          const btn = document.createElement("button");
-          btn.className = `slash-item${idx === slashSelectedIndex ? " selected" : ""}`;
-          btn.innerHTML = `<span class="slash-cmd">${escapeHtml(m.cmd)}</span><span class="menu-item-dim">${escapeHtml(m.desc)}</span>`;
-          btn.onmousedown = (e) => {
-            e.preventDefault();
-            executeSlashCommand(m.cmd);
-          };
-          slashMenuEl.appendChild(btn);
-        });
-        slashMenuEl.classList.add("open");
-      }
-
-      async function togglePermissionMode() {
-        const nextMode = conversation.permission_mode === "auto" ? "manual" : "auto";
-        conversation.permission_mode = nextMode;
-        renderLabels();
-        await host.call("v1.agent.update", {
-          conversationId: conversation.id,
-          permissionMode: nextMode
-        }).catch(() => {});
-      }
-
-      function shortFolderName(pathStr) {
-        if (!pathStr) return "";
-        const cleaned = String(pathStr).replace(/[\\/]+$/, "");
-        if (!cleaned) return pathStr;
-        const parts = cleaned.split(/[\\/]/);
-        return parts[parts.length - 1] || cleaned;
-      }
-
-      async function loadMachines() {
         try {
-          const res = await host.call("v1.machines.list", {});
-          if (res?.local_machine_id) localMachineId = res.local_machine_id;
-          if (Array.isArray(res?.items) && res.items.length > 0) {
-            machines = res.items;
+          const rewritten = rewriteModImports(String(msg.jsCode || ""));
+          const modUrl = makeBlobUrl(rewritten);
+          try {
+            await import(modUrl);
+          } finally {
+            URL.revokeObjectURL(modUrl);
           }
-          renderLabels();
-          renderInspector();
-        } catch {}
-      }
-
-      async function loadAgentProfiles(refresh = false) {
-        try {
-          const targetMachine = selectedMachineId && selectedMachineId !== localMachineId ? selectedMachineId : undefined;
-          const res = await host.call("v1.agent.profiles.list", {
-            machine: targetMachine,
-            refresh
-          });
-          if (Array.isArray(res?.items)) {
-            agentProfiles = res.items;
-            renderLabels();
-            if (openPopover === "agent") renderAgentPopover();
-          }
-        } catch {}
-      }
-
-      async function browseFolder(targetPath) {
-        try {
-          const res = await host.call("v1.fs.list_dirs", { path: targetPath || undefined });
-          if (res?.path) {
-            folderBrowsePath = res.path;
-            folderBrowseParent = res.parent || null;
-            folderBrowseDirs = Array.isArray(res.dirs) ? res.dirs : [];
-            if (openPopover === "project") renderProjectPopover();
-          }
-        } catch {}
-      }
-
-      function renderMachinePopover() {
-        popMachine.innerHTML = "";
-        const activeId = selectedMachineId || localMachineId;
-        machines.forEach((m) => {
-          const btn = document.createElement("button");
-          btn.className = "menu-item";
-          const isSelected = m.machine_id === activeId || (m.is_local && !selectedMachineId);
-          const dotColor = m.online ? "var(--nsh-done)" : "var(--nsh-dim)";
-          const sub = isSelected ? "✓" : (m.os || (m.online ? "online" : "offline"));
-          btn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px"><i class="picker-status-dot" style="background:${dotColor}"></i>${escapeHtml(m.name || m.machine_id)}</span><span class="menu-item-dim">${escapeHtml(sub)}</span>`;
-          btn.onclick = async () => {
-            selectedMachineId = m.is_local ? null : m.machine_id;
-            closePopovers();
-            await host.call("v1.agent.update", {
-              conversationId: conversation.id,
-              machineId: selectedMachineId
-            }).catch(() => {});
-            renderLabels();
-            renderInspector();
-            loadAgentProfiles(false);
-          };
-          popMachine.appendChild(btn);
-        });
-
-        const sep = document.createElement("div");
-        sep.className = "popover-sep";
-        popMachine.appendChild(sep);
-
-        const refreshBtn = document.createElement("button");
-        refreshBtn.className = "menu-item";
-        refreshBtn.innerHTML = `<span>Refresh machines</span><span class="menu-item-dim">↻</span>`;
-        refreshBtn.onclick = async (e) => {
-          e.stopPropagation();
-          await loadMachines();
-          if (openPopover === "machine") renderMachinePopover();
-        };
-        popMachine.appendChild(refreshBtn);
-      }
-
-      function renderAgentPopover() {
-        popAgent.innerHTML = "";
-        const autoBtn = document.createElement("button");
-        autoBtn.className = "menu-item";
-        const firstReady = agentProfiles.find((p) => p.available && p.auth_status === "ready")
-          || agentProfiles.find((p) => p.available);
-        const autoSub = selectedProfileId
-          ? (firstReady ? (firstReady.display_name || firstReady.profile_id) : "auto")
-          : "✓";
-        autoBtn.innerHTML = `<span>Auto agent</span><span class="menu-item-dim">${escapeHtml(autoSub)}</span>`;
-        autoBtn.onclick = async () => {
-          selectedProfileId = null;
-          closePopovers();
-          await host.call("v1.agent.update", {
-            conversationId: conversation.id,
-            profileId: null
-          }).catch(() => {});
-          renderLabels();
-        };
-        popAgent.appendChild(autoBtn);
-
-        if (agentProfiles.length > 0) {
-          const sep = document.createElement("div");
-          sep.className = "popover-sep";
-          popAgent.appendChild(sep);
-
-          agentProfiles.forEach((p) => {
-            const btn = document.createElement("button");
-            btn.className = "menu-item";
-            const label = p.display_name || p.profile_id;
-            const dotColor = !p.available
-              ? "var(--nsh-dim)"
-              : (p.auth_status === "ready" ? "var(--nsh-done)" : "var(--nsh-blocked)");
-            const statusText = selectedProfileId === p.profile_id
-              ? "✓"
-              : (!p.available ? "unavailable" : (p.auth_status === "missing_credentials" ? "needs auth" : (p.version || "ready")));
-            btn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:7px;min-width:0;overflow:hidden;text-overflow:ellipsis"><i class="picker-status-dot" style="background:${dotColor}"></i>${escapeHtml(label)}</span><span class="menu-item-dim">${escapeHtml(statusText)}</span>`;
-            btn.onclick = async () => {
-              selectedProfileId = p.profile_id;
-              closePopovers();
-              await host.call("v1.agent.update", {
-                conversationId: conversation.id,
-                profileId: p.profile_id
-              }).catch(() => {});
-              renderLabels();
-            };
-            popAgent.appendChild(btn);
-          });
-        } else {
-          const sep = document.createElement("div");
-          sep.className = "popover-sep";
-          popAgent.appendChild(sep);
-          const empty = document.createElement("div");
-          empty.className = "folder-path-crumb";
-          empty.textContent = "No ACP agents discovered yet";
-          popAgent.appendChild(empty);
-        }
-
-        const sep2 = document.createElement("div");
-        sep2.className = "popover-sep";
-        popAgent.appendChild(sep2);
-
-        const refreshBtn = document.createElement("button");
-        refreshBtn.className = "menu-item";
-        refreshBtn.innerHTML = `<span>Rescan local agents</span><span class="menu-item-dim">↻</span>`;
-        refreshBtn.onclick = async (e) => {
-          e.stopPropagation();
-          refreshBtn.innerHTML = `<span>Scanning…</span><span class="menu-item-dim">…</span>`;
-          await loadAgentProfiles(true);
-        };
-        popAgent.appendChild(refreshBtn);
-      }
-
-      function renderProjectPopover() {
-        popProject.innerHTML = "";
-
-        const pathForm = document.createElement("div");
-        pathForm.className = "popover-form";
-        pathForm.innerHTML = `
-          <div style="display:flex;gap:6px">
-            <input class="sb-input" id="cb-folder-input" placeholder="Enter folder path..." value="${escapeHtml(selectedCwd || folderBrowsePath || "")}" />
-            <button class="btn-accent" id="cb-folder-apply" style="white-space:nowrap;padding:0 10px">Use</button>
-          </div>
-        `;
-        pathForm.onclick = (e) => e.stopPropagation();
-        const applyDirectFolder = async () => {
-          const val = pathForm.querySelector("#cb-folder-input").value.trim();
-          if (!val) return;
-          selectedCwd = val;
-          selectedProjectId = null;
-          closePopovers();
-          await host.call("v1.agent.update", {
-            conversationId: conversation.id,
-            projectId: null,
-            cwd: val
-          }).catch(() => {});
-          renderLabels();
-          renderInspector();
-        };
-        pathForm.querySelector("#cb-folder-apply").onclick = applyDirectFolder;
-        pathForm.querySelector("#cb-folder-input").onkeydown = (e) => {
-          if (e.key === "Enter") applyDirectFolder();
-        };
-        popProject.appendChild(pathForm);
-
-        // Quick local folder browser
-        if (folderBrowsePath) {
-          const sepB = document.createElement("div");
-          sepB.className = "popover-sep";
-          popProject.appendChild(sepB);
-
-          const crumb = document.createElement("div");
-          crumb.className = "folder-path-crumb";
-          crumb.title = folderBrowsePath;
-          crumb.textContent = folderBrowsePath;
-          popProject.appendChild(crumb);
-
-          const useCurBtn = document.createElement("button");
-          useCurBtn.className = "menu-item";
-          useCurBtn.innerHTML = `<span>Select “${escapeHtml(shortFolderName(folderBrowsePath))}”</span><span class="menu-item-dim">${selectedCwd === folderBrowsePath ? "✓" : "Use"}</span>`;
-          useCurBtn.onclick = async () => {
-            selectedCwd = folderBrowsePath;
-            selectedProjectId = null;
-            closePopovers();
-            await host.call("v1.agent.update", {
-              conversationId: conversation.id,
-              projectId: null,
-              cwd: folderBrowsePath
-            }).catch(() => {});
-            renderLabels();
-            renderInspector();
-          };
-          popProject.appendChild(useCurBtn);
-
-          const listWrap = document.createElement("div");
-          listWrap.className = "folder-browser-list";
-          listWrap.onclick = (e) => e.stopPropagation();
-
-          if (folderBrowseParent) {
-            const upBtn = document.createElement("button");
-            upBtn.className = "menu-item";
-            upBtn.innerHTML = `<span>..</span><span class="menu-item-dim">parent</span>`;
-            upBtn.onclick = () => browseFolder(folderBrowseParent);
-            listWrap.appendChild(upBtn);
-          }
-
-          folderBrowseDirs.forEach((d) => {
-            const dBtn = document.createElement("button");
-            dBtn.className = "menu-item";
-            dBtn.innerHTML = `<span style="display:inline-flex;align-items:center;gap:6px;overflow:hidden;text-overflow:ellipsis">${ICONS.folder}<span>${escapeHtml(d.name)}</span></span><span class="menu-item-dim">${ICONS.chevronRight}</span>`;
-            dBtn.onclick = () => browseFolder(d.path);
-            listWrap.appendChild(dBtn);
-          });
-          popProject.appendChild(listWrap);
-        }
-
-        if (projects.length > 0) {
-          const sep = document.createElement("div");
-          sep.className = "popover-sep";
-          popProject.appendChild(sep);
-          projects.forEach((p) => {
-            const btn = document.createElement("button");
-            btn.className = "menu-item";
-            btn.innerHTML = `<span>${escapeHtml(p.name)}</span><span class="menu-item-dim">${selectedProjectId === p.id ? "✓" : escapeHtml(p.workspace_path || "")}</span>`;
-            btn.onclick = async () => {
-              selectedProjectId = p.id;
-              selectedCwd = p.workspace_path || null;
-              closePopovers();
-              await host.call("v1.agent.update", {
-                conversationId: conversation.id,
-                projectId: p.id,
-                cwd: selectedCwd
-              }).catch(() => {});
-              renderLabels();
-              renderInspector();
-            };
-            popProject.appendChild(btn);
-          });
-        }
-
-        const sep2 = document.createElement("div");
-        sep2.className = "popover-sep";
-        popProject.appendChild(sep2);
-
-        const noneBtn = document.createElement("button");
-        noneBtn.className = "menu-item";
-        noneBtn.innerHTML = `<span>Clear folder</span><span class="menu-item-dim">${(!selectedProjectId && !selectedCwd) ? "✓" : ""}</span>`;
-        noneBtn.onclick = async () => {
-          selectedProjectId = null;
-          selectedCwd = null;
-          closePopovers();
-          await host.call("v1.agent.update", {
-            conversationId: conversation.id,
-            projectId: null,
-            cwd: null
-          }).catch(() => {});
-          renderLabels();
-          renderInspector();
-        };
-        popProject.appendChild(noneBtn);
-      }
-
-      function renderModelPopover() {
-        popModel.innerHTML = "";
-        const defaults = [
-          { id: null, label: "Default model", sub: "auto" },
-          { id: "claude-sonnet", label: "Claude Sonnet", sub: "balanced" },
-          { id: "claude-opus", label: "Claude Opus", sub: "deep" }
-        ];
-        defaults.forEach((m) => {
-          const btn = document.createElement("button");
-          btn.className = "menu-item";
-          const active = !selectedBotTag && selectedModel === m.id;
-          btn.innerHTML = `<span>${m.label}</span><span class="menu-item-dim">${active ? "✓" : m.sub}</span>`;
-          btn.onclick = async () => {
-            selectedBotTag = null;
-            selectedModel = m.id;
-            closePopovers();
-            await host.call("v1.agent.update", { conversationId: conversation.id, model: m.id }).catch(() => {});
-            renderLabels();
-          };
-          popModel.appendChild(btn);
-        });
-
-        if (bots.length > 0) {
-          const sep = document.createElement("div");
-          sep.className = "popover-sep";
-          popModel.appendChild(sep);
-          bots.forEach((b) => {
-            const btn = document.createElement("button");
-            btn.className = "menu-item";
-            btn.innerHTML = `<span>@${escapeHtml(b.tag)} · ${escapeHtml(b.name)}</span><span class="menu-item-dim">${selectedBotTag === b.tag ? "✓" : escapeHtml(b.model || "")}</span>`;
-            btn.onclick = () => {
-              selectedBotTag = b.tag;
-              selectedModel = b.model || null;
-              closePopovers();
-              renderLabels();
-            };
-            popModel.appendChild(btn);
-          });
-        }
-      }
-
-      function renderPlusPopover() {
-        popPlus.innerHTML = "";
-        const items = [
-          {
-            label: "Slash commands",
-            hint: "/",
-            action: () => {
-              inputEl.value = "/";
-              autoResizeInput();
-              inputEl.focus();
-            }
-          },
-          {
-            label: "Mention @bot",
-            hint: "@",
-            action: () => {
-              if (!inputEl.value.startsWith("@")) {
-                inputEl.value = `@${inputEl.value}`;
-                autoResizeInput();
-              }
-              inputEl.focus();
-            }
-          },
-          {
-            label: "Select Project or folder",
-            hint: "",
-            action: () => {
-              openPopover = "project";
-              renderProjectPopover();
-              popProject.classList.add("open");
-            }
-          }
-        ];
-        items.forEach((it) => {
-          const btn = document.createElement("button");
-          btn.className = "menu-item";
-          btn.innerHTML = `<span>${it.label}</span><span class="menu-item-dim">${it.hint}</span>`;
-          btn.onclick = () => {
-            closePopovers();
-            it.action();
-          };
-          popPlus.appendChild(btn);
-        });
-      }
-
-      function renderSessionMenu() {
-        popSessionMenu.innerHTML = "";
-        const actions = [
-          {
-            label: "Rename session",
-            action: () => {
-              renamingTitle = true;
-              const titleEl = document.getElementById("cb-session-title");
-              const titleInput = document.getElementById("cb-title-input");
-              titleEl.style.display = "none";
-              titleInput.style.display = "inline-block";
-              titleInput.value = conversation.title || "";
-              titleInput.focus();
-              titleInput.select();
-            }
-          },
-          {
-            label: "Copy transcript",
-            action: () => {
-              const transcript = (conversation.messages || [])
-                .map((m) => `${m.role === "user" ? "User" : "Assistant"}:\n${m.content}`)
-                .join("\n\n");
-              navigator.clipboard?.writeText(transcript).catch(() => {});
-            }
-          },
-          {
-            label: "New session",
-            action: () => host.call("v1.agent.active.set", { conversationId: null })
-          },
-          {
-            label: "Delete session",
-            action: () => host.call("v1.agent.delete", { conversationId: conversation.id })
-          }
-        ];
-        actions.forEach((a) => {
-          const btn = document.createElement("button");
-          btn.className = "menu-item";
-          btn.textContent = a.label;
-          btn.onclick = () => {
-            closePopovers();
-            a.action();
-          };
-          popSessionMenu.appendChild(btn);
-        });
-      }
-
-      function renderLabels() {
-        const docked = isDockedMode();
-        const activeMachine = machines.find((m) =>
-          selectedMachineId ? m.machine_id === selectedMachineId : m.is_local
-        );
-        composerWrap.querySelector("#cb-machine-label").textContent = activeMachine
-          ? (activeMachine.name || activeMachine.machine_id)
-          : "This computer";
-
-        const activeProf = selectedProfileId
-          ? agentProfiles.find((p) => p.profile_id === selectedProfileId)
-          : (agentProfiles.find((p) => p.available && p.auth_status === "ready")
-            || agentProfiles.find((p) => p.available));
-        composerWrap.querySelector("#cb-agent-label").textContent = selectedProfileId
-          ? (activeProf ? (activeProf.display_name || activeProf.profile_id) : selectedProfileId)
-          : (activeProf ? (activeProf.display_name || activeProf.profile_id) : "Auto agent");
-
-        const proj = projects.find((p) => p.id === selectedProjectId);
-        const folderLabel = proj
-          ? proj.name
-          : (selectedCwd ? shortFolderName(selectedCwd) : "Choose folder");
-        composerWrap.querySelector("#cb-proj-label").textContent = folderLabel;
-
-        composerWrap.querySelector("#cb-model-label").textContent = selectedBotTag
-          ? `@${selectedBotTag}`
-          : (selectedModel || "Default model");
-
-        const modeBtn = composerWrap.querySelector("#cb-mode-toggle");
-        const modeLabel = composerWrap.querySelector("#cb-mode-label");
-        const isAuto = conversation.permission_mode === "auto";
-        modeBtn.style.display = docked ? "inline-flex" : "none";
-        modeBtn.classList.toggle("auto", isAuto);
-        modeLabel.textContent = isAuto ? "Auto" : "Manual";
-
-        const chip = composerWrap.querySelector("#cb-bot-chip");
-        if (selectedBotTag) {
-          chip.textContent = `@${selectedBotTag}`;
-          chip.style.display = "inline-flex";
-        } else {
-          chip.style.display = "none";
-        }
-      }
-
-      function renderInspector() {
-        const panel = document.getElementById("cb-inspector");
-        const toggleBtn = document.getElementById("cb-inspector-btn");
-        panel.classList.toggle("hidden", !inspectorOpen);
-        toggleBtn.classList.toggle("active", inspectorOpen);
-
-        const activeMachine = machines.find((m) =>
-          selectedMachineId ? m.machine_id === selectedMachineId : m.is_local
-        );
-        const machineText = document.getElementById("insp-machine-text");
-        if (machineText) {
-          machineText.textContent = activeMachine ? (activeMachine.name || activeMachine.machine_id) : "This computer";
-        }
-
-        const proj = projects.find((p) => p.id === selectedProjectId);
-        const projText = document.getElementById("insp-project-text");
-        if (proj) {
-          projText.innerHTML = proj.workspace_path
-            ? `${escapeHtml(proj.name)} <span class="insp-label-dim">· ${escapeHtml(proj.workspace_path)}</span>`
-            : escapeHtml(proj.name);
-        } else if (selectedCwd) {
-          projText.innerHTML = `${escapeHtml(shortFolderName(selectedCwd))} <span class="insp-label-dim">· ${escapeHtml(selectedCwd)}</span>`;
-        } else {
-          projText.innerHTML = `<span class="insp-label-dim">Choose folder</span>`;
-        }
-
-        document.getElementById("insp-branch-text").textContent = conversation.branch || "main";
-        document.getElementById("insp-branch-panel").classList.toggle("open", envBranchOpen);
-        document.getElementById("insp-memory-panel").classList.toggle("open", envMemoryOpen);
-
-        const ctxBody = document.getElementById("insp-context-body");
-        const tokens = conversation.context_tokens || 0;
-        const msgCount = (conversation.messages || []).length;
-        if (msgCount === 0 || tokens === 0) {
-          ctxBody.innerHTML = `Send a message to see context usage.`;
-        } else {
-          const pct = Math.min(100, Math.max(2, Math.round((tokens / 200000) * 100)));
-          ctxBody.innerHTML = `
-            <div style="display:flex;justify-content:space-between;font-size:12px;margin-bottom:6px;color:var(--nsh-muted)">
-              <span>~${tokens.toLocaleString()} tokens</span>
-              <span>${msgCount} msgs</span>
-            </div>
-            <div class="ctx-bar-track"><div class="ctx-bar-fill" style="width:${pct}%"></div></div>
-          `;
-        }
-
-        const diffEl = document.getElementById("insp-diff-stats");
-        const added = conversation.diff_added || 0;
-        const removed = conversation.diff_removed || 0;
-        if (added > 0 || removed > 0) {
-          diffEl.innerHTML = `<span class="diff-add">+${added.toLocaleString()}</span><span class="diff-del">-${removed.toLocaleString()}</span>`;
-        } else {
-          diffEl.innerHTML = `<span class="insp-note">Clean working tree</span>`;
-        }
-      }
-
-      function updateScrollButton() {
-        if (!isDockedMode()) {
-          scrollBottomBtn.classList.remove("visible");
-          return;
-        }
-        const dist = messagesScroller.scrollHeight - messagesScroller.scrollTop - messagesScroller.clientHeight;
-        scrollBottomBtn.classList.toggle("visible", dist > 72);
-      }
-
-      function renderConversation() {
-        const hasMessages = isDockedMode();
-        const topbar = document.getElementById("cb-topbar");
-        const openSbBtn = document.getElementById("cb-open-sidebar");
-        const moreBtn = document.getElementById("cb-more-btn");
-        const tasksBtn = document.getElementById("cb-tasks-btn");
-        const inspBtn = document.getElementById("cb-inspector-btn");
-        const titleEl = document.getElementById("cb-session-title");
-        const statusBadge = document.getElementById("cb-status-badge");
-        const statusText = document.getElementById("cb-status-text");
-
-        const showTopbar = sidebarHidden || hasMessages;
-        topbar.style.display = showTopbar ? "flex" : "none";
-        topbar.style.borderBottomColor = hasMessages ? "var(--nsh-border)" : "transparent";
-        openSbBtn.style.display = sidebarHidden ? "inline-flex" : "none";
-        moreBtn.style.display = hasMessages ? "inline-flex" : "none";
-        tasksBtn.style.display = hasMessages ? "inline-flex" : "none";
-        inspBtn.style.display = hasMessages ? "inline-flex" : "none";
-        if (!renamingTitle) {
-          titleEl.textContent = hasMessages ? (conversation.title || "Session") : "";
-        }
-
-        if (conversation.turn_state === "running" || conversation.turn_state === "waiting_permission") {
-          statusBadge.style.display = "inline-flex";
-          statusText.textContent = conversation.turn_state === "waiting_permission" ? "Needs approval" : "Working";
-        } else {
-          statusBadge.style.display = "none";
-        }
-
-        const welcomeEl = document.getElementById("cb-welcome");
-        const splitEl = document.getElementById("cb-active-split");
-
-        composerWrap.classList.toggle("docked", hasMessages);
-        inputEl.placeholder = hasMessages ? "Type / for commands" : "How can I help you today?";
-
-        if (!hasMessages) {
-          welcomeEl.style.display = "flex";
-          splitEl.style.display = "none";
-          if (composerWrap.parentElement !== slotWelcome) {
-            slotWelcome.appendChild(composerWrap);
-          }
-          positionFooterPopovers(false);
-        } else {
-          welcomeEl.style.display = "none";
-          splitEl.style.display = "flex";
-          if (composerWrap.parentElement !== slotDock) {
-            slotDock.appendChild(composerWrap);
-          }
-          positionFooterPopovers(true);
-
-          const listEl = document.getElementById("cb-messages-inner");
-          listEl.innerHTML = "";
-
-          (conversation.messages || []).forEach((m) => {
-            if (m.role === "user") {
-              const row = document.createElement("div");
-              row.className = "msg-user-row";
-              const bubble = document.createElement("div");
-              bubble.className = "msg-user-bubble";
-              if (m.bot_tag) {
-                const meta = document.createElement("div");
-                meta.className = "msg-meta";
-                meta.textContent = `@${m.bot_tag}`;
-                bubble.appendChild(meta);
-              }
-              const content = document.createElement("div");
-              content.textContent = m.content;
-              bubble.appendChild(content);
-              row.appendChild(bubble);
-              listEl.appendChild(row);
-            } else {
-              const row = document.createElement("div");
-              row.className = "msg-assistant-row";
-
-              if (Array.isArray(m.steps) && m.steps.length > 0) {
-                row.appendChild(renderToolTraceGroup(conversation.id, m.id, m.steps));
-              }
-
-              if (m.bot_tag) {
-                const meta = document.createElement("div");
-                meta.className = "msg-meta";
-                meta.textContent = `@${m.bot_tag}`;
-                row.appendChild(meta);
-              }
-
-              const body = document.createElement("div");
-              body.className = "msg-assistant-body";
-              body.innerHTML = renderMarkdown(m.content);
-              body.querySelectorAll(".code-copy-btn").forEach((btn) => {
-                btn.onclick = () => {
-                  const codeText = decodeURIComponent(btn.dataset.copy || "");
-                  navigator.clipboard?.writeText(codeText).catch(() => {});
-                  btn.innerHTML = ICONS.check;
-                  setTimeout(() => { btn.innerHTML = ICONS.copy; }, 1400);
-                };
-              });
-              row.appendChild(body);
-              listEl.appendChild(row);
-            }
-          });
-
-          if (conversation.turn_state === "running") {
-            const working = document.createElement("div");
-            working.className = "msg-assistant-row";
-            working.innerHTML = `<div class="msg-assistant-body" style="color:var(--nsh-dim)">Thinking…</div>`;
-            listEl.appendChild(working);
-          }
-
-          (conversation.pending_permissions || []).forEach((perm) => {
-            const card = document.createElement("div");
-            card.className = "perm-card";
-            card.innerHTML = `
-              <div style="font-weight:600;font-size:13px">Permission required</div>
-              <div style="font-size:13px;color:var(--nsh-muted)">${escapeHtml(perm.summary)}</div>
-              <div class="perm-actions">
-                <button class="btn-accent" data-allow="true">Allow</button>
-                <button class="btn-ghost" data-allow="false">Deny</button>
-              </div>
-            `;
-            card.querySelector('[data-allow="true"]').onclick = () =>
-              host.call("v1.agent.approve", { conversationId: conversation.id, requestId: perm.request_id, allow: true });
-            card.querySelector('[data-allow="false"]').onclick = () =>
-              host.call("v1.agent.approve", { conversationId: conversation.id, requestId: perm.request_id, allow: false });
-            listEl.appendChild(card);
-          });
-
-          messagesScroller.scrollTop = messagesScroller.scrollHeight;
-          updateScrollButton();
-          renderInspector();
-        }
-
-        renderLabels();
-        autoResizeInput();
-        updateSendButton();
-      }
-
-      async function sendMessage(overrideText) {
-        const raw = (overrideText ?? inputEl.value).trim();
-        if (!raw || sending) return;
-
-        // Slash command shortcut execution
-        if (!overrideText && raw.startsWith("/")) {
-          const exact = SLASH_COMMANDS.find((c) => c.cmd === raw.toLowerCase());
-          if (exact) {
-            executeSlashCommand(exact.cmd);
-            return;
-          }
-        }
-
-        const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
-        const botTag = tagMatch ? tagMatch[1] : (selectedBotTag || undefined);
-        const text = tagMatch ? raw.slice(tagMatch[0].length).trim() : raw;
-        if (!text) return;
-
-        if (!overrideText) {
-          inputEl.value = "";
-          autoResizeInput();
-        }
-        sending = true;
-        updateSendButton();
-
-        try {
-          const res = await host.call("v1.agent.send", {
-            conversationId: conversation.id,
-            projectId: selectedProjectId || undefined,
-            machineId: selectedMachineId || undefined,
-            profileId: selectedProfileId || undefined,
-            cwd: selectedCwd || undefined,
-            botTag,
-            model: selectedModel || undefined,
-            text
-          });
-          if (res?.conversation) {
-            conversation = res.conversation;
-          }
+          if (myToken !== loadToken) return;
+          parent.postMessage({ type: "nsh:mod:mounted", instanceId, modName }, "*");
         } catch (err) {
-          console.error("Send failed:", err);
-        } finally {
-          sending = false;
-          renderConversation();
-          inputEl.focus();
-        }
-      }
-
-      async function cancelTurn() {
-        await host.call("v1.agent.cancel", { conversationId: conversation.id }).catch(() => {});
-      }
-
-      inputEl.addEventListener("input", autoResizeInput);
-      inputEl.addEventListener("keydown", (e) => {
-        const slashItems = matchingSlashCommands();
-        if (slashItems.length > 0 && slashMenuEl.classList.contains("open")) {
-          if (e.key === "ArrowDown") {
-            e.preventDefault();
-            slashSelectedIndex = (slashSelectedIndex + 1) % slashItems.length;
-            renderSlashMenu();
-            return;
-          }
-          if (e.key === "ArrowUp") {
-            e.preventDefault();
-            slashSelectedIndex = (slashSelectedIndex - 1 + slashItems.length) % slashItems.length;
-            renderSlashMenu();
-            return;
-          }
-          if ((e.key === "Enter" || e.key === "Tab") && !e.shiftKey && !e.isComposing) {
-            e.preventDefault();
-            executeSlashCommand(slashItems[slashSelectedIndex].cmd);
-            return;
+          console.error(`[mod-frame] failed to execute mod ${modName}:`, err);
+          if (myToken === loadToken) {
+            renderError(`运行 Mod「${modName}」出错`, err);
           }
         }
-        if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
-          e.preventDefault();
-          sendMessage();
-        }
-      });
-
-      messagesScroller.addEventListener("scroll", updateScrollButton);
-      scrollBottomBtn.onclick = () => {
-        messagesScroller.scrollTo({ top: messagesScroller.scrollHeight, behavior: "smooth" });
-      };
-
-      sendBtn.onclick = () => {
-        if (isRunning()) cancelTurn();
-        else sendMessage();
-      };
-
-      composerWrap.querySelector("#cb-mode-toggle").onclick = togglePermissionMode;
-
-      composerWrap.querySelector("#cb-machine-btn").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "machine";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "machine";
-          alignPopoverToTrigger(popMachine, composerWrap.querySelector("#cb-machine-btn"));
-          renderMachinePopover();
-          popMachine.classList.add("open");
-          loadMachines();
-        }
-      };
-
-      composerWrap.querySelector("#cb-agent-btn").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "agent";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "agent";
-          alignPopoverToTrigger(popAgent, composerWrap.querySelector("#cb-agent-btn"));
-          renderAgentPopover();
-          popAgent.classList.add("open");
-          if (agentProfiles.length === 0) loadAgentProfiles(false);
-        }
-      };
-
-      composerWrap.querySelector("#cb-proj-btn").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "project";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "project";
-          alignPopoverToTrigger(popProject, composerWrap.querySelector("#cb-proj-btn"));
-          renderProjectPopover();
-          popProject.classList.add("open");
-          browseFolder(selectedCwd || folderBrowsePath || undefined);
-        }
-      };
-
-      composerWrap.querySelector("#cb-model-btn").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "model";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "model";
-          renderModelPopover();
-          popModel.classList.add("open");
-        }
-      };
-
-      composerWrap.querySelector("#cb-plus").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "plus";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "plus";
-          renderPlusPopover();
-          popPlus.classList.add("open");
-        }
-      };
-
-      document.getElementById("cb-more-btn").onclick = (e) => {
-        e.stopPropagation();
-        const willOpen = openPopover !== "sessionMenu";
-        closePopovers();
-        if (willOpen) {
-          openPopover = "sessionMenu";
-          renderSessionMenu();
-          popSessionMenu.classList.add("open");
-        }
-      };
-
-      const titleInputEl = document.getElementById("cb-title-input");
-      const finishRename = async (save) => {
-        if (!renamingTitle) return;
-        renamingTitle = false;
-        const nextTitle = titleInputEl.value.trim();
-        titleInputEl.style.display = "none";
-        document.getElementById("cb-session-title").style.display = "inline";
-        if (save && nextTitle) {
-          conversation.title = nextTitle;
-          document.getElementById("cb-session-title").textContent = nextTitle;
-          await host.call("v1.agent.update", { conversationId: conversation.id, title: nextTitle }).catch(() => {});
-        }
-      };
-      titleInputEl.onkeydown = (e) => {
-        if (e.key === "Enter") finishRename(true);
-        if (e.key === "Escape") finishRename(false);
-      };
-      titleInputEl.onblur = () => finishRename(true);
-
-      document.getElementById("cb-inspector-btn").onclick = () => {
-        inspectorOpen = !inspectorOpen;
-        renderInspector();
-      };
-
-      document.getElementById("cb-tasks-btn").onclick = () => {
-        inspectorOpen = true;
-        renderInspector();
-      };
-
-      // Inspector interactive controls
-      document.getElementById("insp-project-btn").onclick = (e) => {
-        e.stopPropagation();
-        closePopovers();
-        openPopover = "project";
-        renderProjectPopover();
-        popProject.classList.add("open");
-      };
-
-      document.getElementById("insp-branch-btn").onclick = () => {
-        envBranchOpen = !envBranchOpen;
-        const inp = document.getElementById("insp-branch-input");
-        inp.value = conversation.branch || "main";
-        renderInspector();
-        if (envBranchOpen) inp.focus();
-      };
-      document.getElementById("insp-branch-save").onclick = async () => {
-        const branch = document.getElementById("insp-branch-input").value.trim() || "main";
-        conversation.branch = branch;
-        envBranchOpen = false;
-        await host.call("v1.agent.update", { conversationId: conversation.id, branch }).catch(() => {});
-        renderInspector();
-      };
-
-      // Instructions Modal (AGENTS.md)
-      let instScope = "shared"; // "shared" | "local" | "personal"
-      let instSavedValue = "";
-      let personalInstructionsText = "# AGENTS.md\n\nGlobal personal preferences applied across all projects.\n";
-
-      const instBackdrop = document.getElementById("inst-backdrop");
-      const instEditor = document.getElementById("inst-editor");
-      const instSaveBtn = document.getElementById("inst-save-btn");
-
-      function currentProjectObj() {
-        return projects.find((p) => p.id === selectedProjectId) || null;
       }
 
-      function readInstructionsForScope(scope) {
-        if (scope === "personal") return personalInstructionsText;
-        const proj = currentProjectObj();
-        if (!proj) return "";
-        if (scope === "local") {
-          return (proj.metadata && typeof proj.metadata.local_instructions === "string")
-            ? proj.metadata.local_instructions
-            : "";
-        }
-        return proj.instructions || "";
-      }
+      // 3. 接收父壳层消息（RPC 回复 / 状态事件 / Mod 下发与热重载）
+      window.addEventListener("message", (ev) => {
+        const m = ev.data;
+        if (!m || typeof m !== "object") return;
 
-      function renderInstructionsModal() {
-        instBackdrop.classList.toggle("open", envInstructionsOpen);
-        if (!envInstructionsOpen) return;
-
-        const proj = currentProjectObj();
-        const projName = proj ? proj.name : (conversation.branch || "project");
-        const isPersonal = instScope === "personal";
-
-        document.getElementById("inst-title").textContent = isPersonal
-          ? "Personal instructions"
-          : `Instructions for ${projName}`;
-
-        const seg = document.getElementById("inst-segment");
-        seg.style.display = isPersonal ? "none" : "inline-flex";
-        document.getElementById("inst-seg-shared").classList.toggle("active", instScope === "shared");
-        document.getElementById("inst-seg-local").classList.toggle("active", instScope === "local");
-
-        const subtitle = document.getElementById("inst-subtitle");
-        const filenameEl = document.getElementById("inst-filename");
-        const personalBtn = document.getElementById("inst-personal-btn");
-
-        if (instScope === "shared") {
-          subtitle.textContent = "Shared with teammates once committed.";
-          filenameEl.textContent = "AGENTS.md";
-          personalBtn.style.display = "inline-flex";
-        } else if (instScope === "local") {
-          subtitle.textContent = "Only visible to you on this computer (gitignored).";
-          filenameEl.textContent = "AGENTS.local.md";
-          personalBtn.style.display = "inline-flex";
-        } else {
-          subtitle.textContent = "Applies to all projects on this computer.";
-          filenameEl.textContent = "~/.config/ewe/AGENTS.md";
-          personalBtn.style.display = "none";
-        }
-
-        instSavedValue = readInstructionsForScope(instScope);
-        instEditor.value = instSavedValue;
-        instSaveBtn.textContent = "Save";
-        instSaveBtn.disabled = true;
-      }
-
-      function openInstructionsModal(scope = "shared") {
-        instScope = scope;
-        envInstructionsOpen = true;
-        renderInstructionsModal();
-        setTimeout(() => instEditor.focus(), 20);
-      }
-
-      function closeInstructionsModal() {
-        envInstructionsOpen = false;
-        instBackdrop.classList.remove("open");
-      }
-
-      instEditor.addEventListener("input", () => {
-        instSaveBtn.textContent = "Save";
-        instSaveBtn.disabled = instEditor.value === instSavedValue;
-      });
-
-      document.getElementById("insp-instructions-btn").onclick = () => openInstructionsModal("shared");
-      document.getElementById("inst-close-btn").onclick = closeInstructionsModal;
-      document.getElementById("inst-back-btn").onclick = () => {
-        if (instScope === "personal") {
-          instScope = "shared";
-          renderInstructionsModal();
-        } else {
-          closeInstructionsModal();
-        }
-      };
-      instBackdrop.onclick = (e) => {
-        if (e.target === instBackdrop) closeInstructionsModal();
-      };
-
-      document.getElementById("inst-seg-shared").onclick = () => {
-        instScope = "shared";
-        renderInstructionsModal();
-      };
-      document.getElementById("inst-seg-local").onclick = () => {
-        instScope = "local";
-        renderInstructionsModal();
-      };
-      document.getElementById("inst-personal-btn").onclick = () => {
-        instScope = "personal";
-        renderInstructionsModal();
-      };
-
-      instSaveBtn.onclick = async () => {
-        const text = instEditor.value;
-        if (instScope === "personal") {
-          personalInstructionsText = text;
-          instSavedValue = text;
-          instSaveBtn.textContent = "Saved";
-          instSaveBtn.disabled = true;
+        if (m.type === "nsh:mod:load" || m.type === "nsh:mod:reload") {
+          loadModBundle(m);
           return;
         }
-        const existing = currentProjectObj();
-        const id = existing ? existing.id : `proj-${Date.now()}`;
-        const prevMeta = (existing && existing.metadata && typeof existing.metadata === "object")
-          ? { ...existing.metadata }
-          : {};
-        prevMeta.instructions_file = "AGENTS.md";
-        if (instScope === "local") {
-          prevMeta.local_instructions = text;
+
+        if (m.type === "nsh:host:reply" && pendingCalls.has(m.callId)) {
+          const p = pendingCalls.get(m.callId);
+          pendingCalls.delete(m.callId);
+          if (m.ok) p.resolve(m.data);
+          else p.reject(m.error);
+          return;
         }
-        await host.call("v1.projects.upsert", {
-          id,
-          name: existing ? existing.name : (conversation.branch || "Workspace"),
-          description: existing ? existing.description : "",
-          instructions: instScope === "shared" ? text : (existing ? existing.instructions : ""),
-          workspace_path: existing ? existing.workspace_path : null,
-          knowledge_refs: existing?.knowledge_refs?.length ? existing.knowledge_refs : ["AGENTS.md"],
-          metadata: prevMeta
-        }).catch(() => {});
-        selectedProjectId = id;
-        const list = await host.call("v1.projects.list", {}).catch(() => null);
-        if (Array.isArray(list)) projects = list;
-        instSavedValue = text;
-        instSaveBtn.textContent = "Saved";
-        instSaveBtn.disabled = true;
-        renderInspector();
-      };
+
+        if (m.type === "nsh:host:event") {
+          latestEventPayload.set(m.name, m.payload);
+          const set = eventHandlers.get(m.name);
+          if (set) {
+            for (const fn of Array.from(set)) {
+              try {
+                fn(m.payload);
+              } catch (err) {
+                console.error(`[mod-frame] event handler ${m.name} error:`, err);
+              }
+            }
+          }
+        }
+      });
+
+      // 4. 转发全局快捷键（Escape / Cmd+K / Cmd+B / Cmd+, / Cmd+Shift+P）给父壳层
+      function normalizeKeyName(e) {
+        const code = e.code || "";
+        if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
+        if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
+        const map = {
+          Comma: ",",
+          Period: ".",
+          Slash: "/",
+          Escape: "escape",
+        };
+        if (map[code]) return map[code];
+        return null;
+      }
 
       window.addEventListener("keydown", (e) => {
-        if (envInstructionsOpen && (e.key === "Escape" || e.code === "Escape")) {
-          e.preventDefault();
-          e.stopPropagation();
-          closeInstructionsModal();
+        if (e.isComposing) return;
+        if (e.key === "Escape") {
+          // 若当前有展开的 Select 下拉框，优先由 Select 自己关闭
+          if (document.querySelector(".nsh-select-popup")) return;
+          parent.postMessage({ type: "nsh:host:keydown", chord: "escape", key: "Escape", code: "Escape" }, "*");
+          return;
         }
-      }, true);
-
-      document.getElementById("insp-memory-btn").onclick = () => {
-        envMemoryOpen = !envMemoryOpen;
-        document.getElementById("insp-memory-input").value = envMemoryNote;
-        renderInspector();
-        if (envMemoryOpen) document.getElementById("insp-memory-input").focus();
-      };
-      document.getElementById("insp-memory-input").oninput = (e) => {
-        envMemoryNote = e.target.value;
-      };
-
-      document.getElementById("insp-save-env").onclick = async () => {
-        const btn = document.getElementById("insp-save-env");
-        const existing = projects.find((p) => p.id === selectedProjectId);
-        const id = existing ? existing.id : `proj-${Date.now()}`;
-        await host.call("v1.projects.upsert", {
-          id,
-          name: existing ? existing.name : (conversation.title || "This computer"),
-          description: `Branch: ${conversation.branch || "main"}`,
-          instructions: existing ? existing.instructions : "",
-          workspace_path: existing ? existing.workspace_path : "."
-        }).catch(() => {});
-        selectedProjectId = id;
-        await host.call("v1.agent.update", { conversationId: conversation.id, projectId: id }).catch(() => {});
-        btn.textContent = "Saved";
-        setTimeout(() => { btn.textContent = "Save"; }, 1400);
-      };
-
-      document.getElementById("insp-commit-btn").onclick = () => {
-        sendMessage("Review the current changes and prepare a git commit.");
-      };
-
-      document.addEventListener("click", closePopovers);
-      document.getElementById("cb-open-sidebar").onclick = () => run("layout.toggle", { id: "sidebar" });
-
-      const applyAgentState = (payload) => {
-        const conv = payload?.conversation ?? (payload?.id ? payload : null);
-        if (!conv) return;
-        conversation = {
-          permission_mode: "manual",
-          branch: "main",
-          context_tokens: 0,
-          diff_added: 0,
-          diff_removed: 0,
-          ...conv
-        };
-        if (conv.project_id !== undefined) selectedProjectId = conv.project_id || null;
-        if (conv.machine_id !== undefined) selectedMachineId = conv.machine_id && conv.machine_id !== localMachineId ? conv.machine_id : null;
-        if (conv.profile_id !== undefined) selectedProfileId = conv.profile_id || null;
-        if (conv.cwd !== undefined) selectedCwd = conv.cwd || null;
-        if (conv.model !== undefined) selectedModel = conv.model;
-        renderConversation();
-      };
-
-      host.on("v1.agent.changed", applyAgentState);
-      host.on("v1.agent.profiles.changed", (payload) => {
-        if (Array.isArray(payload?.items)) {
-          agentProfiles = payload.items;
-          renderLabels();
-          if (openPopover === "agent") renderAgentPopover();
-        }
-      });
-      host.on("v1.connection.changed", () => {
-        loadMachines();
-      });
-      host.on("v1.projects.changed", (list) => {
-        if (Array.isArray(list)) {
-          projects = list;
-          renderLabels();
-          renderInspector();
-        }
-      });
-      host.on("v1.bots.changed", (list) => {
-        if (Array.isArray(list)) {
-          bots = list;
-          renderLabels();
-        }
-      });
-      host.on("v1.state.changed", (s) => {
-        if (typeof s?.sidebar_hidden === "boolean") {
-          sidebarHidden = s.sidebar_hidden;
-          renderConversation();
-        }
-      });
-
-      host.call("v1.agent.active.get", {}).then(applyAgentState).catch(() => {});
-      loadMachines();
-      loadAgentProfiles(false);
-      host.call("v1.projects.list", {}).then((list) => { if (Array.isArray(list)) { projects = list; renderLabels(); renderInspector(); } }).catch(() => {});
-      host.call("v1.bots.list", {}).then((list) => { if (Array.isArray(list)) { bots = list; renderLabels(); } }).catch(() => {});
-      host.call("v1.state.get", {}).then((s) => {
-        if (typeof s?.sidebar_hidden === "boolean") {
-          sidebarHidden = s.sidebar_hidden;
-          renderConversation();
-        }
-      }).catch(() => {});
-
-      renderConversation();
-      setTimeout(() => inputEl.focus(), 40);
-    }
-
-    /* ================================================================
-       3. FRAME: SEARCH MODAL
-       ================================================================ */
-    else if (modName === "frame/search") {
-      const TABS = ["All", "Artifacts", "Sessions", "Code", "Projects", "Scheduled"];
-      let activeTab = "All";
-      let query = "";
-      let filtersOpen = false;
-      let filterProjectId = null;
-      let filterHasBot = false;
-      let selectedIndex = 0;
-      let sessions = [];
-      let projects = [];
-      let bots = [];
-
-      root.innerHTML = `
-        <div class="search-modal">
-          <div class="search-top">
-            <div class="search-input-row">
-              <input class="search-input" id="srch-input" placeholder="Search" autocomplete="off" autofocus />
-              <button class="search-close" id="srch-close" title="Close (Esc)">${ICONS.close}</button>
-            </div>
-            <div class="search-tabs" id="srch-tabs"></div>
-            <div class="search-filters" id="srch-filters"></div>
-          </div>
-
-          <div class="search-body" id="srch-body"></div>
-
-          <div class="search-footer">
-            <div class="search-footer-left">
-              <button class="hint-btn" id="hint-close">
-                <span>Close</span>
-                <span class="kbd">Esc</span>
-              </button>
-              <button class="hint-btn" id="hint-type">
-                <span>Change type</span>
-                <span class="kbd-group">
-                  <span class="kbd">←</span>
-                  <span class="kbd">→</span>
-                </span>
-              </button>
-              <button class="hint-btn" id="hint-filters">
-                <span>Filters</span>
-                <span class="kbd">/</span>
-              </button>
-            </div>
-            <button class="hint-btn" id="hint-compose">
-              <span>Compose</span>
-              <span class="kbd">Tab</span>
-            </button>
-          </div>
-        </div>
-      `;
-
-      const inputEl = document.getElementById("srch-input");
-      const tabsEl = document.getElementById("srch-tabs");
-      const filtersEl = document.getElementById("srch-filters");
-      const bodyEl = document.getElementById("srch-body");
-
-      function buildResults() {
-        const kw = query.trim().toLowerCase();
-        const items = [];
-
-        if (activeTab === "All" || activeTab === "Sessions") {
-          for (const s of sessions) {
-            if (filterProjectId && s.project_id !== filterProjectId) continue;
-            if (filterHasBot && !s.active_bot_tag) continue;
-            const title = s.title || s.id;
-            const msgText = (s.messages || []).map((m) => m.content || "").join(" ");
-            const preview = (s.messages?.[s.messages.length - 1]?.content || "").replace(/\s+/g, " ").trim();
-            const haystack = `${title} ${msgText} ${s.active_bot_tag || ""}`.toLowerCase();
-            if (!kw || haystack.includes(kw)) {
-              items.push({
-                kind: "Sessions",
-                icon: ICONS.chatMode,
-                title,
-                subtitle: preview.slice(0, 96),
-                tag: s.active_bot_tag ? `@${s.active_bot_tag}` : "Session",
-                onSelect: async () => {
-                  await host.call("v1.agent.active.set", { conversationId: s.id });
-                  await run("frame.close");
-                }
-              });
+        if (e.metaKey || e.ctrlKey) {
+          const key = normalizeKeyName(e);
+          if (key) {
+            const parts = ["mod"];
+            if (e.altKey) parts.push("alt");
+            if (e.shiftKey) parts.push("shift");
+            parts.push(key);
+            const chord = parts.join("+");
+            if (["mod+k", "mod+b", "mod+,", "mod+shift+p"].includes(chord)) {
+              e.preventDefault();
+              parent.postMessage({ type: "nsh:host:keydown", chord, key: e.key, code: e.code }, "*");
             }
           }
         }
-
-        if (activeTab === "All" || activeTab === "Projects") {
-          if (!filterHasBot) {
-            for (const p of projects) {
-              if (filterProjectId && p.id !== filterProjectId) continue;
-              const sub = p.workspace_path || p.description || "";
-              const haystack = `${p.name} ${sub}`.toLowerCase();
-              if (!kw || haystack.includes(kw)) {
-                items.push({
-                  kind: "Projects",
-                  icon: ICONS.projects,
-                  title: p.name,
-                  subtitle: sub,
-                  tag: "Project",
-                  onSelect: async () => {
-                    await host.call("v1.agent.active.set", { conversationId: null, projectId: p.id });
-                    await run("frame.close");
-                  }
-                });
-              }
-            }
-          }
-        }
-
-        return items;
-      }
-
-      function renderTabs() {
-        tabsEl.innerHTML = "";
-        TABS.forEach((tab) => {
-          const btn = document.createElement("button");
-          btn.className = `search-tab${tab === activeTab ? " active" : ""}`;
-          btn.textContent = tab;
-          btn.onclick = () => {
-            activeTab = tab;
-            selectedIndex = 0;
-            renderAll();
-            inputEl.focus();
-          };
-          tabsEl.appendChild(btn);
-        });
-      }
-
-      function renderFilters() {
-        filtersEl.classList.toggle("open", filtersOpen);
-        if (!filtersOpen) return;
-        filtersEl.innerHTML = "";
-
-        const botBtn = document.createElement("button");
-        botBtn.className = `filter-pill${filterHasBot ? " active" : ""}`;
-        botBtn.textContent = "With @bot";
-        botBtn.onclick = () => {
-          filterHasBot = !filterHasBot;
-          selectedIndex = 0;
-          renderAll();
-        };
-        filtersEl.appendChild(botBtn);
-
-        projects.forEach((p) => {
-          const btn = document.createElement("button");
-          btn.className = `filter-pill${filterProjectId === p.id ? " active" : ""}`;
-          btn.textContent = `Project: ${p.name}`;
-          btn.onclick = () => {
-            filterProjectId = filterProjectId === p.id ? null : p.id;
-            selectedIndex = 0;
-            renderAll();
-          };
-          filtersEl.appendChild(btn);
-        });
-
-        if (filterProjectId || filterHasBot) {
-          const clearBtn = document.createElement("button");
-          clearBtn.className = "filter-pill";
-          clearBtn.textContent = "Clear filters";
-          clearBtn.onclick = () => {
-            filterProjectId = null;
-            filterHasBot = false;
-            selectedIndex = 0;
-            renderAll();
-          };
-          filtersEl.appendChild(clearBtn);
-        }
-      }
-
-      function renderResults() {
-        const items = buildResults();
-        if (selectedIndex >= items.length) selectedIndex = Math.max(0, items.length - 1);
-
-        if (items.length === 0) {
-          const label = activeTab === "All" ? "No results" : `No results in ${activeTab}`;
-          const showSearchAll = activeTab !== "All" || filterProjectId || filterHasBot || query.trim().length > 0;
-          bodyEl.innerHTML = `
-            <div class="search-empty">
-              <div class="search-empty-text">${escapeHtml(label)}</div>
-              ${showSearchAll ? `<button class="search-all-btn" id="srch-all-btn">Search all</button>` : ""}
-            </div>
-          `;
-          const allBtn = document.getElementById("srch-all-btn");
-          if (allBtn) {
-            allBtn.onclick = () => {
-              activeTab = "All";
-              filterProjectId = null;
-              filterHasBot = false;
-              selectedIndex = 0;
-              renderAll();
-              inputEl.focus();
-            };
-          }
-          return;
-        }
-
-        const listEl = document.createElement("div");
-        listEl.className = "search-list";
-        items.forEach((item, idx) => {
-          const row = document.createElement("button");
-          row.className = `search-row${idx === selectedIndex ? " selected" : ""}`;
-          row.innerHTML = `
-            <div class="search-row-left">
-              <span class="search-row-icon">${item.icon}</span>
-              <div class="search-row-text">
-                <span class="search-row-title">${escapeHtml(item.title)}</span>
-                ${item.subtitle ? `<span class="search-row-sub">${escapeHtml(item.subtitle)}</span>` : ""}
-              </div>
-            </div>
-            <span class="search-row-tag">${escapeHtml(item.tag)}</span>
-          `;
-          row.onmouseenter = () => {
-            selectedIndex = idx;
-            Array.from(listEl.children).forEach((el, i) => el.classList.toggle("selected", i === idx));
-          };
-          row.onclick = () => item.onSelect();
-          listEl.appendChild(row);
-        });
-        bodyEl.innerHTML = "";
-        bodyEl.appendChild(listEl);
-      }
-
-      function renderAll() {
-        renderTabs();
-        renderFilters();
-        renderResults();
-      }
-
-      function stepTab(delta) {
-        const idx = TABS.indexOf(activeTab);
-        activeTab = TABS[(idx + delta + TABS.length) % TABS.length];
-        selectedIndex = 0;
-        renderAll();
-      }
-
-      async function composeNew() {
-        await host.call("v1.agent.active.set", { conversationId: null });
-        await run("frame.close");
-      }
-
-      inputEl.addEventListener("input", (e) => {
-        query = e.target.value;
-        selectedIndex = 0;
-        renderResults();
       });
 
-      function handleSearchKey(key, code, nativeEvent) {
-        if (key === "Escape" || code === "Escape") {
-          nativeEvent?.preventDefault();
-          run("frame.close");
-          return;
-        }
-        if (key === "Tab" || code === "Tab") {
-          nativeEvent?.preventDefault();
-          composeNew();
-          return;
-        }
-        if (key === "ArrowLeft" || code === "ArrowLeft") {
-          const atStart = inputEl.selectionStart === 0 && inputEl.selectionEnd === 0;
-          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0 || atStart) {
-            nativeEvent?.preventDefault();
-            stepTab(-1);
-          }
-          return;
-        }
-        if (key === "ArrowRight" || code === "ArrowRight") {
-          const atEnd = inputEl.selectionStart === inputEl.value.length && inputEl.selectionEnd === inputEl.value.length;
-          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0 || atEnd) {
-            nativeEvent?.preventDefault();
-            stepTab(1);
-          }
-          return;
-        }
-        if ((key === "/" || code === "Slash") && (!nativeEvent || (!nativeEvent.metaKey && !nativeEvent.ctrlKey && !nativeEvent.altKey))) {
-          if (!nativeEvent || document.activeElement !== inputEl || query.length === 0) {
-            nativeEvent?.preventDefault();
-            filtersOpen = !filtersOpen;
-            renderFilters();
-          }
-          return;
-        }
-        if (key === "ArrowDown" || code === "ArrowDown") {
-          const items = buildResults();
-          if (items.length > 0) {
-            nativeEvent?.preventDefault();
-            selectedIndex = (selectedIndex + 1) % items.length;
-            renderResults();
-          }
-          return;
-        }
-        if (key === "ArrowUp" || code === "ArrowUp") {
-          const items = buildResults();
-          if (items.length > 0) {
-            nativeEvent?.preventDefault();
-            selectedIndex = (selectedIndex - 1 + items.length) % items.length;
-            renderResults();
-          }
-          return;
-        }
-        if (key === "Enter" || code === "Enter") {
-          const items = buildResults();
-          if (items[selectedIndex]) {
-            nativeEvent?.preventDefault();
-            items[selectedIndex].onSelect();
-          }
-        }
-      }
-
-      window.addEventListener("keydown", (e) => handleSearchKey(e.key, e.code, e));
-      host.on("v1.frame.keydown", (ev) => {
-        if (ev) handleSearchKey(ev.key, ev.code, null);
-      });
-
-      document.getElementById("srch-close").onclick = () => run("frame.close");
-      document.getElementById("hint-close").onclick = () => run("frame.close");
-      document.getElementById("hint-type").onclick = () => { stepTab(1); inputEl.focus(); };
-      document.getElementById("hint-filters").onclick = () => {
-        filtersOpen = !filtersOpen;
-        renderFilters();
-        inputEl.focus();
-      };
-      document.getElementById("hint-compose").onclick = composeNew;
-
-      host.on("v1.agent.changed", (state) => {
-        if (Array.isArray(state?.sessions)) {
-          sessions = state.sessions;
-          renderResults();
-        }
-      });
-      host.on("v1.projects.changed", (list) => {
-        if (Array.isArray(list)) {
-          projects = list;
-          renderAll();
-        }
-      });
-      host.on("v1.bots.changed", (list) => {
-        if (Array.isArray(list)) bots = list;
-      });
-      host.on("v1.frame.focus", () => {
-        setTimeout(() => inputEl.focus(), 10);
-      });
-
-      host.call("v1.agent.active.get", {}).then((state) => {
-        if (Array.isArray(state?.sessions)) {
-          sessions = state.sessions;
-          renderResults();
-        }
-      }).catch(() => {});
-      host.call("v1.projects.list", {}).then((list) => {
-        if (Array.isArray(list)) {
-          projects = list;
-          renderAll();
-        }
-      }).catch(() => {});
-      host.call("v1.bots.list", {}).then((list) => {
-        if (Array.isArray(list)) bots = list;
-      }).catch(() => {});
-
-      renderAll();
-      setTimeout(() => inputEl.focus(), 20);
-    }
-
-    /* ================================================================
-       4. FRAME: COMMAND PALETTE
-       ================================================================ */
-    else if (modName === "frame/palette") {
-      const commands = [
-        { label: "New Session", action: "agent.new" },
-        { label: "Search (⌘K)", name: "frame.open", args: { screen: "search" } },
-        { label: "Toggle Sidebar (⌘B)", name: "layout.toggle", args: { id: "sidebar" } },
-        { label: "Open Settings (⌘,)", name: "frame.open", args: { screen: "settings" } },
-        { label: "Toggle Light / Dark Theme", name: "theme.toggle", args: {} },
-        { label: "Reset Layout State", name: "layout.state.reset", args: {} }
-      ];
-      root.innerHTML = `
-        <div class="frame-page">
-          <div class="frame-head">
-            <strong>Command Palette</strong>
-            <button class="btn-ghost" id="pal-close">Esc</button>
-          </div>
-          <input class="palette-input" id="pal-q" placeholder="Search commands..." autofocus />
-          <div id="pal-list" style="display:flex;flex-direction:column;gap:6px"></div>
-        </div>
-      `;
-      const renderList = (kw = "") => {
-        const box = document.getElementById("pal-list");
-        box.innerHTML = "";
-        commands.filter((c) => c.label.toLowerCase().includes(kw.toLowerCase())).forEach((c) => {
-          const btn = document.createElement("button");
-          btn.className = "palette-item";
-          btn.textContent = c.label;
-          btn.onclick = async () => {
-            if (c.action === "agent.new") {
-              await host.call("v1.agent.active.set", { conversationId: null });
-              await run("frame.close");
-              return;
-            }
-            await run(c.name, c.args);
-            if (c.name !== "frame.open") await run("frame.close");
-          };
-          box.appendChild(btn);
-        });
-      };
-      document.getElementById("pal-q").oninput = (e) => renderList(e.target.value);
-      document.getElementById("pal-close").onclick = () => run("frame.close");
-      renderList();
-    }
-
-    /* ================================================================
-       4. FRAME: SETTINGS
-       ================================================================ */
-    else if (modName === "frame/settings") {
-      root.innerHTML = `
-        <div class="frame-page">
-          <div class="frame-head">
-            <strong>Settings</strong>
-            <button class="btn-ghost" id="set-close">Esc</button>
-          </div>
-          <div class="muted">Changes are persisted to XDG settings.json.</div>
-          <div id="set-global"></div>
-          <strong style="margin-top:6px" id="set-look-title">Layout Options</strong>
-          <div id="set-layout-opts"></div>
-        </div>
-      `;
-      document.getElementById("set-close").onclick = () => run("frame.close");
-      let latestSettings = null;
-      let latestState = null;
-
-      const renderSettings = () => {
-        if (!latestSettings || !latestState) return;
-        const g = document.getElementById("set-global");
-        g.innerHTML = `
-          <div class="row-between">
-            <span>Appearance</span>
-            <button class="btn-ghost" id="sg-app">${escapeHtml(latestSettings.appearance)}</button>
-          </div>
-          <div class="row-between">
-            <span>Font Size</span>
-            <div style="display:flex;gap:6px;align-items:center">
-              <button class="btn-ghost" id="sg-fs-down">-</button>
-              <span>${latestSettings.font_size}px</span>
-              <button class="btn-ghost" id="sg-fs-up">+</button>
-            </div>
-          </div>
-          <div class="row-between">
-            <span>Line Height</span>
-            <button class="btn-ghost" id="sg-lh">${latestSettings.line_height}</button>
-          </div>
-          <div class="row-between">
-            <span>Copy on Select</span>
-            <button class="btn-ghost" id="sg-cos">${latestSettings.copy_on_select ? "On" : "Off"}</button>
-          </div>
-        `;
-        document.getElementById("sg-app").onclick = () => run("theme.toggle");
-        document.getElementById("sg-fs-down").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.max(11, latestSettings.font_size - 1) });
-        document.getElementById("sg-fs-up").onclick = () => host.call("v1.settings.set", { key: "font_size", value: Math.min(20, latestSettings.font_size + 1) });
-        document.getElementById("sg-lh").onclick = () => host.call("v1.settings.set", { key: "line_height", value: latestSettings.line_height >= 1.4 ? 1.2 : 1.45 });
-        document.getElementById("sg-cos").onclick = () => host.call("v1.settings.set", { key: "copy_on_select", value: !latestSettings.copy_on_select });
-
-        const optBox = document.getElementById("set-layout-opts");
-        optBox.innerHTML = "";
-        for (const [key, def] of Object.entries(latestState.layout_option_defs || {})) {
-          const curVal = latestState.layout_options?.[key] ?? def.default;
-          const row = document.createElement("div");
-          row.className = "row-between";
-          const lbl = document.createElement("span");
-          lbl.textContent = def.label || key;
-          const btn = document.createElement("button");
-          btn.className = "btn-ghost";
-          if (def.kind === "switch") {
-            btn.textContent = curVal ? "On" : "Off";
-            btn.onclick = () => run("layout.option.set", { key, value: !curVal });
-          } else {
-            btn.textContent = String(curVal);
-            btn.onclick = () => {
-              const idx = def.values.indexOf(curVal);
-              const next = def.values[(idx + 1) % def.values.length];
-              run("layout.option.set", { key, value: next });
-            };
-          }
-          row.append(lbl, btn);
-          optBox.appendChild(row);
-        }
-      };
-
-      host.on("v1.settings.changed", (s) => { latestSettings = s; renderSettings(); });
-      host.on("v1.state.changed", (s) => { latestState = s; renderSettings(); });
-      host.call("v1.settings.get", {}).then((s) => { latestSettings = s; renderSettings(); }).catch(() => {});
-      host.call("v1.state.get", {}).then((s) => { latestState = s; renderSettings(); }).catch(() => {});
-    }
-
-    host.call("v1.theme.get", {}).then(applyThemeTokens).catch(() => {});
+      // 通知父壳 iframe 已就绪，可以下发 Mod bundle
+      parent.postMessage({ type: "nsh:mod:ready", instanceId, modName }, "*");
+    })();
   </script>
 </body>
 </html>

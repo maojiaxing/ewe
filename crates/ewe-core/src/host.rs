@@ -82,6 +82,8 @@ pub mod host_events {
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
+    /// Mod 源码热重载完成通知（Web / Desktop 壳层据此局部重载对应槽位）
+    pub const MOD_RELOADED: &str = "v1.mod.reloaded";
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -104,6 +106,24 @@ pub fn is_host_method_allowed(method: &str, patterns: &[String]) -> bool {
             p == method
         }
     })
+}
+
+/// 从 `BundledMod.declared_caps` 提取 Mod 声明的 `host` RPC 白名单（Desktop & Web 共用）。
+pub fn approved_host_methods(declared_caps: &Value) -> Vec<String> {
+    let mut methods: Vec<String> = declared_caps
+        .get("host")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_owned))
+                .collect()
+        })
+        .unwrap_or_default();
+    if methods.is_empty() {
+        methods.push(host_methods::STATE_GET.to_string());
+        methods.push(host_methods::THEME_GET.to_string());
+    }
+    methods
 }
 
 pub type RpcHandler =

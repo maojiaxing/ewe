@@ -79,21 +79,7 @@ impl MacSlotRuntime {
 }
 
 fn approved_host_methods(built: &BuiltMod) -> Vec<String> {
-    let mut methods: Vec<String> = built
-        .declared_caps
-        .get("host")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|item| item.as_str().map(str::to_owned))
-                .collect()
-        })
-        .unwrap_or_default();
-    if methods.is_empty() {
-        methods.push(host_methods::STATE_GET.to_string());
-        methods.push(host_methods::THEME_GET.to_string());
-    }
-    methods
+    ewe_core::host::approved_host_methods(&built.declared_caps)
 }
 
 fn make_container_view(mtm: MainThreadMarker) -> Retained<NSView> {

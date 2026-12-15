@@ -1,0 +1,388 @@
+//! Web 端 Mod 编译缓存、权限提取与热重载注册中心：
+//! - 复用 `ewe_shell::mods::builder::bundle_mod_dir` 直接编译 `mods/*` 与 `frame/*` 为标准 ESM；
+//! - 以目录内容 FNV-1a 指纹作为缓存键（内存 + `cache_dir/web-bundles/` 磁盘缓存），避免重复编译；
+//! - 同一份 `approved_host_methods(&declared_caps)` 统一提供给服务端与前端壳层做能力校验；
+//! - 通过 `notify` 监听磁盘源码变更，自动失效缓存并向 `/ws` 广播 `v1.mod.reloaded`。
+
+use anyhow::{Context, Result, bail};
+use ewe_core::host::approved_host_methods;
+use ewe_shell::mods::{builder::bundle_mod_dir, sync::fingerprint_dir};
+use notify::{Event, RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Mutex as AsyncMutex, broadcast};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebModBundle {
+    pub key: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub fingerprint: String,
+    pub allowed_methods: Vec<String>,
+    pub js_code: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WebModSummary {
+    pub key: String,
+    pub mod_id: String,
+    pub name: String,
+    pub version: String,
+    pub fingerprint: String,
+    pub allowed_methods: Vec<String>,
+}
+
+impl From<&WebModBundle> for WebModSummary {
+    fn from(b: &WebModBundle) -> Self {
+        Self {
+            key: b.key.clone(),
+            mod_id: b.mod_id.clone(),
+            name: b.name.clone(),
+            version: b.version.clone(),
+            fingerprint: b.fingerprint.clone(),
+            allowed_methods: b.allowed_methods.clone(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModReloadEvent {
+    pub key: String,
+    pub fingerprint: String,
+}
+
+pub struct WebModRegistry {
+    user_mods_dir: PathBuf,
+    user_frame_dir: PathBuf,
+    cache_dir: PathBuf,
+    entries: Mutex<HashMap<String, Arc<WebModBundle>>>,
+    compile_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
+    reload_tx: broadcast::Sender<ModReloadEvent>,
+    _watcher: Mutex<Option<RecommendedWatcher>>,
+}
+
+impl WebModRegistry {
+    pub fn new(user_mods_dir: PathBuf, user_frame_dir: PathBuf, cache_dir: PathBuf) -> Arc<Self> {
+        let (reload_tx, _) = broadcast::channel(64);
+        let reg = Arc::new(Self {
+            user_mods_dir,
+            user_frame_dir,
+            cache_dir: cache_dir.join("web-bundles"),
+            entries: Mutex::new(HashMap::new()),
+            compile_locks: Mutex::new(HashMap::new()),
+            reload_tx,
+            _watcher: Mutex::new(None),
+        });
+        let _ = fs::create_dir_all(&reg.cache_dir);
+        reg
+    }
+
+    pub fn subscribe_reload(&self) -> broadcast::Receiver<ModReloadEvent> {
+        self.reload_tx.subscribe()
+    }
+
+    /// 校验并返回合法 Mod key 对应的源码目录：
+    /// - `"chatbox"` -> `user_mods_dir/chatbox`
+    /// - `"frame/settings"` -> `user_frame_dir/settings`
+    pub fn resolve_mod_dir(&self, raw_key: &str) -> Result<(String, PathBuf)> {
+        let key = raw_key.trim().trim_start_matches('/');
+        if key.is_empty() {
+            bail!("Mod key 不能为空");
+        }
+        let (canonical, dir) = if let Some(screen) = key.strip_prefix("frame/") {
+            validate_segment(screen)?;
+            (format!("frame/{screen}"), self.user_frame_dir.join(screen))
+        } else {
+            validate_segment(key)?;
+            (key.to_string(), self.user_mods_dir.join(key))
+        };
+        if !dir.is_dir() || !dir.join("mod.json").is_file() {
+            bail!("Mod `{canonical}` 不存在或缺少 mod.json");
+        }
+        Ok((canonical, dir))
+    }
+
+    /// 枚举当前可用的全部 Mod 与 Frame key。
+    pub fn list_mod_keys(&self) -> Vec<String> {
+        let mut keys = Vec::new();
+        for (root, prefix) in [(&self.user_mods_dir, ""), (&self.user_frame_dir, "frame/")] {
+            let Ok(rd) = fs::read_dir(root) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if !path.is_dir() || !path.join("mod.json").is_file() {
+                    continue;
+                }
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.starts_with('.') {
+                    continue;
+                }
+                keys.push(format!("{prefix}{name}"));
+            }
+        }
+        keys.sort();
+        keys
+    }
+
+    /// 获取或按需编译指定 Mod，优先命中内存与磁盘指纹缓存，并对同一 key 的并发编译去重。
+    pub async fn get_or_compile(&self, raw_key: &str) -> Result<Arc<WebModBundle>> {
+        let (key, dir) = self.resolve_mod_dir(raw_key)?;
+        let fp = fingerprint_dir(&dir)
+            .with_context(|| format!("计算 Mod `{key}` 目录指纹失败"))?;
+
+        // 1. 快路径：命中内存缓存且指纹一致
+        if let Some(hit) = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|b| b.fingerprint == fp)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+
+        // 2. 按 key 串行化编译（避免多个客户端/iframe 同时重复编译同一 Mod）
+        let lock = {
+            let mut locks = self.compile_locks.lock().unwrap();
+            locks
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+                .clone()
+        };
+        let _guard = lock.lock().await;
+
+        // 二次检查内存缓存
+        if let Some(hit) = self
+            .entries
+            .lock()
+            .unwrap()
+            .get(&key)
+            .filter(|b| b.fingerprint == fp)
+            .cloned()
+        {
+            return Ok(hit);
+        }
+
+        // 3. 尝试命中磁盘缓存
+        let cache_file = self.disk_cache_path(&key, &fp);
+        if cache_file.is_file() {
+            if let Ok(raw) = fs::read_to_string(&cache_file) {
+                if let Ok(cached) = serde_json::from_str::<WebModBundle>(&raw) {
+                    if cached.fingerprint == fp && cached.key == key {
+                        let arc = Arc::new(cached);
+                        self.entries.lock().unwrap().insert(key.clone(), arc.clone());
+                        return Ok(arc);
+                    }
+                }
+            }
+        }
+
+        // 4. 调用跨端 bundle_mod_dir 编译 TSX -> ESM
+        let folder_slug = key.replace('/', "-");
+        let bundled = bundle_mod_dir(&folder_slug, &dir, 1).await?;
+        let allowed_methods = approved_host_methods(&bundled.declared_caps);
+        let bundle = Arc::new(WebModBundle {
+            key: key.clone(),
+            mod_id: bundled.mod_id,
+            name: bundled.mod_name,
+            version: bundled.version,
+            fingerprint: fp.clone(),
+            allowed_methods,
+            js_code: bundled.js_code,
+        });
+
+        // 写回磁盘与内存缓存
+        let _ = fs::create_dir_all(&self.cache_dir);
+        if let Ok(serialized) = serde_json::to_string(&*bundle) {
+            let _ = fs::write(&cache_file, serialized);
+        }
+        self.entries.lock().unwrap().insert(key.clone(), bundle.clone());
+        log::info!(
+            "[web-mods] 已编译 Mod `{key}` (v{}, fp={}, caps={})",
+            bundle.version,
+            &fp[..fp.len().min(8)],
+            bundle.allowed_methods.len()
+        );
+        Ok(bundle)
+    }
+
+    /// 获取某个 Mod 的已批准 RPC 白名单（优先读缓存，否则触发编译）。
+    pub async fn allowed_methods_for(&self, key: &str) -> Result<Vec<String>> {
+        if let Some(hit) = self.entries.lock().unwrap().get(key).cloned() {
+            return Ok(hit.allowed_methods.clone());
+        }
+        let compiled = self.get_or_compile(key).await?;
+        Ok(compiled.allowed_methods.clone())
+    }
+
+    /// 列出全部已安装 Mod 的摘要信息。
+    pub async fn list_summaries(&self) -> Vec<WebModSummary> {
+        let mut out = Vec::new();
+        for key in self.list_mod_keys() {
+            match self.get_or_compile(&key).await {
+                Ok(b) => out.push(WebModSummary::from(b.as_ref())),
+                Err(err) => {
+                    log::warn!("[web-mods] 跳过编译失败的 Mod `{key}`: {err}");
+                }
+            }
+        }
+        out
+    }
+
+    /// 启动文件系统监听，源码变更时自动失效缓存并广播 `v1.mod.reloaded`。
+    pub fn start_watcher(self: &Arc<Self>) {
+        let mut slot = self._watcher.lock().unwrap();
+        if slot.is_some() {
+            return;
+        }
+        let (fs_tx, mut fs_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<PathBuf>>();
+        let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+            if let Ok(event) = res {
+                if !event.paths.is_empty() {
+                    let _ = fs_tx.send(event.paths);
+                }
+            }
+        });
+        let Ok(mut watcher) = watcher_res else {
+            log::warn!("[web-mods] 初始化 Mod 热重载监听器失败，将继续按请求指纹校验");
+            return;
+        };
+        if self.user_mods_dir.is_dir() {
+            let _ = watcher.watch(&self.user_mods_dir, RecursiveMode::Recursive);
+        }
+        if self.user_frame_dir.is_dir() {
+            let _ = watcher.watch(&self.user_frame_dir, RecursiveMode::Recursive);
+        }
+        *slot = Some(watcher);
+        drop(slot);
+
+        let reg = Arc::clone(self);
+        tokio::spawn(async move {
+            while let Some(first_paths) = fs_rx.recv().await {
+                let mut dirty_keys = HashSet::new();
+                for p in first_paths {
+                    if let Some(k) = reg.key_from_path(&p) {
+                        dirty_keys.insert(k);
+                    }
+                }
+                // 250ms 防抖聚合
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                while let Ok(more) = fs_rx.try_recv() {
+                    for p in more {
+                        if let Some(k) = reg.key_from_path(&p) {
+                            dirty_keys.insert(k);
+                        }
+                    }
+                }
+                for key in dirty_keys {
+                    let prev_fp = reg
+                        .entries
+                        .lock()
+                        .unwrap()
+                        .remove(&key)
+                        .map(|b| b.fingerprint.clone());
+                    let Ok((_, dir)) = reg.resolve_mod_dir(&key) else {
+                        continue;
+                    };
+                    let Ok(next_fp) = fingerprint_dir(&dir) else {
+                        continue;
+                    };
+                    if prev_fp.as_deref() == Some(next_fp.as_str()) {
+                        continue;
+                    }
+                    log::info!(
+                        "[web-mods] 检测到 Mod `{key}` 源码变更，已触发热重载 (fp={})",
+                        &next_fp[..next_fp.len().min(8)]
+                    );
+                    let _ = reg.reload_tx.send(ModReloadEvent {
+                        key,
+                        fingerprint: next_fp,
+                    });
+                }
+            }
+        });
+    }
+
+    fn key_from_path(&self, path: &Path) -> Option<String> {
+        if let Ok(rel) = path.strip_prefix(&self.user_mods_dir) {
+            let first = rel.components().next()?.as_os_str().to_string_lossy();
+            if !first.is_empty() && !first.starts_with('.') {
+                return Some(first.into_owned());
+            }
+        }
+        if let Ok(rel) = path.strip_prefix(&self.user_frame_dir) {
+            let first = rel.components().next()?.as_os_str().to_string_lossy();
+            if !first.is_empty() && !first.starts_with('.') {
+                return Some(format!("frame/{first}"));
+            }
+        }
+        None
+    }
+
+    fn disk_cache_path(&self, key: &str, fp: &str) -> PathBuf {
+        let safe = key.replace('/', "__");
+        self.cache_dir.join(format!("{safe}-{fp}.json"))
+    }
+}
+
+fn validate_segment(seg: &str) -> Result<()> {
+    if seg.is_empty()
+        || seg.starts_with('.')
+        || seg.contains('/')
+        || seg.contains('\\')
+        || seg.contains("..")
+    {
+        bail!("非法的 Mod 名称 `{seg}`");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test]
+    async fn compiles_all_shipped_mods_and_frames_for_web() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let cache = std::env::temp_dir().join(format!("ewe-web-mods-test-{}-{nanos}", std::process::id()));
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("defaults");
+        let reg = WebModRegistry::new(
+            defaults_dir.join("mods"),
+            defaults_dir.join("frame"),
+            cache.clone(),
+        );
+
+        for key in [
+            "sidebar",
+            "chatbox",
+            "frame/search",
+            "frame/palette",
+            "frame/settings",
+        ] {
+            let bundle = reg
+                .get_or_compile(key)
+                .await
+                .unwrap_or_else(|e| panic!("web bundle failed for {key}: {e}"));
+            assert!(!bundle.js_code.is_empty(), "empty bundle for {key}");
+            assert!(!bundle.allowed_methods.is_empty(), "empty caps for {key}");
+            // 二次调用应直接命中缓存并保持指纹一致
+            let cached = reg.get_or_compile(key).await.unwrap();
+            assert_eq!(cached.fingerprint, bundle.fingerprint);
+        }
+
+        let _ = fs::remove_dir_all(&cache);
+    }
+}

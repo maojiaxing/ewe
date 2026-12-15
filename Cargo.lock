@@ -1358,6 +1358,7 @@ dependencies = [
  "ewe-core",
  "ewe-shell",
  "log",
+ "notify",
  "nsh-base",
  "nsh-core",
  "nsh-engine",
