@@ -2,7 +2,7 @@
 //! - 所有共享 `v1.*` 方法自动从 `HostRegistry` 批量挂载到 `HostChannel`，与 Web 端保持 100% 一致；
 //! - 副本级方法（`v1.snapshot.read`、`v1.storage.*`、`v1.command.next`）按 `CopyId` 与 `CopyStorage` 隔离绑定。
 
-use crate::bootstrap::AppContext;
+use crate::context::PlatformContext;
 use ewe_core::{
     copy_store::{CopyId, CopyStorage},
     host::{host_events, host_methods, is_host_method_allowed},
@@ -58,7 +58,7 @@ pub fn push_state_and_theme(channel: &HostChannel, shell: &ShellEngine) {
 }
 
 /// 推送与 Web 端完全一致的全量壳层与领域状态事件（含 Agent / Projects / Bots）。
-pub fn push_full_state(channel: &HostChannel, ctx: &AppContext) {
+pub fn push_full_state(channel: &HostChannel, ctx: &PlatformContext) {
     let (snap, resolved_theme, settings, keys) = {
         let guard = ctx.shell.lock().unwrap();
         (
@@ -118,7 +118,7 @@ pub fn wire_mod_channel(
     copy_id: CopyId,
     storage: Arc<Mutex<CopyStorage>>,
     approved_methods: Arc<Vec<String>>,
-    ctx: &AppContext,
+    ctx: &PlatformContext,
     tokio_handle: Handle,
 ) {
     // 1. 批量绑定所有注册到统一 HostRegistry 的共享 v1.* 方法

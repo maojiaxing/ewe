@@ -1,17 +1,20 @@
 //! Rust 内置 Web 宿主服务（axum + WebSocket）：
 //! - 薄协议适配层：所有 `v1.*` RPC 直接委派给 `ewe-core::HostRegistry`，与 Desktop 共享同一套实现；
-//! - 复用 `ewe-shell` 跨端 Bundler（`WebModRegistry`）直接编译并下发真实 Mod（`mods/*` 与 `frame/*`），
-//!   消除 Web 端重复手写 UI；
-//! - 默认从编译期内嵌的 `assets/web/` 提供页面与浏览器端 NSH 运行时，传 `--web-dir <dir>` 时支持磁盘热调试；
+//! - 复用 `ewe-shell` 跨端 Bundler（`WebModRegistry`）编译真实 Mod（`mods/*` 与 `frame/*`），
+//!   并在浏览器端通过官方 `nsh-platform-web`（完整 `browser` WASM 运行时）直接渲染，
+//!   同时通过 `ewe/ui` 统一管理组件暴露面与视觉主题；
+//! - 默认从编译期内嵌的 `assets/web/` 提供页面与官方 NSH 运行时资源，传 `--web-dir <dir>` 时支持磁盘热调试；
 //! - 安全加固：绑定非 loopback 地址时强制要求 Bearer / `?token=` 鉴权、收紧 CORS，并在服务端执行 Mod 能力白名单校验。
 
 pub mod mods;
+pub mod runtime_builder;
 
-use crate::bootstrap::AppContext;
+use crate::context::PlatformContext;
 use crate::web::mods::WebModRegistry;
 use anyhow::Result;
 use axum::{
     Json, Router,
+    body::Body,
     extract::{
         Path as AxumPath, Query, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
@@ -24,10 +27,12 @@ use ewe_core::{
     copy_store::{CopyId, CopyStorage, fnv1a64},
     host::{CommandInvocation, host_events, host_methods, is_host_method_allowed},
 };
+use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,20 +41,27 @@ use tower_http::{
     services::ServeDir,
 };
 
-const EMBEDDED_INDEX_HTML: &str = include_str!("../../assets/web/index.html");
-const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../assets/web/mod-frame.html");
+const EMBEDDED_INDEX_HTML: &str = include_str!("../../../../assets/web/index.html");
+const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../../../assets/web/mod-frame.html");
 
-const EMBEDDED_RT_REACTIVE_JS: &str = include_str!("../../assets/web/runtime/reactive.js");
-const EMBEDDED_RT_TAILWIND_JS: &str = include_str!("../../assets/web/runtime/tailwind.js");
-const EMBEDDED_RT_NSH_RT_JS: &str = include_str!("../../assets/web/runtime/nsh-rt.js");
-const EMBEDDED_RT_NSH_JS: &str = include_str!("../../assets/web/runtime/nsh.js");
-const EMBEDDED_RT_NSH_BASE_JS: &str = include_str!("../../assets/web/runtime/nsh-base.js");
-
-const RUNTIME_PLACEHOLDER: &str = "/*__NSH_RUNTIME_SOURCES__*/";
+const EMBEDDED_NSH_WASM_GZ: &[u8] = include_bytes!("../../../../assets/web/nsh/nsh.wasm.gz");
+const EMBEDDED_NSH_JS: &str = include_str!("../../../../assets/web/nsh/nsh.js");
+const EMBEDDED_NSH_BROWSER_RUNTIME_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/runtime.js");
+const EMBEDDED_NSH_BROWSER_BOOTSTRAP_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/bootstrap.js");
+const EMBEDDED_NSH_BROWSER_PAGE_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/page.js");
+const EMBEDDED_NSH_BROWSER_REALM_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/realm.js");
+const EMBEDDED_NSH_BROWSER_LOADER_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/loader.js");
+const EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS: &str =
+    include_str!("../../../../assets/web/nsh/browser/web-bridge.js");
 
 #[derive(Clone)]
 struct WebState {
-    ctx: AppContext,
+    ctx: PlatformContext,
     mods: Arc<WebModRegistry>,
     web_dir: Option<PathBuf>,
     required_token: Option<String>,
@@ -113,22 +125,19 @@ fn read_text_with_fallback(web_dir: Option<&Path>, rel: &str, embedded: &'static
     embedded.to_string()
 }
 
-fn render_mod_frame_html(web_dir: Option<&Path>) -> String {
-    let template = read_text_with_fallback(web_dir, "mod-frame.html", EMBEDDED_MOD_FRAME_HTML);
-    let runtime_sources = json!({
-        "reactive.js": read_text_with_fallback(web_dir, "runtime/reactive.js", EMBEDDED_RT_REACTIVE_JS),
-        "tailwind.js": read_text_with_fallback(web_dir, "runtime/tailwind.js", EMBEDDED_RT_TAILWIND_JS),
-        "nsh-rt.js": read_text_with_fallback(web_dir, "runtime/nsh-rt.js", EMBEDDED_RT_NSH_RT_JS),
-        "nsh.js": read_text_with_fallback(web_dir, "runtime/nsh.js", EMBEDDED_RT_NSH_JS),
-        "nsh-base.js": read_text_with_fallback(web_dir, "runtime/nsh-base.js", EMBEDDED_RT_NSH_BASE_JS),
-    });
-    // 防止 JS 字符串中出现 `</script>` 提前闭合标签
-    let serialized = runtime_sources.to_string().replace("</", "<\\/");
-    template.replace(RUNTIME_PLACEHOLDER, &serialized)
+fn public_js_response(content: String) -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        // 公开静态引擎脚本（不含任何用户数据或凭证），允许 sandbox="allow-scripts" (Origin: null) 加载
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(content))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 pub fn router(
-    ctx: AppContext,
+    ctx: PlatformContext,
     web_dir: Option<PathBuf>,
     required_token: Option<String>,
     is_loopback: bool,
@@ -154,6 +163,9 @@ pub fn router(
         .route("/api/layout", post(api_update_layout))
         .route("/api/mods", get(api_mods_list))
         .route("/api/mods/{*key}", get(api_mod_bundle))
+        .route("/nsh/nsh.wasm", get(serve_nsh_wasm))
+        .route("/nsh/nsh.js", get(serve_nsh_js))
+        .route("/nsh/browser/{file}", get(serve_nsh_browser_js))
         .route("/mod-frame.html", get(serve_mod_frame))
         .route("/ws", get(ws_handler));
 
@@ -186,7 +198,7 @@ pub fn router(
 
 pub async fn serve(
     addr: SocketAddr,
-    ctx: AppContext,
+    ctx: PlatformContext,
     web_dir: Option<PathBuf>,
     auth_token: Option<String>,
 ) -> Result<()> {
@@ -217,7 +229,7 @@ pub async fn serve(
             token_hint
         ),
         None => log::info!(
-            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 与实时 Mod 编译服务）{}",
+            "ewe web 服务已启动: http://{}（使用内嵌 nsh-platform-web 运行时与实时 Mod 编译服务）{}",
             addr,
             token_hint
         ),
@@ -231,7 +243,111 @@ async fn embedded_index() -> Html<&'static str> {
 }
 
 async fn serve_mod_frame(State(state): State<WebState>) -> Html<String> {
-    Html(render_mod_frame_html(state.web_dir.as_deref()))
+    Html(read_text_with_fallback(
+        state.web_dir.as_deref(),
+        "mod-frame.html",
+        EMBEDDED_MOD_FRAME_HTML,
+    ))
+}
+
+async fn serve_nsh_wasm(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let accepts_gzip = headers
+        .get(header::ACCEPT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("gzip"));
+
+    // 查找优先级：1. --web-dir/nsh/（本地调试） -> 2. XDG cache_dir/nsh-web/（原生升级产物） -> 3. 编译期内嵌
+    for base in [
+        state.web_dir.as_deref().map(|d| d.join("nsh")),
+        Some(state.ctx.cache_dir.join("nsh-web")),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        let raw_path = base.join("nsh.wasm");
+        if let Ok(bytes) = fs::read(&raw_path) {
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/wasm")
+                .header(header::CACHE_CONTROL, "public, max-age=86400")
+                .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+                .body(Body::from(bytes))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        let gz_path = base.join("nsh.wasm.gz");
+        if let Ok(gz_bytes) = fs::read(&gz_path) {
+            return serve_gzipped_wasm(gz_bytes, accepts_gzip);
+        }
+    }
+
+    serve_gzipped_wasm(EMBEDDED_NSH_WASM_GZ.to_vec(), accepts_gzip)
+}
+
+fn serve_gzipped_wasm(gz_bytes: Vec<u8>, accepts_gzip: bool) -> Response {
+    if accepts_gzip {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/wasm")
+            .header(header::CONTENT_ENCODING, "gzip")
+            .header(header::VARY, "Accept-Encoding")
+            .header(header::CACHE_CONTROL, "public, max-age=86400")
+            .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+            .body(Body::from(gz_bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let mut decoder = GzDecoder::new(gz_bytes.as_slice());
+    let mut raw = Vec::new();
+    if decoder.read_to_end(&mut raw).is_err() {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/wasm")
+        .header(header::VARY, "Accept-Encoding")
+        .header(header::CACHE_CONTROL, "public, max-age=86400")
+        .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
+        .body(Body::from(raw))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn read_nsh_asset_with_fallback(
+    state: &WebState,
+    rel_under_nsh: &str,
+    embedded: &'static str,
+) -> String {
+    if let Some(dir) = state.web_dir.as_deref() {
+        if let Ok(content) = fs::read_to_string(dir.join("nsh").join(rel_under_nsh)) {
+            return content;
+        }
+    }
+    if let Ok(content) = fs::read_to_string(state.ctx.cache_dir.join("nsh-web").join(rel_under_nsh)) {
+        return content;
+    }
+    embedded.to_string()
+}
+
+async fn serve_nsh_js(State(state): State<WebState>) -> Response {
+    public_js_response(read_nsh_asset_with_fallback(&state, "nsh.js", EMBEDDED_NSH_JS))
+}
+
+async fn serve_nsh_browser_js(
+    State(state): State<WebState>,
+    AxumPath(file): AxumPath<String>,
+) -> Response {
+    let embedded = match file.as_str() {
+        "runtime.js" => Some(EMBEDDED_NSH_BROWSER_RUNTIME_JS),
+        "bootstrap.js" => Some(EMBEDDED_NSH_BROWSER_BOOTSTRAP_JS),
+        "page.js" => Some(EMBEDDED_NSH_BROWSER_PAGE_JS),
+        "realm.js" => Some(EMBEDDED_NSH_BROWSER_REALM_JS),
+        "loader.js" => Some(EMBEDDED_NSH_BROWSER_LOADER_JS),
+        "web-bridge.js" => Some(EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS),
+        _ => None,
+    };
+    let Some(fallback) = embedded else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let rel = format!("browser/{file}");
+    public_js_response(read_nsh_asset_with_fallback(&state, &rel, fallback))
 }
 
 async fn api_health() -> Json<Value> {
@@ -276,6 +392,7 @@ async fn api_mod_bundle(
                 "name": bundle.name,
                 "version": bundle.version,
                 "fingerprint": bundle.fingerprint,
+                "declaredCaps": bundle.declared_caps,
                 "allowedMethods": bundle.allowed_methods,
                 "jsCode": bundle.js_code,
             }))
@@ -441,7 +558,7 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
     }
 }
 
-async fn send_full_state(socket: &mut WebSocket, ctx: &AppContext) -> Result<(), axum::Error> {
+async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Result<(), axum::Error> {
     let (snap, theme, settings, keys, effective_layout, authored_layout) = {
         let guard = ctx.shell.lock().unwrap();
         (

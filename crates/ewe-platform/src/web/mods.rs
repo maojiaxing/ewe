@@ -23,6 +23,7 @@ pub struct WebModBundle {
     pub name: String,
     pub version: String,
     pub fingerprint: String,
+    pub declared_caps: serde_json::Value,
     pub allowed_methods: Vec<String>,
     pub js_code: String,
 }
@@ -196,6 +197,7 @@ impl WebModRegistry {
             name: bundled.mod_name,
             version: bundled.version,
             fingerprint: fp.clone(),
+            declared_caps: bundled.declared_caps,
             allowed_methods,
             js_code: bundled.js_code,
         });
@@ -358,7 +360,10 @@ mod tests {
             .unwrap()
             .as_nanos();
         let cache = std::env::temp_dir().join(format!("ewe-web-mods-test-{}-{nanos}", std::process::id()));
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("defaults");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("defaults");
         let reg = WebModRegistry::new(
             defaults_dir.join("mods"),
             defaults_dir.join("frame"),

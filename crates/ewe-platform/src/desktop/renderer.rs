@@ -3,7 +3,7 @@
 //! - 提供 `build_host_root` 构造响应式 `nsh_core::element::Root`，监听 `ewe.shell.refresh` 仅在结构变更时重排布局；
 //! - 自动绑定 `keys.json` 全局快捷键与 `Escape` 关闭当前 Frame Screen。
 
-use crate::bootstrap::AppContext;
+use crate::context::PlatformContext;
 use ewe_core::host::{CommandInvocation, host_methods};
 use ewe_shell::{
     engine::ShellEngine,
@@ -21,14 +21,14 @@ use tokio::runtime::Handle;
 pub const HOST_REFRESH_EVENT: &str = "ewe.shell.refresh";
 
 struct HostShellState {
-    ctx: AppContext,
+    ctx: PlatformContext,
     tokio_handle: Handle,
 }
 
 static HOST_SHELL_STATE: RwLock<Option<Arc<HostShellState>>> = RwLock::new(None);
 
 /// 构造桌面端原生主窗口的响应式 `Root` 组件。
-pub fn build_host_root(ctx: AppContext, tokio_handle: Handle) -> Root {
+pub fn build_host_root(ctx: PlatformContext, tokio_handle: Handle) -> Root {
     *HOST_SHELL_STATE.write().unwrap_or_else(|e| e.into_inner()) =
         Some(Arc::new(HostShellState { ctx, tokio_handle }));
     Root::new::<HostShellComponent>(|| ()).app_id("dev.ewe.desktop")
@@ -68,7 +68,7 @@ fn appearance_for(is_dark: bool) -> Appearance {
     }
 }
 
-fn bind_global_key(chord: &str, cmd: CommandInvocation, ctx: AppContext, rt: Handle) {
+fn bind_global_key(chord: &str, cmd: CommandInvocation, ctx: PlatformContext, rt: Handle) {
     let is_apple = apple_keys();
     let parsed = match nsh_core::keymap::Keystroke::parse_with(chord, is_apple) {
         Ok(k) => k,

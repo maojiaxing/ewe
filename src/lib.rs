@@ -1,9 +1,9 @@
-//! ewe (/juː/) 跨端宿主库：装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `desktop`/`web` 端侧适配。
+//! ewe (/juː/) 跨端宿主库：装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `ewe-platform`（macOS / Windows / Web / WASM）。
 
 pub mod bootstrap;
 
 #[cfg(feature = "desktop")]
-pub mod desktop;
+pub use ewe_platform::desktop;
 
 #[cfg(feature = "web")]
-pub mod web;
+pub use ewe_platform::web;

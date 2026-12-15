@@ -7,7 +7,7 @@ pub mod slot_macos;
 #[cfg(target_os = "windows")]
 pub mod slot_windows;
 
-use crate::bootstrap::AppContext;
+use crate::context::PlatformContext;
 use anyhow::Result;
 use ewe_shell::mods::{builder::build_mod_dir, signer::LocalSigner};
 use std::collections::HashMap;
@@ -16,7 +16,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 pub struct DesktopOptions {
-    /// 若指定，则在桌面进程内同步拉起 Web 服务（共享同一份 AppContext / HostRegistry）
+    /// 若指定，则在桌面进程内同步拉起 Web 服务（共享同一份 PlatformContext / HostRegistry）
     pub web_addr: Option<SocketAddr>,
     /// 可选：覆盖内置 `assets/web/` 资源的磁盘静态目录（用于本地开发调试）
     pub web_dir: Option<PathBuf>,
@@ -24,9 +24,8 @@ pub struct DesktopOptions {
     pub web_token: Option<String>,
 }
 
-pub fn run(ctx: AppContext, opts: DesktopOptions, rt: tokio::runtime::Runtime) -> Result<()> {
+pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runtime) -> Result<()> {
     let _enter = rt.enter();
-    ctx.spawn_bridge_projector();
 
     // 1. 初始化本机密钥（XDG data）并从同步后的目录构建 `mods/*` 与 `frame/*` 到 XDG cache
     let signer = LocalSigner::load_or_init(&ctx.paths.signer_keys_dir())?;
@@ -102,14 +101,16 @@ pub fn run(ctx: AppContext, opts: DesktopOptions, rt: tokio::runtime::Runtime) -
             log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
         }
 
-        log::info!("当前平台尚未接入原生窗口事件循环；可使用 `ewe web` 或 `--web-addr 127.0.0.1:8080` 打开 Web 界面。");
+        log::info!(
+            "当前平台尚未接入原生窗口事件循环；可使用 `ewe web` 或 `--web-addr 127.0.0.1:8080` 打开 Web 界面。"
+        );
         Ok(())
     }
 }
 
 #[cfg(target_os = "macos")]
 fn run_macos_window(
-    ctx: AppContext,
+    ctx: PlatformContext,
     built_mods: HashMap<String, ewe_shell::mods::builder::BuiltMod>,
     signer: LocalSigner,
     tokio_handle: tokio::runtime::Handle,
@@ -123,14 +124,14 @@ fn run_macos_window(
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
 
-    // 让每个子 Mod 的 QuickJS 引擎都具备完整 `nsh/base`（含 `nsh/base/plot` 子模块）组件集
+    // 让每个子 Mod 的 QuickJS 引擎都具备完整 `nsh/base` 组件集
     set_ui_sets(vec![nsh_base::registry()]);
 
     let trust_store = signer.open_trust_store(&ctx.state_dir.join("trust"))?;
     let active_channels: ActiveModChannels = Arc::new(Mutex::new(HashMap::new()));
     let host_channel = HostChannel::default();
 
-    // 后台状态广播任务：将 AppContext::state_tx 同步到宿主布局 Root 与全部活跃子 Mod
+    // 后台状态广播任务：将 PlatformContext::state_tx 同步到宿主布局 Root 与全部活跃子 Mod
     {
         let mut rx = ctx.state_tx.subscribe();
         let sync_ctx = ctx.clone();

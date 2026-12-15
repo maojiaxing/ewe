@@ -211,12 +211,15 @@
         entry.loadedFingerprint = bundle.fingerprint;
         entry.iframe.contentWindow?.postMessage(
           {
-            type: forceRefresh ? "nsh:mod:reload" : "nsh:mod:load",
+            type: "nsh:mod:load",
             instanceId,
             modName: entry.modName,
+            modId: bundle.modId,
             fingerprint: bundle.fingerprint,
+            declaredCaps: bundle.declaredCaps || {},
             jsCode: bundle.jsCode,
             params: buildModLaunchParams(entry.props),
+            nshBase: `${location.origin}/nsh`,
           },
           "*"
         );
@@ -230,6 +233,7 @@
             modName: entry.modName,
             error: err?.message || String(err),
             params: buildModLaunchParams(entry.props),
+            nshBase: `${location.origin}/nsh`,
           },
           "*"
         );
@@ -654,9 +658,14 @@
         } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
           const reloadedKey = msg.payload.key;
           modBundleCache.delete(reloadedKey);
+          // sandbox="allow-scripts" (opaque origin) 下每个 iframe 运行一个干净的 nsh-platform-web realm，
+          // 热重载时直接刷新对应 Mod 的 iframe 即可重新拉取并挂载新 bundle
           for (const [id, entry] of iframePool.entries()) {
             if (entry.modName === reloadedKey) {
-              deliverModToEntry(id, true);
+              entry.ready = false;
+              entry.loadedFingerprint = null;
+              const qs = new URLSearchParams({ instanceId: id, mod: entry.modName, rev: String(Date.now()) });
+              entry.iframe.src = `mod-frame.html?${qs.toString()}`;
             }
           }
         }

@@ -465,6 +465,30 @@ impl AppContext {
         let _ = self.state_tx.send(());
     }
 
+    /// 导出供 `ewe-platform`（macOS / Windows / Web 宿主）使用的平台上下文
+    pub fn platform_context(&self) -> ewe_platform::context::PlatformContext {
+        ewe_platform::context::PlatformContext {
+            shell: Arc::clone(&self.shell),
+            snapshots: Arc::clone(&self.snapshots),
+            command_router: Arc::clone(&self.command_router),
+            projects: Arc::clone(&self.projects),
+            bots: Arc::clone(&self.bots),
+            terminals: Arc::clone(&self.terminals),
+            agents: Arc::clone(&self.agents),
+            connection: Arc::clone(&self.connection),
+            agent_profiles: Arc::clone(&self.agent_profiles),
+            registry: Arc::clone(&self.registry),
+            paths: self.paths.clone(),
+            config_dir: self.config_dir.clone(),
+            data_dir: self.data_dir.clone(),
+            state_dir: self.state_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            user_mods_dir: self.user_mods_dir.clone(),
+            user_frame_dir: self.user_frame_dir.clone(),
+            state_tx: self.state_tx.clone(),
+        }
+    }
+
     /// 在 Tokio 运行时内启动桥接连接与事件投影循环：
     /// 1. 附着或拉起本机独立 `ewe --internal-worker`，同步存量终端、Agent Profile 与运行中 Turn；
     /// 2. 将 `DomainEvent` 实时同步到 `ewe-core` 领域状态与 `LiveSnapshotStore`。

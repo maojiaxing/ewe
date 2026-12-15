@@ -3,6 +3,8 @@
 //!   启动桌面宿主，并可同时在进程内开启 Web 服务供外部访问
 //! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--worker-state-dir <dir>] [--web-dir ./assets/web]`
 //!   以纯 Web 服务模式运行（适合服务器或无头环境；不传 `--web-dir` 时使用编译期内嵌资源）
+//! - `ewe web build-runtime|upgrade-runtime [--out-dir <dir>] [--debug]`
+//!   原生构建/升级官方 `nsh-platform-web` WASM 运行时与浏览器 JS 资产（跨平台无 shell 脚本依赖）
 
 use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
@@ -73,6 +75,51 @@ fn main() -> Result<()> {
             "info,rolldown=warn,tracing::span=warn",
         ));
     log_builder.init();
+
+    // 原生 Web WASM 运行时构建/升级子命令（无需启动 Worker 或 Web 服务）
+    if args.first().map(String::as_str) == Some("web")
+        && matches!(
+            args.get(1).map(String::as_str),
+            Some("build-runtime" | "upgrade-runtime")
+        )
+    {
+        #[cfg(feature = "web")]
+        {
+            let cwd = std::env::current_dir()?;
+            let workspace_root = arg_value(&args, "--workspace")
+                .map(PathBuf::from)
+                .or_else(|| ewe::web::runtime_builder::detect_workspace_root(&cwd))
+                .context("未找到工作区根目录（需包含 crates/ewe-platform/Cargo.toml），请通过 --workspace 指定")?;
+            let out_dir = arg_value(&args, "--out-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    if args.get(1).map(String::as_str) == Some("upgrade-runtime") {
+                        EwePaths::resolve().cache_dir.join("nsh-web")
+                    } else {
+                        workspace_root.join("assets/web/nsh")
+                    }
+                });
+            let release = !args.iter().any(|a| a == "--debug");
+            let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
+                &ewe::web::runtime_builder::WebRuntimeBuildOptions {
+                    workspace_root,
+                    out_dir,
+                    release,
+                },
+            )?;
+            println!(
+                "Web runtime ready: nsh-platform-web v{} (raw={:.2} MB, gz={:.2} MB)",
+                manifest.nsh_platform_web_version,
+                manifest.wasm_bytes as f64 / (1024.0 * 1024.0),
+                manifest.wasm_gz_bytes as f64 / (1024.0 * 1024.0)
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            anyhow::bail!("当前构建未启用 `web` feature，请使用 `--features web` 重新编译");
+        }
+    }
         let state_dir = arg_value(&args, "--state-dir")
             .map(PathBuf::from)
             .context("--internal-worker 需要指定 --state-dir <dir>")?;
@@ -98,6 +145,51 @@ fn main() -> Result<()> {
             "info,rolldown=warn,tracing::span=warn",
         ));
     log_builder.init();
+
+    // 原生 Web WASM 运行时构建/升级子命令（无需启动 Worker 或 Web 服务）
+    if args.first().map(String::as_str) == Some("web")
+        && matches!(
+            args.get(1).map(String::as_str),
+            Some("build-runtime" | "upgrade-runtime")
+        )
+    {
+        #[cfg(feature = "web")]
+        {
+            let cwd = std::env::current_dir()?;
+            let workspace_root = arg_value(&args, "--workspace")
+                .map(PathBuf::from)
+                .or_else(|| ewe::web::runtime_builder::detect_workspace_root(&cwd))
+                .context("未找到工作区根目录（需包含 crates/ewe-platform/Cargo.toml），请通过 --workspace 指定")?;
+            let out_dir = arg_value(&args, "--out-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| {
+                    if args.get(1).map(String::as_str) == Some("upgrade-runtime") {
+                        EwePaths::resolve().cache_dir.join("nsh-web")
+                    } else {
+                        workspace_root.join("assets/web/nsh")
+                    }
+                });
+            let release = !args.iter().any(|a| a == "--debug");
+            let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
+                &ewe::web::runtime_builder::WebRuntimeBuildOptions {
+                    workspace_root,
+                    out_dir,
+                    release,
+                },
+            )?;
+            println!(
+                "Web runtime ready: nsh-platform-web v{} (raw={:.2} MB, gz={:.2} MB)",
+                manifest.nsh_platform_web_version,
+                manifest.wasm_bytes as f64 / (1024.0 * 1024.0),
+                manifest.wasm_gz_bytes as f64 / (1024.0 * 1024.0)
+            );
+            return Ok(());
+        }
+        #[cfg(not(feature = "web"))]
+        {
+            anyhow::bail!("当前构建未启用 `web` feature，请使用 `--features web` 重新编译");
+        }
+    }
 
     let shipped_dir = arg_value(&args, "--defaults-dir")
         .map(PathBuf::from)
@@ -138,9 +230,10 @@ fn main() -> Result<()> {
                     .parse()
                     .context("解析监听地址失败")?;
                 drop(_rt_guard);
+                let pctx = ctx.platform_context();
                 rt.block_on(async move {
                     ctx.spawn_bridge_projector();
-                    ewe::web::serve(addr, ctx, web_dir, web_token).await
+                    ewe::web::serve(addr, pctx, web_dir, web_token).await
                 })
             }
             #[cfg(not(feature = "web"))]
@@ -155,9 +248,11 @@ fn main() -> Result<()> {
                     Some(raw) => Some(raw.parse::<SocketAddr>().context("解析 --web-addr 失败")?),
                     None => None,
                 };
+                ctx.spawn_bridge_projector();
+                let pctx = ctx.platform_context();
                 drop(_rt_guard);
                 ewe::desktop::run(
-                    ctx,
+                    pctx,
                     ewe::desktop::DesktopOptions {
                         web_addr,
                         web_dir,
@@ -176,9 +271,10 @@ fn main() -> Result<()> {
                         .parse()
                         .context("解析监听地址失败")?;
                     drop(_rt_guard);
+                    let pctx = ctx.platform_context();
                     rt.block_on(async move {
                         ctx.spawn_bridge_projector();
-                        ewe::web::serve(addr, ctx, web_dir, web_token).await
+                        ewe::web::serve(addr, pctx, web_dir, web_token).await
                     })
                 }
                 #[cfg(not(feature = "web"))]

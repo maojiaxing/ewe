@@ -1352,26 +1352,17 @@ name = "ewe"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "axum",
  "env_logger",
  "ewe-bridges",
  "ewe-core",
+ "ewe-platform",
  "ewe-shell",
  "log",
- "notify",
- "nsh-base",
- "nsh-core",
- "nsh-engine",
- "nsh-package",
- "nsh-platform-macos",
- "nsh-platform-windows",
  "serde",
  "serde_json",
  "sheepcote-holder",
  "tokio",
- "tower-http",
  "tracing",
- "ulid",
 ]
 
 [[package]]
@@ -1404,6 +1395,31 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "ewe-platform"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "ewe-core",
+ "ewe-shell",
+ "flate2",
+ "log",
+ "notify",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "nsh-package",
+ "nsh-platform-macos",
+ "nsh-platform-web",
+ "nsh-platform-windows",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tower-http",
+ "ulid",
 ]
 
 [[package]]
@@ -3428,6 +3444,32 @@ dependencies = [
  "rustc-hash 2.1.4",
  "serde_json",
  "unicode-bidi",
+]
+
+[[package]]
+name = "nsh-platform-web"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c6a552bd8c94ace431a73aa05b1914af0fe3b1012c8bad76aae225f5e95b117d"
+dependencies = [
+ "brotli",
+ "crc32c",
+ "crc32fast",
+ "flate2",
+ "hmac",
+ "log",
+ "md-5",
+ "nsh-base",
+ "nsh-core",
+ "nsh-engine",
+ "rustc-hash 2.1.4",
+ "serde_json",
+ "sha1 0.11.0",
+ "sha2 0.11.3",
+ "skrifa",
+ "unicode-bidi",
+ "url",
+ "zstd",
 ]
 
 [[package]]

@@ -1,0 +1,64 @@
+[package]
+name = "ewe-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["rlib"]
+
+[features]
+default = []
+desktop = [
+    "ewe-shell/nshpkg",
+    "dep:nsh-core",
+    "dep:nsh-base",
+    "dep:nsh-engine",
+    "dep:nsh-package",
+    "dep:nsh-platform-macos",
+    "dep:nsh-platform-windows",
+]
+web = [
+    "ewe-shell/bundler",
+    "dep:axum",
+    "dep:tower-http",
+    "dep:flate2",
+    "dep:ulid",
+]
+
+# 原生宿主目标（macOS / Windows / Linux）共享依赖；编译 wasm32 时完全跳过
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+ewe-core = { path = "../ewe-core" }
+ewe-shell = { path = "../ewe-shell" }
+
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+notify.workspace = true
+log.workspace = true
+
+# Desktop 宿主依赖
+nsh-core = { workspace = true, optional = true }
+nsh-base = { workspace = true, optional = true }
+nsh-engine = { workspace = true, optional = true }
+nsh-package = { workspace = true, optional = true }
+
+# Web 宿主依赖
+axum = { version = "0.8", features = ["ws"], optional = true }
+tower-http = { version = "0.6", features = ["fs", "cors"], optional = true }
+flate2 = { version = "1", optional = true }
+ulid = { version = "1", optional = true }
+
+# macOS 特有平台怪癖与 AppKit 宿主
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { workspace = true, optional = true }
+
+# Windows 特有平台怪癖与 Win32 宿主
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { workspace = true, optional = true }
+
+# WebAssembly 目标：直接复用完整版 nsh-platform-web（含完整 nsh-base，由 ewe/ui 负责对外裁剪与主题化）
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+nsh-platform-web = { version = "0.9.0", features = ["browser"] }

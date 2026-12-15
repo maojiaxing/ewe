@@ -6,7 +6,7 @@
 
 #![cfg(target_os = "macos")]
 
-use crate::bootstrap::AppContext;
+use crate::context::PlatformContext;
 use crate::desktop::bridge;
 use ewe_core::{copy_store::CopyId, host::host_methods};
 use ewe_shell::mods::{builder::BuiltMod, pool::ModInstancePool};
@@ -37,7 +37,7 @@ pub struct MacModView {
 
 /// 主线程共享的 Mod 槽位运行时上下文。
 pub struct MacSlotRuntime {
-    pub ctx: AppContext,
+    pub ctx: PlatformContext,
     pub built_mods: HashMap<String, BuiltMod>,
     pub trust_store: TrustStore,
     pub assets_root: PathBuf,
@@ -48,7 +48,7 @@ pub struct MacSlotRuntime {
 
 impl MacSlotRuntime {
     pub fn new(
-        ctx: AppContext,
+        ctx: PlatformContext,
         built_mods: HashMap<String, BuiltMod>,
         trust_store: TrustStore,
         tokio_handle: Handle,
