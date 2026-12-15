@@ -278,8 +278,10 @@ function SidebarMod() {
                     >
                       <Text
                         class="text-xs"
-                        numberOfLines={1}
-                        style={{ color: isActive ? colors.foreground : colors.muted }}
+                        style={{
+                          color: isActive ? colors.foreground : colors.muted,
+                          numberOfLines: 1,
+                        }}
                       >
                         {item.title || item.id}
                       </Text>

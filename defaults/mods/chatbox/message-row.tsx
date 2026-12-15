@@ -137,16 +137,16 @@ export function MessageRow(props: MessageRowProps) {
 
   return (
     <View class="w-full flex-col gap-2.5">
-      <If when={() => hasThinking() || hasSteps()}>
+      <If when={hasThinking() || hasSteps()}>
         <View class="w-full flex-col items-start gap-1">
-          <If when={hasThinking}>
+          <If when={hasThinking()}>
             <View class="w-full flex-col items-start gap-1">
               <Button
                 variant="ghost"
                 class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
                 onPress={() => thinkingOverride.set(!thinkingOpen())}
               >
-                <If when={isThinkingLive}>
+                <If when={isThinkingLive()}>
                   <Icon name="spark" size={14} color={colors.accent} />
                 </If>
                 <Text
@@ -162,7 +162,7 @@ export function MessageRow(props: MessageRowProps) {
                 />
               </Button>
 
-              <If when={thinkingOpen}>
+              <If when={thinkingOpen()}>
                 <View
                   class="w-full ml-1 pl-3.5 py-1 border-l"
                   style={{ borderColor: isThinkingLive() ? colors.accent : colors.border }}
@@ -177,7 +177,7 @@ export function MessageRow(props: MessageRowProps) {
             </View>
           </If>
 
-          <If when={hasSteps}>
+          <If when={hasSteps()}>
             <View class="w-full flex-col items-start gap-1">
               <Button
                 variant="ghost"
@@ -194,7 +194,7 @@ export function MessageRow(props: MessageRowProps) {
                 />
               </Button>
 
-              <If when={traceOpen}>
+              <If when={traceOpen()}>
                 <View
                   class="w-full flex-col items-start gap-1.5 ml-1 pl-3.5 py-1 border-l"
                   style={{ borderColor: colors.border }}
@@ -244,32 +244,32 @@ export function MessageRow(props: MessageRowProps) {
                             <Text class="text-sm" style={{ color: colors.muted }}>
                               {step().label}
                             </Text>
-                            <If when={() => Boolean(step().target)}>
+                            <If when={Boolean(step().target)}>
                               <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
                                 {step().target}
                               </Text>
                             </If>
-                            <If when={() => Boolean(step().meta)}>
+                            <If when={Boolean(step().meta)}>
                               <Text class="text-sm" style={{ color: colors.dim }}>
                                 {step().meta?.startsWith("(") ? step().meta : `· ${step().meta}`}
                               </Text>
                             </If>
-                            <If when={() => status() === "failed" || status() === "error"}>
+                            <If when={status() === "failed" || status() === "error"}>
                               <Text class="text-sm font-medium" style={{ color: statusColor() }}>
                                 Failed
                               </Text>
                             </If>
-                            <If when={() => status() === "blocked"}>
+                            <If when={status() === "blocked"}>
                               <Text class="text-sm font-medium" style={{ color: statusColor() }}>
                                 Blocked
                               </Text>
                             </If>
-                            <If when={() => status() === "running"}>
+                            <If when={status() === "running"}>
                               <Text class="text-sm font-medium" style={{ color: statusColor() }}>
                                 Running…
                               </Text>
                             </If>
-                            <If when={hasPanel}>
+                            <If when={hasPanel()}>
                               <Icon
                                 name={stepExpanded() ? "chevronDown" : "chevronRight"}
                                 size={13}
@@ -278,9 +278,9 @@ export function MessageRow(props: MessageRowProps) {
                             </If>
                           </Button>
 
-                          <If when={stepExpanded}>
+                          <If when={stepExpanded()}>
                             <View class="w-full flex-col gap-1.5">
-                              <If when={() => Boolean(step().command)}>
+                              <If when={Boolean(step().command)}>
                                 <View
                                   class="w-full px-3 py-2 rounded-lg border flex-row items-start gap-2"
                                   style={{
@@ -307,7 +307,7 @@ export function MessageRow(props: MessageRowProps) {
                                   </Text>
                                 </View>
                               </If>
-                              <If when={() => Boolean(step().output)}>
+                              <If when={Boolean(step().output)}>
                                 <Text
                                   class="font-mono px-1"
                                   style={{
@@ -320,7 +320,7 @@ export function MessageRow(props: MessageRowProps) {
                                   {step().output}
                                 </Text>
                               </If>
-                              <If when={() => Boolean(step().detail)}>
+                              <If when={Boolean(step().detail)}>
                                 <Text
                                   class="px-1"
                                   style={{
@@ -346,7 +346,7 @@ export function MessageRow(props: MessageRowProps) {
         </View>
       </If>
 
-      <If when={hasContent}>
+      <If when={hasContent()}>
         <TextView markdown={props.msg().content} selectable styles={markdownStyles()} />
       </If>
     </View>

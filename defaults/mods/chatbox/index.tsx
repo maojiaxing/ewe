@@ -18,13 +18,13 @@ function ChatboxMod() {
       class="flex-1 flex-col"
       style={{ backgroundColor: colors.background }}
     >
-      <If when={() => store.sidebarHidden() || store.hasMessages()}>
+      <If when={store.sidebarHidden() || store.hasMessages()}>
         <View
           class="h-11 flex-row items-center justify-between px-4 border-b"
           style={{ borderColor: colors.border }}
         >
           <View class="flex-row items-center gap-2">
-            <If when={store.sidebarHidden}>
+            <If when={store.sidebarHidden()}>
               <Button
                 variant="icon"
                 onPress={() =>
@@ -41,7 +41,7 @@ function ChatboxMod() {
               {store.title()}
             </Text>
           </View>
-          <If when={store.hasMessages}>
+          <If when={store.hasMessages()}>
             <Button
               variant="icon"
               onPress={() => store.inspectorOpen.update((v) => !v)}
@@ -57,7 +57,7 @@ function ChatboxMod() {
       </If>
 
       <If
-        when={store.hasMessages}
+        when={store.hasMessages()}
         else={
           <View class="flex-1 flex-col items-center justify-center px-6 pb-12">
             <View class="flex-col items-center w-full gap-6" style={{ maxWidth: 680 }}>
@@ -81,7 +81,7 @@ function ChatboxMod() {
             >
               <View class="w-full flex-col items-center px-7 pt-5 pb-8">
                 <View selectable class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
-                  <Each of={store.messages()} key={(m) => m.id}>
+                  <Each of={store.messages()} key={(m) => `${store.conversationId()}:${m.id}`}>
                     {(msg) => (
                       <MessageRow
                         msg={msg}
@@ -91,7 +91,7 @@ function ChatboxMod() {
                     )}
                   </Each>
 
-                  <If when={store.showWaitingIndicator}>
+                  <If when={store.showWaitingIndicator()}>
                     <View class="flex-row items-center gap-1.5 px-0 py-1">
                       <Icon name="spark" size={14} color={colors.accent} />
                       <Text class="text-sm" style={{ color: colors.muted }}>
@@ -138,7 +138,7 @@ function ChatboxMod() {
             </View>
           </View>
 
-          <If when={store.inspectorOpen}>
+          <If when={store.inspectorOpen()}>
             <Inspector store={store} />
           </If>
         </View>

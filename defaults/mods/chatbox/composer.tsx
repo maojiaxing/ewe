@@ -137,7 +137,7 @@ export function Composer(props: ComposerProps) {
             }}
           />
           <If
-            when={s.isRunning}
+            when={s.isRunning()}
             else={
               <Button
                 variant="accent"
@@ -186,7 +186,7 @@ export function Composer(props: ComposerProps) {
               <Icon name="plus" size={16} color={colors.muted} />
             </Button>
             <If
-              when={s.isRunning}
+              when={s.isRunning()}
               else={
                 <Button
                   variant="accent"

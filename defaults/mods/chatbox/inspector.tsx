@@ -62,7 +62,7 @@ export function Inspector(props: InspectorProps) {
                 <Icon name="chevronRight" size={12} color={colors.dim} />
               </View>
             </Button>
-            <If when={instructionsOpen}>
+            <If when={instructionsOpen()}>
               <View
                 class="flex-col p-2.5 gap-2 rounded-lg border"
                 style={{
