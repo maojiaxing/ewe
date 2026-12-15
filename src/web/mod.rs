@@ -145,17 +145,21 @@ pub async fn serve(
 
     let app = router(ctx, web_dir.clone(), required_token.clone(), is_loopback);
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let token_hint = match &required_token {
+        Some(tok) => format!("，浏览器访问链接: http://{addr}/?token={tok}"),
+        None => "（仅本机免鉴权）".to_string(),
+    };
     match &web_dir {
         Some(dir) => log::info!(
-            "ewe web 服务已启动: http://{}（静态目录: {}，鉴权: {}）",
+            "ewe web 服务已启动: http://{}（静态目录: {}）{}",
             addr,
             dir.display(),
-            if required_token.is_some() { "已开启" } else { "仅本机免鉴权" }
+            token_hint
         ),
         None => log::info!(
-            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 资源，鉴权: {}）",
+            "ewe web 服务已启动: http://{}（使用内嵌 assets/web 资源）{}",
             addr,
-            if required_token.is_some() { "已开启" } else { "仅本机免鉴权" }
+            token_hint
         ),
     }
     axum::serve(listener, app).await?;

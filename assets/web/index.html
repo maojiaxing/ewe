@@ -65,11 +65,48 @@
       display: none; pointer-events: none;
     }
     #conn-banner.visible { display: block; }
+    #auth-overlay {
+      position: fixed; inset: 0; z-index: 150; display: none;
+      align-items: center; justify-content: center;
+      background: rgba(15, 15, 15, 0.78); backdrop-filter: blur(8px);
+    }
+    #auth-overlay.open { display: flex; }
+    #auth-card {
+      width: 400px; max-width: 92vw; padding: 20px 22px; border-radius: 14px;
+      background: #1b1b1a; color: #f0efec; border: 1px solid #333330;
+      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+      display: flex; flex-direction: column; gap: 12px;
+    }
+    #auth-card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+    #auth-card p { margin: 0; font-size: 12px; color: #a7a6a1; line-height: 1.5; }
+    #auth-card form { display: flex; gap: 8px; }
+    #auth-token-input {
+      flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #3a3a36;
+      background: #121211; color: #f0efec; font-size: 13px; outline: none;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    #auth-token-input:focus { border-color: #d97757; }
+    #auth-submit {
+      padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer;
+      background: #d97757; color: #fff; font-size: 12px; font-weight: 600;
+    }
+    #auth-error { font-size: 12px; color: #f87171; min-height: 16px; }
   </style>
 </head>
 <body>
   <div id="app"></div>
   <div id="conn-banner">Connecting to ewe host…</div>
+  <div id="auth-overlay">
+    <div id="auth-card">
+      <h2>需要访问令牌</h2>
+      <p>当前 ewe Web 服务监听在非本机地址，请输入启动日志中的 <code>--web-token</code> 或随机访问令牌（也可直接通过 <code>?token=...</code> 打开）。</p>
+      <form id="auth-form">
+        <input id="auth-token-input" type="password" placeholder="ewe_..." autocomplete="off" />
+        <button id="auth-submit" type="submit">连接</button>
+      </form>
+      <div id="auth-error"></div>
+    </div>
+  </div>
   <div id="frame-overlay"><div id="frame-box"></div></div>
   <div id="parking"></div>
 
@@ -533,15 +570,99 @@
       }
     }
 
+    const AUTH_STORAGE_KEY = "ewe_web_token";
+
+    function initAuthTokenFromUrl() {
+      try {
+        const url = new URL(location.href);
+        let tok = url.searchParams.get("token");
+        if (tok && tok.trim()) {
+          sessionStorage.setItem(AUTH_STORAGE_KEY, tok.trim());
+          url.searchParams.delete("token");
+          history.replaceState(null, "", url.pathname + url.search + url.hash);
+          return tok.trim();
+        }
+        if (location.hash && location.hash.startsWith("#token=")) {
+          tok = decodeURIComponent(location.hash.slice("#token=".length)).trim();
+          if (tok) {
+            sessionStorage.setItem(AUTH_STORAGE_KEY, tok);
+            history.replaceState(null, "", url.pathname + url.search);
+            return tok;
+          }
+        }
+      } catch {}
+      return getAuthToken();
+    }
+
+    function getAuthToken() {
+      try {
+        return (sessionStorage.getItem(AUTH_STORAGE_KEY) || "").trim();
+      } catch {
+        return "";
+      }
+    }
+
+    function setAuthOverlay(open, errMsg) {
+      const overlay = document.getElementById("auth-overlay");
+      const errEl = document.getElementById("auth-error");
+      if (!overlay) return;
+      errEl.textContent = errMsg || "";
+      if (open) {
+        overlay.classList.add("open");
+        const input = document.getElementById("auth-token-input");
+        if (input) setTimeout(() => input.focus(), 0);
+      } else {
+        overlay.classList.remove("open");
+      }
+    }
+
+    initAuthTokenFromUrl();
+    const authForm = document.getElementById("auth-form");
+    if (authForm) {
+      authForm.addEventListener("submit", (e) => {
+        e.preventDefault();
+        const input = document.getElementById("auth-token-input");
+        const tok = (input?.value || "").trim();
+        if (!tok) {
+          setAuthOverlay(true, "请输入有效令牌");
+          return;
+        }
+        try { sessionStorage.setItem(AUTH_STORAGE_KEY, tok); } catch {}
+        setAuthOverlay(false, "");
+        connectWs();
+      });
+    }
+
+    async function checkAuthRequired(token) {
+      try {
+        const headers = token ? { Authorization: `Bearer ${token}` } : {};
+        const resp = await fetch("/api/state", { headers });
+        return resp.status === 401;
+      } catch {
+        return false;
+      }
+    }
+
+    let reconnectTimer = null;
+
     function connectWs() {
+      if (reconnectTimer) {
+        clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const url = `${proto}//${location.host}/ws`;
+      const token = getAuthToken();
+      const qs = token ? `?token=${encodeURIComponent(token)}` : "";
+      const url = `${proto}//${location.host}/ws${qs}`;
       setConnBanner("Connecting to ewe host…");
 
+      let opened = false;
       const sock = new WebSocket(url);
       ws = sock;
 
       sock.addEventListener("open", () => {
+        opened = true;
+        setAuthOverlay(false, "");
         setConnBanner("");
         while (wsOutbox.length > 0 && sock.readyState === WebSocket.OPEN) {
           sock.send(wsOutbox.shift());
@@ -556,7 +677,7 @@
         }
       });
 
-      sock.addEventListener("close", () => {
+      sock.addEventListener("close", async () => {
         for (const [id, pending] of wsPending.entries()) {
           wsPending.delete(id);
           if (pending.iframe) {
@@ -568,8 +689,13 @@
             pending.reject("Disconnected");
           }
         }
+        if (!opened && await checkAuthRequired(token)) {
+          setConnBanner("Authentication required");
+          setAuthOverlay(true, token ? "令牌无效或已过期，请重新输入。" : "");
+          return;
+        }
         setConnBanner("Disconnected from host, reconnecting…");
-        setTimeout(connectWs, 1500);
+        reconnectTimer = setTimeout(connectWs, 1500);
       });
     }
 
