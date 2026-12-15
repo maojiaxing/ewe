@@ -1,0 +1,475 @@
+import { host, signal } from "nsh";
+import type {
+  AgentEffortOption,
+  AgentModelOption,
+  AgentProfileItem,
+  ChatMessage,
+  Conversation,
+  DirEntry,
+  MachineItem,
+  PendingPermission,
+  ProjectItem,
+} from "./types";
+
+function setIfChanged<T>(sig: { (): T; set(v: T): void }, next: T): boolean {
+  if (sig() === next) return false;
+  sig.set(next);
+  return true;
+}
+
+function sameJson(a: unknown, b: unknown): boolean {
+  return JSON.stringify(a) === JSON.stringify(b);
+}
+
+function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
+  if (prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i];
+    const b = next[i];
+    if (
+      a.id !== b.id ||
+      a.role !== b.role ||
+      a.content !== b.content ||
+      (a.thinking ?? null) !== (b.thinking ?? null) ||
+      (a.thinking_duration_ms ?? null) !== (b.thinking_duration_ms ?? null) ||
+      (a.turn_id ?? null) !== (b.turn_id ?? null)
+    ) {
+      return false;
+    }
+    const as = a.steps ?? [];
+    const bs = b.steps ?? [];
+    if (as.length !== bs.length) return false;
+    for (let j = 0; j < as.length; j++) {
+      if (
+        as[j].label !== bs[j].label ||
+        as[j].status !== bs[j].status ||
+        as[j].target !== bs[j].target ||
+        as[j].command !== bs[j].command ||
+        as[j].output !== bs[j].output ||
+        as[j].detail !== bs[j].detail
+      ) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
+export function createChatboxStore() {
+  const sidebarHidden = signal(false);
+  const inspectorOpen = signal(true);
+
+  const conversationId = signal<string>((host.params?.conversationId as string) || "session-1");
+  const title = signal<string>("");
+  const branch = signal<string>("main");
+  const permissionMode = signal<string>("manual");
+  const turnState = signal<string | null>(null);
+  const activeTurnId = signal<string | null>(null);
+  const contextTokens = signal<number>(0);
+  const diffAdded = signal<number>(0);
+  const diffRemoved = signal<number>(0);
+  const availableModels = signal<AgentModelOption[]>([]);
+  const availableEfforts = signal<AgentEffortOption[]>([]);
+  const messages = signal<ChatMessage[]>([]);
+  const messageCount = signal<number>(0);
+  const pendingPermissions = signal<PendingPermission[]>([]);
+  const hasMessages = signal<boolean>(false);
+  const showWaitingIndicator = signal<boolean>(false);
+
+  const projects = signal<ProjectItem[]>([]);
+  const machines = signal<MachineItem[]>([
+    { machine_id: "local", name: "This computer", online: true, is_local: true },
+  ]);
+  const localMachineId = signal<string>("local");
+  const agentProfiles = signal<AgentProfileItem[]>([]);
+  const localDirs = signal<DirEntry[]>([]);
+
+  const selectedMachineId = signal<string | null>(null);
+  const selectedProfileId = signal<string | null>(null);
+  const selectedCwd = signal<string | null>(null);
+  const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
+  const selectedModel = signal<string | null>(null);
+  const selectedEffort = signal<string | null>(null);
+
+  const draft = signal("");
+  const sending = signal(false);
+
+  let threadScroll: any = null;
+  let stickToBottom = true;
+  let scrollRafId: number | null = null;
+
+  const isRunning = () => sending() || turnState() === "running";
+
+  const scrollToBottom = (animated = false) => {
+    if (!stickToBottom) return;
+    if (scrollRafId !== null) return;
+    scrollRafId = requestAnimationFrame(() => {
+      scrollRafId = null;
+      if (stickToBottom) {
+        threadScroll?.scrollToEnd?.({ animated });
+      }
+    });
+  };
+
+  const attachThreadScroll = (el: any) => {
+    threadScroll = el;
+    if (el && stickToBottom) scrollToBottom(false);
+  };
+
+  const handleThreadScroll = (e: any) => {
+    const contentH = e?.contentSize?.height ?? 0;
+    const viewH = e?.size?.height ?? 0;
+    const offsetY = e?.offset?.y ?? 0;
+    if (contentH <= 0 || viewH <= 0) return;
+    stickToBottom = contentH - offsetY - viewH <= 48;
+  };
+
+  const syncWaitingFlag = (
+    msgs: ChatMessage[],
+    curTurnState: string | null,
+    curActiveTurnId: string | null,
+    isSending = sending(),
+  ) => {
+    const running = isSending || curTurnState === "running";
+    const last = msgs[msgs.length - 1];
+    const hasActiveAssistant =
+      Boolean(last) &&
+      last.role === "assistant" &&
+      (!curActiveTurnId || last.turn_id === curActiveTurnId);
+    setIfChanged(showWaitingIndicator, running && !hasActiveAssistant);
+  };
+
+  const applyAgentState = (payload: any) => {
+    const conv: Partial<Conversation> | null =
+      payload?.conversation ?? (payload?.id ? payload : null);
+    if (!conv) return;
+
+    const nextId = conv.id || conversationId();
+    const switched = nextId !== conversationId();
+    setIfChanged(conversationId, nextId);
+    setIfChanged(title, conv.title || "");
+    setIfChanged(branch, conv.branch || "main");
+    setIfChanged(permissionMode, conv.permission_mode || "manual");
+    const nextTurnState = conv.turn_state ?? null;
+    const nextActiveTurnId = conv.active_turn_id ?? null;
+    setIfChanged(turnState, nextTurnState);
+    setIfChanged(activeTurnId, nextActiveTurnId);
+    setIfChanged(contextTokens, conv.context_tokens ?? 0);
+    setIfChanged(diffAdded, conv.diff_added ?? 0);
+    setIfChanged(diffRemoved, conv.diff_removed ?? 0);
+
+    if (conv.available_models !== undefined && !sameJson(availableModels(), conv.available_models)) {
+      availableModels.set(conv.available_models);
+    }
+    if (
+      conv.available_efforts !== undefined &&
+      !sameJson(availableEfforts(), conv.available_efforts)
+    ) {
+      availableEfforts.set(conv.available_efforts);
+    }
+
+    if (conv.project_id !== undefined) setIfChanged(selectedProjectId, conv.project_id || null);
+    if (conv.machine_id !== undefined) {
+      setIfChanged(
+        selectedMachineId,
+        conv.machine_id && conv.machine_id !== localMachineId() ? conv.machine_id : null,
+      );
+    }
+    if (conv.profile_id !== undefined) setIfChanged(selectedProfileId, conv.profile_id || null);
+    if (conv.cwd !== undefined) setIfChanged(selectedCwd, conv.cwd || null);
+    if (conv.model !== undefined) setIfChanged(selectedModel, conv.model || null);
+    if (conv.effort !== undefined) setIfChanged(selectedEffort, conv.effort || null);
+
+    const nextPerms = conv.pending_permissions ?? [];
+    if (!sameJson(pendingPermissions(), nextPerms)) {
+      pendingPermissions.set(nextPerms);
+    }
+
+    const nextMsgs = conv.messages ?? [];
+    const msgsChanged = switched || !sameMessages(messages(), nextMsgs);
+    if (msgsChanged) {
+      messages.set(nextMsgs);
+      setIfChanged(messageCount, nextMsgs.length);
+      setIfChanged(hasMessages, nextMsgs.length > 0);
+    }
+    syncWaitingFlag(nextMsgs, nextTurnState, nextActiveTurnId);
+
+    if (switched) stickToBottom = true;
+    if (switched || msgsChanged) scrollToBottom(false);
+  };
+
+  const loadMachines = async () => {
+    try {
+      const res = await host.call<any>("v1.machines.list", {});
+      if (res?.local_machine_id) setIfChanged(localMachineId, res.local_machine_id);
+      if (Array.isArray(res?.items) && res.items.length > 0) {
+        machines.set(res.items);
+      }
+    } catch {}
+  };
+
+  const loadProfiles = async (machineId?: string | null, refreshFlag = false) => {
+    try {
+      const target = machineId && machineId !== localMachineId() ? machineId : undefined;
+      const res = await host.call<any>("v1.agent.profiles.list", {
+        machine: target,
+        refresh: refreshFlag,
+      });
+      if (Array.isArray(res?.items)) agentProfiles.set(res.items);
+    } catch {}
+  };
+
+  const loadLocalDirs = async () => {
+    try {
+      const res = await host.call<any>("v1.fs.list_dirs", {});
+      if (Array.isArray(res?.dirs)) localDirs.set(res.dirs);
+    } catch {}
+  };
+
+  const refresh = async () => {
+    try {
+      const state = await host.call<any>("v1.agent.active.get", {});
+      applyAgentState(state);
+    } catch {}
+    try {
+      const shellState = await host.call<any>("v1.state.get", {});
+      if (typeof shellState?.sidebar_hidden === "boolean") {
+        setIfChanged(sidebarHidden, shellState.sidebar_hidden);
+      }
+    } catch {}
+    try {
+      const list = await host.call<ProjectItem[]>("v1.projects.list", {});
+      if (Array.isArray(list)) projects.set(list);
+    } catch {}
+    await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
+  };
+
+  host.on("v1.agent.changed", applyAgentState);
+  host.on("v1.agent.profiles.changed", (payload: any) => {
+    if (Array.isArray(payload?.items)) agentProfiles.set(payload.items);
+  });
+  host.on("v1.connection.changed", () => {
+    loadMachines();
+  });
+  host.on("v1.projects.changed", (list: any) => {
+    if (Array.isArray(list)) projects.set(list);
+  });
+  host.on("v1.state.changed", (s: any) => {
+    if (typeof s?.sidebar_hidden === "boolean") {
+      setIfChanged(sidebarHidden, s.sidebar_hidden);
+    }
+  });
+
+  const togglePermissionMode = async () => {
+    const nextMode = permissionMode() === "auto" ? "manual" : "auto";
+    permissionMode.set(nextMode);
+    await host
+      .call("v1.agent.update", {
+        conversationId: conversationId(),
+        permissionMode: nextMode,
+      })
+      .catch(() => {});
+  };
+
+  const selectMachine = async (val: string | null) => {
+    const next = val || null;
+    setIfChanged(selectedMachineId, next);
+    await host
+      .call("v1.agent.update", {
+        conversationId: conversationId(),
+        machineId: next,
+      })
+      .catch(() => {});
+    loadProfiles(next);
+  };
+
+  const selectProfile = async (val: string | null) => {
+    const next = val || null;
+    setIfChanged(selectedProfileId, next);
+    await host
+      .call("v1.agent.update", {
+        conversationId: conversationId(),
+        profileId: next,
+      })
+      .catch(() => {});
+  };
+
+  const selectFolder = async (val: string | null) => {
+    if (!val) {
+      setIfChanged(selectedProjectId, null);
+      setIfChanged(selectedCwd, null);
+      await host
+        .call("v1.agent.update", {
+          conversationId: conversationId(),
+          projectId: null,
+          cwd: null,
+        })
+        .catch(() => {});
+      return;
+    }
+    if (val.startsWith("project:")) {
+      const pid = val.slice("project:".length);
+      const proj = projects().find((p) => p.id === pid);
+      setIfChanged(selectedProjectId, pid);
+      setIfChanged(selectedCwd, proj?.workspace_path || null);
+      await host
+        .call("v1.agent.update", {
+          conversationId: conversationId(),
+          projectId: pid,
+          cwd: proj?.workspace_path || null,
+        })
+        .catch(() => {});
+    } else if (val.startsWith("dir:")) {
+      const dirPath = val.slice("dir:".length);
+      setIfChanged(selectedProjectId, null);
+      setIfChanged(selectedCwd, dirPath);
+      await host
+        .call("v1.agent.update", {
+          conversationId: conversationId(),
+          projectId: null,
+          cwd: dirPath,
+        })
+        .catch(() => {});
+    }
+  };
+
+  const selectModelOrEffort = async (val: string | null) => {
+    if (!val) return;
+    if (val.startsWith("model:")) {
+      const next = val.slice("model:".length) || null;
+      setIfChanged(selectedModel, next);
+      await host
+        .call("v1.agent.update", {
+          conversationId: conversationId(),
+          model: next,
+        })
+        .catch(() => {});
+    } else if (val.startsWith("effort:")) {
+      const next = val.slice("effort:".length) || null;
+      setIfChanged(selectedEffort, next);
+      await host
+        .call("v1.agent.update", {
+          conversationId: conversationId(),
+          effort: next,
+        })
+        .catch(() => {});
+    }
+  };
+
+  const sendMessage = async () => {
+    const raw = draft().trim();
+    if (!raw || sending()) return;
+    if (raw === "/clear") {
+      draft.set("");
+      await host.call("v1.agent.active.set", { conversationId: null });
+      return;
+    }
+    if (raw === "/mode") {
+      draft.set("");
+      await togglePermissionMode();
+      return;
+    }
+    const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
+    const botTag = tagMatch ? tagMatch[1] : undefined;
+    const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
+    if (!text.trim()) return;
+
+    draft.set("");
+    sending.set(true);
+    syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
+    stickToBottom = true;
+    try {
+      const res = await host.call<any>("v1.agent.send", {
+        conversationId: conversationId(),
+        projectId: selectedProjectId() || undefined,
+        machineId: selectedMachineId() || undefined,
+        profileId: selectedProfileId() || undefined,
+        cwd: selectedCwd() || undefined,
+        botTag,
+        model: selectedModel() || undefined,
+        effort: selectedEffort() || undefined,
+        text,
+      });
+      if (res?.conversation) applyAgentState(res);
+      scrollToBottom(false);
+    } finally {
+      sending.set(false);
+      syncWaitingFlag(messages(), turnState(), activeTurnId(), false);
+    }
+  };
+
+  const approve = async (requestId: string, allow: boolean) => {
+    await host.call("v1.agent.approve", {
+      conversationId: conversationId(),
+      requestId,
+      allow,
+    });
+    await refresh();
+  };
+
+  const cancelTurn = async () => {
+    await host.call("v1.agent.cancel", { conversationId: conversationId() });
+    await refresh();
+  };
+
+  const saveProjectInstructions = async (instructions: string) => {
+    const id = selectedProjectId() || "proj-default";
+    const existing = projects().find((p) => p.id === id);
+    await host.call("v1.projects.save", {
+      id,
+      name: existing?.name || "Workspace",
+      instructions,
+      workspace_path: existing?.workspace_path ?? null,
+    });
+    setIfChanged(selectedProjectId, id);
+    await refresh();
+  };
+
+  return {
+    sidebarHidden,
+    inspectorOpen,
+    conversationId,
+    title,
+    branch,
+    permissionMode,
+    turnState,
+    activeTurnId,
+    contextTokens,
+    diffAdded,
+    diffRemoved,
+    availableModels,
+    availableEfforts,
+    messages,
+    messageCount,
+    pendingPermissions,
+    hasMessages,
+    showWaitingIndicator,
+    projects,
+    machines,
+    agentProfiles,
+    localDirs,
+    selectedMachineId,
+    selectedProfileId,
+    selectedCwd,
+    selectedProjectId,
+    selectedModel,
+    selectedEffort,
+    draft,
+    sending,
+    isRunning,
+    attachThreadScroll,
+    handleThreadScroll,
+    refresh,
+    togglePermissionMode,
+    selectMachine,
+    selectProfile,
+    selectFolder,
+    selectModelOrEffort,
+    sendMessage,
+    approve,
+    cancelTurn,
+    saveProjectInstructions,
+  };
+}
+
+export type ChatboxStore = ReturnType<typeof createChatboxStore>;
