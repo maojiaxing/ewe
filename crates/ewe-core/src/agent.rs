@@ -1909,7 +1909,7 @@ impl HostModule for AgentModule {
                                 format!("{}\n\n", ctx_notes.join(" · "))
                             };
                             let reply = format!(
-                                "{ctx_line}已收到你的消息：\n\n> {text}\n\n**当前为本地独立模式**（未连接外部 Agent Bridge）。可通过以下命令接入 Sheepcote 运行时：\n\n```bash\newe web --hub-url ws://127.0.0.1:9000 --addr 127.0.0.1:8080\n```"
+                                "{ctx_line}已收到你的消息：\n\n> {text}\n\n**当前为本地预览模式**（构建未启用 `bridge-sheepcote`）。请启用 `bridge-sheepcote` 重新编译运行：\n\n```bash\ncargo run -- web --addr 127.0.0.1:8080\n```"
                             );
                             let steps = vec![
                                 ToolStep {
@@ -1924,7 +1924,7 @@ impl HostModule for AgentModule {
                                             .to_string(),
                                     ),
                                     output: Some(format!(
-                                        "mode: standalone (no --hub-url configured)\nproject: {}\nbot: {}\nmodel: {}",
+                                        "mode: preview (bridge-sheepcote feature disabled)\nproject: {}\nbot: {}\nmodel: {}",
                                         project
                                             .as_ref()
                                             .map(|p| p.name.as_str())

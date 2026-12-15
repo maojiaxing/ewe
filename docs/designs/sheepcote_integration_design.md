@@ -76,7 +76,7 @@ sheepcote-transport = { git = "https://github.com/maojiaxing/sheepcote.git", bra
   opt-level = 3
   debug = false
   ```
-- **轻量构建**：不需要本机 Worker/终端的纯客户端或轻量预览构建，仍可通过 `--no-default-features --features desktop` 或 `--no-default-features --features web` 跳过 `bridge-sheepcote`。
+- **默认启用**：`desktop` 与 `web` feature 均默认依赖 `bridge-sheepcote`，因此无论完整构建还是 `--no-default-features --features web` 纯 Web 构建均开箱携带独立 Sheepcote Worker 桥接。
 
 ---
 

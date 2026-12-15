@@ -12,6 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop", "web", "bridge-sheepcote"]
 desktop = [
+    "bridge-sheepcote",
     "ewe-shell/nshpkg",
     "dep:nsh-core",
     "dep:nsh-base",
@@ -20,7 +21,7 @@ desktop = [
     "dep:nsh-platform-macos",
     "dep:nsh-platform-windows",
 ]
-web = ["dep:axum", "dep:tower-http"]
+web = ["bridge-sheepcote", "dep:axum", "dep:tower-http"]
 bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote", "dep:sheepcote-holder"]
 
 [dependencies]

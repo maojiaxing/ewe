@@ -29,9 +29,9 @@
 # 1. 运行核心与壳层单元测试
 cargo test -p ewe-core -p ewe-shell
 
-# 2. 启动桌面宿主（可选同时开启 Web 服务与 Sheepcote 桥接）
-cargo run -- --hub-url ws://127.0.0.1:9000 --web-addr 0.0.0.0:8080
+# 2. 启动桌面宿主（默认已内置独立 Sheepcote Worker，可选通过 --cloud-url 上云与 --web-addr 开启 Web）
+cargo run -- --web-addr 127.0.0.1:8080
 
-# 3. 以纯 Web 服务模式运行（无头服务器推荐：使用内嵌 assets/web 资源）
-cargo run --no-default-features --features web,bridge-sheepcote -- web --addr 0.0.0.0:8080
+# 3. 以纯 Web 服务模式运行（`web` 默认已包含 `bridge-sheepcote` 与内嵌 assets/web 资源）
+cargo run --no-default-features --features web -- web --addr 0.0.0.0:8080
 ```
