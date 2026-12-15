@@ -1725,11 +1725,18 @@ pub fn spawn_turn_stream_consumer(
                                     );
                                 }
                                 let final_state = match stop_reason {
-                                    "cancelled" => AgentTurnState::Cancelled,
+                                    "cancelled" | "steered" => AgentTurnState::Cancelled,
                                     "failed" | "error" => AgentTurnState::Failed,
                                     _ => AgentTurnState::Completed,
                                 };
-                                guard.set_turn_state(&conversation_id, final_state);
+                                let is_current = guard
+                                    .get(&conversation_id)
+                                    .and_then(|c| c.active_turn_id)
+                                    .as_deref()
+                                    == Some(turn_id.as_str());
+                                if is_current {
+                                    guard.set_turn_state(&conversation_id, final_state);
+                                }
                                 saw_terminal = true;
                                 changed = true;
                             }
@@ -1750,12 +1757,24 @@ pub fn spawn_turn_stream_consumer(
                 BridgeStreamFrame::Closed => break,
             }
         }
-        active_streams.lock().unwrap().remove(&conversation_id);
-        let mut guard = manager.lock().unwrap();
-        guard.set_active_turn_and_channel(&conversation_id, None, None);
-        guard.sync_snapshot(&mut snapshots.lock().unwrap());
-        drop(guard);
-        on_changed();
+        let mut should_notify = false;
+        {
+            let mut guard = manager.lock().unwrap();
+            let is_current = guard
+                .get(&conversation_id)
+                .and_then(|c| c.active_turn_id)
+                .as_deref()
+                == Some(turn_id.as_str());
+            if is_current {
+                active_streams.lock().unwrap().remove(&conversation_id);
+                guard.set_active_turn_and_channel(&conversation_id, None, None);
+                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                should_notify = true;
+            }
+        }
+        if should_notify {
+            on_changed();
+        }
     });
 }
 
@@ -2005,8 +2024,11 @@ impl HostModule for AgentModule {
             );
         }
 
-        // 5. v1.agent.send（装配 Project + @bot 上下文并经由 Bridge 执行 session_open -> turn_start -> turn_attach）
-        {
+        // 5. v1.agent.send / v1.agent.steer（装配 Project + @bot 上下文并经由 Bridge 执行 session_open -> turn_start/turn_steer -> turn_attach）
+        for (method_name, default_delivery) in [
+            (host_methods::AGENT_SEND, None::<&'static str>),
+            (host_methods::AGENT_STEER, Some("steer")),
+        ] {
             let manager = Arc::clone(&self.manager);
             let projects = Arc::clone(&self.projects);
             let bots = Arc::clone(&self.bots);
@@ -2015,7 +2037,7 @@ impl HostModule for AgentModule {
             let active_streams = Arc::clone(&self.active_streams);
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
-                host_methods::AGENT_SEND,
+                method_name,
                 Arc::new(move |payload| {
                     let manager = Arc::clone(&manager);
                     let projects = Arc::clone(&projects);
@@ -2033,6 +2055,12 @@ impl HostModule for AgentModule {
                         if text.is_empty() {
                             bail!("消息内容不能为空");
                         }
+                        let delivery = payload["delivery"]
+                            .as_str()
+                            .map(str::trim)
+                            .filter(|s| matches!(*s, "steer" | "queue"))
+                            .map(str::to_string)
+                            .or_else(|| default_delivery.map(str::to_string));
                         let conversation_id = payload["conversationId"]
                             .as_str()
                             .map(str::trim)
@@ -2258,9 +2286,31 @@ impl HostModule for AgentModule {
                             if let Some(ref e) = effort.as_ref().or(conv.effort.as_ref()) {
                                 start_params["effort"] = json!(e);
                             }
+                            let rpc_method = if let Some(ref d) = delivery {
+                                start_params["delivery"] = json!(d);
+                                "agent.turn_steer"
+                            } else {
+                                "agent.turn_start"
+                            };
 
-                            match br.rpc("agent.turn_start", start_params).await {
+                            match br.rpc(rpc_method, start_params).await {
                                 Ok(start_val) => {
+                                    let steer_mode = start_val
+                                        .get("mode")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    let interrupted_turn_id = start_val
+                                        .get("interrupted_turn_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string);
+                                    if steer_mode.as_deref() == Some("queued") {
+                                        return Ok(json!({
+                                            "turnId": Value::Null,
+                                            "mode": "queued",
+                                            "queuePosition": start_val.get("queue_position").cloned().unwrap_or(Value::Null),
+                                            "conversation": conv,
+                                        }));
+                                    }
                                     if let Some(backend_tid) = start_val
                                         .get("turn_id")
                                         .and_then(Value::as_str)
@@ -2290,6 +2340,14 @@ impl HostModule for AgentModule {
                                                 Arc::clone(&on_changed),
                                             );
                                             conv = manager.lock().unwrap().active_conversation();
+                                            if steer_mode.is_some() {
+                                                return Ok(json!({
+                                                    "turnId": turn_id,
+                                                    "mode": steer_mode,
+                                                    "interruptedTurnId": interrupted_turn_id,
+                                                    "conversation": conv,
+                                                }));
+                                            }
                                         }
                                         Err(err) => {
                                             log::warn!(
@@ -2311,7 +2369,7 @@ impl HostModule for AgentModule {
                                     }
                                 }
                                 Err(err) => {
-                                    log::warn!("Bridge({}) agent.turn_start 失败: {err}", br.name());
+                                    log::warn!("Bridge({}) {rpc_method} 失败: {err}", br.name());
                                     let mut guard = manager.lock().unwrap();
                                     guard.append_assistant_delta(
                                         &conversation_id,
@@ -2934,5 +2992,182 @@ mod tests {
         assert_eq!(final_conv.turn_state, Some(AgentTurnState::Completed));
         assert!(final_conv.pending_permissions.is_empty());
         assert!(final_conv.active_channel.is_none());
+    }
+
+    #[tokio::test]
+    async fn agent_module_steers_running_turn_via_turn_steer() {
+        use crate::bridge::{
+            BoxFuture, Bridge, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing, DomainEvent,
+            TurnControlDecision,
+        };
+        use tokio::sync::{broadcast, mpsc};
+
+        struct SteerMockBridge {
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+            stream_txs: Arc<Mutex<Vec<mpsc::UnboundedSender<BridgeStreamFrame>>>>,
+            events_tx: broadcast::Sender<DomainEvent>,
+        }
+
+        impl Bridge for SteerMockBridge {
+            fn name(&self) -> &'static str {
+                "sheepcote-steer-mock"
+            }
+            fn endpoint(&self) -> String {
+                "local://m_local".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                let method = method.to_string();
+                self.calls.lock().unwrap().push((method.clone(), params));
+                Box::pin(async move {
+                    match method.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "machine_id": "m_local",
+                            "items": [{ "profile_id": "claude-code", "available": true, "auth_status": "authenticated" }]
+                        })),
+                        "agent.session_open" => Ok(json!({ "session_id": "as_steer", "machine_id": "m_local", "profile_id": "claude-code" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "at_1", "session_id": "as_steer", "state": "running" })),
+                        "agent.turn_steer" => Ok(json!({
+                            "turn_id": "at_2",
+                            "session_id": "as_steer",
+                            "interrupted_turn_id": "at_1",
+                            "mode": "restarted"
+                        })),
+                        other => anyhow::bail!("unexpected rpc: {other}"),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                self.calls.lock().unwrap().push((method.to_string(), params));
+                let (in_tx, in_rx) = mpsc::unbounded_channel();
+                let (out_tx, _out_rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+                let ch = {
+                    let mut list = self.stream_txs.lock().unwrap();
+                    list.push(in_tx);
+                    list.len() as u32
+                };
+                Box::pin(async move { Ok(BridgeStream::new(ch, out_tx, in_rx)) })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let stream_txs = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _) = broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(SteerMockBridge {
+            calls: Arc::clone(&calls),
+            stream_txs: Arc::clone(&stream_txs),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let mut reg = HostRegistry::new();
+        reg.register_module(&AgentModule::new(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            notify,
+        ));
+
+        // 1) Start initial turn at_1
+        reg.call(
+            host_methods::AGENT_SEND,
+            json!({ "conversationId": "c_steer", "text": "first prompt" }),
+        )
+        .await
+        .unwrap();
+
+        // 2) Steer while at_1 is still running -> calls agent.turn_steer and attaches at_2
+        let steered = reg
+            .call(
+                host_methods::AGENT_STEER,
+                json!({ "conversationId": "c_steer", "text": "actually do B" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(steered["turnId"], "at_2");
+        assert_eq!(steered["mode"], "restarted");
+        assert_eq!(steered["interruptedTurnId"], "at_1");
+
+        {
+            let recorded = calls.lock().unwrap();
+            let steer_call = recorded.iter().find(|(m, _)| m == "agent.turn_steer").unwrap();
+            assert_eq!(steer_call.1["delivery"], "steer");
+            assert_eq!(steer_call.1["session_id"], "as_steer");
+        }
+
+        // 3) Old turn at_1 settles with stop_reason = "steered" and closes: must NOT clobber at_2!
+        let (tx1, tx2) = {
+            let list = stream_txs.lock().unwrap();
+            (list[0].clone(), list[1].clone())
+        };
+        tx1.send(BridgeStreamFrame::Data(
+            serde_json::to_vec(&json!({
+                "seq": 1,
+                "timestamp_ms": 1,
+                "event": { "type": "turn_completed", "stop_reason": "steered", "final_text": "" }
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        drop(tx1);
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        {
+            let conv = manager.lock().unwrap().get("c_steer").unwrap();
+            assert_eq!(conv.active_turn_id.as_deref(), Some("at_2"));
+            assert_eq!(conv.turn_state, Some(AgentTurnState::Running));
+        }
+
+        // 4) New turn at_2 streams text and completes cleanly
+        tx2.send(BridgeStreamFrame::Data(
+            serde_json::to_vec(&json!({
+                "seq": 1,
+                "timestamp_ms": 2,
+                "event": { "type": "text_delta", "text": "Done B" }
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        tx2.send(BridgeStreamFrame::Data(
+            serde_json::to_vec(&json!({
+                "seq": 2,
+                "timestamp_ms": 3,
+                "event": { "type": "turn_completed", "stop_reason": "end_turn", "final_text": "Done B" }
+            }))
+            .unwrap(),
+        ))
+        .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let final_conv = manager.lock().unwrap().get("c_steer").unwrap();
+        assert_eq!(final_conv.turn_state, Some(AgentTurnState::Completed));
+        assert_eq!(final_conv.messages.last().unwrap().content, "Done B");
     }
 }

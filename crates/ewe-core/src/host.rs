@@ -42,6 +42,7 @@ pub mod host_methods {
     pub const BOTS_DELETE: &str = "v1.bots.delete";
 
     pub const AGENT_SEND: &str = "v1.agent.send";
+    pub const AGENT_STEER: &str = "v1.agent.steer";
     pub const AGENT_CANCEL: &str = "v1.agent.cancel";
     pub const AGENT_APPROVE: &str = "v1.agent.approve";
     pub const AGENT_HISTORY: &str = "v1.agent.history";

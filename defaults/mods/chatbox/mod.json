@@ -10,6 +10,7 @@
       "v1.theme.get",
       "v1.command.run",
       "v1.agent.send",
+      "v1.agent.steer",
       "v1.agent.cancel",
       "v1.agent.approve",
       "v1.agent.history",

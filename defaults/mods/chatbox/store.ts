@@ -372,7 +372,7 @@ export function createChatboxStore() {
     }
   };
 
-  const dispatchText = async (rawText: string) => {
+  const dispatchText = async (rawText: string, method: "v1.agent.send" | "v1.agent.steer" = "v1.agent.send") => {
     const raw = rawText.trim();
     if (!raw) return;
     if (raw === "/clear") {
@@ -392,7 +392,7 @@ export function createChatboxStore() {
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
     try {
-      const res = await host.call<any>("v1.agent.send", {
+      const res = await host.call<any>(method, {
         conversationId: conversationId(),
         projectId: selectedProjectId() || undefined,
         machineId: selectedMachineId() || undefined,
@@ -411,21 +411,12 @@ export function createChatboxStore() {
     }
   };
 
-  // shortcut: steer cancels the active turn then starts a new one; upgrade when sheepcote adds native mid-turn steer
   const steerWithText = async (rawText: string) => {
     const text = rawText.trim();
     if (!text) return;
     steering = true;
     try {
-      if (turnState() === "running") {
-        await host
-          .call("v1.agent.cancel", {
-            conversationId: conversationId(),
-            reason: "steered",
-          })
-          .catch(() => {});
-      }
-      await dispatchText(text);
+      await dispatchText(text, "v1.agent.steer");
     } finally {
       steering = false;
     }
