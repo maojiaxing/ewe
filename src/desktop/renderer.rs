@@ -297,10 +297,15 @@ pub fn render_layout(
     }
 
     if let Some(screen) = active_frame_screen {
+        let (card_w, card_h) = if screen == "settings" {
+            (900.0, 640.0)
+        } else {
+            (640.0, 480.0)
+        };
         let mut card = apply_bg(
             view()
-                .w(px(640.0))
-                .h(px(480.0))
+                .w(px(card_w))
+                .h(px(card_h))
                 .rounded(px(12.0))
                 .border_1()
                 .overflow_hidden(),
