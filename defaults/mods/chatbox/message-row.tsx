@@ -22,26 +22,33 @@ export function MessageRow(props: MessageRowProps) {
     const isDark = () => themeMeta().is_dark;
     return (
       <View
-        class="self-end px-4 py-2.5 rounded-2xl border"
+        class="w-full flex-row justify-end py-2"
         style={{
           position: "sticky",
-          top: 10,
+          top: 0,
           zIndex: 20,
-          maxWidth: 560,
-          backgroundColor: withAlpha(colors.raised, isDark() ? 0.72 : 0.76),
-          borderColor: withAlpha(colors.border, isDark() ? 0.8 : 0.9),
+          backgroundColor: withAlpha(colors.background, isDark() ? 0.72 : 0.78),
           backdropFilter: "blur(16px) saturate(1.4)",
-          boxShadow: isDark()
-            ? "0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
-            : "0 8px 24px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
         }}
       >
-        <Text
-          class="text-sm"
-          style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
+        <View
+          class="px-4 py-2.5 rounded-2xl border"
+          style={{
+            maxWidth: 560,
+            backgroundColor: withAlpha(colors.raised, isDark() ? 0.85 : 0.9),
+            borderColor: withAlpha(colors.border, isDark() ? 0.85 : 0.95),
+            boxShadow: isDark()
+              ? "0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
+              : "0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
+          }}
         >
-          {props.msg().content}
-        </Text>
+          <Text
+            class="text-sm"
+            style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
+          >
+            {props.msg().content}
+          </Text>
+        </View>
       </View>
     );
   }
