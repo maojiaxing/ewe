@@ -66,6 +66,8 @@ declare module "ewe" {
 
   export type AgentMessageRole = "user" | "assistant" | "system";
 
+  export type SystemNoticeLevel = "info" | "warning" | "error";
+
   export type AgentTurnState =
     | "running"
     | "waiting_permission"
@@ -88,6 +90,7 @@ declare module "ewe" {
   export interface ChatMessage {
     id: string;
     role: AgentMessageRole;
+    level?: SystemNoticeLevel | null;
     content: string;
     thinking?: string | null;
     thinking_duration_ms?: number | null;
@@ -332,6 +335,9 @@ declare module "ewe" {
     | "pencil"
     | "trash"
     | "check"
+    | "info"
+    | "alertTriangle"
+    | "alertCircle"
     | "spark";
 
   export interface IconProps {
@@ -480,6 +486,8 @@ declare module "ewe/theme" {
 declare module "ewe/agent" {
   export type AgentMessageRole = "user" | "assistant" | "system";
 
+  export type SystemNoticeLevel = "info" | "warning" | "error";
+
   export type AgentTurnState =
     | "running"
     | "waiting_permission"
@@ -502,6 +510,7 @@ declare module "ewe/agent" {
   export interface ChatMessage {
     id: string;
     role: AgentMessageRole;
+    level?: SystemNoticeLevel | null;
     content: string;
     thinking?: string | null;
     thinking_duration_ms?: number | null;
@@ -748,6 +757,9 @@ declare module "ewe/ui" {
     | "pencil"
     | "trash"
     | "check"
+    | "info"
+    | "alertTriangle"
+    | "alertCircle"
     | "spark";
 
   export interface IconProps {

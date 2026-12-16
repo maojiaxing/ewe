@@ -45,6 +45,9 @@ export type IconName =
   | "pencil"
   | "trash"
   | "check"
+  | "info"
+  | "alertTriangle"
+  | "alertCircle"
   | "spark";
 
 export interface IconProps {

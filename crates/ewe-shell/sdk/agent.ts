@@ -2,6 +2,8 @@ import { host, signal } from "nsh";
 
 export type AgentMessageRole = "user" | "assistant" | "system";
 
+export type SystemNoticeLevel = "info" | "warning" | "error";
+
 export type AgentTurnState =
   | "running"
   | "waiting_permission"
@@ -24,6 +26,7 @@ export interface ToolStep {
 export interface ChatMessage {
   id: string;
   role: AgentMessageRole;
+  level?: SystemNoticeLevel | null;
   content: string;
   thinking?: string | null;
   thinking_duration_ms?: number | null;

@@ -31,6 +31,7 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
     if (
       a.id !== b.id ||
       a.role !== b.role ||
+      (a.level ?? null) !== (b.level ?? null) ||
       a.content !== b.content ||
       (a.thinking ?? null) !== (b.thinking ?? null) ||
       (a.thinking_duration_ms ?? null) !== (b.thinking_duration_ms ?? null) ||

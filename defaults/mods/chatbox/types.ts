@@ -5,6 +5,7 @@ export type {
   ChatMessage,
   Conversation,
   PendingPermission,
+  SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";
 import type { ToolStep } from "ewe/agent";

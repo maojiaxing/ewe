@@ -39,6 +39,57 @@ export function MessageRow(props: MessageRowProps) {
     );
   }
 
+  if (props.msg().role === "system") {
+    const level = () => props.msg().level ?? "info";
+    const iconName = () =>
+      level() === "error"
+        ? "alertCircle"
+        : level() === "warning"
+          ? "alertTriangle"
+          : "info";
+    const toneColor = () =>
+      level() === "error"
+        ? colors.blocked
+        : level() === "warning"
+          ? colors.working
+          : colors.dim;
+    const borderColor = () =>
+      level() === "error"
+        ? colors.blocked
+        : level() === "warning"
+          ? colors.working
+          : colors.border;
+    const textColor = () =>
+      level() === "error"
+        ? colors.blocked
+        : level() === "warning"
+          ? colors.foreground
+          : colors.muted;
+
+    return (
+      <View class="w-full flex-row justify-center">
+        <View
+          class="px-3 py-1.5 rounded-xl border flex-row items-start gap-2"
+          style={{
+            maxWidth: 560,
+            backgroundColor: colors.surface,
+            borderColor: borderColor(),
+          }}
+        >
+          <View style={{ paddingTop: 2 }}>
+            <Icon name={iconName()} size={13} color={toneColor()} />
+          </View>
+          <Text
+            class="text-xs"
+            style={{ color: textColor(), lineHeight: 18, userSelect: "text", flexShrink: 1 }}
+          >
+            {props.msg().content}
+          </Text>
+        </View>
+      </View>
+    );
+  }
+
   const processOverride = signal<boolean | null>(null);
   const expandedSteps = signal<Record<number, boolean>>({});
 

@@ -73,6 +73,14 @@ pub enum MessageRole {
     System,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemNoticeLevel {
+    Info,
+    Warning,
+    Error,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolStep {
     /// 可选工具调用 ID（用于流式更新同一工具步骤的状态/输出）
@@ -125,6 +133,8 @@ fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
 pub struct ChatMessage {
     pub id: String,
     pub role: MessageRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<SystemNoticeLevel>,
     pub content: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<String>,
@@ -394,6 +404,7 @@ impl AgentManager {
         conv.messages.push(ChatMessage {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
+            level: None,
             content: String::new(),
             thinking: None,
             thinking_duration_ms: None,
@@ -522,6 +533,7 @@ impl AgentManager {
         conv.messages.push(ChatMessage {
             id: format!("msg-u-{}", conv.messages.len() + 1),
             role: MessageRole::User,
+            level: None,
             content: text,
             thinking: None,
             thinking_duration_ms: None,
@@ -531,6 +543,28 @@ impl AgentManager {
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
         (turn_id, conv.clone())
+    }
+
+    pub fn push_system_notice(
+        &mut self,
+        conversation_id: &str,
+        turn_id: Option<&str>,
+        level: SystemNoticeLevel,
+        content: &str,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        conv.updated_at = next_update_seq();
+        conv.messages.push(ChatMessage {
+            id: format!("msg-s-{}", conv.messages.len() + 1),
+            role: MessageRole::System,
+            level: Some(level),
+            content: content.to_string(),
+            thinking: None,
+            thinking_duration_ms: None,
+            bot_tag: None,
+            turn_id: turn_id.map(str::to_string),
+            steps: Vec::new(),
+        });
     }
 
     pub fn append_assistant_delta(
@@ -564,6 +598,7 @@ impl AgentManager {
         conv.messages.push(ChatMessage {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
+            level: None,
             content: delta.to_string(),
             thinking: None,
             thinking_duration_ms: None,
@@ -596,6 +631,7 @@ impl AgentManager {
         conv.messages.push(ChatMessage {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
+            level: None,
             content: String::new(),
             thinking: Some(delta.to_string()),
             thinking_duration_ms: duration_ms,
@@ -671,6 +707,7 @@ impl AgentManager {
         conv.messages.push(ChatMessage {
             id: format!("msg-a-{}", conv.messages.len() + 1),
             role: MessageRole::Assistant,
+            level: None,
             content: String::new(),
             thinking: None,
             thinking_duration_ms: None,
@@ -1202,6 +1239,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             ChatMessage {
                 id: "msg-u-1".into(),
                 role: MessageRole::User,
+                level: None,
                 content: "上一次合并为什么会存在冲突".into(),
                 thinking: None,
                 thinking_duration_ms: None,
@@ -1212,6 +1250,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             ChatMessage {
                 id: "msg-a-2".into(),
                 role: MessageRole::Assistant,
+                level: None,
                 content: turn1_reply.into(),
                 thinking: Some(
                     "用户想定位上一次合并产生冲突的具体原因。\n\n先查看最近的 git merge 提交记录与双亲差异，确认冲突集中在哪些文件以及各自引入的改动。"
@@ -1225,6 +1264,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             ChatMessage {
                 id: "msg-u-3".into(),
                 role: MessageRole::User,
+                level: None,
                 content: "再帮我检查一下本地配置和 Cube 迁移可行性".into(),
                 thinking: None,
                 thinking_duration_ms: None,
@@ -1235,6 +1275,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             ChatMessage {
                 id: "msg-a-4".into(),
                 role: MessageRole::Assistant,
+                level: None,
                 content: turn2_reply.into(),
                 thinking: None,
                 thinking_duration_ms: None,
@@ -1701,6 +1742,15 @@ pub fn spawn_turn_stream_consumer(
                                         turn_id,
                                         msg
                                     );
+                                    if !msg.trim().is_empty() {
+                                        guard.push_system_notice(
+                                            &conversation_id,
+                                            Some(&turn_id),
+                                            SystemNoticeLevel::Warning,
+                                            msg.trim(),
+                                        );
+                                        changed = true;
+                                    }
                                 }
                             }
                             "turn_completed" => {
@@ -2182,7 +2232,12 @@ impl HostModule for AgentModule {
 - `pi-acp`（Pi）\n\
 - `gemini`（Gemini CLI）或 `opencode`";
                                 let mut guard = manager.lock().unwrap();
-                                guard.append_assistant_delta(&conversation_id, &turn_id, guidance);
+                                guard.push_system_notice(
+                                    &conversation_id,
+                                    Some(&turn_id),
+                                    SystemNoticeLevel::Warning,
+                                    guidance,
+                                );
                                 guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
                                 conv = guard.active_conversation();
@@ -2241,9 +2296,10 @@ impl HostModule for AgentModule {
                                     Err(err) => {
                                         log::warn!("Bridge({}) agent.session_open 失败: {err}", br.name());
                                         let mut guard = manager.lock().unwrap();
-                                        guard.append_assistant_delta(
+                                        guard.push_system_notice(
                                             &conversation_id,
-                                            &turn_id,
+                                            Some(&turn_id),
+                                            SystemNoticeLevel::Error,
                                             &format!("启动 Agent 会话失败（profile={profile_id}）: {err}"),
                                         );
                                         guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
@@ -2368,9 +2424,10 @@ impl HostModule for AgentModule {
                                                 br.name()
                                             );
                                             let mut guard = manager.lock().unwrap();
-                                            guard.append_assistant_delta(
+                                            guard.push_system_notice(
                                                 &conversation_id,
-                                                &turn_id,
+                                                Some(&turn_id),
+                                                SystemNoticeLevel::Error,
                                                 &format!("挂载 Agent 流式输出失败: {err}"),
                                             );
                                             guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
@@ -2384,9 +2441,10 @@ impl HostModule for AgentModule {
                                 Err(err) => {
                                     log::warn!("Bridge({}) {rpc_method} 失败: {err}", br.name());
                                     let mut guard = manager.lock().unwrap();
-                                    guard.append_assistant_delta(
+                                    guard.push_system_notice(
                                         &conversation_id,
-                                        &turn_id,
+                                        Some(&turn_id),
+                                        SystemNoticeLevel::Error,
                                         &format!("调用 Bridge `{}` 失败: {err}", br.name()),
                                     );
                                     guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
@@ -3190,5 +3248,24 @@ mod tests {
         let b = next_update_seq();
         assert!(a >= 1_700_000_000_000, "expected epoch ms, got {a}");
         assert!(b > a, "expected strictly monotonic timestamps: {a} -> {b}");
+    }
+
+    #[test]
+    fn push_system_notice_sets_role_and_level() {
+        let mut mgr = AgentManager::new();
+        mgr.push_system_notice("c_sys", None, SystemNoticeLevel::Info, "Switched model");
+        mgr.push_system_notice("c_sys", Some("t1"), SystemNoticeLevel::Warning, "Rate limited");
+        mgr.push_system_notice("c_sys", Some("t1"), SystemNoticeLevel::Error, "Session failed");
+
+        let conv = mgr.get("c_sys").unwrap();
+        assert_eq!(conv.messages.len(), 3);
+        assert_eq!(conv.messages[0].role, MessageRole::System);
+        assert_eq!(conv.messages[0].level, Some(SystemNoticeLevel::Info));
+        assert_eq!(conv.messages[1].level, Some(SystemNoticeLevel::Warning));
+        assert_eq!(conv.messages[2].level, Some(SystemNoticeLevel::Error));
+
+        let serialized = serde_json::to_value(&conv.messages[1]).unwrap();
+        assert_eq!(serialized["role"], "system");
+        assert_eq!(serialized["level"], "warning");
     }
 }
