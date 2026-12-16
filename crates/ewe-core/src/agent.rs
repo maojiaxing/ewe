@@ -81,6 +81,16 @@ pub enum SystemNoticeLevel {
     Error,
 }
 
+impl SystemNoticeLevel {
+    fn from_str_lossy(raw: Option<&str>) -> Self {
+        match raw.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+            Some("warning" | "warn") => Self::Warning,
+            Some("error" | "err") => Self::Error,
+            _ => Self::Info,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolStep {
     /// 可选工具调用 ID（用于流式更新同一工具步骤的状态/输出）
@@ -1753,6 +1763,54 @@ pub fn spawn_turn_stream_consumer(
                                     }
                                 }
                             }
+                            "extension_ui_request" => {
+                                if event.get("method").and_then(Value::as_str) == Some("notify") {
+                                    if let Some(msg) = event
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .map(str::trim)
+                                        .filter(|s| !s.is_empty())
+                                    {
+                                        let level = SystemNoticeLevel::from_str_lossy(
+                                            event
+                                                .get("notifyType")
+                                                .or_else(|| event.get("notify_type"))
+                                                .and_then(Value::as_str),
+                                        );
+                                        guard.push_system_notice(
+                                            &conversation_id,
+                                            Some(&turn_id),
+                                            level,
+                                            msg,
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            "notice" => {
+                                if let Some(msg) = event
+                                    .get("message")
+                                    .or_else(|| event.get("title"))
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    let level = SystemNoticeLevel::from_str_lossy(
+                                        event
+                                            .get("severity")
+                                            .or_else(|| event.get("level"))
+                                            .or_else(|| event.get("notifyType"))
+                                            .and_then(Value::as_str),
+                                    );
+                                    guard.push_system_notice(
+                                        &conversation_id,
+                                        Some(&turn_id),
+                                        level,
+                                        msg,
+                                    );
+                                    changed = true;
+                                }
+                            }
                             "turn_completed" => {
                                 if let Some(started) = thinking_started_at.take() {
                                     guard.set_thinking_duration(
@@ -3267,5 +3325,70 @@ mod tests {
         let serialized = serde_json::to_value(&conv.messages[1]).unwrap();
         assert_eq!(serialized["role"], "system");
         assert_eq!(serialized["level"], "warning");
+    }
+
+    #[tokio::test]
+    async fn stream_consumer_maps_extension_ui_notify_and_notice_events() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<BridgeStreamFrame>();
+        let (client_tx, _client_rx) =
+            tokio::sync::mpsc::unbounded_channel::<crate::bridge::BridgeStreamOutgoing>();
+        let stream = BridgeStream::new(7, client_tx, rx);
+
+        spawn_turn_stream_consumer(
+            "c_notify".into(),
+            "t_notify".into(),
+            stream,
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            Arc::new(|| {}),
+        );
+
+        for payload in [
+            json!({
+                "type": "extension_ui_request",
+                "method": "notify",
+                "message": "You switched to model gpt-5.3-codex.",
+                "notifyType": "info"
+            }),
+            json!({
+                "seq": 2,
+                "event": {
+                    "type": "extension_ui_request",
+                    "method": "notify",
+                    "message": "Context nearly full",
+                    "notifyType": "warning"
+                }
+            }),
+            json!({
+                "seq": 3,
+                "event": {
+                    "type": "notice",
+                    "severity": "error",
+                    "title": "Upstream disconnected"
+                }
+            }),
+            json!({
+                "seq": 4,
+                "event": { "type": "turn_completed", "stop_reason": "end_turn", "final_text": "" }
+            }),
+        ] {
+            tx.send(BridgeStreamFrame::Data(serde_json::to_vec(&payload).unwrap()))
+                .unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+        let conv = manager.lock().unwrap().get("c_notify").unwrap();
+        assert_eq!(conv.messages.len(), 3);
+        assert_eq!(conv.messages[0].role, MessageRole::System);
+        assert_eq!(conv.messages[0].level, Some(SystemNoticeLevel::Info));
+        assert_eq!(conv.messages[0].content, "You switched to model gpt-5.3-codex.");
+        assert_eq!(conv.messages[1].level, Some(SystemNoticeLevel::Warning));
+        assert_eq!(conv.messages[1].content, "Context nearly full");
+        assert_eq!(conv.messages[2].level, Some(SystemNoticeLevel::Error));
+        assert_eq!(conv.messages[2].content, "Upstream disconnected");
     }
 }
