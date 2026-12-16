@@ -1,15 +1,8 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
-import { theme } from "ewe";
+import { agent, theme, type Conversation } from "ewe";
 import { Button, Icon, Input } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
-
-type SessionItem = {
-  id: string;
-  title?: string;
-  project_id?: string | null;
-  messages: { id: string; role: string; content: string }[];
-};
 
 type ProjectItem = {
   id: string;
@@ -32,14 +25,14 @@ function SearchFrameMod() {
   const colors = theme();
   const query = signal("");
   const activeTab = signal<SearchTab>("All");
-  const sessions = signal<SessionItem[]>([]);
+  const sessions = signal<Conversation[]>([]);
   const projects = signal<ProjectItem[]>([]);
 
   const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
 
   const refresh = async () => {
     try {
-      const state = await host.call<any>("v1.agent.active.get", {});
+      const state = await agent.getActive();
       if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
     } catch {}
     try {
@@ -48,7 +41,7 @@ function SearchFrameMod() {
     } catch {}
   };
 
-  host.on("v1.agent.changed", (state: any) => {
+  agent.onChange((state) => {
     if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
   });
   host.on("v1.projects.changed", (list: any) => {
@@ -72,7 +65,7 @@ function SearchFrameMod() {
             title,
             subtitle: preview.slice(0, 80),
             onSelect: async () => {
-              await host.call("v1.agent.active.set", { conversationId: s.id });
+              await agent.setActive({ conversationId: s.id });
               await close();
             },
           });
@@ -91,7 +84,7 @@ function SearchFrameMod() {
             title: p.name,
             subtitle,
             onSelect: async () => {
-              await host.call("v1.agent.active.set", { conversationId: null, projectId: p.id });
+              await agent.setActive({ conversationId: null, projectId: p.id });
               await close();
             },
           });
@@ -103,7 +96,7 @@ function SearchFrameMod() {
   };
 
   const composeNew = async () => {
-    await host.call("v1.agent.active.set", { conversationId: null });
+    await agent.setActive({ conversationId: null });
     await close();
   };
 

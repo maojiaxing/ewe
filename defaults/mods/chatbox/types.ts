@@ -1,68 +1,17 @@
-export type ToolStep = {
-  kind?: string;
-  label: string;
-  target?: string | null;
-  meta?: string | null;
-  command?: string | null;
-  output?: string | null;
-  detail?: string;
-  status?: string;
-};
-
-export type ChatMessage = {
-  id: string;
-  role: "user" | "assistant" | "system";
-  content: string;
-  thinking?: string | null;
-  thinking_duration_ms?: number | null;
-  bot_tag?: string | null;
-  turn_id?: string | null;
-  steps?: ToolStep[];
-};
-
-export type PendingPermission = {
-  request_id: string;
-  summary: string;
-};
+export type {
+  AgentEffortOption,
+  AgentModelOption,
+  AgentProfile as AgentProfileItem,
+  ChatMessage,
+  Conversation,
+  PendingPermission,
+  ToolStep,
+} from "ewe/agent";
+import type { ToolStep } from "ewe/agent";
 
 export type QueuedMessage = {
   id: string;
   text: string;
-};
-
-export type AgentModelOption = {
-  model_id: string;
-  name: string;
-  description?: string | null;
-};
-
-export type AgentEffortOption = {
-  value: string;
-  name: string;
-  description?: string | null;
-};
-
-export type Conversation = {
-  id: string;
-  title?: string;
-  project_id?: string | null;
-  machine_id?: string | null;
-  profile_id?: string | null;
-  cwd?: string | null;
-  active_bot_tag?: string | null;
-  model?: string | null;
-  available_models?: AgentModelOption[];
-  effort?: string | null;
-  available_efforts?: AgentEffortOption[];
-  permission_mode?: string;
-  branch?: string | null;
-  context_tokens?: number;
-  diff_added?: number;
-  diff_removed?: number;
-  turn_state?: string | null;
-  active_turn_id?: string | null;
-  messages: ChatMessage[];
-  pending_permissions: PendingPermission[];
 };
 
 export type MachineItem = {
@@ -71,14 +20,6 @@ export type MachineItem = {
   os?: string;
   online?: boolean;
   is_local?: boolean;
-};
-
-export type AgentProfileItem = {
-  profile_id: string;
-  display_name?: string | null;
-  available?: boolean;
-  auth_status?: string;
-  version?: string | null;
 };
 
 export type DirEntry = {

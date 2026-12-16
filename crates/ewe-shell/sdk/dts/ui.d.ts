@@ -42,6 +42,9 @@ export type IconName =
   | "fileText"
   | "sun"
   | "moon"
+  | "pencil"
+  | "trash"
+  | "check"
   | "spark";
 
 export interface IconProps {

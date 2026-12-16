@@ -1,4 +1,5 @@
 import { host, signal } from "nsh";
+import { agent } from "ewe";
 import type {
   AgentEffortOption,
   AgentModelOption,
@@ -227,7 +228,7 @@ export function createChatboxStore() {
   const loadProfiles = async (machineId?: string | null, refreshFlag = false) => {
     try {
       const target = machineId && machineId !== localMachineId() ? machineId : undefined;
-      const res = await host.call<any>("v1.agent.profiles.list", {
+      const res = await agent.listProfiles({
         machine: target,
         refresh: refreshFlag,
       });
@@ -244,7 +245,7 @@ export function createChatboxStore() {
 
   const refresh = async () => {
     try {
-      const state = await host.call<any>("v1.agent.active.get", {});
+      const state = await agent.getActive();
       applyAgentState(state);
     } catch {}
     try {
@@ -260,9 +261,9 @@ export function createChatboxStore() {
     await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
   };
 
-  host.on("v1.agent.changed", applyAgentState);
-  host.on("v1.agent.profiles.changed", (payload: any) => {
-    if (Array.isArray(payload?.items)) agentProfiles.set(payload.items);
+  agent.onChange(applyAgentState);
+  agent.onProfilesChange((items) => {
+    agentProfiles.set(items);
   });
   host.on("v1.connection.changed", () => {
     loadMachines();
@@ -279,8 +280,8 @@ export function createChatboxStore() {
   const togglePermissionMode = async () => {
     const nextMode = permissionMode() === "auto" ? "manual" : "auto";
     permissionMode.set(nextMode);
-    await host
-      .call("v1.agent.update", {
+    await agent
+      .update({
         conversationId: conversationId(),
         permissionMode: nextMode,
       })
@@ -290,8 +291,8 @@ export function createChatboxStore() {
   const selectMachine = async (val: string | null) => {
     const next = val || null;
     setIfChanged(selectedMachineId, next);
-    await host
-      .call("v1.agent.update", {
+    await agent
+      .update({
         conversationId: conversationId(),
         machineId: next,
       })
@@ -302,8 +303,8 @@ export function createChatboxStore() {
   const selectProfile = async (val: string | null) => {
     const next = val || null;
     setIfChanged(selectedProfileId, next);
-    await host
-      .call("v1.agent.update", {
+    await agent
+      .update({
         conversationId: conversationId(),
         profileId: next,
       })
@@ -314,8 +315,8 @@ export function createChatboxStore() {
     if (!val) {
       setIfChanged(selectedProjectId, null);
       setIfChanged(selectedCwd, null);
-      await host
-        .call("v1.agent.update", {
+      await agent
+        .update({
           conversationId: conversationId(),
           projectId: null,
           cwd: null,
@@ -328,8 +329,8 @@ export function createChatboxStore() {
       const proj = projects().find((p) => p.id === pid);
       setIfChanged(selectedProjectId, pid);
       setIfChanged(selectedCwd, proj?.workspace_path || null);
-      await host
-        .call("v1.agent.update", {
+      await agent
+        .update({
           conversationId: conversationId(),
           projectId: pid,
           cwd: proj?.workspace_path || null,
@@ -339,8 +340,8 @@ export function createChatboxStore() {
       const dirPath = val.slice("dir:".length);
       setIfChanged(selectedProjectId, null);
       setIfChanged(selectedCwd, dirPath);
-      await host
-        .call("v1.agent.update", {
+      await agent
+        .update({
           conversationId: conversationId(),
           projectId: null,
           cwd: dirPath,
@@ -354,8 +355,8 @@ export function createChatboxStore() {
     if (val.startsWith("model:")) {
       const next = val.slice("model:".length) || null;
       setIfChanged(selectedModel, next);
-      await host
-        .call("v1.agent.update", {
+      await agent
+        .update({
           conversationId: conversationId(),
           model: next,
         })
@@ -363,8 +364,8 @@ export function createChatboxStore() {
     } else if (val.startsWith("effort:")) {
       const next = val.slice("effort:".length) || null;
       setIfChanged(selectedEffort, next);
-      await host
-        .call("v1.agent.update", {
+      await agent
+        .update({
           conversationId: conversationId(),
           effort: next,
         })
@@ -372,11 +373,11 @@ export function createChatboxStore() {
     }
   };
 
-  const dispatchText = async (rawText: string, method: "v1.agent.send" | "v1.agent.steer" = "v1.agent.send") => {
+  const dispatchText = async (rawText: string, mode: "send" | "steer" = "send") => {
     const raw = rawText.trim();
     if (!raw) return;
     if (raw === "/clear") {
-      await host.call("v1.agent.active.set", { conversationId: null });
+      await agent.setActive({ conversationId: null });
       return;
     }
     if (raw === "/mode") {
@@ -392,7 +393,7 @@ export function createChatboxStore() {
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
     try {
-      const res = await host.call<any>(method, {
+      const payload = {
         conversationId: conversationId(),
         projectId: selectedProjectId() || undefined,
         machineId: selectedMachineId() || undefined,
@@ -402,7 +403,8 @@ export function createChatboxStore() {
         model: selectedModel() || undefined,
         effort: selectedEffort() || undefined,
         text,
-      });
+      };
+      const res = mode === "steer" ? await agent.steer(payload) : await agent.send(payload);
       if (res?.conversation) applyAgentState(res);
       scrollToBottom(false);
     } finally {
@@ -416,7 +418,7 @@ export function createChatboxStore() {
     if (!text) return;
     steering = true;
     try {
-      await dispatchText(text, "v1.agent.steer");
+      await dispatchText(text, "steer");
     } finally {
       steering = false;
     }
@@ -481,7 +483,7 @@ export function createChatboxStore() {
   };
 
   const approve = async (requestId: string, allow: boolean) => {
-    await host.call("v1.agent.approve", {
+    await agent.approve({
       conversationId: conversationId(),
       requestId,
       allow,
@@ -490,7 +492,7 @@ export function createChatboxStore() {
   };
 
   const cancelTurn = async () => {
-    await host.call("v1.agent.cancel", { conversationId: conversationId() });
+    await agent.cancel({ conversationId: conversationId() });
     await refresh();
   };
 

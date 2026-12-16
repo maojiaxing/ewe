@@ -11,12 +11,13 @@
 ## `ewe` SDK（仿 `herdr-app`）
 在任意 Mod 中直接 `import` 后同步调用主题与公共组件：
 ```tsx
-import { theme, themeMeta } from "ewe";
+import { agent, theme, themeMeta } from "ewe";
 import { Button, Input, Link, Select } from "ewe/ui";
 
 const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
+const sessions = agent.sessions(); // 响应式会话列表；或调用 agent.send / agent.steer / agent.setActive 等
 ```
-基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Button`、`Input`、`Link`、`Select`）自动注入 `theme()` 语义色。
+基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Button`、`Input`、`Link`、`Select`）自动注入 `theme()` 语义色；`ewe/agent` 封装了全部 `v1.agent.*` 宿主 RPC 与事件订阅并提供完整类型声明。
 
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
 - `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。
@@ -26,8 +27,7 @@ const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响�
 - `frame.open` / `frame.close` `{ "screen": "search" | "palette" | "settings" }`：打开或关闭跨布局框架界面。
 
 ## Agent 与业务域方法
-- `v1.agent.active.get` / `v1.agent.active.set` / `v1.agent.delete`：读取、切换、新建或删除会话。
-- `v1.agent.send` / `v1.agent.cancel` / `v1.agent.approve` / `v1.agent.history`：发送消息、取消运行、审批权限与拉取会话历史。
+- 推荐使用 `import { agent } from "ewe"`（或 `"ewe/agent"`）调用 Agent 能力（底层对应 `v1.agent.*` 权限，仍需在 `mod.json` 的 `capabilities.host` 中声明所需方法）。
 - `v1.projects.*` / `v1.bots.*`：管理项目上下文与 `@bot` 角色。
 
 ## 沙箱与热重载规则

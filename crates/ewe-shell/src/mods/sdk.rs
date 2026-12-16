@@ -49,6 +49,11 @@ const THEME_FILES: &[SdkFile] = &[SdkFile {
     content: include_str!("../../sdk/theme.ts"),
 }];
 
+const AGENT_FILES: &[SdkFile] = &[SdkFile {
+    rel_path: "agent.ts",
+    content: include_str!("../../sdk/agent.ts"),
+}];
+
 const UI_FILES: &[SdkFile] = &[
     SdkFile {
         rel_path: "ui/index.ts",
@@ -85,6 +90,13 @@ pub const BUILTIN_SUBMODULES: &[SdkSubmodule] = &[
         types_path: "./theme.d.ts",
         files: THEME_FILES,
         declaration_ts: include_str!("../../sdk/dts/theme.d.ts"),
+    },
+    SdkSubmodule {
+        name: "agent",
+        entry: "./agent.ts",
+        types_path: "./agent.d.ts",
+        files: AGENT_FILES,
+        declaration_ts: include_str!("../../sdk/dts/agent.d.ts"),
     },
     SdkSubmodule {
         name: "ui",
@@ -271,6 +283,8 @@ mod tests {
         assert!(pkg_dir.join("package.json").is_file());
         assert!(pkg_dir.join("theme.ts").is_file());
         assert!(pkg_dir.join("theme.d.ts").is_file());
+        assert!(pkg_dir.join("agent.ts").is_file());
+        assert!(pkg_dir.join("agent.d.ts").is_file());
         assert!(pkg_dir.join("ui/index.ts").is_file());
         assert!(pkg_dir.join("ui/index.d.ts").is_file());
         assert!(pkg_dir.join("ui/button.tsx").is_file());
@@ -286,9 +300,12 @@ mod tests {
                 .unwrap();
         assert_eq!(pkg_json["exports"]["./ui"]["default"], "./ui/index.ts");
         assert_eq!(pkg_json["exports"]["./theme"]["default"], "./theme.ts");
+        assert_eq!(pkg_json["exports"]["./agent"]["default"], "./agent.ts");
+        assert_eq!(pkg_json["exports"]["./agent"]["types"], "./agent.d.ts");
 
         let index = fs::read_to_string(pkg_dir.join("index.ts")).unwrap();
         assert!(index.contains("export * from \"./theme\";"));
+        assert!(index.contains("export * from \"./agent\";"));
         assert!(index.contains("export * from \"./ui/index\";"));
 
         let input_tsx = fs::read_to_string(pkg_dir.join("ui/input.tsx")).unwrap();
@@ -307,6 +324,7 @@ mod tests {
         let custom = [
             BUILTIN_SUBMODULES[0],
             BUILTIN_SUBMODULES[1],
+            BUILTIN_SUBMODULES[2],
             SdkSubmodule {
                 name: "settings",
                 entry: "./settings.ts",
@@ -317,13 +335,16 @@ mod tests {
         ];
         let index = render_index_ts(&custom);
         assert!(index.contains("export * from \"./theme\";"));
+        assert!(index.contains("export * from \"./agent\";"));
         assert!(index.contains("export * from \"./ui/index\";"));
         assert!(index.contains("export * from \"./settings\";"));
 
         let dts = render_ambient_dts(&custom);
         assert!(dts.contains("declare module \"ewe\""));
+        assert!(dts.contains("declare module \"ewe/agent\""));
         assert!(dts.contains("declare module \"ewe/ui\""));
         assert!(dts.contains("declare module \"ewe/settings\""));
+        assert!(dts.contains("export const agent: AgentClient;"));
         assert!(dts.contains("export function Input(props: InputProps): any;"));
         assert!(dts.contains("export function settings(): Record<string, unknown>;"));
     }
@@ -335,9 +356,22 @@ mod tests {
         assert!(path.is_file());
         let text = fs::read_to_string(&path).unwrap();
         assert!(text.contains("declare module \"ewe\""));
+        assert!(text.contains("declare module \"ewe/agent\""));
         assert!(text.contains("declare module \"ewe/ui\""));
         assert!(text.contains("export function theme(): ThemeColors;"));
+        assert!(text.contains("export const agent: AgentClient;"));
         assert!(text.contains("export function Select(props: SelectProps): any;"));
+
+        let defaults_dts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("defaults")
+            .join("ewe.d.ts");
+        assert_eq!(
+            fs::read_to_string(&defaults_dts).unwrap(),
+            text,
+            "defaults/ewe.d.ts should stay in sync with ewe_type_declarations()"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

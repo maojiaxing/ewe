@@ -23,14 +23,27 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 static TURN_SEQ: AtomicU64 = AtomicU64::new(1);
 static SESSION_SEQ: AtomicU64 = AtomicU64::new(2);
-static UPDATE_SEQ: AtomicU64 = AtomicU64::new(1);
+static UPDATE_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Returns a strictly monotonic Unix-epoch millisecond timestamp for session ordering and UI recency.
 fn next_update_seq() -> u64 {
-    UPDATE_SEQ.fetch_add(1, Ordering::Relaxed)
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(1);
+    let mut prev = UPDATE_SEQ.load(Ordering::Relaxed);
+    loop {
+        let next = now_ms.max(prev.saturating_add(1));
+        match UPDATE_SEQ.compare_exchange_weak(prev, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => prev = actual,
+        }
+    }
 }
 
 fn next_session_id() -> String {
@@ -3169,5 +3182,13 @@ mod tests {
         let final_conv = manager.lock().unwrap().get("c_steer").unwrap();
         assert_eq!(final_conv.turn_state, Some(AgentTurnState::Completed));
         assert_eq!(final_conv.messages.last().unwrap().content, "Done B");
+    }
+
+    #[test]
+    fn next_update_seq_is_monotonic_epoch_ms() {
+        let a = next_update_seq();
+        let b = next_update_seq();
+        assert!(a >= 1_700_000_000_000, "expected epoch ms, got {a}");
+        assert!(b > a, "expected strictly monotonic timestamps: {a} -> {b}");
     }
 }

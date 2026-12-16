@@ -1,19 +1,7 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
-import { theme, themeMeta } from "ewe";
+import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
 import { Button, Icon, type IconName, Input } from "ewe/ui";
-
-type SessionSummary = {
-  id: string;
-  title?: string;
-  project_id?: string | null;
-  messages: { id: string; role: string; content: string }[];
-};
-
-type ProjectItem = {
-  id: string;
-  name: string;
-  workspace_path?: string | null;
-};
+import { SessionRail, type SidebarProjectItem } from "./session-rail";
 
 type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
 
@@ -21,16 +9,15 @@ function SidebarMod() {
   const colors = theme();
   const mode = signal<"chat" | "code">("chat");
   const activeNav = signal<NavSection>("chat");
-  const recentsOpen = signal(true);
-  const sessions = signal<SessionSummary[]>([]);
+  const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
-  const projects = signal<ProjectItem[]>([]);
+  const projects = signal<SidebarProjectItem[]>([]);
   const newProjectName = signal("");
 
   const run = (name: string, args: Record<string, unknown> = {}) =>
     host.call("v1.command.run", { name, args });
 
-  const applyAgentState = (payload: any) => {
+  const applyAgentState = (payload: AgentState) => {
     if (!payload) return;
     if (typeof payload.activeConversationId === "string") {
       activeConversationId.set(payload.activeConversationId);
@@ -42,30 +29,48 @@ function SidebarMod() {
 
   const refresh = async () => {
     try {
-      const state = await host.call<any>("v1.agent.active.get", {});
+      const state = await agent.getActive();
       applyAgentState(state);
     } catch {}
     try {
-      const list = await host.call<ProjectItem[]>("v1.projects.list", {});
+      const list = await host.call<SidebarProjectItem[]>("v1.projects.list", {});
       if (Array.isArray(list)) projects.set(list);
     } catch {}
   };
 
-  host.on("v1.agent.changed", applyAgentState);
+  agent.onChange(applyAgentState);
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
 
   const startNewSession = async () => {
     activeNav.set("chat");
-    const state = await host.call<any>("v1.agent.active.set", { conversationId: null });
+    const state = await agent.setActive({ conversationId: null });
     applyAgentState(state);
   };
 
   const openSession = async (id: string) => {
     activeNav.set("chat");
-    const state = await host.call<any>("v1.agent.active.set", { conversationId: id });
+    const state = await agent.setActive({ conversationId: id });
     applyAgentState(state);
+  };
+
+  const renameSession = async (id: string, title: string) => {
+    const res = await agent.update({ conversationId: id, title });
+    if (Array.isArray(res?.sessions)) {
+      sessions.set(res.sessions);
+    }
+  };
+
+  const deleteSession = async (id: string) => {
+    const res = await agent.delete(id);
+    if (res) {
+      applyAgentState({
+        activeConversationId: res.activeConversationId,
+        conversation: res.conversation,
+        sessions: res.sessions,
+      });
+    }
   };
 
   const addQuickProject = async () => {
@@ -177,13 +182,18 @@ function SidebarMod() {
       {/* Primary navigation */}
       <View class="flex-col px-2 pt-1 pb-1.5 gap-0.5">
         <Button
-          variant="raised"
-          class="w-full h-9 px-2.5 mb-1 rounded-lg border flex-row items-center justify-start gap-2.5"
+          variant="ghost"
+          class="w-full h-9 px-2 mb-1 rounded-lg flex-row items-center justify-start gap-2.5"
           onPress={startNewSession}
         >
-          <Icon name="plus" size={16} color={colors.foreground} />
+          <View
+            class="w-5 h-5 rounded-full items-center justify-center"
+            style={{ backgroundColor: colors.accent }}
+          >
+            <Icon name="plus" size={12} color={colors.accent_foreground} />
+          </View>
           <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
-            New
+            {mode() === "code" ? "New session" : "New chat"}
           </Text>
         </Button>
 
@@ -203,7 +213,7 @@ function SidebarMod() {
       </View>
 
       {/* Inline Projects panel */}
-      {activeNav() === "projects" ? (
+      <If when={activeNav() === "projects"}>
         <View
           class="flex-col px-2.5 py-2 gap-1.5 border-b"
           style={{ borderColor: colors.border }}
@@ -230,68 +240,20 @@ function SidebarMod() {
             onPress={addQuickProject}
           />
         </View>
-      ) : null}
+      </If>
 
-      {/* Recents */}
+      {/* Session rail */}
       <Scroll class="flex-1">
-        <View class="flex-col px-3 pt-3.5 pb-2.5 gap-1">
-          <Button
-            variant="ghost"
-            class="px-1 py-0.5 rounded-md flex-row items-center justify-start gap-1"
-            onPress={() => recentsOpen.update((v) => !v)}
-          >
-            <Text class="text-xs" style={{ color: colors.dim }}>
-              Recents
-            </Text>
-            <Icon
-              name={recentsOpen() ? "chevronDown" : "chevronRight"}
-              size={13}
-              color={colors.dim}
-            />
-          </Button>
-          <Button
-            variant="ghost"
-            class="px-1 py-0.5 rounded-md flex-row items-center justify-start"
-            onPress={() => run("frame.open", { screen: "search" })}
-          >
-            <Text class="text-xs" style={{ color: colors.muted }}>
-              View all
-            </Text>
-          </Button>
-          {recentsOpen() ? (
-            sessions().length === 0 ? (
-              <Text class="text-xs mt-2 px-1" style={{ color: colors.dim }}>
-                Sessions you start will show up here.
-              </Text>
-            ) : (
-              <View class="flex-col gap-0.5 mt-1.5">
-                {sessions().map((item) => {
-                  const isActive = activeConversationId() === item.id;
-                  return (
-                    <Button
-                      variant="ghost"
-                      class="w-full h-8 px-2 rounded-md flex-row items-center justify-start"
-                      style={{
-                        backgroundColor: isActive ? colors.raised : "transparent",
-                      }}
-                      onPress={() => openSession(item.id)}
-                    >
-                      <Text
-                        class="text-xs"
-                        style={{
-                          color: isActive ? colors.foreground : colors.muted,
-                          numberOfLines: 1,
-                        }}
-                      >
-                        {item.title || item.id}
-                      </Text>
-                    </Button>
-                  );
-                })}
-              </View>
-            )
-          ) : null}
-        </View>
+        <SessionRail
+          sessions={sessions}
+          activeConversationId={activeConversationId}
+          mode={mode}
+          projects={projects}
+          onSelect={openSession}
+          onRename={renameSession}
+          onDelete={deleteSession}
+          onViewAll={() => run("frame.open", { screen: "search" })}
+        />
       </Scroll>
 
       {/* Bottom account / settings footer */}

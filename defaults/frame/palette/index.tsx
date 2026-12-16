@@ -1,5 +1,5 @@
 import { host, mount, Scroll, signal, Text, View } from "nsh";
-import { theme } from "ewe";
+import { agent, theme } from "ewe";
 import { Button, Icon, Input } from "ewe/ui";
 
 const COMMANDS = [
@@ -17,7 +17,7 @@ function CommandPaletteFrame() {
 
   const exec = async (cmd: (typeof COMMANDS)[number]) => {
     if ("action" in cmd && cmd.action === "agent.new") {
-      await host.call("v1.agent.active.set", { conversationId: null });
+      await agent.setActive({ conversationId: null });
       await host.call("v1.command.run", { name: "frame.close", args: {} });
       return;
     }
