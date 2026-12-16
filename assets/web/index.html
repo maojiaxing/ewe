@@ -74,10 +74,17 @@
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
     #parking { display: none; }
     #boot-overlay {
-      position: fixed; inset: 0; z-index: 60;
+      --boot-bg: #151515;
+      --boot-dim: rgba(240, 239, 236, 0.36);
+      --boot-bright: #f0efec;
+      position: fixed; inset: 0; z-index: 100;
       display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
-      background: #151515; color: #a7a6a1;
-      opacity: 1; transition: opacity 0.2s ease;
+      background: var(--boot-bg); color: #a7a6a1;
+      opacity: 1; transition: opacity 0.2s ease, background 0.2s ease;
+    }
+    #boot-overlay.veil {
+      background: color-mix(in srgb, var(--boot-bg) 58%, transparent);
+      backdrop-filter: blur(4px);
     }
     #boot-overlay.hidden {
       opacity: 0; pointer-events: none;
@@ -89,13 +96,28 @@
       animation: nsh-spin 0.75s linear infinite;
     }
     #boot-status {
-      font-size: 13px; letter-spacing: 0.01em;
-    }
-    #boot-substatus {
-      font-size: 11.5px; opacity: 0.65; min-height: 16px;
+      font-size: 13px; font-weight: 500; letter-spacing: 0.02em;
+      background: linear-gradient(
+        90deg,
+        var(--boot-dim) 0%,
+        var(--boot-dim) 38%,
+        var(--boot-bright) 50%,
+        var(--boot-dim) 62%,
+        var(--boot-dim) 100%
+      );
+      background-size: 240% 100%;
+      background-position: 100% 0;
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      animation: nsh-spotlight 1.8s ease-in-out infinite;
     }
     @keyframes nsh-spin {
       to { transform: rotate(360deg); }
+    }
+    @keyframes nsh-spotlight {
+      0% { background-position: 100% 0; }
+      100% { background-position: 0% 0; }
     }
     #conn-banner {
       position: fixed; top: 10px; right: 14px; z-index: 120; padding: 5px 11px; border-radius: 999px;
@@ -135,8 +157,7 @@
   <div id="app"></div>
   <div id="boot-overlay" role="status" aria-live="polite">
     <div class="boot-spinner" aria-hidden="true"></div>
-    <div id="boot-status">正在编译并加载界面…</div>
-    <div id="boot-substatus"></div>
+    <div id="boot-status">Loading…</div>
   </div>
   <div id="conn-banner">Connecting to ewe host…</div>
   <div id="auth-overlay">
@@ -306,17 +327,23 @@
     let lastStructureSignature = "";
     let lastFrameScreen = null;
     let runtimeBuilding = false;
+    let hostReconnecting = false;
     let initialBootDone = false;
 
     function updateBootOverlay() {
       const overlay = document.getElementById("boot-overlay");
       const statusEl = document.getElementById("boot-status");
-      const subEl = document.getElementById("boot-substatus");
       if (!overlay) return;
 
       if (runtimeBuilding) {
-        statusEl.textContent = "正在构建 Web 运行时…";
-        subEl.textContent = "首次编译完成后将自动加载";
+        statusEl.textContent = "Building runtime…";
+        overlay.classList.remove("veil", "hidden");
+        return;
+      }
+
+      if (hostReconnecting) {
+        statusEl.textContent = "Reconnecting…";
+        overlay.classList.toggle("veil", initialBootDone);
         overlay.classList.remove("hidden");
         return;
       }
@@ -333,9 +360,8 @@
       if (initialBootDone) {
         overlay.classList.add("hidden");
       } else {
-        statusEl.textContent = "正在编译并加载界面…";
-        subEl.textContent = "";
-        overlay.classList.remove("hidden");
+        statusEl.textContent = "Loading…";
+        overlay.classList.remove("veil", "hidden");
       }
     }
 
@@ -577,8 +603,12 @@
       if (box) box.style.border = `1px solid ${tokens.border}`;
       const bootOverlay = document.getElementById("boot-overlay");
       if (bootOverlay) {
-        bootOverlay.style.background = tokens.background;
+        if (tokens.background) bootOverlay.style.setProperty("--boot-bg", tokens.background);
         bootOverlay.style.color = tokens.muted || tokens.foreground;
+        if (tokens.foreground) {
+          bootOverlay.style.setProperty("--boot-bright", tokens.foreground);
+          bootOverlay.style.setProperty("--boot-dim", `color-mix(in srgb, ${tokens.foreground} 36%, transparent)`);
+        }
         const sp = bootOverlay.querySelector(".boot-spinner");
         if (sp) {
           sp.style.borderColor = tokens.border || "rgba(240, 239, 236, 0.14)";
@@ -866,7 +896,9 @@
       const token = getAuthToken();
       const qs = token ? `?token=${encodeURIComponent(token)}` : "";
       const url = `${proto}//${location.host}/ws${qs}`;
-      setConnBanner("Connecting to ewe host…");
+      if (!hostReconnecting && initialBootDone) {
+        setConnBanner("Connecting to ewe host…");
+      }
 
       let opened = false;
       const sock = new WebSocket(url);
@@ -874,8 +906,10 @@
 
       sock.addEventListener("open", () => {
         opened = true;
+        hostReconnecting = false;
         setAuthOverlay(false, "");
         setConnBanner("");
+        updateBootOverlay();
         while (wsOutbox.length > 0 && sock.readyState === WebSocket.OPEN) {
           sock.send(wsOutbox.shift());
         }
@@ -902,11 +936,15 @@
           }
         }
         if (!opened && await checkAuthRequired(token)) {
+          hostReconnecting = false;
+          updateBootOverlay();
           setConnBanner("Authentication required");
           setAuthOverlay(true, token ? "令牌无效或已过期，请重新输入。" : "");
           return;
         }
-        setConnBanner("Disconnected from host, reconnecting…");
+        hostReconnecting = true;
+        setConnBanner("");
+        updateBootOverlay();
         reconnectTimer = setTimeout(connectWs, 1500);
       });
     }
