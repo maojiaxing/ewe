@@ -5111,6 +5111,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "redb"
+version = "2.6.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3d64e07496d293ad8ed401c4d193d5b9f0f97671fbd5bf21d691a0c7d2c53dc8"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redox_syscall"
 version = "0.5.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6262,8 +6271,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-core"
-version = "0.1.1"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#0db4ecc75b6efeabcf2e2723b95c21852a9866f3"
+version = "0.2.0"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6281,8 +6290,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-holder"
-version = "0.1.1"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#0db4ecc75b6efeabcf2e2723b95c21852a9866f3"
+version = "0.2.0"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6302,8 +6311,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-proto"
-version = "0.1.1"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#0db4ecc75b6efeabcf2e2723b95c21852a9866f3"
+version = "0.2.0"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
 dependencies = [
  "bytes",
  "schemars",
@@ -6315,8 +6324,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-runtime"
-version = "0.1.1"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#0db4ecc75b6efeabcf2e2723b95c21852a9866f3"
+version = "0.2.0"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6328,6 +6337,7 @@ dependencies = [
  "libghostty-vt",
  "nix 0.29.0",
  "rand 0.8.8",
+ "redb",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -6343,8 +6353,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-transport"
-version = "0.1.1"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#0db4ecc75b6efeabcf2e2723b95c21852a9866f3"
+version = "0.2.0"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
 dependencies = [
  "anyhow",
  "async-trait",

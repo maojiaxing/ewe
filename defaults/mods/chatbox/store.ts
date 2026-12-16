@@ -57,6 +57,17 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
   return true;
 }
 
+export function resolveProfileModels(
+  profiles: AgentProfileItem[],
+  profileId: string | null,
+): AgentModelOption[] {
+  const matched = profileId
+    ? profiles.find((p) => p.profile_id === profileId)
+    : profiles.find((p) => p.available && p.auth_status === "ready") ??
+      profiles.find((p) => p.available);
+  return Array.isArray(matched?.available_models) ? matched.available_models : [];
+}
+
 export function createChatboxStore() {
   const sidebarHidden = signal(false);
   const inspectorOpen = signal(true);
@@ -70,7 +81,7 @@ export function createChatboxStore() {
   const contextTokens = signal<number>(0);
   const diffAdded = signal<number>(0);
   const diffRemoved = signal<number>(0);
-  const availableModels = signal<AgentModelOption[]>([]);
+  const sessionAvailableModels = signal<AgentModelOption[]>([]);
   const availableEfforts = signal<AgentEffortOption[]>([]);
   const messages = signal<ChatMessage[]>([]);
   const messageCount = signal<number>(0);
@@ -105,6 +116,10 @@ export function createChatboxStore() {
 
   const isRunning = () => sending() || turnState() === "running";
   const queuedMessages = () => queuedByConv()[conversationId()] ?? [];
+  const availableModels = () => {
+    const live = sessionAvailableModels();
+    return live.length > 0 ? live : resolveProfileModels(agentProfiles(), selectedProfileId());
+  };
 
   const scrollToBottom = (animated = false) => {
     if (!stickToBottom) return;
@@ -165,8 +180,11 @@ export function createChatboxStore() {
     setIfChanged(diffAdded, conv.diff_added ?? 0);
     setIfChanged(diffRemoved, conv.diff_removed ?? 0);
 
-    if (conv.available_models !== undefined && !sameJson(availableModels(), conv.available_models)) {
-      availableModels.set(conv.available_models);
+    if (
+      conv.available_models !== undefined &&
+      !sameJson(sessionAvailableModels(), conv.available_models)
+    ) {
+      sessionAvailableModels.set(conv.available_models);
     }
     if (
       conv.available_efforts !== undefined &&
@@ -291,6 +309,7 @@ export function createChatboxStore() {
   const selectMachine = async (val: string | null) => {
     const next = val || null;
     setIfChanged(selectedMachineId, next);
+    sessionAvailableModels.set([]);
     await agent
       .update({
         conversationId: conversationId(),
@@ -303,10 +322,19 @@ export function createChatboxStore() {
   const selectProfile = async (val: string | null) => {
     const next = val || null;
     setIfChanged(selectedProfileId, next);
+    sessionAvailableModels.set([]);
+    const catalog = resolveProfileModels(agentProfiles(), next);
+    const curModel = selectedModel();
+    const shouldClearModel =
+      Boolean(curModel) &&
+      catalog.length > 0 &&
+      !catalog.some((m) => m.model_id === curModel);
+    if (shouldClearModel) setIfChanged(selectedModel, null);
     await agent
       .update({
         conversationId: conversationId(),
         profileId: next,
+        ...(shouldClearModel ? { model: null } : {}),
       })
       .catch(() => {});
   };

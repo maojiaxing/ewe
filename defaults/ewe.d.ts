@@ -155,6 +155,7 @@ declare module "ewe" {
     available?: boolean;
     auth_status?: string;
     version?: string | null;
+    available_models?: AgentModelOption[] | null;
     [key: string]: unknown;
   }
 
@@ -568,6 +569,7 @@ declare module "ewe/agent" {
     available?: boolean;
     auth_status?: string;
     version?: string | null;
+    available_models?: AgentModelOption[] | null;
     [key: string]: unknown;
   }
 
