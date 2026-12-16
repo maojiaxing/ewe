@@ -79,6 +79,10 @@ const UI_FILES: &[SdkFile] = &[
         rel_path: "ui/select.tsx",
         content: include_str!("../../sdk/ui/select.tsx"),
     },
+    SdkFile {
+        rel_path: "ui/text-view.tsx",
+        content: include_str!("../../sdk/ui/text-view.tsx"),
+    },
 ];
 
 /// 当前内置注册的全部 SDK 子模块列表。

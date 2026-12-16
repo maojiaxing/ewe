@@ -404,6 +404,33 @@ declare module "ewe" {
     [key: string]: any;
   }
 
+  export interface TextViewStyles {
+    root?: Record<string, any>;
+    paragraph?: Record<string, any>;
+    heading1?: Record<string, any>;
+    heading2?: Record<string, any>;
+    heading3?: Record<string, any>;
+    strong?: Record<string, any>;
+    blockquote?: Record<string, any>;
+    listMarker?: Record<string, any>;
+    link?: Record<string, any>;
+    code?: Record<string, any>;
+    codeBlock?: Record<string, any>;
+    codeBlockCode?: Record<string, any>;
+    [key: string]: Record<string, any> | undefined;
+  }
+
+  export interface TextViewProps {
+    markdown?: string;
+    text?: string;
+    selectable?: boolean;
+    styles?: TextViewStyles;
+    class?: string;
+    className?: string;
+    style?: Record<string, any>;
+    [key: string]: any;
+  }
+
   /** Themed button wrapping `nsh/base` `<Button />`. */
   export function Button(props: ButtonProps): any;
 
@@ -418,6 +445,9 @@ declare module "ewe" {
 
   /** Themed dropdown select wrapping `nsh/base` `<Select />`. */
   export function Select(props: SelectProps): any;
+
+  /** Themed markdown / rich text view wrapping `nsh/base` `<TextView />`. */
+  export function TextView(props: TextViewProps): any;
 }
 
 declare module "ewe/theme" {
@@ -827,6 +857,33 @@ declare module "ewe/ui" {
     [key: string]: any;
   }
 
+  export interface TextViewStyles {
+    root?: Record<string, any>;
+    paragraph?: Record<string, any>;
+    heading1?: Record<string, any>;
+    heading2?: Record<string, any>;
+    heading3?: Record<string, any>;
+    strong?: Record<string, any>;
+    blockquote?: Record<string, any>;
+    listMarker?: Record<string, any>;
+    link?: Record<string, any>;
+    code?: Record<string, any>;
+    codeBlock?: Record<string, any>;
+    codeBlockCode?: Record<string, any>;
+    [key: string]: Record<string, any> | undefined;
+  }
+
+  export interface TextViewProps {
+    markdown?: string;
+    text?: string;
+    selectable?: boolean;
+    styles?: TextViewStyles;
+    class?: string;
+    className?: string;
+    style?: Record<string, any>;
+    [key: string]: any;
+  }
+
   /** Themed button wrapping `nsh/base` `<Button />`. */
   export function Button(props: ButtonProps): any;
 
@@ -841,4 +898,7 @@ declare module "ewe/ui" {
 
   /** Themed dropdown select wrapping `nsh/base` `<Select />`. */
   export function Select(props: SelectProps): any;
+
+  /** Themed markdown / rich text view wrapping `nsh/base` `<TextView />`. */
+  export function TextView(props: TextViewProps): any;
 }

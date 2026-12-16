@@ -1,7 +1,6 @@
 import { signal, Text, View } from "nsh";
-import { TextView } from "nsh/base";
 import { theme, themeMeta } from "ewe";
-import { Button, Icon } from "ewe/ui";
+import { Button, Icon, TextView } from "ewe/ui";
 import {
   formatThinkingDuration,
   summarizeToolSteps,
