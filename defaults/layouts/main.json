@@ -38,6 +38,17 @@
           "mod": "chatbox",
           "props": {}
         }
+      },
+      {
+        "type": "block",
+        "id": "right-sidebar",
+        "size": { "px": 280 },
+        "hidden": true,
+        "background": "chrome",
+        "content": {
+          "mod": "right-sidebar",
+          "props": {}
+        }
       }
     ]
   }

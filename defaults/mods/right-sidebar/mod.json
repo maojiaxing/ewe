@@ -1,0 +1,12 @@
+{
+  "id": "mod.local.right-sidebar",
+  "name": "Right Sidebar",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.theme.get"
+    ]
+  }
+}

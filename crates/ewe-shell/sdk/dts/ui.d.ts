@@ -19,6 +19,7 @@ export type IconName =
   | "menu"
   | "sidebar"
   | "panelRight"
+  | "list"
   | "back"
   | "forward"
   | "chatMode"

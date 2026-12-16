@@ -42,16 +42,33 @@ function ChatboxMod() {
             </Text>
           </View>
           <If when={store.hasMessages()}>
-            <Button
-              variant="icon"
-              onPress={() => store.inspectorOpen.update((v) => !v)}
-            >
-              <Icon
-                name="panelRight"
-                size={16}
-                color={store.inspectorOpen() ? colors.foreground : colors.muted}
-              />
-            </Button>
+            <View class="flex-row items-center gap-1">
+              <Button
+                variant="icon"
+                selected={store.inspectorOpen()}
+                style={{
+                  backgroundColor: store.inspectorOpen() ? colors.hover : "transparent",
+                }}
+                onPress={() => store.inspectorOpen.update((v) => !v)}
+              >
+                <Icon
+                  name="list"
+                  size={16}
+                  color={store.inspectorOpen() ? colors.foreground : colors.muted}
+                />
+              </Button>
+              <Button
+                variant="icon"
+                onPress={() =>
+                  host.call("v1.command.run", {
+                    name: "layout.toggle",
+                    args: { id: "right-sidebar" },
+                  })
+                }
+              >
+                <Icon name="panelRight" size={16} color={colors.muted} />
+              </Button>
+            </View>
           </If>
         </View>
       </If>
