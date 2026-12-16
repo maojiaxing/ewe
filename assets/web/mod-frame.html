@@ -32,6 +32,17 @@
       color: #a7a6a1;
       font-size: 13px;
     }
+    .nsh-spinner {
+      width: 22px;
+      height: 22px;
+      border-radius: 50%;
+      border: 2px solid rgba(167, 166, 161, 0.22);
+      border-top-color: #d97757;
+      animation: nsh-spin 0.75s linear infinite;
+    }
+    @keyframes nsh-spin {
+      to { transform: rotate(360deg); }
+    }
     .nsh-mod-error {
       width: 100%;
       max-width: 560px;
@@ -58,7 +69,7 @@
   </style>
 </head>
 <body>
-  <div id="root"><div class="nsh-mod-status">Loading mod…</div></div>
+  <div id="root"><div class="nsh-mod-status"><div class="nsh-spinner" aria-label="Loading"></div></div></div>
 
   <script>
     (function bootstrapNshModFrame() {
@@ -99,6 +110,7 @@
         card.appendChild(pre);
         wrap.appendChild(card);
         rootEl.appendChild(wrap);
+        parent.postMessage({ type: "nsh:mod:error", instanceId, modName, error: detail }, "*");
       }
 
       function dispatchHostEvent(name, payload) {
@@ -138,13 +150,12 @@
           const probe = await fetch(`${nshBase}/nsh.js`, { cache: "no-cache" });
           if (probe.status === 503) {
             const msgText = await probe.text().catch(() => "");
-            rootEl.innerHTML = "";
-            const statusEl = document.createElement("div");
-            statusEl.className = "nsh-mod-status";
-            statusEl.textContent = msgText.includes("building")
-              ? "正在后台自动构建 Web 运行时（首次编译完成后将自动加载）…"
-              : (msgText || "Web 运行时尚未就绪…");
-            rootEl.appendChild(statusEl);
+            if (msgText.includes("building")) {
+              rootEl.innerHTML = "";
+              parent.postMessage({ type: "nsh:runtime:building", instanceId, modName }, "*");
+              return;
+            }
+            renderError("Web 运行时尚未就绪", msgText || "Web runtime unavailable");
             return;
           }
           const { createPlayer } = await import(`${nshBase}/nsh.js`);

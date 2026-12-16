@@ -73,6 +73,30 @@
     }
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
     #parking { display: none; }
+    #boot-overlay {
+      position: fixed; inset: 0; z-index: 60;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
+      background: #151515; color: #a7a6a1;
+      opacity: 1; transition: opacity 0.2s ease;
+    }
+    #boot-overlay.hidden {
+      opacity: 0; pointer-events: none;
+    }
+    .boot-spinner {
+      width: 28px; height: 28px; border-radius: 50%;
+      border: 2.5px solid rgba(240, 239, 236, 0.14);
+      border-top-color: #d97757;
+      animation: nsh-spin 0.75s linear infinite;
+    }
+    #boot-status {
+      font-size: 13px; letter-spacing: 0.01em;
+    }
+    #boot-substatus {
+      font-size: 11.5px; opacity: 0.65; min-height: 16px;
+    }
+    @keyframes nsh-spin {
+      to { transform: rotate(360deg); }
+    }
     #conn-banner {
       position: fixed; top: 10px; right: 14px; z-index: 120; padding: 5px 11px; border-radius: 999px;
       font-size: 11px; background: #20201f; color: #f0efec; border: 1px solid #353532;
@@ -109,6 +133,11 @@
 </head>
 <body>
   <div id="app"></div>
+  <div id="boot-overlay" role="status" aria-live="polite">
+    <div class="boot-spinner" aria-hidden="true"></div>
+    <div id="boot-status">正在编译并加载界面…</div>
+    <div id="boot-substatus"></div>
+  </div>
   <div id="conn-banner">Connecting to ewe host…</div>
   <div id="auth-overlay">
     <div id="auth-card">
@@ -226,6 +255,8 @@
         broadcastToIframe(entry.iframe);
       } catch (err) {
         console.error(`[shell] load mod ${entry.modName} failed:`, err);
+        entry.settled = true;
+        updateBootOverlay();
         entry.iframe.contentWindow?.postMessage(
           {
             type: "nsh:mod:load",
@@ -274,6 +305,39 @@
     let renderScheduled = false;
     let lastStructureSignature = "";
     let lastFrameScreen = null;
+    let runtimeBuilding = false;
+    let initialBootDone = false;
+
+    function updateBootOverlay() {
+      const overlay = document.getElementById("boot-overlay");
+      const statusEl = document.getElementById("boot-status");
+      const subEl = document.getElementById("boot-substatus");
+      if (!overlay) return;
+
+      if (runtimeBuilding) {
+        statusEl.textContent = "正在构建 Web 运行时…";
+        subEl.textContent = "首次编译完成后将自动加载";
+        overlay.classList.remove("hidden");
+        return;
+      }
+
+      if (!initialBootDone) {
+        const primaryEntries = Array.from(iframePool.entries())
+          .filter(([id]) => !id.startsWith("frame:"))
+          .map(([, entry]) => entry);
+        if (primaryEntries.length > 0 && primaryEntries.every((e) => e.settled)) {
+          initialBootDone = true;
+        }
+      }
+
+      if (initialBootDone) {
+        overlay.classList.add("hidden");
+      } else {
+        statusEl.textContent = "正在编译并加载界面…";
+        subEl.textContent = "";
+        overlay.classList.remove("hidden");
+      }
+    }
 
     function resolveColor(tokens, val) {
       if (!tokens) return val || "transparent";
@@ -392,6 +456,7 @@
         modName,
         props: props || {},
         ready: false,
+        settled: false,
         loadedFingerprint: null,
         allowedMethods: [],
       });
@@ -510,6 +575,16 @@
       document.body.style.color = tokens.foreground;
       const box = document.getElementById("frame-box");
       if (box) box.style.border = `1px solid ${tokens.border}`;
+      const bootOverlay = document.getElementById("boot-overlay");
+      if (bootOverlay) {
+        bootOverlay.style.background = tokens.background;
+        bootOverlay.style.color = tokens.muted || tokens.foreground;
+        const sp = bootOverlay.querySelector(".boot-spinner");
+        if (sp) {
+          sp.style.borderColor = tokens.border || "rgba(240, 239, 236, 0.14)";
+          sp.style.borderTopColor = tokens.accent || tokens.foreground || "#d97757";
+        }
+      }
       const app = document.getElementById("app");
       if (app && store.effectiveLayout) {
         updateNodeBackgrounds(app, store.effectiveLayout.root, tokens);
@@ -670,12 +745,16 @@
           }
         } else if (msg.name === "v1.web_runtime.ready") {
           // 后台自动构建 Web WASM 运行时完成后，自动刷新所有槽位以挂载 Mod
+          runtimeBuilding = false;
+          initialBootDone = false;
           for (const [id, entry] of iframePool.entries()) {
             entry.ready = false;
+            entry.settled = false;
             entry.loadedFingerprint = null;
             const qs = new URLSearchParams({ instanceId: id, mod: entry.modName, rev: String(Date.now()) });
             entry.iframe.src = `mod-frame.html?${qs.toString()}`;
           }
+          updateBootOverlay();
         }
         return;
       }
@@ -876,9 +955,27 @@
         return;
       }
 
+      if (m.type === "nsh:runtime:building") {
+        const entry = iframePool.get(m.instanceId);
+        if (!entry || ev.source !== entry.iframe.contentWindow) return;
+        runtimeBuilding = true;
+        updateBootOverlay();
+        return;
+      }
+
+      if (m.type === "nsh:mod:error") {
+        const entry = iframePool.get(m.instanceId);
+        if (!entry || ev.source !== entry.iframe.contentWindow) return;
+        entry.settled = true;
+        updateBootOverlay();
+        return;
+      }
+
       if (m.type === "nsh:mod:mounted") {
         const entry = iframePool.get(m.instanceId);
         if (!entry || ev.source !== entry.iframe.contentWindow) return;
+        entry.settled = true;
+        updateBootOverlay();
         broadcastToIframe(entry.iframe);
         return;
       }
