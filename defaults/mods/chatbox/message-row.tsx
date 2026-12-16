@@ -1,10 +1,11 @@
 import { signal, Text, View } from "nsh";
 import { TextView } from "nsh/base";
-import { theme } from "ewe";
+import { theme, themeMeta } from "ewe";
 import { Button, Icon } from "ewe/ui";
 import {
   formatThinkingDuration,
   summarizeToolSteps,
+  withAlpha,
   type ChatMessage,
 } from "./types";
 
@@ -18,23 +19,29 @@ export function MessageRow(props: MessageRowProps) {
   const colors = theme();
 
   if (props.msg().role === "user") {
+    const isDark = () => themeMeta().is_dark;
     return (
-      <View class="w-full flex-row justify-end">
-        <View
-          class="px-4 py-2.5 rounded-2xl border"
-          style={{
-            maxWidth: 560,
-            backgroundColor: colors.raised,
-            borderColor: colors.border,
-          }}
+      <View
+        class="self-end px-4 py-2.5 rounded-2xl border"
+        style={{
+          position: "sticky",
+          top: 10,
+          zIndex: 20,
+          maxWidth: 560,
+          backgroundColor: withAlpha(colors.raised, isDark() ? 0.72 : 0.76),
+          borderColor: withAlpha(colors.border, isDark() ? 0.8 : 0.9),
+          backdropFilter: "blur(16px) saturate(1.4)",
+          boxShadow: isDark()
+            ? "0 8px 24px rgba(0, 0, 0, 0.28), inset 0 1px 0 rgba(255, 255, 255, 0.08)"
+            : "0 8px 24px rgba(0, 0, 0, 0.08), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
+        }}
+      >
+        <Text
+          class="text-sm"
+          style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
         >
-          <Text
-            class="text-sm"
-            style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
-          >
-            {props.msg().content}
-          </Text>
-        </View>
+          {props.msg().content}
+        </Text>
       </View>
     );
   }

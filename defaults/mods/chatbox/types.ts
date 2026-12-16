@@ -8,7 +8,49 @@ export type {
   SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";
-import type { ToolStep } from "ewe/agent";
+import type { ChatMessage, ToolStep } from "ewe/agent";
+
+export interface MessageTurn {
+  id: string;
+  user: ChatMessage | null;
+  responses: ChatMessage[];
+}
+
+export function groupMessagesIntoTurns(msgs: ChatMessage[]): MessageTurn[] {
+  const turns: MessageTurn[] = [];
+  for (const m of msgs) {
+    if (m.role === "user") {
+      turns.push({ id: m.id, user: m, responses: [] });
+    } else if (turns.length > 0) {
+      turns[turns.length - 1].responses.push(m);
+    } else {
+      turns.push({ id: m.id, user: null, responses: [m] });
+    }
+  }
+  return turns;
+}
+
+export function withAlpha(color: string, alpha: number): string {
+  const hex = (color || "").trim();
+  if (hex.startsWith("#")) {
+    const raw = hex.slice(1);
+    const full =
+      raw.length === 3
+        ? raw.split("").map((c) => c + c).join("")
+        : raw.length >= 6
+          ? raw.slice(0, 6)
+          : "";
+    if (full.length === 6) {
+      const r = parseInt(full.slice(0, 2), 16);
+      const g = parseInt(full.slice(2, 4), 16);
+      const b = parseInt(full.slice(4, 6), 16);
+      if (!Number.isNaN(r) && !Number.isNaN(g) && !Number.isNaN(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      }
+    }
+  }
+  return color;
+}
 
 export type QueuedMessage = {
   id: string;

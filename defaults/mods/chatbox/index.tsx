@@ -5,7 +5,7 @@ import { Composer } from "./composer";
 import { Inspector } from "./inspector";
 import { MessageRow } from "./message-row";
 import { createChatboxStore } from "./store";
-import { getGreeting } from "./types";
+import { getGreeting, groupMessagesIntoTurns } from "./types";
 
 function ChatboxMod() {
   const colors = theme();
@@ -81,13 +81,32 @@ function ChatboxMod() {
             >
               <View class="w-full flex-col items-center px-7 pt-5 pb-8">
                 <View selectable class="flex-col w-full gap-5" style={{ maxWidth: 760 }}>
-                  <Each of={store.messages()} key={(m) => `${store.conversationId()}:${m.id}`}>
-                    {(msg) => (
-                      <MessageRow
-                        msg={msg}
-                        isRunning={store.isRunning}
-                        activeTurnId={store.activeTurnId}
-                      />
+                  <Each
+                    of={groupMessagesIntoTurns(store.messages())}
+                    key={(t) => `${store.conversationId()}:${t.id}`}
+                  >
+                    {(turn) => (
+                      <View class="w-full flex-col gap-5">
+                        <If when={Boolean(turn().user)}>
+                          <MessageRow
+                            msg={() => turn().user!}
+                            isRunning={store.isRunning}
+                            activeTurnId={store.activeTurnId}
+                          />
+                        </If>
+                        <Each
+                          of={turn().responses}
+                          key={(m) => `${store.conversationId()}:${m.id}`}
+                        >
+                          {(msg) => (
+                            <MessageRow
+                              msg={msg}
+                              isRunning={store.isRunning}
+                              activeTurnId={store.activeTurnId}
+                            />
+                          )}
+                        </Each>
+                      </View>
                     )}
                   </Each>
 
