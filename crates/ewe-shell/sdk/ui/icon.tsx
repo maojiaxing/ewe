@@ -1,5 +1,4 @@
-import { Image } from "nsh";
-import { theme } from "../theme";
+import { Image } from "./primitives";
 
 const SVG_NS = 'xmlns="http://www.w3.org/2000/svg"';
 
@@ -124,7 +123,6 @@ export interface IconProps {
  * 矢量 SVG 图标组件（与 Web 端共享同一套路径），通过 NSH 原生 `<Image>` + `tintColor` 精确按像素尺寸渲染。
  */
 export function Icon(props: IconProps) {
-  const colors = theme();
   const pxSize = () => props.size ?? 16;
 
   return (
@@ -133,7 +131,7 @@ export function Icon(props: IconProps) {
       style={{
         width: pxSize(),
         height: pxSize(),
-        tintColor: props.color ?? colors.muted,
+        ...(props.color ? { tintColor: props.color } : {}),
         ...props.style,
       }}
     />

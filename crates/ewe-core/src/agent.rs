@@ -395,10 +395,14 @@ impl AgentManager {
     pub fn upsert_tool_step(&mut self, conversation_id: &str, turn_id: &str, step: ToolStep) {
         let conv = self.get_or_create(conversation_id);
         conv.updated_at = next_update_seq();
-        if let Some(last) = conv.messages.last_mut() {
-            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
-                if let Some(ref sid) = step.id {
-                    if let Some(existing) = last
+        // 1. 若带有 step.id，优先在当前 turn 已有的助手分段中就地更新（避免因已分段而重复插入）
+        if let Some(ref sid) = step.id {
+            for msg in conv.messages.iter_mut().rev() {
+                if msg.turn_id.as_deref() != Some(turn_id) {
+                    break;
+                }
+                if msg.role == MessageRole::Assistant {
+                    if let Some(existing) = msg
                         .steps
                         .iter_mut()
                         .find(|s| s.id.as_deref() == Some(sid.as_str()))
@@ -407,6 +411,15 @@ impl AgentManager {
                         return;
                     }
                 }
+            }
+        }
+        // 2. 仅当当前最后一条助手消息尚未输出正文时归入同一阶段；
+        //    若已输出阶段性说明文本，则新工具调用开启新的助手分段（与 Claude Desktop 分段风格一致）。
+        if let Some(last) = conv.messages.last_mut() {
+            if last.role == MessageRole::Assistant
+                && last.turn_id.as_deref() == Some(turn_id)
+                && last.content.trim().is_empty()
+            {
                 last.steps.push(step);
                 return;
             }
@@ -620,6 +633,7 @@ impl AgentManager {
     }
 
     /// 向指定 Turn 的助手消息追加流式思考增量（`thought_delta`）。
+    /// 若上一阶段已输出正文文本，则开启新的助手分段以保留「思考/工具 → 阶段说明 → 下一阶段」的自然顺序。
     pub fn append_assistant_thinking(
         &mut self,
         conversation_id: &str,
@@ -630,7 +644,10 @@ impl AgentManager {
         let conv = self.get_or_create(conversation_id);
         conv.updated_at = next_update_seq();
         if let Some(last) = conv.messages.last_mut() {
-            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
+            if last.role == MessageRole::Assistant
+                && last.turn_id.as_deref() == Some(turn_id)
+                && last.content.trim().is_empty()
+            {
                 last.thinking.get_or_insert_with(String::new).push_str(delta);
                 if let Some(ms) = duration_ms {
                     last.thinking_duration_ms = Some(ms);
@@ -1827,15 +1844,20 @@ pub fn spawn_turn_stream_consumer(
                                     .get("final_text")
                                     .and_then(Value::as_str)
                                     .unwrap_or("");
-                                // 若未收到增量文本，用 final_text 补齐
+                                // 若整轮未收到任何增量文本，用 final_text 补齐
                                 let has_assistant_text = guard
                                     .get(&conversation_id)
-                                    .and_then(|c| {
-                                        c.messages.last().map(|m| {
-                                            m.role == MessageRole::Assistant
-                                                && m.turn_id.as_deref() == Some(turn_id.as_str())
-                                                && !m.content.is_empty()
-                                        })
+                                    .map(|c| {
+                                        c.messages
+                                            .iter()
+                                            .rev()
+                                            .take_while(|m| {
+                                                m.turn_id.as_deref() == Some(turn_id.as_str())
+                                            })
+                                            .any(|m| {
+                                                m.role == MessageRole::Assistant
+                                                    && !m.content.is_empty()
+                                            })
                                     })
                                     .unwrap_or(false);
                                 if !has_assistant_text && !final_text.is_empty() {
@@ -2747,6 +2769,73 @@ mod tests {
     }
 
     #[test]
+    fn splits_assistant_segments_when_process_resumes_after_text() {
+        let mut mgr = AgentManager::new();
+        let (turn_id, _) = mgr.record_user_turn("c1", None, None, "investigate".into());
+
+        // Phase 1: thinking + tool -> narrative text
+        mgr.append_assistant_thinking("c1", &turn_id, "First thought.", Some(200));
+        mgr.upsert_tool_step(
+            "c1",
+            &turn_id,
+            ToolStep {
+                id: Some("call-1".into()),
+                kind: "command".into(),
+                label: "git log".into(),
+                target: None,
+                meta: None,
+                command: Some("git log -n 5".into()),
+                output: None,
+                detail: String::new(),
+                status: "running".into(),
+            },
+        );
+        mgr.upsert_tool_step(
+            "c1",
+            &turn_id,
+            ToolStep {
+                id: Some("call-1".into()),
+                kind: "command".into(),
+                label: "git log".into(),
+                target: None,
+                meta: None,
+                command: Some("git log -n 5".into()),
+                output: Some("abc123".into()),
+                detail: String::new(),
+                status: "done".into(),
+            },
+        );
+        mgr.append_assistant_delta("c1", &turn_id, "I will inspect commit abc123 next.");
+
+        // Phase 2: new tool calls after narrative text start a new assistant segment
+        mgr.upsert_tool_step(
+            "c1",
+            &turn_id,
+            ToolStep {
+                id: Some("call-2".into()),
+                kind: "command".into(),
+                label: "git show".into(),
+                target: None,
+                meta: None,
+                command: Some("git show abc123".into()),
+                output: Some("diff...".into()),
+                detail: String::new(),
+                status: "done".into(),
+            },
+        );
+        mgr.append_assistant_delta("c1", &turn_id, "Root cause found.");
+
+        let conv = mgr.get("c1").unwrap();
+        assert_eq!(conv.messages.len(), 3);
+        assert_eq!(conv.messages[1].steps.len(), 1);
+        assert_eq!(conv.messages[1].steps[0].status, "done");
+        assert_eq!(conv.messages[1].content, "I will inspect commit abc123 next.");
+        assert_eq!(conv.messages[2].steps.len(), 1);
+        assert_eq!(conv.messages[2].steps[0].id.as_deref(), Some("call-2"));
+        assert_eq!(conv.messages[2].content, "Root cause found.");
+    }
+
+    #[test]
     fn tracks_active_session_and_recents_order() {
         let mut mgr = AgentManager::new();
         assert!(mgr.sessions().is_empty());
@@ -3079,8 +3168,10 @@ mod tests {
             );
             assert!(conv.messages[1].thinking_duration_ms.is_some());
             assert_eq!(conv.messages[1].content, "Hello ");
-            assert_eq!(conv.messages[1].steps.len(), 1);
-            assert_eq!(conv.messages[1].steps[0].kind, "read");
+            assert!(conv.messages[1].steps.is_empty());
+            assert_eq!(conv.messages.len(), 3);
+            assert_eq!(conv.messages[2].steps.len(), 1);
+            assert_eq!(conv.messages[2].steps[0].kind, "read");
         }
 
         // Approve via v1.agent.approve and verify it flows over the session-bound BridgeStream

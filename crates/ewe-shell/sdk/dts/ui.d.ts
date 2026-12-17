@@ -147,6 +147,18 @@ export function Button(props: ButtonProps): any;
 /** Crisp vector SVG icon tinted with the active theme color. */
 export function Icon(props: IconProps): any;
 
+export type ViewTone = "transparent" | "background" | "surface";
+
+export type ViewProps = import("nsh").ViewProps & { tone?: ViewTone };
+export type ImageProps = import("nsh").ImageProps;
+
+/** Themed native View / Image primitives. */
+export function View(props: ViewProps): any;
+export function Image(props: ImageProps): any;
+
+/** Motion primitives re-exported from nsh for Mod animations. */
+export { Animated, createMotion, Easing, effect } from "nsh";
+
 /** Themed text input wrapping `nsh/base` `<Input />`. */
 export function Input(props: InputProps): any;
 

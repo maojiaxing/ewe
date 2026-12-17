@@ -79,6 +79,7 @@ export function createChatboxStore() {
   const permissionMode = signal<string>("manual");
   const turnState = signal<string | null>(null);
   const activeTurnId = signal<string | null>(null);
+  const turnElapsedMs = signal<number>(0);
   const contextTokens = signal<number>(0);
   const diffAdded = signal<number>(0);
   const diffRemoved = signal<number>(0);
@@ -114,6 +115,46 @@ export function createChatboxStore() {
   let scrollRafId: number | null = null;
   let steering = false;
   let nextQueueSeq = 1;
+  let trackedTurnKey: string | null = null;
+  let turnStartedAt: number | null = null;
+  let turnTimerId: ReturnType<typeof setInterval> | null = null;
+
+  const stopTurnTimer = () => {
+    if (turnTimerId !== null) {
+      clearInterval(turnTimerId);
+      turnTimerId = null;
+    }
+    trackedTurnKey = null;
+    turnStartedAt = null;
+    setIfChanged(turnElapsedMs, 0);
+  };
+
+  const syncTurnTimer = (
+    convId: string,
+    running: boolean,
+    curActiveTurnId: string | null,
+  ) => {
+    if (!running) {
+      stopTurnTimer();
+      return;
+    }
+    const key = `${convId}:${curActiveTurnId || "pending"}`;
+    // Keep the timer running seamlessly when an optimistic "pending" send acquires its real turnId.
+    const sameConvPendingUpgrade =
+      trackedTurnKey === `${convId}:pending` && Boolean(curActiveTurnId);
+    if (turnStartedAt === null || (trackedTurnKey !== key && !sameConvPendingUpgrade)) {
+      turnStartedAt = Date.now();
+      setIfChanged(turnElapsedMs, 0);
+    }
+    trackedTurnKey = key;
+    if (turnTimerId === null) {
+      turnTimerId = setInterval(() => {
+        if (turnStartedAt !== null) {
+          turnElapsedMs.set(Date.now() - turnStartedAt);
+        }
+      }, 1000);
+    }
+  };
 
   const isRunning = () => sending() || turnState() === "running";
   const queuedMessages = () => queuedByConv()[conversationId()] ?? [];
@@ -153,6 +194,7 @@ export function createChatboxStore() {
     isSending = sending(),
   ) => {
     const running = isSending || curTurnState === "running";
+    syncTurnTimer(conversationId(), running, curActiveTurnId);
     const last = msgs[msgs.length - 1];
     const hasActiveAssistant =
       Boolean(last) &&
@@ -547,6 +589,7 @@ export function createChatboxStore() {
     permissionMode,
     turnState,
     activeTurnId,
+    turnElapsedMs,
     contextTokens,
     diffAdded,
     diffRemoved,

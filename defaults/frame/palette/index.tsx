@@ -1,6 +1,6 @@
-import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text } from "nsh";
 import { agent, theme } from "ewe";
-import { Button, Icon, Input } from "ewe/ui";
+import { Button, Icon, Input, View } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", hint: "Agent", action: "agent.new" as const },

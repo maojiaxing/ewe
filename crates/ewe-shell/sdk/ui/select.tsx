@@ -1,7 +1,8 @@
-import { split, Text, View } from "nsh";
+import { split, Text } from "nsh";
 import { Select as NshSelect } from "nsh/base";
 import { theme } from "../theme";
 import { Icon } from "./icon";
+import { View } from "./primitives";
 
 export interface SelectItem {
   value: string;

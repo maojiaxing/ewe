@@ -1,9 +1,13 @@
-import { signal, Text, View } from "nsh";
+import { signal, Text } from "nsh";
 import { theme, themeMeta } from "ewe";
-import { Button, Icon, TextView } from "ewe/ui";
+import { Button, Icon, TextView, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import {
+  describeRunningSteps,
+  formatElapsedDuration,
   formatThinkingDuration,
+  getToolStepInputText,
+  getToolStepTitle,
   summarizeToolSteps,
   withAlpha,
   type ChatMessage,
@@ -13,6 +17,8 @@ export interface MessageRowProps {
   msg: () => ChatMessage;
   isRunning: () => boolean;
   activeTurnId: () => string | null;
+  isLatestActiveSegment?: () => boolean;
+  turnElapsedMs?: () => number;
 }
 
 export function MessageRow(props: MessageRowProps) {
@@ -105,10 +111,11 @@ export function MessageRow(props: MessageRowProps) {
   }
 
   const processOverride = signal<boolean | null>(null);
-  const expandedSteps = signal<Record<number, boolean>>({});
+  const thinkingOverride = signal<boolean | null>(null);
+  const expandedSteps = signal<Record<number, boolean | undefined>>({});
 
-  const toggleStep = (idx: number) => {
-    expandedSteps.update((prev) => ({ ...prev, [idx]: !prev[idx] }));
+  const toggleStep = (idx: number, currentExpanded: boolean) => {
+    expandedSteps.update((prev) => ({ ...prev, [idx]: !currentExpanded }));
   };
 
   const hasThinking = () => {
@@ -118,44 +125,33 @@ export function MessageRow(props: MessageRowProps) {
   const hasSteps = () => (props.msg().steps?.length ?? 0) > 0;
   const hasContent = () => Boolean(props.msg().content);
 
-  const isTurnActive = () => {
-    const m = props.msg();
-    return (
-      props.isRunning() &&
-      Boolean(m.turn_id) &&
-      (!props.activeTurnId() || m.turn_id === props.activeTurnId())
-    );
-  };
+  const hasRunningStep = () =>
+    (props.msg().steps || []).some((s) => (s.status || "done").toLowerCase() === "running");
 
-  const currentStep = () => {
-    const steps = props.msg().steps || [];
-    for (let i = steps.length - 1; i >= 0; i--) {
-      if ((steps[i].status || "done").toLowerCase() === "running") return steps[i];
-    }
-    return null;
-  };
-
-  // Claude-style live activity: spinner while thinking or a tool is still running.
   const isActiveProcess = () => {
-    if (!isTurnActive()) return false;
-    return Boolean(currentStep()) || !hasContent();
+    if (!props.isRunning()) return false;
+    const m = props.msg();
+    const latest = props.isLatestActiveSegment
+      ? props.isLatestActiveSegment()
+      : Boolean(m.turn_id) && m.turn_id === props.activeTurnId();
+    if (!latest) return false;
+    return hasRunningStep() || !hasContent();
   };
 
   const processOpen = () => {
     const manual = processOverride();
-    return manual !== null ? manual : isActiveProcess();
+    return manual !== null ? manual : false;
+  };
+
+  const thinkingOpen = () => {
+    const manual = thinkingOverride();
+    return manual !== null ? manual : true;
   };
 
   const processHeading = () => {
     if (isActiveProcess()) {
-      const step = currentStep();
-      if (step) {
-        const target = step.target?.trim();
-        return target && !step.label.includes(target)
-          ? `${step.label} ${target}…`
-          : `${step.label}…`;
-      }
-      return "Thinking...";
+      const runningDesc = describeRunningSteps(props.msg().steps || []);
+      return runningDesc ?? "Thinking…";
     }
     const parts: string[] = [];
     if (hasThinking()) {
@@ -171,6 +167,15 @@ export function MessageRow(props: MessageRowProps) {
       }
     }
     return parts.join(", ");
+  };
+
+  const liveElapsedText = () =>
+    isActiveProcess() ? formatElapsedDuration(props.turnElapsedMs?.()) : "";
+
+  const thinkingCardHeading = () => {
+    if (isActiveProcess() && !hasSteps()) return "Thinking";
+    const durationLabel = formatThinkingDuration(props.msg().thinking_duration_ms);
+    return durationLabel ? `Thought for ${durationLabel}` : "Thought process";
   };
 
   const markdownStyles = () => ({
@@ -235,7 +240,7 @@ export function MessageRow(props: MessageRowProps) {
   return (
     <View class="w-full flex-col gap-2.5">
       <If when={hasThinking() || hasSteps()}>
-        <View class="w-full flex-col items-start gap-1">
+        <View class="w-full flex-col items-start gap-0">
           <Button
             variant="ghost"
             class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
@@ -246,10 +251,15 @@ export function MessageRow(props: MessageRowProps) {
             </If>
             <Text
               class="text-sm"
-              style={{ color: isActiveProcess() ? colors.foreground : colors.muted }}
+              style={{ color: isActiveProcess() ? colors.accent : colors.muted }}
             >
               {processHeading()}
             </Text>
+            <If when={Boolean(liveElapsedText())}>
+              <Text class="text-xs" style={{ color: colors.accent }}>
+                · {liveElapsedText()}
+              </Text>
+            </If>
             <Icon
               name={processOpen() ? "chevronDown" : "chevronRight"}
               size={14}
@@ -258,93 +268,138 @@ export function MessageRow(props: MessageRowProps) {
           </Button>
 
           <If when={processOpen()}>
-            <View
-              class="w-full flex-col items-start gap-2 ml-1 pl-3.5 py-1 border-l"
-              style={{ borderColor: isActiveProcess() ? colors.accent : colors.border }}
-            >
+            <View class="w-full flex-col gap-0" tone="background">
               <If when={hasThinking()}>
-                <View class="w-full">
-                  <TextView
-                    markdown={props.msg().thinking || ""}
-                    selectable
-                    styles={thinkingMarkdownStyles()}
-                  />
+                <View
+                  class="w-full flex-col border-b"
+                  style={{ borderColor: colors.border }}
+                >
+                  <Button
+                    variant="ghost"
+                    class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                    onPress={() => thinkingOverride.set(!thinkingOpen())}
+                  >
+                    <Text
+                      style={{
+                        fontSize: 13.5,
+                        lineHeight: 20,
+                        color: colors.accent,
+                      }}
+                    >
+                      {thinkingCardHeading()}
+                    </Text>
+                    <Icon
+                      name={thinkingOpen() ? "chevronDown" : "chevronRight"}
+                      size={13}
+                      color={colors.dim}
+                    />
+                  </Button>
+                  <If when={thinkingOpen()}>
+                    <View
+                      class="w-full px-3 py-2.5 border-t"
+                      style={{ borderColor: colors.border }}
+                    >
+                      <TextView
+                        markdown={props.msg().thinking || ""}
+                        selectable
+                        styles={thinkingMarkdownStyles()}
+                      />
+                    </View>
+                  </If>
                 </View>
               </If>
 
               <If when={hasSteps()}>
-                <View class="w-full flex-col items-start gap-1.5">
-                  <Each of={props.msg().steps || []} key="index">
-                    {(step, idx) => {
-                      const hasPanel = () => {
-                        const st = step();
-                        return Boolean(st.command || st.output || st.detail);
-                      };
-                      const stepExpanded = () =>
-                        hasPanel() && Boolean(expandedSteps()[idx()]);
-                      const status = () => (step().status || "done").toLowerCase();
-                      const statusColor = () =>
-                        status() === "failed" || status() === "error"
-                          ? colors.blocked
-                          : status() === "running"
-                            ? colors.working
-                            : colors.dim;
+                <Each of={props.msg().steps || []} key="index">
+                  {(step, idx) => {
+                    const outText = () => {
+                      const st = step();
+                      return [st.output, st.detail]
+                        .filter((v): v is string => Boolean(v && v.trim()))
+                        .join("\n");
+                    };
+                    const inputText = () => getToolStepInputText(step());
+                    const hasPanel = () => Boolean(step().command?.trim() || outText());
+                    const status = () => (step().status || "done").toLowerCase();
+                    const isRunningStep = () => status() === "running";
+                    const stepExpanded = () => {
+                      if (!hasPanel()) return false;
+                      const manual = expandedSteps()[idx()];
+                      return manual !== undefined ? manual : isRunningStep();
+                    };
+                    const statusColor = () =>
+                      status() === "failed" || status() === "error"
+                        ? colors.blocked
+                        : colors.dim;
+                    const stepTitle = () => getToolStepTitle(step());
 
-                      return (
-                        <View
-                          class={
-                            stepExpanded()
-                              ? "w-full flex-col items-start rounded-lg border p-3 gap-2"
-                              : "w-full flex-col items-start"
-                          }
-                          style={
-                            stepExpanded()
-                              ? {
-                                  backgroundColor: colors.surface,
-                                  borderColor:
-                                    status() === "failed" || status() === "error"
-                                      ? colors.blocked
-                                      : colors.border,
-                                }
-                              : {}
-                          }
+                    return (
+                      <View
+                        class="w-full flex-col border-b"
+                        style={{
+                          borderColor:
+                            status() === "failed" || status() === "error"
+                              ? colors.blocked
+                              : colors.border,
+                        }}
+                      >
+                        <Button
+                          variant="ghost"
+                          class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                          onPress={() => {
+                            if (hasPanel()) toggleStep(idx(), stepExpanded());
+                          }}
                         >
-                          <Button
-                            variant="ghost"
-                            class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5 flex-wrap"
-                            onPress={() => {
-                              if (hasPanel()) toggleStep(idx());
-                            }}
+                          <View
+                            class="flex-1 flex-row items-center gap-1.5 flex-wrap"
+                            style={{ minWidth: 0 }}
                           >
-                            <If when={status() === "running"}>
-                              <Spinner size={12} color={colors.working} />
-                            </If>
-                            <Text class="text-sm" style={{ color: colors.muted }}>
-                              {step().label}
+                            <Text
+                              style={{
+                                fontSize: 13.5,
+                                lineHeight: 20,
+                                color: colors.accent,
+                              }}
+                            >
+                              {stepTitle()}
                             </Text>
-                            <If when={Boolean(step().target)}>
-                              <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                            <If
+                              when={Boolean(
+                                step().target &&
+                                  !stepTitle().includes(step().target!),
+                              )}
+                            >
+                              <Text
+                                style={{
+                                  fontSize: 13.5,
+                                  lineHeight: 20,
+                                  color: colors.accent,
+                                }}
+                              >
                                 {step().target}
                               </Text>
                             </If>
-                            <If when={Boolean(step().meta)}>
-                              <Text class="text-sm" style={{ color: colors.dim }}>
-                                {step().meta?.startsWith("(") ? step().meta : `· ${step().meta}`}
-                              </Text>
-                            </If>
                             <If when={status() === "failed" || status() === "error"}>
-                              <Text class="text-sm font-medium" style={{ color: statusColor() }}>
+                              <Text
+                                class="text-xs font-medium"
+                                style={{ color: statusColor() }}
+                              >
                                 Failed
                               </Text>
                             </If>
                             <If when={status() === "blocked"}>
-                              <Text class="text-sm font-medium" style={{ color: statusColor() }}>
+                              <Text
+                                class="text-xs font-medium"
+                                style={{ color: statusColor() }}
+                              >
                                 Blocked
                               </Text>
                             </If>
-                            <If when={status() === "running"}>
-                              <Text class="text-sm font-medium" style={{ color: statusColor() }}>
-                                Running…
+                          </View>
+                          <View class="flex-row items-center gap-1.5">
+                            <If when={Boolean(step().meta)}>
+                              <Text class="text-xs" style={{ color: colors.dim }}>
+                                {step().meta}
                               </Text>
                             </If>
                             <If when={hasPanel()}>
@@ -354,70 +409,73 @@ export function MessageRow(props: MessageRowProps) {
                                 color={colors.dim}
                               />
                             </If>
-                          </Button>
+                          </View>
+                        </Button>
 
-                          <If when={stepExpanded()}>
-                            <View class="w-full flex-col gap-1.5">
-                              <If when={Boolean(step().command)}>
-                                <View
-                                  class="w-full px-3 py-2 rounded-lg border flex-row items-start gap-2"
+                        <If when={stepExpanded()}>
+                          <View class="w-full flex-col">
+                            <If when={Boolean(inputText())}>
+                              <View
+                                class="w-full px-3 py-2 flex-col gap-1 border-t"
+                                style={{ borderColor: colors.border }}
+                              >
+                                <Text
                                   style={{
-                                    backgroundColor: colors.background,
-                                    borderColor: colors.border,
+                                    color: colors.dim,
+                                    fontSize: 10.5,
+                                    fontWeight: "600",
+                                    letterSpacing: 0.5,
                                   }}
                                 >
-                                  <Text
-                                    class="font-mono"
-                                    style={{ color: colors.dim, fontSize: 13, lineHeight: 20 }}
-                                  >
-                                    $
-                                  </Text>
-                                  <Text
-                                    class="font-mono flex-1"
-                                    style={{
-                                      color: colors.foreground,
-                                      fontSize: 13,
-                                      lineHeight: 20,
-                                      userSelect: "text",
-                                    }}
-                                  >
-                                    {step().command}
-                                  </Text>
-                                </View>
-                              </If>
-                              <If when={Boolean(step().output)}>
+                                  IN
+                                </Text>
                                 <Text
-                                  class="font-mono px-1"
+                                  class="font-mono"
                                   style={{
-                                    color: colors.muted,
-                                    fontSize: 13,
-                                    lineHeight: 20,
+                                    color: colors.foreground,
+                                    fontSize: 12.5,
+                                    lineHeight: 19,
                                     userSelect: "text",
                                   }}
                                 >
-                                  {step().output}
+                                  {inputText()}
                                 </Text>
-                              </If>
-                              <If when={Boolean(step().detail)}>
+                              </View>
+                            </If>
+                            <If when={Boolean(outText())}>
+                              <View
+                                class="w-full px-3 py-2 flex-col gap-1 border-t"
+                                style={{ borderColor: colors.border }}
+                              >
                                 <Text
-                                  class="px-1"
+                                  style={{
+                                    color: colors.dim,
+                                    fontSize: 10.5,
+                                    fontWeight: "600",
+                                    letterSpacing: 0.5,
+                                  }}
+                                >
+                                  OUT
+                                </Text>
+                                <Text
+                                  class="font-mono"
                                   style={{
                                     color: colors.muted,
-                                    fontSize: 13,
-                                    lineHeight: 20,
+                                    fontSize: 12.5,
+                                    lineHeight: 19,
                                     userSelect: "text",
                                   }}
                                 >
-                                  {step().detail}
+                                  {outText()}
                                 </Text>
-                              </If>
-                            </View>
-                          </If>
-                        </View>
-                      );
-                    }}
-                  </Each>
-                </View>
+                              </View>
+                            </If>
+                          </View>
+                        </If>
+                      </View>
+                    );
+                  }}
+                </Each>
               </If>
             </View>
           </If>

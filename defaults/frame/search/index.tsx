@@ -1,6 +1,6 @@
-import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text } from "nsh";
 import { agent, theme, type Conversation } from "ewe";
-import { Button, Icon, Input } from "ewe/ui";
+import { Button, Icon, Input, View } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
 

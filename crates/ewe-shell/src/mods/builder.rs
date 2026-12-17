@@ -209,6 +209,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         for (sub, name) in [
             ("mods", "sidebar"),
+            ("mods", "right-sidebar"),
             ("mods", "chatbox"),
             ("frame", "search"),
             ("frame", "palette"),

@@ -1,6 +1,6 @@
-import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text } from "nsh";
 import { theme } from "ewe";
-import { Button, Icon, Input, Select } from "ewe/ui";
+import { Button, Icon, Input, Select, View } from "ewe/ui";
 
 type NavId =
   | "general"

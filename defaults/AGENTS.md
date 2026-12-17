@@ -17,7 +17,7 @@ import { Button, Input, Link, Select } from "ewe/ui";
 const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
 const sessions = agent.sessions(); // 响应式会话列表；或调用 agent.send / agent.steer / agent.setActive 等
 ```
-基础原生控件亦可直接从 `nsh` / `nsh/base` 导入；`ewe/ui` 对常用控件（`Button`、`Input`、`Link`、`Select`）自动注入 `theme()` 语义色；`ewe/agent` 封装了全部 `v1.agent.*` 宿主 RPC 与事件订阅并提供完整类型声明。
+Mod 和 Frame 从 `ewe/ui` 导入 `View`、`Image`、`Animated`、`createMotion`、`Easing`、`effect` 及已有的主题控件。SDK 负责主题适配，`Spinner` 等业务组件由各 Mod 组合实现。未封装的能力（如 `mount`、`signal`）仍从 `nsh` 导入。
 
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
 - `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。

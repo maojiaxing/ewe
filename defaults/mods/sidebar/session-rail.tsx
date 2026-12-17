@@ -1,6 +1,6 @@
-import { signal, Text, View } from "nsh";
+import { signal, Text } from "nsh";
 import { theme, type Conversation } from "ewe";
-import { Button, Icon, Input } from "ewe/ui";
+import { Button, Icon, Input, View } from "ewe/ui";
 
 export type SessionStatus = "waiting_permission" | "running" | "failed" | "idle";
 

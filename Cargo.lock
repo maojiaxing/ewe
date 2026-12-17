@@ -6271,8 +6271,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-core"
-version = "0.2.0"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
+version = "0.2.2"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6290,8 +6290,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-holder"
-version = "0.2.0"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
+version = "0.2.2"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
 dependencies = [
  "anyhow",
  "bytes",
@@ -6311,8 +6311,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-proto"
-version = "0.2.0"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
+version = "0.2.2"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
 dependencies = [
  "bytes",
  "schemars",
@@ -6324,8 +6324,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-runtime"
-version = "0.2.0"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
+version = "0.2.2"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6353,8 +6353,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-transport"
-version = "0.2.0"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#fbad77c0f73440b190ab8a9c275cd2dafd3bcba4"
+version = "0.2.2"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
 dependencies = [
  "anyhow",
  "async-trait",

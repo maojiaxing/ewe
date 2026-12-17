@@ -1,6 +1,6 @@
-import { keymap, Text, View } from "nsh";
+import { keymap, Text } from "nsh";
 import { theme } from "ewe";
-import { Button, Icon, Input, Select } from "ewe/ui";
+import { Button, Icon, Input, Select, View } from "ewe/ui";
 import type { ChatboxStore } from "./store";
 
 export interface ComposerProps {

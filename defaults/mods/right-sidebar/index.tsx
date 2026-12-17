@@ -1,5 +1,6 @@
-import { mount, View } from "nsh";
+import { mount } from "nsh";
 import { theme } from "ewe";
+import { View } from "ewe/ui";
 
 function RightSidebarMod() {
   const colors = theme();

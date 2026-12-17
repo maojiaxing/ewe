@@ -1,12 +1,16 @@
-import { host, mount, Scroll, Text, View } from "nsh";
+import { host, mount, Scroll, Text } from "nsh";
 import { theme } from "ewe";
-import { Button, Icon } from "ewe/ui";
+import { Button, Icon, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import { Composer } from "./composer";
 import { Inspector } from "./inspector";
 import { MessageRow } from "./message-row";
 import { createChatboxStore } from "./store";
-import { getGreeting, groupMessagesIntoTurns } from "./types";
+import {
+  formatElapsedDuration,
+  getGreeting,
+  groupMessagesIntoTurns,
+} from "./types";
 
 function ChatboxMod() {
   const colors = theme();
@@ -14,11 +18,42 @@ function ChatboxMod() {
 
   store.refresh();
 
+  const activeSegmentId = (): string | null => {
+    if (!store.isRunning()) return null;
+    const msgs = store.messages();
+    const last = msgs[msgs.length - 1];
+    const activeTurn = store.activeTurnId();
+    if (
+      last &&
+      last.role === "assistant" &&
+      (!activeTurn || last.turn_id === activeTurn)
+    ) {
+      return last.id;
+    }
+    return null;
+  };
+
+  /** Show a standalone fallback spinner only before the active assistant segment has thinking/steps/content. */
+  const showFallbackSpinner = (): boolean => {
+    if (!store.isRunning()) return false;
+    const msgs = store.messages();
+    const last = msgs[msgs.length - 1];
+    const activeTurn = store.activeTurnId();
+    const hasActiveAssistant =
+      Boolean(last) &&
+      last.role === "assistant" &&
+      (!activeTurn || last.turn_id === activeTurn);
+    if (!hasActiveAssistant) return true;
+    const hasThinking = Boolean(last.thinking && last.thinking.trim().length > 0);
+    const hasSteps = (last.steps?.length ?? 0) > 0;
+    const hasContent = Boolean(last.content && last.content.trim().length > 0);
+    return !hasThinking && !hasSteps && !hasContent;
+  };
+
+  const liveElapsedText = () => formatElapsedDuration(store.turnElapsedMs());
+
   return (
-    <View
-      class="flex-1 flex-col"
-      style={{ backgroundColor: colors.background }}
-    >
+    <View class="flex-1 flex-col" tone="background">
       <If when={store.sidebarHidden() || store.hasMessages()}>
         <View
           class="h-11 flex-row items-center justify-between px-4 border-b"
@@ -112,28 +147,39 @@ function ChatboxMod() {
                             activeTurnId={store.activeTurnId}
                           />
                         </If>
-                        <Each
-                          of={turn().responses}
-                          key={(m) => `${store.conversationId()}:${m.id}`}
-                        >
-                          {(msg) => (
-                            <MessageRow
-                              msg={msg}
-                              isRunning={store.isRunning}
-                              activeTurnId={store.activeTurnId}
-                            />
-                          )}
-                        </Each>
+                        <If when={turn().responses.length > 0}>
+                          <View class="w-full flex-col gap-3.5">
+                            <Each
+                              of={turn().responses}
+                              key={(m) => `${store.conversationId()}:${m.id}`}
+                            >
+                              {(msg) => (
+                                <MessageRow
+                                  msg={msg}
+                                  isRunning={store.isRunning}
+                                  activeTurnId={store.activeTurnId}
+                                  isLatestActiveSegment={() => msg().id === activeSegmentId()}
+                                  turnElapsedMs={store.turnElapsedMs}
+                                />
+                              )}
+                            </Each>
+                          </View>
+                        </If>
                       </View>
                     )}
                   </Each>
 
-                  <If when={store.showWaitingIndicator()}>
+                  <If when={showFallbackSpinner()}>
                     <View class="flex-row items-center gap-1.5 px-0 py-1">
                       <Spinner size={14} color={colors.accent} />
-                      <Text class="text-sm" style={{ color: colors.muted }}>
-                        Thinking...
+                      <Text class="text-sm" style={{ color: colors.accent }}>
+                        Thinking…
                       </Text>
+                      <If when={Boolean(liveElapsedText())}>
+                        <Text class="text-xs" style={{ color: colors.accent }}>
+                          · {liveElapsedText()}
+                        </Text>
+                      </If>
                     </View>
                   </If>
 

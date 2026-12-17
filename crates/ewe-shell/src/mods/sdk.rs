@@ -60,6 +60,10 @@ const UI_FILES: &[SdkFile] = &[
         content: include_str!("../../sdk/ui/index.ts"),
     },
     SdkFile {
+        rel_path: "ui/primitives.tsx",
+        content: include_str!("../../sdk/ui/primitives.tsx"),
+    },
+    SdkFile {
         rel_path: "ui/button.tsx",
         content: include_str!("../../sdk/ui/button.tsx"),
     },
@@ -291,6 +295,7 @@ mod tests {
         assert!(pkg_dir.join("agent.d.ts").is_file());
         assert!(pkg_dir.join("ui/index.ts").is_file());
         assert!(pkg_dir.join("ui/index.d.ts").is_file());
+        assert!(pkg_dir.join("ui/primitives.tsx").is_file());
         assert!(pkg_dir.join("ui/button.tsx").is_file());
         assert!(pkg_dir.join("ui/icon.tsx").is_file());
         assert!(pkg_dir.join("ui/input.tsx").is_file());

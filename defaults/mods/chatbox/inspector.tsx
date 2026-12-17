@@ -1,6 +1,6 @@
-import { Scroll, signal, Text, View } from "nsh";
+import { Scroll, signal, Text } from "nsh";
 import { theme } from "ewe";
-import { Button, Icon, Input } from "ewe/ui";
+import { Button, Icon, Input, View } from "ewe/ui";
 import type { ChatboxStore } from "./store";
 
 export interface InspectorProps {

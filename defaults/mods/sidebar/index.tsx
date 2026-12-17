@@ -1,6 +1,6 @@
-import { host, mount, Scroll, signal, Text, View } from "nsh";
+import { host, mount, Scroll, signal, Text } from "nsh";
 import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
-import { Button, Icon, type IconName, Input } from "ewe/ui";
+import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 import { SessionRail, type SidebarProjectItem } from "./session-rail";
 
 type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
