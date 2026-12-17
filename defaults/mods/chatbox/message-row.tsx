@@ -1,6 +1,7 @@
 import { signal, Text, View } from "nsh";
 import { theme, themeMeta } from "ewe";
 import { Button, Icon, TextView } from "ewe/ui";
+import { Spinner } from "./activity";
 import {
   formatThinkingDuration,
   summarizeToolSteps,
@@ -117,24 +118,45 @@ export function MessageRow(props: MessageRowProps) {
   const hasSteps = () => (props.msg().steps?.length ?? 0) > 0;
   const hasContent = () => Boolean(props.msg().content);
 
-  const isThinkingLive = () => {
+  const isTurnActive = () => {
     const m = props.msg();
     return (
       props.isRunning() &&
       Boolean(m.turn_id) &&
-      m.turn_id === props.activeTurnId() &&
-      !m.content &&
-      (!m.steps || m.steps.length === 0)
+      (!props.activeTurnId() || m.turn_id === props.activeTurnId())
     );
+  };
+
+  const currentStep = () => {
+    const steps = props.msg().steps || [];
+    for (let i = steps.length - 1; i >= 0; i--) {
+      if ((steps[i].status || "done").toLowerCase() === "running") return steps[i];
+    }
+    return null;
+  };
+
+  // Claude-style live activity: spinner while thinking or a tool is still running.
+  const isActiveProcess = () => {
+    if (!isTurnActive()) return false;
+    return Boolean(currentStep()) || !hasContent();
   };
 
   const processOpen = () => {
     const manual = processOverride();
-    return manual !== null ? manual : isThinkingLive();
+    return manual !== null ? manual : isActiveProcess();
   };
 
   const processHeading = () => {
-    if (isThinkingLive()) return "Thinking...";
+    if (isActiveProcess()) {
+      const step = currentStep();
+      if (step) {
+        const target = step.target?.trim();
+        return target && !step.label.includes(target)
+          ? `${step.label} ${target}…`
+          : `${step.label}…`;
+      }
+      return "Thinking...";
+    }
     const parts: string[] = [];
     if (hasThinking()) {
       const durationLabel = formatThinkingDuration(props.msg().thinking_duration_ms);
@@ -219,12 +241,12 @@ export function MessageRow(props: MessageRowProps) {
             class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
             onPress={() => processOverride.set(!processOpen())}
           >
-            <If when={isThinkingLive()}>
-              <Icon name="spark" size={14} color={colors.accent} />
+            <If when={isActiveProcess()}>
+              <Spinner size={14} color={colors.accent} />
             </If>
             <Text
               class="text-sm"
-              style={{ color: isThinkingLive() ? colors.foreground : colors.muted }}
+              style={{ color: isActiveProcess() ? colors.foreground : colors.muted }}
             >
               {processHeading()}
             </Text>
@@ -238,7 +260,7 @@ export function MessageRow(props: MessageRowProps) {
           <If when={processOpen()}>
             <View
               class="w-full flex-col items-start gap-2 ml-1 pl-3.5 py-1 border-l"
-              style={{ borderColor: isThinkingLive() ? colors.accent : colors.border }}
+              style={{ borderColor: isActiveProcess() ? colors.accent : colors.border }}
             >
               <If when={hasThinking()}>
                 <View class="w-full">
@@ -294,6 +316,9 @@ export function MessageRow(props: MessageRowProps) {
                               if (hasPanel()) toggleStep(idx());
                             }}
                           >
+                            <If when={status() === "running"}>
+                              <Spinner size={12} color={colors.working} />
+                            </If>
                             <Text class="text-sm" style={{ color: colors.muted }}>
                               {step().label}
                             </Text>

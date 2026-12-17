@@ -1,6 +1,7 @@
 import { host, mount, Scroll, Text, View } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon } from "ewe/ui";
+import { Spinner } from "./activity";
 import { Composer } from "./composer";
 import { Inspector } from "./inspector";
 import { MessageRow } from "./message-row";
@@ -129,7 +130,7 @@ function ChatboxMod() {
 
                   <If when={store.showWaitingIndicator()}>
                     <View class="flex-row items-center gap-1.5 px-0 py-1">
-                      <Icon name="spark" size={14} color={colors.accent} />
+                      <Spinner size={14} color={colors.accent} />
                       <Text class="text-sm" style={{ color: colors.muted }}>
                         Thinking...
                       </Text>
