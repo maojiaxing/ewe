@@ -6,6 +6,7 @@
 
 use anyhow::{Context, Result, bail};
 use ewe_core::host::approved_host_methods;
+use ewe_shell::devtools::Observations;
 use ewe_shell::mods::{builder::bundle_mod_dir, sync::fingerprint_dir};
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,8 @@ pub struct WebModBundle {
     pub declared_caps: serde_json::Value,
     pub allowed_methods: Vec<String>,
     pub js_code: String,
+    #[serde(skip)]
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -67,10 +70,20 @@ pub struct WebModRegistry {
     compile_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
     reload_tx: broadcast::Sender<ModReloadEvent>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
+    observations: Option<Arc<Mutex<Observations>>>,
 }
 
 impl WebModRegistry {
     pub fn new(user_mods_dir: PathBuf, user_frame_dir: PathBuf, cache_dir: PathBuf) -> Arc<Self> {
+        Self::with_observations(user_mods_dir, user_frame_dir, cache_dir, None)
+    }
+
+    pub(super) fn with_observations(
+        user_mods_dir: PathBuf,
+        user_frame_dir: PathBuf,
+        cache_dir: PathBuf,
+        observations: Option<Arc<Mutex<Observations>>>,
+    ) -> Arc<Self> {
         let (reload_tx, _) = broadcast::channel(64);
         let reg = Arc::new(Self {
             user_mods_dir,
@@ -80,6 +93,7 @@ impl WebModRegistry {
             compile_locks: Mutex::new(HashMap::new()),
             reload_tx,
             _watcher: Mutex::new(None),
+            observations,
         });
         let _ = fs::create_dir_all(&reg.cache_dir);
         reg
@@ -136,22 +150,7 @@ impl WebModRegistry {
     /// 获取或按需编译指定 Mod，优先命中内存与磁盘指纹缓存，并对同一 key 的并发编译去重。
     pub async fn get_or_compile(&self, raw_key: &str) -> Result<Arc<WebModBundle>> {
         let (key, dir) = self.resolve_mod_dir(raw_key)?;
-        let fp = fingerprint_dir(&dir)
-            .with_context(|| format!("计算 Mod `{key}` 目录指纹失败"))?;
-
-        // 1. 快路径：命中内存缓存且指纹一致
-        if let Some(hit) = self
-            .entries
-            .lock()
-            .unwrap()
-            .get(&key)
-            .filter(|b| b.fingerprint == fp)
-            .cloned()
-        {
-            return Ok(hit);
-        }
-
-        // 2. 按 key 串行化编译（避免多个客户端/iframe 同时重复编译同一 Mod）
+        // 按 key 串行化，等待锁时源码可能已变化，拿到锁后再算指纹。
         let lock = {
             let mut locks = self.compile_locks.lock().unwrap();
             locks
@@ -161,13 +160,17 @@ impl WebModRegistry {
         };
         let _guard = lock.lock().await;
 
-        // 二次检查内存缓存
+        let fp = fingerprint_dir(&dir).with_context(|| format!("计算 Mod `{key}` 目录指纹失败"))?;
+        let revision = self
+            .observations
+            .as_ref()
+            .map(|obs| obs.lock().unwrap().source(&key, &fp));
         if let Some(hit) = self
             .entries
             .lock()
             .unwrap()
             .get(&key)
-            .filter(|b| b.fingerprint == fp)
+            .filter(|b| b.fingerprint == fp && b.revision == revision)
             .cloned()
         {
             return Ok(hit);
@@ -177,10 +180,15 @@ impl WebModRegistry {
         let cache_file = self.disk_cache_path(&key, &fp);
         if cache_file.is_file() {
             if let Ok(raw) = fs::read_to_string(&cache_file) {
-                if let Ok(cached) = serde_json::from_str::<WebModBundle>(&raw) {
+                if let Ok(mut cached) = serde_json::from_str::<WebModBundle>(&raw) {
                     if cached.fingerprint == fp && cached.key == key {
+                        cached.revision = revision;
+                        self.record_build(&cached)?;
                         let arc = Arc::new(cached);
-                        self.entries.lock().unwrap().insert(key.clone(), arc.clone());
+                        self.entries
+                            .lock()
+                            .unwrap()
+                            .insert(key.clone(), arc.clone());
                         return Ok(arc);
                     }
                 }
@@ -189,7 +197,19 @@ impl WebModRegistry {
 
         // 4. 调用跨端 bundle_mod_dir 编译 TSX -> ESM
         let folder_slug = key.replace('/', "-");
-        let bundled = bundle_mod_dir(&folder_slug, &dir, 1).await?;
+        let result = bundle_mod_dir(&folder_slug, &dir, 1).await;
+        if let (Some(obs), Some(rev)) = (&self.observations, &revision) {
+            let current = fingerprint_dir(&dir)?;
+            if current != fp {
+                obs.lock().unwrap().source(&key, &current);
+                bail!("Mod 源码在编译期间已变化");
+            }
+            if let Err(err) = &result {
+                let (phase, message) = build_diagnostic(err);
+                obs.lock().unwrap().failed(&key, rev, phase, &message);
+            }
+        }
+        let bundled = result?;
         let allowed_methods = approved_host_methods(&bundled.declared_caps);
         let bundle = Arc::new(WebModBundle {
             key: key.clone(),
@@ -200,14 +220,19 @@ impl WebModRegistry {
             declared_caps: bundled.declared_caps,
             allowed_methods,
             js_code: bundled.js_code,
+            revision,
         });
+        self.record_build(&bundle)?;
 
         // 写回磁盘与内存缓存
         let _ = fs::create_dir_all(&self.cache_dir);
         if let Ok(serialized) = serde_json::to_string(&*bundle) {
             let _ = fs::write(&cache_file, serialized);
         }
-        self.entries.lock().unwrap().insert(key.clone(), bundle.clone());
+        self.entries
+            .lock()
+            .unwrap()
+            .insert(key.clone(), bundle.clone());
         log::info!(
             "[web-mods] 已编译 Mod `{key}` (v{}, fp={}, caps={})",
             bundle.version,
@@ -215,6 +240,15 @@ impl WebModRegistry {
             bundle.allowed_methods.len()
         );
         Ok(bundle)
+    }
+
+    fn record_build(&self, bundle: &WebModBundle) -> Result<()> {
+        if let (Some(obs), Some(rev)) = (&self.observations, &bundle.revision)
+            && !obs.lock().unwrap().built(&bundle.key, rev, &bundle.version)
+        {
+            bail!("Mod 源码在加载期间已变化");
+        }
+        Ok(())
     }
 
     /// 获取某个 Mod 的已批准 RPC 白名单（优先读缓存，否则触发编译）。
@@ -297,11 +331,19 @@ impl WebModRegistry {
                         .remove(&key)
                         .map(|b| b.fingerprint.clone());
                     let Ok((_, dir)) = reg.resolve_mod_dir(&key) else {
+                        if let Some(obs) = &reg.observations {
+                            let mut obs = obs.lock().unwrap();
+                            let rev = obs.source(&key, "");
+                            obs.failed(&key, &rev, "manifest", "未找到 Mod 或 mod.json");
+                        }
                         continue;
                     };
                     let Ok(next_fp) = fingerprint_dir(&dir) else {
                         continue;
                     };
+                    if let Some(obs) = &reg.observations {
+                        obs.lock().unwrap().source(&key, &next_fp);
+                    }
                     if prev_fp.as_deref() == Some(next_fp.as_str()) {
                         continue;
                     }
@@ -340,6 +382,40 @@ impl WebModRegistry {
     }
 }
 
+// 编译器原文可能含源码、令牌或绝对路径，只保留确认过的相对文件名和错误类别。
+fn build_diagnostic(err: &anyhow::Error) -> (&'static str, String) {
+    if let Some(e) = err.downcast_ref::<serde_json::Error>() {
+        return (
+            "manifest",
+            format!("mod.json:{}:{} 解析失败", e.line(), e.column()),
+        );
+    }
+    let raw = err.to_string();
+    if raw.lines().next().is_some_and(|s| s.contains("入口文件")) {
+        return ("manifest", "请检查 mod.json 的入口文件".into());
+    }
+    let file = raw
+        .lines()
+        .nth(1)
+        .map(str::trim)
+        .filter(|name| {
+            name.len() <= 128
+                && !name.starts_with('/')
+                && !name.contains("..")
+                && name
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"-_./".contains(&c))
+                && matches!(name.rsplit('.').next(), Some("ts" | "tsx" | "js" | "jsx"))
+        })
+        .unwrap_or("Mod");
+    let reason = if raw.lines().any(|line| line.trim() == "x Unexpected token") {
+        "语法错误 (Unexpected token)"
+    } else {
+        "打包失败，请检查语法与依赖"
+    };
+    ("bundle", format!("{file}: {reason}"))
+}
+
 fn validate_segment(seg: &str) -> Result<()> {
     if seg.is_empty()
         || seg.starts_with('.')
@@ -363,7 +439,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let cache = std::env::temp_dir().join(format!("ewe-web-mods-test-{}-{nanos}", std::process::id()));
+        let cache =
+            std::env::temp_dir().join(format!("ewe-web-mods-test-{}-{nanos}", std::process::id()));
         let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")

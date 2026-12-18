@@ -276,8 +276,11 @@ function applyProfiles(raw: any, notifyListeners: boolean): AgentProfile[] | nul
 function ensureStateSubscribed(eagerFetch: boolean): void {
   if (!stateSubscribed) {
     stateSubscribed = true;
-    host.on("v1.agent.changed", (payload: any) => {
-      applyState(payload, true);
+    // 通过 queueMicrotask 脱离当前响应式 Owner，避免组件内首次读取把全局订阅绑在子 effect 生命周期上被误清。
+    queueMicrotask(() => {
+      host.on("v1.agent.changed", (payload: any) => {
+        applyState(payload, true);
+      });
     });
   }
   if (eagerFetch && !stateFetched) {
@@ -296,8 +299,10 @@ function ensureStateSubscribed(eagerFetch: boolean): void {
 function ensureProfilesSubscribed(): void {
   if (profilesSubscribed) return;
   profilesSubscribed = true;
-  host.on("v1.agent.profiles.changed", (payload: any) => {
-    applyProfiles(payload, true);
+  queueMicrotask(() => {
+    host.on("v1.agent.profiles.changed", (payload: any) => {
+      applyProfiles(payload, true);
+    });
   });
 }
 

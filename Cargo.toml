@@ -12,16 +12,15 @@ path = "src/main.rs"
 [features]
 default = ["desktop", "web", "bridge-sheepcote"]
 desktop = ["bridge-sheepcote", "ewe-platform/desktop"]
-web = ["bridge-sheepcote", "ewe-platform/web"]
+web = ["bridge-sheepcote", "ewe-platform/web", "dep:tempfile"]
 embed-web-wasm = ["ewe-platform/embed-web-wasm"]
-bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote", "dep:sheepcote-holder"]
+bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote"]
 
 [dependencies]
 ewe-core = { path = "crates/ewe-core" }
 ewe-shell = { path = "crates/ewe-shell" }
 ewe-platform = { path = "crates/ewe-platform" }
 ewe-bridges = { path = "crates/ewe-bridges", default-features = false, optional = true }
-sheepcote-holder = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", optional = true }
 
 anyhow.workspace = true
 serde.workspace = true
@@ -30,6 +29,7 @@ tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tracing.workspace = true
+tempfile = { version = "3.27", optional = true }
 
 [workspace]
 resolver = "3"

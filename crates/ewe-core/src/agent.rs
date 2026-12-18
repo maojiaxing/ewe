@@ -219,6 +219,8 @@ pub struct Conversation {
     #[serde(default)]
     pub active_turn_id: Option<String>,
     #[serde(default)]
+    pub projected_seq: u64,
+    #[serde(default)]
     pub active_channel: Option<u32>,
     #[serde(default)]
     pub backend_session_id: Option<String>,
@@ -253,6 +255,7 @@ impl Conversation {
             diff_removed: 0,
             turn_state: None,
             active_turn_id: None,
+            projected_seq: 0,
             active_channel: None,
             backend_session_id: None,
             machine_id: None,
@@ -321,10 +324,18 @@ impl AgentManager {
         let items: Vec<&Conversation> = self
             .conversations
             .values()
-            .filter(|c| !c.messages.is_empty() || c.backend_session_id.is_some())
+            .filter(|c| {
+                !c.messages.is_empty()
+                    || c.backend_session_id.is_some()
+                    || c.active_turn_id.is_some()
+            })
             .collect();
         if let Ok(json) = serde_json::to_string_pretty(&items) {
-            let _ = std::fs::write(path, json);
+            // 进程中断时保留上一份完整的消息与游标。
+            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+            if let Err(err) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)) {
+                log::warn!("保存会话失败: {err}");
+            }
         }
     }
 
@@ -359,6 +370,14 @@ impl AgentManager {
         self.save_to_disk();
     }
 
+    /// Sheepcote 只重放 seq > after_seq 的事件，未知或不同的 Turn 从头重放。
+    pub fn after_seq(&self, conversation_id: &str, turn_id: &str) -> u64 {
+        self.conversations
+            .get(conversation_id)
+            .filter(|c| c.active_turn_id.as_deref() == Some(turn_id))
+            .map_or(0, |c| c.projected_seq)
+    }
+
     pub fn set_active_turn_and_channel(
         &mut self,
         conversation_id: &str,
@@ -367,7 +386,13 @@ impl AgentManager {
     ) {
         let conv = self.get_or_create(conversation_id);
         if let Some(tid) = turn_id {
+            if conv.active_turn_id.as_ref() != Some(&tid) {
+                conv.projected_seq = 0;
+            }
             conv.active_turn_id = Some(tid);
+            // 重接后由服务端重推仍有效的审批，旧通道上的审批不能再使用。
+            conv.pending_permissions.clear();
+            conv.turn_state = Some(AgentTurnState::Running);
         }
         conv.active_channel = channel;
     }
@@ -381,11 +406,13 @@ impl AgentManager {
 
     pub fn push_pending_permission(&mut self, conversation_id: &str, perm: PendingPermission) {
         let conv = self.get_or_create(conversation_id);
-        if !conv
+        if let Some(existing) = conv
             .pending_permissions
-            .iter()
-            .any(|p| p.request_id == perm.request_id)
+            .iter_mut()
+            .find(|p| p.request_id == perm.request_id)
         {
+            *existing = perm;
+        } else {
             conv.pending_permissions.push(perm);
         }
         conv.turn_state = Some(AgentTurnState::WaitingPermission);
@@ -551,8 +578,13 @@ impl AgentManager {
         if model.is_some() {
             conv.model = model;
         }
-        conv.turn_state = Some(AgentTurnState::Running);
-        conv.active_turn_id = Some(turn_id.clone());
+        // 排队或 steer 尚未返回新 Turn 时，保留已挂载流的游标和审批状态。
+        if conv.active_channel.is_none() {
+            conv.turn_state = Some(AgentTurnState::Running);
+            conv.active_turn_id = Some(turn_id.clone());
+            conv.projected_seq = 0;
+            conv.pending_permissions.clear();
+        }
         conv.messages.push(ChatMessage {
             id: format!("msg-u-{}", conv.messages.len() + 1),
             role: MessageRole::User,
@@ -1330,6 +1362,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             diff_removed: 408,
             turn_state: Some(AgentTurnState::Completed),
             active_turn_id: Some("turn-demo-2".into()),
+            projected_seq: 0,
             active_channel: None,
             backend_session_id: None,
             machine_id: None,
@@ -1560,19 +1593,21 @@ pub fn spawn_turn_stream_consumer(
     on_changed: Arc<dyn Fn() + Send + Sync>,
 ) {
     let (channel, tx, mut rx) = stream.into_split();
-    active_streams
-        .lock()
-        .unwrap()
-        .insert(conversation_id.clone(), tx);
     {
         let mut guard = manager.lock().unwrap();
+        active_streams
+            .lock()
+            .unwrap()
+            .insert(conversation_id.clone(), tx.clone());
         guard.set_active_turn_and_channel(&conversation_id, Some(turn_id.clone()), Some(channel));
+        guard.save_to_disk();
         guard.sync_snapshot(&mut snapshots.lock().unwrap());
     }
     on_changed();
 
     tokio::spawn(async move {
         let mut saw_terminal = false;
+        let mut last_checkpoint: Option<std::time::Instant> = None;
         let mut thinking_started_at: Option<std::time::Instant> = None;
         while let Some(frame) = rx.recv().await {
             match frame {
@@ -1587,6 +1622,33 @@ pub fn spawn_turn_stream_consumer(
                     let mut changed = false;
                     {
                         let mut guard = manager.lock().unwrap();
+                        // 重连后同一 turn 甚至可能复用相同的数字通道。
+                        if !active_streams
+                            .lock()
+                            .unwrap()
+                            .get(&conversation_id)
+                            .is_some_and(|current| current.same_channel(&tx))
+                        {
+                            return;
+                        }
+                        let Some(conv) = guard.conversations.get_mut(&conversation_id) else {
+                            break;
+                        };
+                        if conv.active_turn_id.as_deref() != Some(&turn_id)
+                            || conv.active_channel != Some(channel)
+                        {
+                            break;
+                        }
+                        if let Some(seq) = env.get("seq").and_then(Value::as_u64).filter(|s| *s > 0)
+                        {
+                            // 仍未决的审批用当前 cursor 重推，不能当作普通重复帧丢弃。
+                            if seq < conv.projected_seq
+                                || (seq == conv.projected_seq && ev_type != "permission_requested")
+                            {
+                                continue;
+                            }
+                            conv.projected_seq = seq;
+                        }
                         match ev_type {
                             "session_bound" | "config_updated" => {
                                 let (current_model, available_models) =
@@ -1693,6 +1755,15 @@ pub fn spawn_turn_stream_consumer(
                                         detail: String::new(),
                                         status,
                                     },
+                                );
+                                changed = true;
+                            }
+                            "events_truncated" => {
+                                guard.push_system_notice(
+                                    &conversation_id,
+                                    Some(&turn_id),
+                                    SystemNoticeLevel::Warning,
+                                    "后台回合的部分历史已过期，以下输出可能不完整。",
                                 );
                                 changed = true;
                             }
@@ -1872,18 +1943,19 @@ pub fn spawn_turn_stream_consumer(
                                     "failed" | "error" => AgentTurnState::Failed,
                                     _ => AgentTurnState::Completed,
                                 };
-                                let is_current = guard
-                                    .get(&conversation_id)
-                                    .and_then(|c| c.active_turn_id)
-                                    .as_deref()
-                                    == Some(turn_id.as_str());
-                                if is_current {
-                                    guard.set_turn_state(&conversation_id, final_state);
-                                }
+                                guard.set_turn_state(&conversation_id, final_state);
                                 saw_terminal = true;
                                 changed = true;
                             }
                             _ => {}
+                        }
+                        // 高频增量合并落盘，断流时再保存最后一批消息及其游标。
+                        if !saw_terminal
+                            && (ev_type.starts_with("permission_")
+                                || last_checkpoint.is_none_or(|t| t.elapsed().as_millis() >= 500))
+                        {
+                            guard.save_to_disk();
+                            last_checkpoint = Some(std::time::Instant::now());
                         }
                         if changed {
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
@@ -1903,14 +1975,20 @@ pub fn spawn_turn_stream_consumer(
         let mut should_notify = false;
         {
             let mut guard = manager.lock().unwrap();
-            let is_current = guard
+            let mut streams = active_streams.lock().unwrap();
+            if !streams
                 .get(&conversation_id)
-                .and_then(|c| c.active_turn_id)
-                .as_deref()
-                == Some(turn_id.as_str());
-            if is_current {
-                active_streams.lock().unwrap().remove(&conversation_id);
+                .is_some_and(|current| current.same_channel(&tx))
+            {
+                return;
+            }
+            streams.remove(&conversation_id);
+            drop(streams);
+            if guard.conversations.get(&conversation_id).is_some_and(|c| {
+                c.active_turn_id.as_deref() == Some(&turn_id) && c.active_channel == Some(channel)
+            }) {
                 guard.set_active_turn_and_channel(&conversation_id, None, None);
+                guard.save_to_disk();
                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
                 should_notify = true;
             }
@@ -2621,7 +2699,6 @@ impl HostModule for AgentModule {
         {
             let manager = Arc::clone(&self.manager);
             let snapshots = Arc::clone(&self.snapshots);
-            let bridge = self.bridge.clone();
             let active_streams = Arc::clone(&self.active_streams);
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
@@ -2629,7 +2706,6 @@ impl HostModule for AgentModule {
                 Arc::new(move |payload| {
                     let manager = Arc::clone(&manager);
                     let snapshots = Arc::clone(&snapshots);
-                    let bridge = bridge.clone();
                     let active_streams = Arc::clone(&active_streams);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
@@ -2647,27 +2723,37 @@ impl HostModule for AgentModule {
                         let option_id = payload["optionId"].as_str().map(str::to_string);
                         let remember = payload["remember"].as_bool();
 
-                        let resolved = {
-                            let mut guard = manager.lock().unwrap();
-                            let res = guard.resolve_permission(&conversation_id, &request_id);
-                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            res
-                        };
-                        on_changed();
-
-                        let decision = TurnControlDecision::PermissionResponse {
-                            request_id: request_id.clone(),
-                            allow,
-                            option_id,
-                            remember,
-                        };
-                        if let Some(tx) = active_streams.lock().unwrap().get(&conversation_id).cloned()
                         {
-                            let _ = tx.send(BridgeStreamOutgoing::TurnDecision(decision));
-                        } else if let (Some(br), Some(perm)) = (bridge, resolved.as_ref()) {
-                            br.send_turn_decision(perm.channel, decision).await?;
+                            let mut guard = manager.lock().unwrap();
+                            let pending =
+                                guard.conversations.get(&conversation_id).is_some_and(|c| {
+                                    c.pending_permissions.iter().any(|p| {
+                                        p.request_id == request_id
+                                            && c.active_channel == Some(p.channel)
+                                            && c.active_turn_id.as_ref() == Some(&p.turn_id)
+                                    })
+                                });
+                            if !pending {
+                                return Ok(json!({ "ok": false, "resolved": false }));
+                            }
+                            let decision = TurnControlDecision::PermissionResponse {
+                                request_id: request_id.clone(),
+                                allow,
+                                option_id,
+                                remember,
+                            };
+                            active_streams
+                                .lock()
+                                .unwrap()
+                                .get(&conversation_id)
+                                .context("等待重新挂载 Agent 流")?
+                                .send(BridgeStreamOutgoing::TurnDecision(decision))
+                                .context("审批流已关闭")?;
+                            guard.resolve_permission(&conversation_id, &request_id);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
                         }
-                        Ok(json!({ "ok": true, "resolved": resolved.is_some() }))
+                        on_changed();
+                        Ok(json!({ "ok": true, "resolved": true }))
                     })
                 }),
             );
@@ -2750,6 +2836,128 @@ impl HostModule for AgentModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn attach_test_stream(
+        manager: &Arc<Mutex<AgentManager>>,
+        streams: &ActiveStreamMap,
+        channel: u32,
+    ) -> mpsc::UnboundedSender<BridgeStreamFrame> {
+        let (input, rx) = mpsc::unbounded_channel();
+        let (output, _) = mpsc::unbounded_channel();
+        spawn_turn_stream_consumer(
+            "c".into(),
+            "t".into(),
+            BridgeStream::new(channel, output, rx),
+            manager.clone(),
+            Arc::new(Mutex::new(LiveSnapshotStore::new())),
+            streams.clone(),
+            Arc::new(|| {}),
+        );
+        input
+    }
+
+    fn frame(value: Value) -> BridgeStreamFrame {
+        BridgeStreamFrame::Data(serde_json::to_vec(&value).unwrap())
+    }
+
+    #[tokio::test]
+    async fn resumes_persisted_turn_without_reapplying_deltas_or_losing_permission() {
+        let path = std::env::temp_dir().join(format!(
+            "ewe-turn-{}-{}.json",
+            std::process::id(),
+            next_update_seq()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::load_or_new(&path)));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let first = attach_test_stream(&manager, &streams, 7);
+        let delta = frame(json!({"seq": 1, "event": {"type": "text_delta", "text": "A"}}));
+        let prompt =
+            frame(json!({"seq": 2, "event": {"type": "permission_requested", "request_id": "p"}}));
+        first.send(delta.clone()).unwrap();
+        first.send(delta.clone()).unwrap();
+        first.send(prompt.clone()).unwrap();
+        first.send(BridgeStreamFrame::Closed).unwrap();
+        first.closed().await;
+
+        let restored = AgentManager::load_or_new(&path);
+        assert_eq!(restored.after_seq("c", "t"), 2);
+        assert_eq!(restored.after_seq("c", "another"), 0);
+        let conv = restored.get("c").unwrap();
+        assert_eq!(conv.messages[0].content, "A");
+        assert_eq!(conv.turn_state, Some(AgentTurnState::WaitingPermission));
+        let manager = Arc::new(Mutex::new(restored));
+        let second = attach_test_stream(&manager, &streams, 8);
+        second.send(delta).unwrap();
+        second.send(prompt.clone()).unwrap();
+        second.send(prompt).unwrap();
+        second
+            .send(frame(json!({"type": "text_delta", "text": "B"})))
+            .unwrap();
+        second.send(BridgeStreamFrame::Closed).unwrap();
+        second.closed().await;
+
+        let mut restored = AgentManager::load_or_new(&path);
+        std::fs::remove_file(path).unwrap();
+        let conv = restored.get("c").unwrap();
+        assert_eq!(conv.messages[0].content, "AB");
+        assert_eq!(conv.pending_permissions.len(), 1);
+        assert_eq!(conv.pending_permissions[0].channel, 8);
+        assert_eq!(restored.after_seq("c", "t"), 2);
+        restored.set_active_turn_and_channel("c", Some("next".into()), Some(9));
+        assert_eq!(restored.after_seq("c", "next"), 0);
+    }
+
+    #[tokio::test]
+    async fn reports_truncated_replay_without_resetting_the_cursor() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let stream = attach_test_stream(&manager, &streams, 7);
+        for event in [
+            json!({"seq": 4, "event": {"type": "text_delta", "text": "A"}}),
+            json!({"seq": 0, "event": {"type": "events_truncated", "dropped_before_seq": 9}}),
+        ] {
+            stream.send(frame(event)).unwrap();
+        }
+        stream.send(BridgeStreamFrame::Closed).unwrap();
+        stream.closed().await;
+        let guard = manager.lock().unwrap();
+        assert_eq!(guard.after_seq("c", "t"), 4);
+        let conv = guard.get("c").unwrap();
+        assert_eq!(conv.messages[1].level, Some(SystemNoticeLevel::Warning));
+    }
+
+    #[tokio::test]
+    async fn replaced_stream_cannot_project_or_clear_reattached_channel() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let stale = attach_test_stream(&manager, &streams, 7);
+        let closed = attach_test_stream(&manager, &streams, 7);
+        let current = attach_test_stream(&manager, &streams, 7);
+        stale
+            .send(frame(
+                json!({"seq": 5, "event": {"type": "turn_completed"}}),
+            ))
+            .unwrap();
+        closed.send(BridgeStreamFrame::Closed).unwrap();
+        stale.closed().await;
+        closed.closed().await;
+        assert!(streams.lock().unwrap().contains_key("c"));
+        assert_eq!(
+            manager.lock().unwrap().get("c").unwrap().active_channel,
+            Some(7)
+        );
+        current
+            .send(frame(
+                json!({"seq": 1, "event": {"type": "text_delta", "text": "new"}}),
+            ))
+            .unwrap();
+        current.send(BridgeStreamFrame::Closed).unwrap();
+        current.closed().await;
+        let conv = manager.lock().unwrap().get("c").unwrap();
+        assert_eq!(conv.messages[0].content, "new");
+        assert_eq!(conv.turn_state, Some(AgentTurnState::Running));
+        assert!(conv.active_channel.is_none());
+    }
 
     #[test]
     fn coalesces_assistant_deltas_per_turn() {
@@ -3199,8 +3407,8 @@ mod tests {
         in_tx
             .send(BridgeStreamFrame::Data(
                 serde_json::to_vec(&json!({
-                    "seq": 4,
-                    "timestamp_ms": 4,
+                    "seq": 6,
+                    "timestamp_ms": 6,
                     "event": { "type": "turn_completed", "stop_reason": "end_turn", "final_text": "Hello world" }
                 }))
                 .unwrap(),

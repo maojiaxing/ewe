@@ -72,7 +72,6 @@
       border-radius: 14px;
     }
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
-    #parking { display: none; }
     #boot-overlay {
       --boot-bg: #151515;
       --boot-dim: rgba(240, 239, 236, 0.36);
@@ -169,10 +168,28 @@
       background: #d97757; color: #fff; font-size: 12px; font-weight: 600;
     }
     #auth-error { font-size: 12px; color: #f87171; min-height: 16px; }
+    #dev-preview-dock {
+      position: fixed; right: 16px; top: 16px; bottom: 16px; z-index: 90;
+      display: none; flex-direction: column; gap: 10px; pointer-events: none;
+    }
+    #dev-preview-dock.open { display: flex; }
+    .dev-preview-panel {
+      pointer-events: auto; width: 320px; flex: 1; min-height: 220px;
+      border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;
+      background: #1c1c1c; border: 1px solid #3a3a36;
+      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+    }
+    .dev-preview-header {
+      display: flex; align-items: center; justify-content: space-between;
+      padding: 6px 10px; font-size: 11px; color: #a7a6a1;
+      border-bottom: 1px solid #2e2e2b; background: #151515;
+    }
+    .dev-preview-panel iframe { width: 100%; flex: 1; border: 0; display: block; background: transparent; }
   </style>
 </head>
 <body>
   <div id="app"></div>
+  <div id="dev-preview-dock" aria-label="Isolated Mod Preview"></div>
   <div id="boot-overlay" role="status" aria-live="polite">
     <div class="boot-spinner" aria-hidden="true"></div>
     <div id="boot-status"><span id="boot-label">Loading</span><span class="boot-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span></div>
@@ -190,7 +207,6 @@
     </div>
   </div>
   <div id="frame-overlay"><div id="frame-box"></div></div>
-  <div id="parking"></div>
 
   <script>
     const modBundleCache = new Map();
@@ -233,11 +249,11 @@
       return params;
     }
 
-    async function fetchModBundle(modName, forceRefresh = false) {
-      if (!forceRefresh && modBundleCache.has(modName)) {
+    async function fetchModBundle(modName) {
+      if (modBundleCache.has(modName)) {
         return modBundleCache.get(modName);
       }
-      if (!forceRefresh && modFetchInFlight.has(modName)) {
+      if (modFetchInFlight.has(modName)) {
         return modFetchInFlight.get(modName);
       }
       const url = `/api/mods/${modName.split("/").map(encodeURIComponent).join("/")}`;
@@ -248,14 +264,14 @@
       const promise = (async () => {
         const res = await fetch(url, { headers, cache: "no-store" });
         if (res.status === 401) {
-          showAuthModal("访问令牌无效或已过期，请重新输入。");
+          setAuthOverlay(true, "访问令牌无效或已过期，请重新输入。");
           throw new Error("unauthorized");
         }
         const payload = await res.json().catch(() => null);
         if (!res.ok || !payload?.ok) {
           throw new Error(payload?.error || `HTTP ${res.status} 加载 Mod 失败`);
         }
-        modBundleCache.set(modName, payload);
+        if (modFetchInFlight.get(modName) === promise) modBundleCache.set(modName, payload);
         return payload;
       })();
 
@@ -263,25 +279,25 @@
       try {
         return await promise;
       } finally {
-        modFetchInFlight.delete(modName);
+        if (modFetchInFlight.get(modName) === promise) modFetchInFlight.delete(modName);
       }
     }
 
-    async function deliverModToEntry(instanceId, forceRefresh = false) {
-      const entry = iframePool.get(instanceId);
-      if (!entry || !entry.ready || !store.theme) return;
-      if (!forceRefresh && entry.loadedFingerprint && modBundleCache.get(entry.modName)?.fingerprint === entry.loadedFingerprint) {
-        return;
-      }
+    async function deliverModToEntry(entry) {
+      const { instanceId, modName, loadId } = entry;
+      if (!entry.ready || !store.theme || entry.started) return;
+      entry.started = true;
       try {
-        const bundle = await fetchModBundle(entry.modName, forceRefresh);
+        const bundle = await fetchModBundle(modName);
+        if (iframePool.get(instanceId) !== entry) return;
         entry.allowedMethods = bundle.allowedMethods || [];
-        entry.loadedFingerprint = bundle.fingerprint;
+        entry.revision = typeof bundle.revision === "string" ? bundle.revision : null;
+        reportSlot(entry);
         entry.iframe.contentWindow?.postMessage(
           {
             type: "nsh:mod:load",
-            instanceId,
-            modName: entry.modName,
+            instanceId, modName, loadId, revision: entry.revision,
+            observe: Boolean(devViewId && !instanceId.startsWith("frame:")),
             modId: bundle.modId,
             fingerprint: bundle.fingerprint,
             declaredCaps: bundle.declaredCaps || {},
@@ -293,14 +309,15 @@
         );
         broadcastToIframe(entry.iframe);
       } catch (err) {
-        console.error(`[shell] load mod ${entry.modName} failed:`, err);
-        entry.settled = true;
+        if (iframePool.get(instanceId) !== entry) return;
+        console.error(`[shell] load mod ${modName} failed:`, err);
+        entry.state = "error";
+        reportSlot(entry);
         updateBootOverlay();
         entry.iframe.contentWindow?.postMessage(
           {
             type: "nsh:mod:load",
-            instanceId,
-            modName: entry.modName,
+            instanceId, modName, loadId, revision: entry.revision,
             error: err?.message || String(err),
             params: buildModLaunchParams(entry.props),
             nshBase: `${location.origin}/nsh`,
@@ -337,16 +354,80 @@
     }
 
     const iframePool = new Map();
+    const previewPool = new Map();
     const wsPending = new Map();
     const wsOutbox = [];
     let ws = null;
     let wsSeq = 0;
+    let loadSeq = 0;
+    let devViewId = null;
+    let slotResize = null;
+    let slotIntersection = null;
+    let slotStyle = null;
     let renderScheduled = false;
     let lastStructureSignature = "";
     let lastFrameScreen = null;
     let runtimeBuilding = false;
     let hostReconnecting = false;
     let initialBootDone = false;
+
+    function reportSlot(entry, state = entry.state) {
+      const { instanceId: blockId, modName: modKey, iframe, loadId, revision } = entry;
+      if (!devViewId || blockId.startsWith("frame:") || ws?.readyState !== WebSocket.OPEN) return;
+      const rect = iframe.getBoundingClientRect();
+      const { width, height } = rect;
+      const visible = state !== "parked" && iframe.isConnected && !document.hidden &&
+        width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
+        rect.left < innerWidth && rect.top < innerHeight &&
+        (iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
+          getComputedStyle(iframe).visibility === "visible");
+      const raw = JSON.stringify({
+        type: "ewe:dev:slot", viewId: devViewId, blockId, modKey, loadId,
+        revision, state, visible, width, height,
+      });
+      if (entry.lastReport === raw) return;
+      ws.send(raw); // 回执仅属于当前连接，不能进入 wsOutbox。
+      entry.lastReport = raw;
+    }
+
+    function reportSlots() {
+      if (devViewId) for (const entry of iframePool.values()) reportSlot(entry);
+    }
+
+    function setDevView(viewId) {
+      if (viewId === devViewId) return;
+      devViewId = viewId;
+      slotResize?.disconnect();
+      slotIntersection?.disconnect();
+      slotStyle?.disconnect();
+      slotResize = viewId ? new ResizeObserver(reportSlots) : null;
+      slotIntersection = viewId ? new IntersectionObserver(reportSlots) : null;
+      slotStyle = viewId ? new MutationObserver(reportSlots) : null;
+      slotStyle?.observe(document.getElementById("app"), {
+        subtree: true, attributeFilter: ["class", "style", "hidden"],
+      });
+      if (viewId) {
+        console.info("[ewe dev] Web view:", viewId);
+        document.addEventListener("visibilitychange", reportSlots);
+      } else {
+        document.removeEventListener("visibilitychange", reportSlots);
+      }
+      if (!viewId) {
+        closeAllPreviews();
+      }
+      for (const entry of iframePool.values()) {
+        if (entry.instanceId.startsWith("frame:")) continue;
+        entry.lastReport = null;
+        entry.iframe.contentWindow?.postMessage({
+          type: "nsh:mod:observe", loadId: entry.loadId, observe: Boolean(viewId),
+        }, "*");
+        if (!viewId) continue;
+        slotResize.observe(entry.iframe);
+        slotIntersection.observe(entry.iframe);
+        reportSlot(entry, "loading");
+        reportSlot(entry);
+      }
+    }
 
     function updateBootOverlay() {
       const overlay = document.getElementById("boot-overlay");
@@ -370,7 +451,7 @@
         const primaryEntries = Array.from(iframePool.entries())
           .filter(([id]) => !id.startsWith("frame:"))
           .map(([, entry]) => entry);
-        if (primaryEntries.length > 0 && primaryEntries.every((e) => e.settled)) {
+        if (primaryEntries.length > 0 && primaryEntries.every((e) => e.state !== "loading")) {
           initialBootDone = true;
         }
       }
@@ -493,18 +574,51 @@
       }
       const iframe = document.createElement("iframe");
       iframe.sandbox = "allow-scripts";
-      const qs = new URLSearchParams({ instanceId, mod: modName });
+      const loadId = ++loadSeq;
+      const qs = new URLSearchParams({ instanceId, mod: modName, loadId });
       iframe.src = `mod-frame.html?${qs.toString()}`;
       iframePool.set(instanceId, {
-        iframe,
-        modName,
+        iframe, instanceId, modName, loadId,
         props: props || {},
         ready: false,
-        settled: false,
-        loadedFingerprint: null,
+        started: false,
+        state: "loading",
+        revision: null,
         allowedMethods: [],
       });
+      if (!instanceId.startsWith("frame:")) {
+        slotResize?.observe(iframe);
+        slotIntersection?.observe(iframe);
+      }
       return iframe;
+    }
+
+    function removeEntry(entry) {
+      slotResize?.unobserve(entry.iframe);
+      slotIntersection?.unobserve(entry.iframe);
+      iframePool.delete(entry.instanceId);
+    }
+
+    async function reloadEntry(entry, prefetch = false) {
+      const { instanceId, iframe, modName, props } = entry;
+      // 编译失败时保留仍在运行的旧帧和它的挂载证据。
+      if (prefetch && devViewId && ["mounted", "runtime_error"].includes(entry.state)) {
+        const socket = ws;
+        let bundle;
+        try {
+          bundle = await fetchModBundle(modName);
+        } catch (err) {
+          console.error(`[shell] reload mod ${modName} failed:`, err);
+          return;
+        }
+        if (ws !== socket || !devViewId || iframePool.get(instanceId) !== entry ||
+            modBundleCache.get(modName) !== bundle) return;
+      }
+      removeEntry(entry);
+      const next = getOrCreateFrame(instanceId, modName, props);
+      next.style.display = iframe.style.display;
+      iframe.replaceWith(next);
+      reportSlot(iframePool.get(instanceId));
     }
 
     function renderNode(node, parentDir, tokens, parentPaneFrame = null) {
@@ -695,11 +809,13 @@
       const app = document.getElementById("app");
       if (structSig !== lastStructureSignature) {
         lastStructureSignature = structSig;
-        const parking = document.getElementById("parking");
-        for (const [id, entry] of iframePool.entries()) {
-          if (!id.startsWith("frame:")) parking.appendChild(entry.iframe);
-        }
+        // 移动 iframe 会销毁其文档；恢复槽位时必须使用新的加载代次。
         app.innerHTML = "";
+        for (const [id, entry] of iframePool) {
+          if (id.startsWith("frame:")) continue;
+          removeEntry(entry);
+          reportSlot(entry, "parked");
+        }
 
         const rootEl = renderNode(store.effectiveLayout.root, "column", tokens);
         if (rootEl) {
@@ -721,6 +837,7 @@
       }
 
       renderFrameOverlay(tokens);
+      reportSlots();
       broadcastState();
     }
 
@@ -733,8 +850,225 @@
       });
     }
 
+    function syncPreviewDockVisibility() {
+      const dock = document.getElementById("dev-preview-dock");
+      if (!dock) return;
+      dock.classList.toggle("open", previewPool.size > 0);
+    }
+
+    function reportPreview(entry) {
+      if (!devViewId || ws?.readyState !== WebSocket.OPEN) return;
+      const rect = entry.iframe.getBoundingClientRect();
+      const { width, height } = rect;
+      const visible = entry.state !== "closed" && entry.iframe.isConnected && !document.hidden &&
+        width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
+        rect.left < innerWidth && rect.top < innerHeight &&
+        (entry.iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
+          getComputedStyle(entry.iframe).visibility === "visible");
+      const raw = JSON.stringify({
+        type: "ewe:dev:preview:state",
+        previewId: entry.previewId,
+        loadId: entry.loadId,
+        revision: entry.revision,
+        state: entry.state,
+        visible,
+        width,
+        height,
+        error: entry.error || null,
+      });
+      if (entry.lastReport === raw) return;
+      ws.send(raw);
+      entry.lastReport = raw;
+    }
+
+    function openPreview(msg) {
+      const dock = document.getElementById("dev-preview-dock");
+      if (!dock || !devViewId || typeof msg.previewId !== "string") return;
+      closePreview(msg.previewId, false);
+      const panel = document.createElement("div");
+      panel.className = "dev-preview-panel";
+      panel.dataset.previewId = msg.previewId;
+      const header = document.createElement("div");
+      header.className = "dev-preview-header";
+      header.textContent = `Preview · ${msg.modKey} (${msg.revision.slice(0, 8)})`;
+      const iframe = document.createElement("iframe");
+      iframe.sandbox = "allow-scripts";
+      const instanceId = `preview:${msg.previewId}`;
+      const qs = new URLSearchParams({ instanceId, mod: msg.modKey, loadId: String(msg.loadId) });
+      iframe.src = `mod-frame.html?${qs.toString()}`;
+      panel.appendChild(header);
+      panel.appendChild(iframe);
+      dock.appendChild(panel);
+
+      const entry = {
+        previewId: msg.previewId,
+        instanceId,
+        modKey: msg.modKey,
+        modId: msg.modId,
+        revision: msg.revision,
+        loadId: msg.loadId,
+        declaredCaps: msg.declaredCaps || {},
+        jsCode: msg.jsCode || "",
+        agentState: msg.fixture?.agent || { activeConversationId: "", conversation: null, sessions: [] },
+        themeState: msg.fixture?.theme || null,
+        panel,
+        iframe,
+        ready: false,
+        started: false,
+        state: "loading",
+        error: null,
+        lastReport: null,
+        resizeObs: new ResizeObserver(() => reportPreview(entry)),
+      };
+      entry.resizeObs.observe(iframe);
+      previewPool.set(msg.previewId, entry);
+      syncPreviewDockVisibility();
+      reportPreview(entry);
+    }
+
+    function deliverPreviewBundle(entry) {
+      if (!entry.ready || entry.started) return;
+      entry.started = true;
+      const theme = entry.themeState;
+      const params = {
+        __ewe_theme: theme ? flattenThemeTokens(theme) : {},
+        __ewe_theme_meta: theme
+          ? { name: theme.name, is_dark: Boolean(theme.is_dark), source: theme.source }
+          : { name: "preview-dark", is_dark: true, source: "fixture" },
+      };
+      entry.iframe.contentWindow?.postMessage(
+        {
+          type: "nsh:mod:load",
+          instanceId: entry.instanceId,
+          modName: entry.modKey,
+          loadId: entry.loadId,
+          revision: entry.revision,
+          observe: true,
+          modId: entry.modId,
+          declaredCaps: entry.declaredCaps,
+          jsCode: entry.jsCode,
+          params,
+          nshBase: `${location.origin}/nsh`,
+        },
+        "*"
+      );
+      if (theme) {
+        entry.iframe.contentWindow?.postMessage(
+          { type: "nsh:host:event", name: "v1.theme.changed", payload: theme },
+          "*"
+        );
+      }
+      entry.iframe.contentWindow?.postMessage(
+        { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
+        "*"
+      );
+    }
+
+    function applyPreviewFixture(msg) {
+      const entry = previewPool.get(msg.previewId);
+      if (!entry || entry.loadId !== msg.loadId) return;
+      if (msg.kind === "agent") {
+        entry.agentState = msg.payload;
+        entry.iframe.contentWindow?.postMessage(
+          { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
+          "*"
+        );
+      } else if (msg.kind === "theme") {
+        entry.themeState = msg.payload;
+        entry.iframe.contentWindow?.postMessage(
+          { type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState },
+          "*"
+        );
+      }
+      reportPreview(entry);
+    }
+
+    function closePreview(previewId, notify = true) {
+      const entry = previewPool.get(previewId);
+      if (!entry) return;
+      previewPool.delete(previewId);
+      entry.resizeObs?.disconnect();
+      entry.state = "closed";
+      if (notify) reportPreview(entry);
+      entry.panel.remove();
+      syncPreviewDockVisibility();
+    }
+
+    function closeAllPreviews() {
+      for (const id of [...previewPool.keys()]) closePreview(id, false);
+    }
+
+    function handlePreviewMessage(ev, m) {
+      if (typeof m.instanceId !== "string" || !m.instanceId.startsWith("preview:")) return false;
+      const previewId = m.instanceId.slice("preview:".length);
+      const entry = previewPool.get(previewId);
+      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modKey) {
+        return true;
+      }
+      if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return true;
+      if (m.type === "nsh:mod:ready") {
+        entry.ready = true;
+        deliverPreviewBundle(entry);
+        return true;
+      }
+      if (m.type === "nsh:mod:mounted" || m.type === "nsh:mod:error" || m.type === "nsh:mod:runtime_error") {
+        if (!entry.started || m.revision !== entry.revision) return true;
+        if (m.type === "nsh:mod:runtime_error") {
+          if (entry.state !== "mounted") return true;
+          entry.state = "runtime_error";
+        } else {
+          if (entry.state !== "loading") return true;
+          entry.state = m.type === "nsh:mod:mounted" ? "mounted" : "error";
+        }
+        reportPreview(entry);
+        if (entry.state === "mounted") {
+          if (entry.themeState) {
+            entry.iframe.contentWindow?.postMessage(
+              { type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState },
+              "*"
+            );
+          }
+          entry.iframe.contentWindow?.postMessage(
+            { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
+            "*"
+          );
+        }
+        return true;
+      }
+      if (m.type === "nsh:host:call") {
+        // 严格隔离：仅响应白名单模拟宿主查询，绝不转发至生产 WS 或 HostRegistry。
+        const reply = (payload) =>
+          entry.iframe.contentWindow?.postMessage({ type: "nsh:host:reply", callId: m.callId, ...payload }, "*");
+        if (m.method === "v1.agent.active.get") {
+          reply({ ok: true, data: entry.agentState });
+        } else if (m.method === "v1.theme.get") {
+          reply({ ok: true, data: entry.themeState });
+        } else {
+          reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
+        }
+        return true;
+      }
+      return true;
+    }
+
     function handleServerMessage(msg) {
       if (!msg) return;
+      if (msg.type === "ewe:dev:view" && typeof msg.viewId === "string" && msg.viewId) {
+        setDevView(msg.viewId);
+        return;
+      }
+      if (msg.type === "ewe:dev:preview:open") {
+        openPreview(msg);
+        return;
+      }
+      if (msg.type === "ewe:dev:preview:fixture") {
+        applyPreviewFixture(msg);
+        return;
+      }
+      if (msg.type === "ewe:dev:preview:close" && typeof msg.previewId === "string") {
+        closePreview(msg.previewId, false);
+        return;
+      }
       if (msg.type === "nsh:host:event") {
         if (msg.name === "v1.layout.changed" && msg.payload) {
           store.effectiveLayout = msg.payload.effective;
@@ -745,11 +1079,7 @@
           applyThemeColorsToShell(store.theme?.tokens);
           broadcastEvent("v1.theme.changed", store.theme);
           // 主题就绪后，向已就绪但尚未挂载的 iframe 注入首帧 Mod bundle
-          for (const [id, entry] of iframePool.entries()) {
-            if (entry.ready && !entry.loadedFingerprint) {
-              deliverModToEntry(id, false);
-            }
-          }
+          for (const entry of iframePool.values()) deliverModToEntry(entry);
           scheduleRender();
         } else if (msg.name === "v1.settings.changed") {
           store.settings = msg.payload;
@@ -781,27 +1111,15 @@
         } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
           const reloadedKey = msg.payload.key;
           modBundleCache.delete(reloadedKey);
-          // sandbox="allow-scripts" (opaque origin) 下每个 iframe 运行一个干净的 nsh-platform-web realm，
-          // 热重载时直接刷新对应 Mod 的 iframe 即可重新拉取并挂载新 bundle
-          for (const [id, entry] of iframePool.entries()) {
-            if (entry.modName === reloadedKey) {
-              entry.ready = false;
-              entry.loadedFingerprint = null;
-              const qs = new URLSearchParams({ instanceId: id, mod: entry.modName, rev: String(Date.now()) });
-              entry.iframe.src = `mod-frame.html?${qs.toString()}`;
-            }
+          modFetchInFlight.delete(reloadedKey);
+          for (const entry of [...iframePool.values()]) {
+            if (entry.modName === reloadedKey) reloadEntry(entry, true);
           }
         } else if (msg.name === "v1.web_runtime.ready") {
           // 后台自动构建 Web WASM 运行时完成后，自动刷新所有槽位以挂载 Mod
           runtimeBuilding = false;
           initialBootDone = false;
-          for (const [id, entry] of iframePool.entries()) {
-            entry.ready = false;
-            entry.settled = false;
-            entry.loadedFingerprint = null;
-            const qs = new URLSearchParams({ instanceId: id, mod: entry.modName, rev: String(Date.now()) });
-            entry.iframe.src = `mod-frame.html?${qs.toString()}`;
-          }
+          for (const entry of [...iframePool.values()]) reloadEntry(entry);
           updateBootOverlay();
         }
         return;
@@ -920,9 +1238,11 @@
 
       let opened = false;
       const sock = new WebSocket(url);
+      setDevView(null);
       ws = sock;
 
       sock.addEventListener("open", () => {
+        if (ws !== sock) return;
         opened = true;
         hostReconnecting = false;
         setAuthOverlay(false, "");
@@ -934,6 +1254,7 @@
       });
 
       sock.addEventListener("message", (ev) => {
+        if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
         try {
           handleServerMessage(JSON.parse(ev.data));
         } catch (err) {
@@ -942,6 +1263,8 @@
       });
 
       sock.addEventListener("close", async () => {
+        if (ws !== sock) return;
+        setDevView(null);
         for (const [id, pending] of wsPending.entries()) {
           wsPending.delete(id);
           if (pending.iframe) {
@@ -953,7 +1276,9 @@
             pending.reject("Disconnected");
           }
         }
-        if (!opened && await checkAuthRequired(token)) {
+        const authRequired = !opened && await checkAuthRequired(token);
+        if (ws !== sock) return;
+        if (authRequired) {
           hostReconnecting = false;
           updateBootOverlay();
           setConnBanner("Authentication required");
@@ -977,6 +1302,7 @@
     window.addEventListener("message", (ev) => {
       const m = ev.data;
       if (!m) return;
+      if (handlePreviewMessage(ev, m)) return;
 
       if (m.type === "nsh:host:keydown") {
         if (!isKnownIframeSource(ev.source)) return;
@@ -1003,42 +1329,38 @@
         return;
       }
 
+      const entry = iframePool.get(m.instanceId);
+      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modName) return;
+      if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return;
+
       if (m.type === "nsh:mod:ready") {
-        const entry = iframePool.get(m.instanceId);
-        if (!entry || ev.source !== entry.iframe.contentWindow) return;
         entry.ready = true;
-        deliverModToEntry(m.instanceId, false);
+        deliverModToEntry(entry);
         return;
       }
 
       if (m.type === "nsh:runtime:building") {
-        const entry = iframePool.get(m.instanceId);
-        if (!entry || ev.source !== entry.iframe.contentWindow) return;
         runtimeBuilding = true;
         updateBootOverlay();
         return;
       }
 
-      if (m.type === "nsh:mod:error") {
-        const entry = iframePool.get(m.instanceId);
-        if (!entry || ev.source !== entry.iframe.contentWindow) return;
-        entry.settled = true;
+      if (m.type === "nsh:mod:error" || m.type === "nsh:mod:mounted" || m.type === "nsh:mod:runtime_error") {
+        if (!entry.started || m.revision !== entry.revision) return;
+        if (m.type === "nsh:mod:runtime_error") {
+          if (!devViewId || entry.state !== "mounted") return;
+          entry.state = "runtime_error";
+        } else {
+          if (entry.state !== "loading") return;
+          entry.state = m.type === "nsh:mod:mounted" ? "mounted" : "error";
+        }
+        reportSlot(entry);
         updateBootOverlay();
-        return;
-      }
-
-      if (m.type === "nsh:mod:mounted") {
-        const entry = iframePool.get(m.instanceId);
-        if (!entry || ev.source !== entry.iframe.contentWindow) return;
-        entry.settled = true;
-        updateBootOverlay();
-        broadcastToIframe(entry.iframe);
+        if (entry.state === "mounted") broadcastToIframe(entry.iframe);
         return;
       }
 
       if (m.type !== "nsh:host:call") return;
-      const entry = iframePool.get(m.instanceId);
-      if (!entry || ev.source !== entry.iframe.contentWindow) return;
       const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
 
       const allowed = entry.allowedMethods?.length

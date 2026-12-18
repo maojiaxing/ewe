@@ -30,6 +30,7 @@ pub struct PlatformContext {
     /// Desktop 与 Web 共享的唯一 `v1.*` 能力分发总线
     pub registry: Arc<HostRegistry>,
     pub paths: EwePaths,
+    pub dev_defaults: bool,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub state_dir: PathBuf,

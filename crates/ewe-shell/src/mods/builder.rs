@@ -4,12 +4,17 @@
 
 #[cfg(feature = "nshpkg")]
 use crate::mods::signer::LocalSigner;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use nsh_bundler::{AppInfo, BundleOptions, bundle_async, capabilities};
 use nsh_core::element::description::SetDescription;
+use oxc::{allocator::Allocator, ast::AstKind, ast_visit::Visit, parser::Parser, span::SourceType};
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(feature = "nshpkg")]
+use std::path::PathBuf;
+use tempfile::TempDir;
 
 #[derive(Debug, Deserialize)]
 pub struct ModManifest {
@@ -57,22 +62,15 @@ pub struct BuiltMod {
     pub declared_caps: serde_json::Value,
 }
 
-fn stage_for_nsh_bundler(source_dir: &Path, folder_name: &str) -> Result<PathBuf> {
-    let stage_dir = std::env::temp_dir().join(format!(
-        "ewe-stage-{}-{}",
-        folder_name.replace(['/', '\\'], "-"),
-        std::process::id()
-    ));
-    if stage_dir.exists() {
-        let _ = fs::remove_dir_all(&stage_dir);
+fn new_stage() -> Result<TempDir> {
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("ewe-stage-").rand_bytes(16);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
     }
-    copy_dir_all(source_dir, &stage_dir)?;
-    crate::mods::sdk::write_sdk_package(&stage_dir)?;
-    let mod_json = stage_dir.join("mod.json");
-    if mod_json.exists() && !stage_dir.join("nsh.json").exists() {
-        fs::copy(&mod_json, stage_dir.join("nsh.json"))?;
-    }
-    Ok(stage_dir)
+    Ok(builder.tempdir()?)
 }
 
 fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
@@ -109,8 +107,146 @@ pub async fn bundle_mod_dir(
     )?;
     let entry = resolve_entry(source_dir, manifest.entry.as_deref())?;
 
-    let stage_dir = stage_for_nsh_bundler(source_dir, folder_name)?;
-    let caps = capabilities(&stage_dir)?;
+    let stage = new_stage()?;
+    copy_dir_all(source_dir, stage.path())?;
+    if !stage.path().join("nsh.json").exists() {
+        fs::copy(stage.path().join("mod.json"), stage.path().join("nsh.json"))?;
+    }
+    bundle_staged(folder_name, stage.path(), manifest, &entry, build_number).await
+}
+
+/// 只从已校验的内存快照构建，不接受项目配置、额外资源或用户指定的路径。
+pub async fn bundle_draft(name: &str, files: &BTreeMap<String, Vec<u8>>) -> Result<BundledMod> {
+    let (Some(json), Some(source)) = (files.get("mod.json"), files.get("index.tsx")) else {
+        bail!("草稿必须包含 mod.json 和 index.tsx");
+    };
+    ensure!(files.len() == 2, "草稿仅允许 mod.json 和 index.tsx");
+    let caps = crate::draft::validate_manifest(name, json)?;
+    let manifest: ModManifest = serde_json::from_slice(json)?;
+    let source = std::str::from_utf8(source).context("index.tsx 必须是 UTF-8")?;
+    check_draft_imports(source, SourceType::tsx())?;
+    // NSH 在 Rolldown 解析依赖前先转换 TSX。预审转换生成的导入，实际构建仍用原文生成 source map。
+    let js = nsh_bundler::compile_module("index.tsx", source, &ui_sets())
+        .map_err(|_| anyhow::anyhow!("index.tsx: NSH 模块转换失败"))?;
+    check_draft_imports(&js, SourceType::mjs())?;
+
+    let stage = new_stage().context("无法创建构建暂存目录")?;
+    let dir = stage.path();
+    fs::write(dir.join("index.tsx"), source).context("无法写入暂存入口")?;
+    // 限定包边界，且永不将用户的 mod.json 直接交给 NSH 解析 theme、resolve 等配置。
+    fs::write(dir.join("package.json"), r#"{"type":"module"}"#)?;
+    let config = serde_json::json!({ "capabilities": caps });
+    fs::write(dir.join("nsh.json"), serde_json::to_vec(&config)?)?;
+    bundle_staged(name, dir, manifest, "index.tsx", 1)
+        .await
+        .context("index.tsx: NSH 打包失败，请检查静态导入和组件用法")
+}
+
+fn check_draft_imports(source: &str, source_type: SourceType) -> Result<()> {
+    struct Imports {
+        compiled: bool,
+        forbidden: bool,
+    }
+
+    impl<'a> Visit<'a> for Imports {
+        fn enter_node(&mut self, kind: AstKind<'a>) {
+            self.forbidden |= match kind {
+                AstKind::ImportDeclaration(import) => {
+                    let spec = import.source.value.as_str();
+                    import.phase.is_some()
+                        || import.with_clause.is_some()
+                        || !(matches!(spec, "ewe" | "ewe/ui" | "ewe/agent" | "ewe/theme" | "nsh")
+                            || self.compiled && spec == "nsh:rt")
+                }
+                AstKind::ImportExpression(_)
+                | AstKind::ImportMeta(_)
+                | AstKind::ExportAllDeclaration(_)
+                | AstKind::ExportFromDeclaration(_)
+                | AstKind::TSImportEqualsDeclaration(_)
+                | AstKind::TSImportType(_)
+                | AstKind::TSExternalModuleDeclaration(_) => true,
+                AstKind::IdentifierReference(id) => matches!(
+                    id.name.as_str(),
+                    "require" | "module" | "URL" | "Worker" | "SharedWorker" | "eval" | "Function"
+                ),
+                AstKind::IdentifierName(id) => id.name == "require",
+                AstKind::JSXAttribute(attr) => match &attr.name {
+                    oxc::ast::ast::JSXAttributeName::Identifier(id) => matches!(
+                        id.name.as_str(),
+                        "src" | "srcSet" | "href" | "uri" | "poster" | "source"
+                    ),
+                    _ => true,
+                },
+                _ => false,
+            };
+        }
+    }
+
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, source, source_type).parse();
+    if let Some(error) = parsed.diagnostics.into_iter().next() {
+        // 仅定位原始 TSX；不把源码、标识符或转换后的位置放进诊断。
+        if source_type.is_typescript()
+            && let Some(prefix) = error
+                .labels
+                .first()
+                .and_then(|label| source.get(..label.offset() as usize))
+        {
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let column = prefix
+                .rsplit('\n')
+                .next()
+                .unwrap_or_default()
+                .chars()
+                .count()
+                + 1;
+            bail!("index.tsx:{line}:{column} TSX 语法错误");
+        }
+        bail!("index.tsx: 模块语法错误");
+    }
+    for comment in &parsed.program.comments {
+        let text = comment.span.source_text(source).to_ascii_lowercase();
+        ensure!(
+            ![
+                "@jsx",
+                "sourcemappingurl",
+                "sourceurl",
+                "<reference",
+                "<amd-dependency"
+            ]
+            .iter()
+            .any(|key| text.contains(key)),
+            "草稿不允许指定编译器指令或外部资源"
+        );
+    }
+    let mut imports = Imports {
+        compiled: source_type.is_javascript(),
+        forbidden: false,
+    };
+    imports.visit_program(&parsed.program);
+    ensure!(
+        !imports.forbidden,
+        "草稿仅允许静态导入 ewe、ewe/ui、ewe/agent、ewe/theme 和 nsh，不支持外部资源"
+    );
+    Ok(())
+}
+
+fn ui_sets() -> Vec<SetDescription> {
+    vec![
+        SetDescription::from(nsh_base::registry()),
+        SetDescription::from(nsh_base::plot::registry()),
+    ]
+}
+
+async fn bundle_staged(
+    folder_name: &str,
+    stage_dir: &Path,
+    manifest: ModManifest,
+    entry: &str,
+    build_number: u64,
+) -> Result<BundledMod> {
+    crate::mods::sdk::write_sdk_package(stage_dir)?;
+    let caps = capabilities(stage_dir)?;
     let caps_json = caps
         .as_ref()
         .map(|c| c.to_json())
@@ -123,16 +259,12 @@ pub async fn bundle_mod_dir(
     app.build = Some(build_number);
 
     let mut opts = BundleOptions::default();
-    opts.entry = stage_dir.join(&entry);
+    opts.entry = stage_dir.join(entry);
     opts.app = app;
-    opts.ui_sets = vec![
-        SetDescription::from(nsh_base::registry()),
-        SetDescription::from(nsh_base::plot::registry()),
-    ];
+    opts.ui_sets = ui_sets();
 
-    let bundle_res = bundle_async(&opts).await;
-    let _ = fs::remove_dir_all(&stage_dir);
-    let bundle = bundle_res
+    let bundle = bundle_async(&opts)
+        .await
         .map_err(|e| anyhow::anyhow!("打包 Mod `{folder_name}` 失败:\n{}", e.plain))?;
 
     Ok(BundledMod {
@@ -185,6 +317,105 @@ pub async fn build_mod_dir(
     })
 }
 
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    fn files(source: &str) -> BTreeMap<String, Vec<u8>> {
+        let mut files = crate::draft::template("stats");
+        files.insert("index.tsx".into(), source.as_bytes().to_vec());
+        files
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_same_name_builds_use_separate_stages() -> Result<()> {
+        fn source_dir(marker: &str) -> Result<TempDir> {
+            let dir = new_stage()?;
+            for (file, bytes) in files(&format!("export const marker = '{marker}';")) {
+                fs::write(dir.path().join(file), bytes)?;
+            }
+            Ok(dir)
+        }
+        let first = crate::draft::template("stats");
+        let second = source_dir("second-build")?;
+        let third = source_dir("third-build")?;
+        let (a, b, c) = tokio::try_join!(
+            bundle_draft("stats", &first),
+            bundle_mod_dir("stats", second.path(), 1),
+            bundle_mod_dir("stats", third.path(), 1),
+        )?;
+        assert!(a.js_code.contains("session-count"));
+        assert!(b.js_code.contains("second-build") && !b.js_code.contains("third-build"));
+        assert!(c.js_code.contains("third-build") && !c.js_code.contains("second-build"));
+        assert!(a.source_map.is_some());
+        assert_eq!(a.declared_caps, b.declared_caps);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_tsx_extra_files_and_manifest_options() {
+        assert!(
+            bundle_draft("stats", &files("const a = <View>;"))
+                .await
+                .is_err()
+        );
+        let mut draft = files("export const ok = true;");
+        draft.insert("../nsh.json".into(), b"{}".to_vec());
+        assert!(bundle_draft("stats", &draft).await.is_err());
+        draft.remove("../nsh.json");
+        for field in ["entry", "resolve", "theme", "plugins", "dependencies"] {
+            let mut json: serde_json::Value = serde_json::from_slice(&draft["mod.json"]).unwrap();
+            json[field] = serde_json::json!("../outside");
+            let mut bad = draft.clone();
+            bad.insert("mod.json".into(), serde_json::to_vec(&json).unwrap());
+            assert!(bundle_draft("stats", &bad).await.is_err(), "{field}");
+        }
+    }
+
+    #[test]
+    fn checks_actual_dependency_nodes_before_resolution() {
+        for source in [
+            "import '../outside';",
+            "import '/tmp/outside';",
+            "import 'ewe/../outside';",
+            "import 'file:///tmp/outside';",
+            "import 'https://example.invalid/a';",
+            "import './asset.png?url';",
+            "import 'nsh:rt';",
+            "import 'nsh/base';",
+            r#"import '\u002e\u002e/outside';"#,
+            "import data from 'ewe' with { type: 'json' };",
+            "export * from 'ewe';",
+            "export {x} from '../outside';",
+            "import x = require('../outside');",
+            "type T = import('../outside').T;",
+            "import /* comment */ ('ewe');",
+            "const load = (path) => import(path);",
+            "require('../outside');",
+            r#"requ\u0069re('../outside');"#,
+            "module.require('../outside');",
+            "new URL('./asset', import.meta.url);",
+            "const el = <Image src='/tmp/asset.png' />;",
+            "import.meta.glob('../*');",
+            "/// <reference path='../outside' />",
+            "//# sourceMappingURL=../outside",
+            "/** @jsxImportSource ../outside */",
+        ] {
+            assert!(
+                check_draft_imports(source, SourceType::tsx()).is_err(),
+                "{source}"
+            );
+        }
+        check_draft_imports(
+            r#"// import 'another-package'
+            import 'ewe'; import 'ewe/ui'; import 'ewe/agent'; import 'ewe/theme'; import 'nsh';
+            const msg = "require('../outside')";"#,
+            SourceType::tsx(),
+        )
+        .unwrap();
+    }
+}
+
 #[cfg(all(test, feature = "nshpkg"))]
 mod tests {
     use super::*;
@@ -196,7 +427,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("ewe-build-test-{}-{nanos}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("ewe-build-test-{}-{nanos}", std::process::id()));
         let keys_dir = base.join("keys");
         let out_dir = base.join("packages");
         let signer = LocalSigner::load_or_init(&keys_dir).unwrap();

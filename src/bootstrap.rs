@@ -4,12 +4,6 @@
 //! - 装配统一的 `HostRegistry`（注册 `ShellModule`、业务域模块与可选的 `ewe-bridges` 适配器）
 
 use anyhow::Result;
-#[cfg(feature = "bridge-sheepcote")]
-use ewe_core::{
-    agent::spawn_turn_stream_consumer,
-    bridge::TerminalStatus,
-    terminal::TerminalSession,
-};
 use ewe_core::{
     agent::{ActiveStreamMap, AgentManager, AgentModule},
     bot::{BotModule, BotStore},
@@ -19,6 +13,12 @@ use ewe_core::{
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
     terminal::{TerminalManager, TerminalModule},
+};
+#[cfg(feature = "bridge-sheepcote")]
+use ewe_core::{
+    agent::{SystemNoticeLevel, spawn_turn_stream_consumer},
+    bridge::{AgentTurnState, TerminalStatus},
+    terminal::TerminalSession,
 };
 use ewe_shell::{
     engine::ShellEngine,
@@ -69,27 +69,89 @@ impl AppContext {
         shipped_dir: impl AsRef<Path>,
         paths: EwePaths,
         cloud_url: Option<String>,
-        worker_state_dir: Option<PathBuf>,
     ) -> Result<Self> {
-        let shipped_dir = shipped_dir.as_ref().to_path_buf();
+        Self::init_with_connection_mode(shipped_dir, paths, cloud_url, None)
+    }
+
+    pub fn init_with_connection_mode(
+        shipped_dir: impl AsRef<Path>,
+        paths: EwePaths,
+        cloud_url: Option<String>,
+        connection_mode: Option<&str>,
+    ) -> Result<Self> {
+        Self::init_inner(
+            shipped_dir.as_ref().to_path_buf(),
+            paths,
+            cloud_url,
+            connection_mode,
+            false,
+        )
+    }
+
+    #[cfg(feature = "web")]
+    pub fn init_defaults(shipped: &Path, scratch: &Path, cache_dir: PathBuf) -> Result<Self> {
+        let root = shipped.canonicalize()?;
+        anyhow::ensure!(
+            root.join("layouts/main.json").is_file()
+                && root.join("mods").is_dir()
+                && root.join("frame").is_dir(),
+            "请用 --defaults-dir 指定包含 layouts/main.json、mods/ 和 frame/ 的仓库 defaults 目录"
+        );
+        // 避免 --cache-dir 或其父级链接把运行时产物写入源码树。
+        let runtime = std::path::absolute(&cache_dir)?.join("nsh-web");
+        let parent = runtime
+            .ancestors()
+            .find(|p| p.exists())
+            .ok_or_else(|| anyhow::anyhow!("缓存路径无效"))?;
+        anyhow::ensure!(
+            !parent.canonicalize()?.starts_with(&root)
+                && !scratch.canonicalize()?.starts_with(&root),
+            "缓存和临时目录不能位于 defaults 源码树中"
+        );
+        let paths = EwePaths {
+            config_dir: root.clone(),
+            data_dir: scratch.join("data"),
+            state_dir: scratch.join("state"),
+            cache_dir,
+        };
+        Self::init_inner(root, paths, None, None, true)
+    }
+
+    fn init_inner(
+        shipped_dir: PathBuf,
+        paths: EwePaths,
+        cloud_url: Option<String>,
+        connection_mode: Option<&str>,
+        dev_defaults: bool,
+    ) -> Result<Self> {
         paths.ensure_dirs()?;
         let config_dir = paths.config_dir.clone();
         let data_dir = paths.data_dir.clone();
         let state_dir = paths.state_dir.clone();
         let cache_dir = paths.cache_dir.clone();
         let user_mods_dir = paths.mods_dir();
-        let user_frame_dir = paths.frame_dir();
-
-        // 1. 从只读 defaults/ 种子初始化 XDG config_dir，并执行 mods 指纹同步与 frame/ 强制重建
-        seed_config_from_defaults(&shipped_dir, &config_dir)?;
-        let sync_report = sync_shipped_mods(&shipped_dir.join("mods"), &user_mods_dir)?;
-        for note in &sync_report.notes {
-            log::info!("[mod-sync] {note}");
-        }
-        let rebuilt_frames = rebuild_frame_dir(&shipped_dir.join("frame"), &user_frame_dir)?;
-        log::info!("[frame-sync] 已重建跨布局壳层界面: {:?}", rebuilt_frames);
-        let sdk_dts_path = sync_sdk_declarations(&config_dir)?;
-        log::info!("[sdk-sync] 已同步 Mod SDK 类型声明: {}", sdk_dts_path.display());
+        let user_frame_dir = if dev_defaults {
+            log::info!(
+                "[dev-defaults] 直接监听 {}，使用临时状态与示例会话",
+                shipped_dir.display()
+            );
+            shipped_dir.join("frame")
+        } else {
+            seed_config_from_defaults(&shipped_dir, &config_dir)?;
+            let sync_report = sync_shipped_mods(&shipped_dir.join("mods"), &user_mods_dir)?;
+            for note in &sync_report.notes {
+                log::info!("[mod-sync] {note}");
+            }
+            let frame_dir = paths.frame_dir();
+            let rebuilt_frames = rebuild_frame_dir(&shipped_dir.join("frame"), &frame_dir)?;
+            log::info!("[frame-sync] 已重建跨布局壳层界面: {:?}", rebuilt_frames);
+            let sdk_dts_path = sync_sdk_declarations(&config_dir)?;
+            log::info!(
+                "[sdk-sync] 已同步 Mod SDK 类型声明: {}",
+                sdk_dts_path.display()
+            );
+            frame_dir
+        };
 
         // 2. 初始化共享状态存储与跨端 UI 壳层（ewe-shell）
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
@@ -101,7 +163,8 @@ impl AppContext {
             Arc::clone(&snapshots),
         )?));
         {
-            let guard = shell.lock().unwrap();
+            let mut guard = shell.lock().unwrap();
+            guard.read_only_config = dev_defaults;
             let resolved_theme = guard.resolve_theme();
             log::info!(
                 "XDG 目录就绪: config={} · data={} · state={} · cache={}",
@@ -143,34 +206,32 @@ impl AppContext {
         let (bridge, sheepcote): (
             Option<Arc<dyn Bridge>>,
             Option<Arc<ewe_bridges::sheepcote::Sheepcote>>,
-        ) = {
-            let target_dir = worker_state_dir.as_deref().unwrap_or(&state_dir);
-            let client =
-                ewe_bridges::sheepcote::Sheepcote::new_local_ipc(target_dir, cloud_url.clone())?;
-            let sheepcote_mod =
-                ewe_bridges::sheepcote::SheepcoteModule::new(Arc::clone(&client));
+        ) = if dev_defaults {
+            (None, None)
+        } else {
+            let conn_mode = match connection_mode {
+                Some(raw) => ewe_bridges::sheepcote::parse_connection_mode(raw)?,
+                None => ewe_bridges::sheepcote::connection_mode_from_env()?,
+            };
+            let mut opts =
+                ewe_bridges::sheepcote::LocalWorkerOptions::new(config_dir.clone(), conn_mode);
+            opts.expected_version = env!("CARGO_PKG_VERSION").to_string();
+            let client = ewe_bridges::sheepcote::Sheepcote::new_with_options(
+                &state_dir,
+                cloud_url.clone(),
+                opts,
+            )?;
+            let sheepcote_mod = ewe_bridges::sheepcote::SheepcoteModule::new(Arc::clone(&client));
             registry.register_module(&sheepcote_mod);
-            if ewe_bridges::sheepcote::is_worker_scoped_to_parent() {
-                log::info!(
-                    "[bridge] 已装配 Sheepcote 客户端（非 release 调试模式：LocalIpc Worker 随宿主窗口/进程一起销毁，machine_id={}）",
-                    client.machine_id()
-                );
-            } else {
-                log::info!(
-                    "[bridge] 已装配 Sheepcote 客户端（LocalIpc 独立 Worker 模式，machine_id={}）",
-                    client.machine_id()
-                );
-            }
-            (
-                Some(Arc::clone(&client) as Arc<dyn Bridge>),
-                Some(client),
-            )
+            (Some(Arc::clone(&client) as Arc<dyn Bridge>), Some(client))
         };
         #[cfg(not(feature = "bridge-sheepcote"))]
         let bridge: Option<Arc<dyn Bridge>> = {
-            let _ = worker_state_dir;
+            let _ = connection_mode;
             if cloud_url.is_some() {
-                log::warn!("当前构建未启用 `bridge-sheepcote` feature，已忽略 --cloud-url/--hub-url");
+                log::warn!(
+                    "当前构建未启用 `bridge-sheepcote` feature，已忽略 --cloud-url/--hub-url"
+                );
             }
             None
         };
@@ -178,15 +239,21 @@ impl AppContext {
         let init_conn = match &bridge {
             Some(br) => ConnectionSnapshot {
                 mode: br.mode(),
+                connection_mode: br.connection_mode(),
                 cloud_url: cloud_url.clone(),
                 endpoint: br.endpoint(),
                 machine_id: br.machine_id(),
+                worker_version: br.worker_version(),
+                worker_update_available: br.worker_update_available(),
             },
             None => ConnectionSnapshot {
                 mode: BridgeMode::LocalOnly,
+                connection_mode: None,
                 cloud_url: None,
                 endpoint: "standalone".to_string(),
                 machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
             },
         };
         let connection = Arc::new(Mutex::new(init_conn.clone()));
@@ -278,10 +345,9 @@ impl AppContext {
                     let br = br.clone();
                     let profiles = Arc::clone(&profiles);
                     Box::pin(async move {
-                        let local_id = br
-                            .as_ref()
-                            .and_then(|b| b.machine_id())
-                            .unwrap_or_else(|| "local".to_string());
+                        let local_machine = br.as_ref().and_then(|b| b.machine_id());
+                        let online = local_machine.is_some();
+                        let local_id = local_machine.unwrap_or_else(|| "local".to_string());
                         let local_profiles = profiles
                             .lock()
                             .unwrap()
@@ -334,7 +400,7 @@ impl AppContext {
                                     "machine_id": local_id,
                                     "name": "This computer",
                                     "os": std::env::consts::OS,
-                                    "online": true,
+                                    "online": online,
                                     "is_local": true,
                                     "agent_profiles": local_profiles,
                                 }),
@@ -371,9 +437,7 @@ impl AppContext {
                                 .unwrap_or_else(|| PathBuf::from(".")),
                         };
                         let resolved = std::fs::canonicalize(&target).unwrap_or(target);
-                        let parent = resolved
-                            .parent()
-                            .map(|p| p.to_string_lossy().to_string());
+                        let parent = resolved.parent().map(|p| p.to_string_lossy().to_string());
                         let mut dirs: Vec<Value> = Vec::new();
                         if let Ok(entries) = std::fs::read_dir(&resolved) {
                             for entry in entries.flatten() {
@@ -472,7 +536,7 @@ impl AppContext {
         let _ = self.state_tx.send(());
     }
 
-    /// 显式关闭桥接会话与非 release 模式下由当前宿主拉起的本地 Worker 进程。
+    /// ewe 只关闭客户端连接，后台服务由 Sheepcote Supervisor 管理。
     pub fn shutdown(&self) {
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
@@ -494,6 +558,7 @@ impl AppContext {
             agent_profiles: Arc::clone(&self.agent_profiles),
             registry: Arc::clone(&self.registry),
             paths: self.paths.clone(),
+            dev_defaults: self.shell.lock().unwrap().read_only_config,
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             state_dir: self.state_dir.clone(),
@@ -506,7 +571,7 @@ impl AppContext {
 
     /// 在 Tokio 运行时内启动桥接连接、事件投影与 `config_dir` 配置文件热监听循环：
     /// 1. 监听 `config_dir`（`layouts/`、`themes/`、`settings.json`、`keys.json`）变更自动热重载；
-    /// 2. 附着或拉起本机独立 `ewe --internal-worker`，同步存量终端、Agent Profile 与运行中 Turn；
+    /// 2. 每次连接受管 Worker 或 Cloud 后同步存量终端、Agent Profile 与运行中 Turn；
     /// 3. 将 `DomainEvent` 实时同步到 `ewe-core` 领域状态与 `LiveSnapshotStore`。
     pub fn spawn_bridge_projector(&self) {
         // 启动 config_dir 配置文件热重载监听（layouts / themes / settings / keys）
@@ -551,7 +616,6 @@ impl AppContext {
 
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
-            let sc = Arc::clone(sc);
             let terminals = Arc::clone(&self.terminals);
             let agents = Arc::clone(&self.agents);
             let active_streams = Arc::clone(&self.active_agent_streams);
@@ -566,106 +630,161 @@ impl AppContext {
                 })
             };
 
+            let mut ready = sc.subscribe_ready();
+            sc.start(None);
+            let sc = Arc::downgrade(sc);
             tokio::spawn(async move {
-                if let Err(err) = sc.start_async(None).await {
-                    log::error!("[bridge] 启动/附着独立 Sheepcote Worker 失败: {err}");
-                    return;
-                }
-
-                // 1) 更新连接状态快照
-                let snap = ConnectionSnapshot {
-                    mode: sc.mode(),
-                    cloud_url: sc.cloud_url(),
-                    endpoint: sc.endpoint(),
-                    machine_id: Some(sc.machine_id().to_string()),
-                };
-                *connection.lock().unwrap() = snap.clone();
-                snapshots
-                    .lock()
-                    .unwrap()
-                    .publish(topics::CONNECTION, json!(snap));
-
-                // 2) 拉取独立 Worker 中存活的终端列表（误关重开后自动恢复）
-                if let Ok(term_res) = sc.rpc_call("terminal.list", json!({})).await {
-                    if let Some(items) = term_res.get("items").and_then(Value::as_array) {
-                        let parsed: Vec<TerminalSession> = items
-                            .iter()
-                            .filter_map(|it| {
-                                let id = it.get("terminal_id").and_then(Value::as_str)?;
-                                let mid = it
-                                    .get("machine_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(sc.machine_id());
-                                let status = it
-                                    .get("status")
-                                    .and_then(|s| serde_json::from_value::<TerminalStatus>(s.clone()).ok())
-                                    .unwrap_or(TerminalStatus::Idle);
-                                let turn = it.get("turn").and_then(Value::as_u64).unwrap_or(0);
-                                Some(TerminalSession {
-                                    id: id.to_string(),
-                                    machine_id: mid.to_string(),
-                                    title: String::new(),
-                                    status,
-                                    turn,
-                                    channel: None,
-                                })
-                            })
-                            .collect();
-                        let mut mgr = terminals.lock().unwrap();
-                        mgr.replace_from_list(parsed);
-                        mgr.sync_snapshot(&mut snapshots.lock().unwrap());
-                    }
-                }
-
-                // 3) 拉取自动发现的本机 ACP Agent 清单
-                if let Ok(prof_res) = sc.rpc_call("agent.profile_list", json!({})).await {
-                    *profiles.lock().unwrap() = prof_res.clone();
+                while ready.changed().await.is_ok() {
+                    let Some(sc) = sc.upgrade() else { break };
+                    // 1) 更新连接状态快照
+                    let snap = ConnectionSnapshot {
+                        mode: sc.mode(),
+                        connection_mode: sc.connection_mode(),
+                        cloud_url: sc.cloud_url(),
+                        endpoint: sc.endpoint(),
+                        machine_id: sc.machine_id(),
+                        worker_version: sc.worker_version(),
+                        worker_update_available: sc.worker_update_available(),
+                    };
+                    *connection.lock().unwrap() = snap.clone();
                     snapshots
                         .lock()
                         .unwrap()
-                        .publish(topics::AGENT_PROFILES, prof_res);
-                }
+                        .publish(topics::CONNECTION, json!(snap));
 
-                // 4) 对独立 Worker 中仍在运行的 Agent Turn 自动断点重连（agent.turn_attach）
-                if let Ok(sess_res) = sc.rpc_call("agent.session_list", json!({})).await {
-                    if let Some(items) = sess_res.get("items").and_then(Value::as_array) {
+                    // 2) 拉取独立 Worker 中存活的终端列表（误关重开后自动恢复）
+                    if let Ok(term_res) = sc.rpc_call("terminal.list", json!({})).await {
+                        if let Some(items) = term_res.get("items").and_then(Value::as_array) {
+                            let parsed: Vec<TerminalSession> = items
+                                .iter()
+                                .filter_map(|it| {
+                                    let id = it.get("terminal_id").and_then(Value::as_str)?;
+                                    let mid = it
+                                        .get("machine_id")
+                                        .and_then(Value::as_str)
+                                        .map(str::to_string)
+                                        .or_else(|| sc.machine_id())
+                                        .unwrap_or_default();
+                                    let status = it
+                                        .get("status")
+                                        .and_then(|s| {
+                                            serde_json::from_value::<TerminalStatus>(s.clone()).ok()
+                                        })
+                                        .unwrap_or(TerminalStatus::Idle);
+                                    let turn = it.get("turn").and_then(Value::as_u64).unwrap_or(0);
+                                    Some(TerminalSession {
+                                        id: id.to_string(),
+                                        machine_id: mid,
+                                        title: String::new(),
+                                        status,
+                                        turn,
+                                        channel: None,
+                                    })
+                                })
+                                .collect();
+                            let mut mgr = terminals.lock().unwrap();
+                            mgr.replace_from_list(parsed);
+                            mgr.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                    }
+
+                    // 3) 拉取自动发现的本机 ACP Agent 清单
+                    if let Ok(prof_res) = sc.rpc_call("agent.profile_list", json!({})).await {
+                        *profiles.lock().unwrap() = prof_res.clone();
+                        snapshots
+                            .lock()
+                            .unwrap()
+                            .publish(topics::AGENT_PROFILES, prof_res);
+                    }
+
+                    // turn_attach 是单订阅者接管，只恢复本客户端已知的会话，不抢其他客户端的流。
+                    let mut cursor = None::<String>;
+                    loop {
+                        let page = match sc
+                            .rpc_call("agent.session_list", json!({"cursor": cursor}))
+                            .await
+                        {
+                            Ok(page) => page,
+                            Err(err) => {
+                                log::warn!("[bridge] 无法核对 Agent 会话: {err}");
+                                break;
+                            }
+                        };
+                        let Some(items) = page["items"].as_array() else {
+                            break;
+                        };
                         for item in items {
-                            let Some(sid) = item.get("session_id").and_then(Value::as_str) else {
+                            let Some(sid) = item["session_id"].as_str() else {
                                 continue;
                             };
-                            let Some(tid) = item.get("active_turn_id").and_then(Value::as_str) else {
-                                continue;
-                            };
-                            let conv_id = agents
-                                .lock()
-                                .unwrap()
-                                .find_by_backend_session_id(sid)
-                                .unwrap_or_else(|| sid.to_string());
-                            if let Ok(stream) = sc
-                                .open_stream_rpc(
-                                    "agent.turn_attach",
-                                    json!({ "session_id": sid, "turn_id": tid }),
-                                )
-                                .await
-                            {
-                                log::info!(
-                                    "[bridge] 已自动续接后台运行中的 Agent Turn: conv={conv_id} session={sid} turn={tid}"
+                            let (conv_id, tid, after_seq) = {
+                                let manager = agents.lock().unwrap();
+                                let Some(id) = manager.find_by_backend_session_id(sid) else {
+                                    continue;
+                                };
+                                let Some(conv) = manager.get(&id) else {
+                                    continue;
+                                };
+                                if active_streams.lock().unwrap().contains_key(&id) {
+                                    continue;
+                                }
+                                // 离线期间已完成的回合也尝试取回最后的输出，绝不重新 turn_start。
+                                let pending = matches!(
+                                    conv.turn_state,
+                                    Some(
+                                        AgentTurnState::Running | AgentTurnState::WaitingPermission
+                                    )
                                 );
-                                spawn_turn_stream_consumer(
+                                let Some(tid) = item["active_turn_id"]
+                                    .as_str()
+                                    .or_else(|| conv.active_turn_id.as_deref().filter(|_| pending))
+                                else {
+                                    continue;
+                                };
+                                let seq = manager.after_seq(&id, tid);
+                                (id, tid.to_owned(), seq)
+                            };
+                            let params =
+                                json!({"session_id": sid, "turn_id": tid, "after_seq": after_seq});
+                            match sc.open_stream_rpc("agent.turn_attach", params).await {
+                                Ok(stream) => spawn_turn_stream_consumer(
                                     conv_id,
-                                    tid.to_string(),
+                                    tid,
                                     stream,
                                     Arc::clone(&agents),
                                     Arc::clone(&snapshots),
                                     Arc::clone(&active_streams),
                                     Arc::clone(&notify),
-                                );
+                                ),
+                                Err(err) => {
+                                    log::warn!("[bridge] 无法续接 Turn {tid}: {err}");
+                                    let mut manager = agents.lock().unwrap();
+                                    if manager.get(&conv_id).is_some_and(|c| {
+                                        c.active_turn_id.as_deref() == Some(&tid)
+                                            && c.active_channel.is_none()
+                                    }) {
+                                        manager.push_system_notice(
+                                            &conv_id,
+                                            Some(&tid),
+                                            SystemNoticeLevel::Warning,
+                                            "无法恢复上次回合的输出，结果待核对。未自动重发请求。",
+                                        );
+                                        manager.set_turn_state(&conv_id, AgentTurnState::Failed);
+                                        manager.sync_snapshot(&mut snapshots.lock().unwrap());
+                                    }
+                                }
                             }
                         }
+                        let Some(next) = page["next_cursor"].as_str() else {
+                            break;
+                        };
+                        if cursor.as_deref() == Some(next) {
+                            break;
+                        }
+                        cursor = Some(next.to_owned());
                     }
+                    let _ = state_tx.send(());
                 }
-
-                let _ = state_tx.send(());
             });
         }
 
@@ -673,7 +792,7 @@ impl AppContext {
             return;
         };
         let mut rx = bridge.subscribe_events();
-        let bridge_ref = Arc::clone(bridge);
+        let bridge_ref = Arc::downgrade(bridge);
         let terminals = Arc::clone(&self.terminals);
         let agents = Arc::clone(&self.agents);
         let connection = Arc::clone(&self.connection);
@@ -682,7 +801,15 @@ impl AppContext {
         let state_tx = self.state_tx.clone();
 
         tokio::spawn(async move {
-            while let Ok(ev) = rx.recv().await {
+            loop {
+                let ev = match rx.recv().await {
+                    Ok(ev) => ev,
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        log::warn!("[bridge] 事件接收滞后，跳过 {n} 条事件");
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                };
                 match ev {
                     DomainEvent::TerminalStatusChanged {
                         machine_id,
@@ -711,6 +838,13 @@ impl AppContext {
                         let target_conv = mgr
                             .find_by_backend_session_id(&conversation_id)
                             .unwrap_or(conversation_id);
+                        // 有专属流时以带 seq 的流为准，避免状态广播先到而丢掉尾部输出。
+                        if mgr
+                            .get(&target_conv)
+                            .is_some_and(|c| c.active_channel.is_some())
+                        {
+                            continue;
+                        }
                         if let Some(chunk) = delta {
                             mgr.append_assistant_delta(&target_conv, &turn_id, &chunk);
                         }
@@ -719,6 +853,9 @@ impl AppContext {
                         let _ = state_tx.send(());
                     }
                     DomainEvent::ConnectionStateChanged { mode, cloud_url } => {
+                        let Some(bridge_ref) = bridge_ref.upgrade() else {
+                            break;
+                        };
                         log::info!(
                             "[bridge-projector] 连接模式变更: {:?} (cloud={:?})",
                             mode,
@@ -726,9 +863,12 @@ impl AppContext {
                         );
                         let snap = ConnectionSnapshot {
                             mode,
+                            connection_mode: bridge_ref.connection_mode(),
                             cloud_url,
                             endpoint: bridge_ref.endpoint(),
                             machine_id: bridge_ref.machine_id(),
+                            worker_version: bridge_ref.worker_version(),
+                            worker_update_available: bridge_ref.worker_update_available(),
                         };
                         *connection.lock().unwrap() = snap.clone();
                         snapshots

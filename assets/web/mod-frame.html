@@ -76,13 +76,22 @@
       const qs = new URLSearchParams(location.search);
       const instanceId = qs.get("instanceId") || "default";
       const modName = qs.get("mod") || "";
+      const loadId = Number(qs.get("loadId"));
       const rootEl = document.getElementById("root");
+      let observe = false;
+      let revision = null;
+
+      function report(type) {
+        parent.postMessage({ type, instanceId, modName, loadId, revision }, "*");
+      }
 
       const pendingCalls = new Map();
       const queuedEvents = [];
       let callSeq = 0;
       let player = null;
       let started = false;
+      let mounted = false;
+      let startupError = false;
 
       function callParentHost(method, data = {}) {
         return new Promise((resolve, reject) => {
@@ -110,7 +119,7 @@
         card.appendChild(pre);
         wrap.appendChild(card);
         rootEl.appendChild(wrap);
-        parent.postMessage({ type: "nsh:mod:error", instanceId, modName, error: detail }, "*");
+        report("nsh:mod:error");
       }
 
       function dispatchHostEvent(name, payload) {
@@ -133,6 +142,8 @@
       async function loadModBundle(msg) {
         if (started) return;
         started = true;
+        revision = msg.revision;
+        observe = Boolean(msg.observe);
 
         if (msg.error) {
           renderError(`加载 Mod「${modName}」失败`, msg.error);
@@ -152,7 +163,7 @@
             const msgText = await probe.text().catch(() => "");
             if (msgText.includes("building")) {
               rootEl.innerHTML = "";
-              parent.postMessage({ type: "nsh:runtime:building", instanceId, modName }, "*");
+              report("nsh:runtime:building");
               return;
             }
             renderError("Web 运行时尚未就绪", msgText || "Web runtime unavailable");
@@ -169,6 +180,9 @@
             overlay: false,
             onError: (err) => {
               console.error(`[mod-frame] runtime error in ${modName}:`, err);
+              if (!observe) return;
+              if (mounted) report("nsh:mod:runtime_error");
+              else startupError = true;
             },
             host: {
               call: (method, data) => callParentHost(method, data),
@@ -197,7 +211,9 @@
             URL.revokeObjectURL(modBlobUrl);
           }
 
-          parent.postMessage({ type: "nsh:mod:mounted", instanceId, modName }, "*");
+          mounted = true;
+          report("nsh:mod:mounted");
+          if (observe && startupError) report("nsh:mod:runtime_error");
         } catch (err) {
           console.error(`[mod-frame] failed to mount ${modName} via nsh-platform-web:`, err);
           renderError(`运行 Mod「${modName}」出错`, err);
@@ -206,9 +222,16 @@
 
       window.addEventListener("message", (ev) => {
         const m = ev.data;
-        if (!m || typeof m !== "object") return;
+        if (ev.source !== parent || !m || typeof m !== "object") return;
 
-        if (m.type === "nsh:mod:load") {
+        if (m.type === "nsh:mod:observe" && m.loadId === loadId) {
+          observe = Boolean(m.observe);
+          if (!observe) startupError = false;
+          return;
+        }
+
+        if (m.type === "nsh:mod:load" && m.loadId === loadId &&
+            m.instanceId === instanceId && m.modName === modName) {
           loadModBundle(m);
           return;
         }
@@ -261,7 +284,7 @@
         }
       });
 
-      parent.postMessage({ type: "nsh:mod:ready", instanceId, modName }, "*");
+      report("nsh:mod:ready");
     })();
   </script>
 </body>

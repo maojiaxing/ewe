@@ -40,6 +40,8 @@ pub struct ShellStateSnapshot {
 
 pub struct ShellEngine {
     pub config_dir: PathBuf,
+    /// 开发仓库默认界面时，只有源码编辑器能写配置，宿主交互不回写。
+    pub read_only_config: bool,
     pub state_dir: PathBuf,
     pub layouts: HashMap<String, LayoutDocument>,
     pub click_states: HashMap<String, LayoutClickState>,
@@ -170,6 +172,7 @@ impl ShellEngine {
 
         let mut engine = Self {
             config_dir: config_dir.to_path_buf(),
+            read_only_config: false,
             state_dir: state_dir.to_path_buf(),
             layouts,
             click_states,
@@ -262,6 +265,9 @@ impl ShellEngine {
     }
 
     pub fn apply_layout_json(&mut self, raw: &str) -> Result<()> {
+        if self.read_only_config {
+            bail!("默认界面开发模式下请直接编辑仓库中的 layouts/*.json");
+        }
         let attempt = (|| -> Result<LayoutDocument> {
             let doc: LayoutDocument = serde_json::from_str(raw)?;
             doc.validate()?;
@@ -648,6 +654,9 @@ impl ShellEngine {
     }
 
     fn persist_settings(&self) -> Result<()> {
+        if self.read_only_config {
+            return Ok(());
+        }
         let path = self.config_dir.join("settings.json");
         let body = serde_json::to_string_pretty(&self.settings)?;
         fs::write(path, body)?;

@@ -2,6 +2,31 @@
 
 > 对应后端总架构设计：`../sheepcote/docs/designs/cloud_worker_ewe_architecture_design.md`
 
+## 当前实现：Supervisor + Embedded Detached Worker（Sheepcote `e8af789`）
+
+**下方第 1–7 节为历史设计，不再作为启动、安装或配置说明。** 参考[上游 Supervisor 设计](https://github.com/maojiaxing/sheepcote/blob/e8af7898f9f4c1cb22f90f27532886a840577266/crates/sheepcote-supervisor/README.md)与 [ewe 自进化计划 P0](self_evolution_design.md#p0独立后台与可靠重接)。
+
+- 连接模式解析：支持 `--connection-mode auto|managed|embedded`（环境变量 `EWE_CONNECTION_MODE`，默认 `auto`），不区分 Desktop/Web 特殊路径；`--dev-defaults` 不连本地 Worker。
+  - `managed_external`（Mode A）：检测到外部 `StandardPaths` 实例或显式 `managed` 时，沿用 `SupervisorClient.service_status(Worker)`；首次发现管理端点不存在且非系统托管、无旧数据时才允许执行用户级 `sheepcote supervisor start`。
+  - `embedded_local`（Mode B + detached 守护进程）：未检测到外部实例或显式 `embedded` 时，由 `EmbeddedSupervisor` 在 `$XDG_RUNTIME_DIR/ewe`（回退 `<state_dir>/run`）按需拉起 detached `ewe _run-worker`（状态目录复用 `<state_dir>/sheepcote`，`machine_id` 持久化为 `m_<ulid>`，配置读取 `<config_dir>/worker.toml` 并为缺失项填充默认 Shell 白名单与工作区根目录），并在首次开终端时由 `EmbeddedHolderEnsurer` 按需拉起 detached `ewe _run-holder`；首版不挂载 `remote_dialer`。
+- 业务面：两种模式均通过对应 `runtime_dir` 的 `WorkerRpc`（`LocalIpc`）完成 Framed 握手，核对 `system.status` 的 `role=worker`、`managed=true`、`ready=true` 和 `generation`。`ConnectionSnapshot` 上报 `connection_mode`、`worker_version` 与 `worker_update_available`；嵌入式 Worker 版本与宿主不一致时只提示，由用户确认是否更新。Cloud 客户端仅使用 `<state_dir>/sheepcote/client_token.json`。
+- 生命周期：ewe 退出只关闭客户端连接，不停止独立 Worker / Holder；重启后 `EmbeddedSupervisor` 优先 `adopt` 原进程（保持 PID、PTY 与会话不中断）。断线重连不隐式重启服务或重发有副作用请求；显式停机通过校验后的 OS 优雅信号关闭。
+- 首次迁移：先完成或取消在途任务，等待旧 PTY 退出，停止旧节点；备份原 Worker 数据、配置及凭据。在 Sheepcote 统一配置中核对 `[worker].state_dir`（使用绝对路径）、`allowed_exec_prefixes`、`machine_allowed_roots` 和节点身份。不要把 UI 状态目录当作 IPC 目录。若旧位置仍有 `worker_sessions.redb`、`node_token.json` 或 `worker.toml`，ewe 不执行隐式冷启动。请手动运行 `sheepcote supervisor start`，使用 `sheepcote supervisor status`、`sheepcote worker status` 并核对历史会话后再使用。系统托管时由 OS 启动。不要启动新旧两套 Worker。
+
+### Linux 真实进程回归
+
+测试使用两个真实二进制和临时 HOME，在独立测试安装中启动/重启/停止服务；不使用当前用户的运行目录。默认工作区测试跳过此用例。
+
+```bash
+cargo build --manifest-path ../sheepcote/Cargo.toml --locked -p sheepcote --bins
+SHEEPCOTE_TEST_BIN_DIR="$PWD/../sheepcote/target/debug" \
+  cargo test --locked -p ewe --test worker_lifecycle -- --include-ignored
+```
+
+---
+
+**以下为迁移前的架构记录。**
+
 ## 1. 集成目标与边界
 
 `ewe` 作为个人工作台壳层（Desktop / Web），通过 `ewe-bridges` 屏蔽本地与云端差异，对 `ewe-core`、`ewe-shell` 与所有 Mod 保持**单一 `Bridge` trait 与统一 `HostRegistry`**：

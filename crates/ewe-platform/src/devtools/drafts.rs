@@ -1,0 +1,641 @@
+//! M2：一次配对内的草稿与候选。磁盘上的 meta.json 不是授权或候选身份来源。
+use super::{
+    RpcResult, Service,
+    files::{self, Files, Tree, digest, hashes, read, write_new},
+};
+use crate::context::PlatformContext;
+use anyhow::{Result, ensure};
+use ewe_shell::{
+    draft,
+    layout::{LayoutDocument, LayoutNode},
+    mods::{builder::bundle_draft, sdk},
+};
+use serde_json::{Value, json};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    fs::{self, File},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use ulid::Ulid;
+
+const SKILL: &[u8] = include_bytes!("../../../../defaults/skills/ewe-mod-development/SKILL.md");
+pub(super) const SLOT: &str = "right-sidebar";
+pub(super) const METHODS: &[&str] = &[
+    "dev.draft.create",
+    "dev.draft.status",
+    "dev.build.check",
+    "dev.draft.discard",
+];
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    drafts: HashMap<String, Arc<Mutex<Draft>>>,
+    operations: HashMap<String, (String, Option<RpcResult>)>,
+}
+
+pub(super) struct CheckedCandidate {
+    pub(super) mod_key: String,
+    pub(super) js_code: String,
+    pub(super) declared_caps: Value,
+}
+
+pub(super) fn operation_signature(method: &str, p: &Value) -> Result<String, &'static str> {
+    Ok(digest(
+        &canonical(json!([method, p])).map_err(|_| "invalid_params")?,
+    ))
+}
+
+pub(super) fn begin_operation(
+    workspace: &Mutex<Workspace>,
+    id: &str,
+    signature: String,
+) -> Result<Option<RpcResult>, &'static str> {
+    let mut ws = workspace.lock().unwrap();
+    if let Some((sig, prior)) = ws.operations.get(id) {
+        if sig != &signature {
+            return Err("invalid_params");
+        }
+        return Ok(Some(prior.clone().unwrap_or(Err("busy"))));
+    }
+    if ws.operations.len() >= 256 {
+        return Err("busy");
+    }
+    ws.operations.insert(id.into(), (signature, None));
+    Ok(None)
+}
+
+pub(super) fn finish_operation(workspace: &Mutex<Workspace>, id: &str, result: &RpcResult) {
+    let mut ws = workspace.lock().unwrap();
+    if result == &Err("busy") {
+        ws.operations.remove(id);
+    } else if let Some(entry) = ws.operations.get_mut(id) {
+        entry.1 = Some(result.clone());
+    }
+}
+
+/// 校验并返回已检查且未过期的候选产物（供 M3 隔离预览使用）。
+pub(super) fn load_checked_candidate(
+    svc: &Service,
+    workspace: &Mutex<Workspace>,
+    draft_id: &str,
+    revision: &str,
+) -> Result<CheckedCandidate, &'static str> {
+    let draft = workspace
+        .lock()
+        .unwrap()
+        .drafts
+        .get(draft_id)
+        .cloned()
+        .ok_or("target_unavailable")?;
+    let draft = draft.try_lock().map_err(|_| "busy")?;
+    let status = draft.status(svc);
+    if status["status"] == "stale" {
+        return Err("stale");
+    }
+    if status["status"] != "checked" || status["revision"].as_str() != Some(revision) {
+        return Err("stale");
+    }
+    let Some((dir, hashes_map)) = &draft.candidate else {
+        return Err("stale");
+    };
+    if !dir.matches(hashes_map) {
+        return Err("stale");
+    }
+    let js_bytes = read(&dir.path.join("bundle.js"), 16 * 1024 * 1024).map_err(|_| "stale")?;
+    let js_code = String::from_utf8(js_bytes).map_err(|_| "stale")?;
+    let integrity_bytes =
+        read(&dir.path.join("integrity.json"), 1024 * 1024).map_err(|_| "stale")?;
+    let integrity: Value = serde_json::from_slice(&integrity_bytes).map_err(|_| "stale")?;
+    Ok(CheckedCandidate {
+        mod_key: draft.name.clone(),
+        js_code,
+        declared_caps: integrity["declaredCaps"].clone(),
+    })
+}
+
+struct Draft {
+    name: String,
+    tree: Tree,
+    meta: Value,
+    result: Value,
+    inputs: Option<BTreeMap<String, String>>,
+    candidate: Option<(Tree, BTreeMap<String, String>)>,
+}
+
+struct Baseline {
+    digest: String,
+    layout: Vec<u8>,
+    state: PathBuf,
+    cache: PathBuf,
+}
+
+fn references(node: &LayoutNode, installed: &HashSet<String>) -> bool {
+    use LayoutNode::*;
+    match node {
+        Block { content, .. } => content.mod_name().is_none_or(|key| installed.contains(key)),
+        Row { children, .. } | Column { children, .. } | Stack { children, .. } => {
+            children.iter().all(|child| references(child, installed))
+        }
+    }
+}
+
+fn canonical(mut value: Value) -> Result<Vec<u8>> {
+    value.sort_all_objects();
+    Ok(serde_json::to_vec(&value)?)
+}
+
+// 同时核对内存中最后一次成功加载的布局和磁盘，不能把 last_good 当成磁盘基线。
+fn baseline(ctx: &PlatformContext, name: &str, public: Option<&Path>) -> Result<Baseline> {
+    let (authored, effective, options, layouts) = {
+        let shell = ctx.shell.lock().unwrap();
+        ensure!(shell.last_error.is_none() && shell.active_layout_name == "main");
+        (
+            shell.active_layout().clone(),
+            shell.effective_layout(),
+            shell.active_option_values(),
+            shell.layouts.keys().cloned().collect::<Vec<_>>(),
+        )
+    };
+    let layout = draft::derive_layout(&authored, &effective, name, SLOT)?;
+    let config = ctx.config_dir.canonicalize()?;
+    let mods = ctx.user_mods_dir.canonicalize()?;
+    let frame = ctx.user_frame_dir.canonicalize()?;
+    let state = ctx.state_dir.canonicalize()?;
+    let cache = ctx.cache_dir.canonicalize()?;
+    let mut protected = vec![config.clone(), mods.clone(), frame.clone()];
+    if let Some(dir) = public {
+        protected.push(dir.canonicalize()?);
+    }
+    for root in [state.join("devtools"), cache.join("devtools")] {
+        ensure!(
+            protected
+                .iter()
+                .all(|p| !root.starts_with(p) && !p.starts_with(&root))
+        );
+    }
+    let tmp = std::env::temp_dir().canonicalize()?;
+    ensure!(protected.iter().all(|p| !tmp.starts_with(p)));
+    let layouts_dir = config.join("layouts");
+    let raw = read(&layouts_dir.join("main.json"), 1024 * 1024)?;
+    let disk: LayoutDocument = serde_json::from_slice(&raw)?;
+    ensure!(json!(disk) == json!(authored));
+    ensure!(!layouts.iter().any(|l| l.eq_ignore_ascii_case(&layout.name)));
+    for path in [
+        mods.join(name),
+        layouts_dir.join(format!("{}.json", layout.name)),
+    ] {
+        ensure!(
+            matches!(path.symlink_metadata(), Err(err) if err.kind()==std::io::ErrorKind::NotFound)
+        );
+    }
+    let placeholder = mods.join(SLOT);
+    ensure!(placeholder.symlink_metadata()?.is_dir() && fs::read_dir(&placeholder)?.count() == 2);
+    ensure!(
+        read(&placeholder.join("mod.json"), 16384)?
+            == include_bytes!("../../../../defaults/mods/right-sidebar/mod.json")
+    );
+    ensure!(
+        read(&placeholder.join("index.tsx"), 262144)?
+            == include_bytes!("../../../../defaults/mods/right-sidebar/index.tsx")
+    );
+    let mut installed = HashSet::from([name.to_owned()]);
+    let expected_id = format!("mod.local.{name}");
+    for (root, prefix) in [(&mods, ""), (&frame, "frame/")] {
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let key = entry
+                .file_name()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("invalid key"))?;
+            if key.starts_with('.') {
+                continue;
+            }
+            ensure!(!entry.file_type()?.is_symlink());
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            ensure!(!key.eq_ignore_ascii_case(name));
+            let manifest: Value =
+                serde_json::from_slice(&read(&entry.path().join("mod.json"), 65536)?)?;
+            ensure!(
+                manifest["id"]
+                    .as_str()
+                    .is_some_and(|id| !id.eq_ignore_ascii_case(&expected_id))
+            );
+            installed.insert(format!("{prefix}{key}"));
+        }
+    }
+    ensure!(
+        references(&layout.root, &installed)
+            && layout.floating.iter().all(|f| f
+                .content
+                .mod_name()
+                .is_some_and(|key| installed.contains(key)))
+    );
+    let declarations = read(&config.join("ewe.d.ts"), 1024 * 1024)?;
+    ensure!(declarations == sdk::ewe_type_declarations().as_bytes());
+    let mut sdk_hash = blake3::Hasher::new();
+    sdk_hash.update(&declarations);
+    for module in sdk::BUILTIN_SUBMODULES {
+        for file in module.files {
+            sdk_hash
+                .update(file.rel_path.as_bytes())
+                .update(file.content.as_bytes());
+        }
+    }
+    let base = json!({"config":config,"main":digest(&raw),"options":options,"effective":effective,
+        "sdk":sdk_hash.finalize().to_hex().as_str(),"host":env!("CARGO_PKG_VERSION"),
+        "runtime":"nsh-platform-web@0.9.0/browser","scenario":draft::SCENARIO});
+    Ok(Baseline {
+        digest: digest(&canonical(base)?),
+        layout: canonical(json!(layout))?,
+        state,
+        cache,
+    })
+}
+
+// 与 Web 资源路由保持同样的搜索优先级。只读现有产物，不触发运行时构建。
+fn runtime_digest(svc: &Service) -> Result<String> {
+    use crate::web::{nsh_runtime_search_dirs, runtime_builder::OFFICIAL_BROWSER_JS_FILES};
+    let roots = nsh_runtime_search_dirs(&svc.ctx.cache_dir, svc.public.as_deref());
+    let mut hash = blake3::Hasher::new();
+    let mut names = vec!["nsh.wasm".to_owned(), "nsh.js".to_owned()];
+    names.extend(
+        OFFICIAL_BROWSER_JS_FILES
+            .iter()
+            .map(|f| format!("browser/{f}")),
+    );
+    for name in names {
+        let path = roots
+            .iter()
+            .find_map(|root| {
+                let path = root.join(&name);
+                if path.is_file() {
+                    Some(path)
+                } else if name == "nsh.wasm" && root.join("nsh.wasm.gz").is_file() {
+                    Some(root.join("nsh.wasm.gz"))
+                } else {
+                    None
+                }
+            })
+            .ok_or_else(|| anyhow::anyhow!("runtime not ready"))?;
+        let mut asset = blake3::Hasher::new();
+        asset.update_reader(File::open(path)?)?;
+        hash.update(name.as_bytes())
+            .update(asset.finalize().as_bytes());
+    }
+    Ok(hash.finalize().to_hex().to_string())
+}
+
+fn failure(phase: &str, file: &str, message: &str) -> Value {
+    json!({"status":"failed","revision":null,"diagnostics":[{"phase":phase,"severity":"error","file":file,"message":message}]})
+}
+
+impl Draft {
+    fn create(base: Baseline, name: &str, view: &str, id: &str) -> Result<Self> {
+        let root = files::private_root(&base.state, "drafts")?;
+        let tree = Tree::new(root.join(id))?;
+        let work = tree.path.join("work").join(name);
+        let skill = tree.path.join("SKILL.md");
+        let sdk_path = tree.path.join("ewe.d.ts");
+        let meta = json!({"draftId":id,"viewId":view,"blockId":SLOT,"modKey":name,"workDir":work,
+            "baseDigest":base.digest,"scenario":draft::SCENARIO,"skill":skill,"sdk":sdk_path});
+        let write = || -> Result<()> {
+            files::mkdir(&tree.path.join("work"))?;
+            files::mkdir(&work)?;
+            for (file, data) in draft::template(name) {
+                write_new(&work.join(file), &data, true)?;
+            }
+            write_new(&sdk_path, sdk::ewe_type_declarations().as_bytes(), false)?;
+            write_new(&skill, SKILL, false)?;
+            write_new(
+                &tree.path.join("meta.json"),
+                &serde_json::to_vec(&meta)?,
+                false,
+            )
+        };
+        if let Err(err) = write() {
+            let _ = tree.discard();
+            return Err(err);
+        }
+        Ok(Self {
+            name: name.into(),
+            tree,
+            meta,
+            result: json!({"status":"editing"}),
+            inputs: None,
+            candidate: None,
+        })
+    }
+
+    fn report(&self) -> Value {
+        let mut info = self.meta.clone();
+        info.as_object_mut()
+            .unwrap()
+            .extend(self.result.as_object().unwrap().clone());
+        info
+    }
+
+    fn status(&self, svc: &Service) -> Value {
+        let mut info = self.report();
+        let stale = !self.same_base(svc)
+            || self.inputs.as_ref().is_some_and(|h| {
+                !self
+                    .tree
+                    .snapshot(&self.name)
+                    .is_ok_and(|f| &hashes(&f) == h)
+            })
+            || self.candidate.as_ref().is_some_and(|(dir, h)| {
+                !dir.matches(h)
+                    || !runtime_digest(svc).is_ok_and(|hash| hash == self.result["runtimeDigest"])
+            });
+        if stale {
+            info["status"] = json!("stale");
+            info["revision"] = Value::Null;
+            info.as_object_mut().unwrap().remove("digest");
+        }
+        info
+    }
+
+    fn same_base(&self, svc: &Service) -> bool {
+        baseline(&svc.ctx, &self.name, svc.public.as_deref())
+            .is_ok_and(|b| b.digest == self.meta["baseDigest"])
+    }
+
+    fn clear_candidate(&mut self) -> Result<()> {
+        if let Some((dir, _)) = &self.candidate
+            && dir.path.try_exists()?
+        {
+            dir.discard()?;
+        }
+        self.candidate = None;
+        Ok(())
+    }
+
+    fn check(&mut self, svc: &Service, authorized: &impl Fn() -> bool) -> RpcResult {
+        self.clear_candidate().map_err(|_| "recovery_required")?;
+        self.inputs = None;
+        self.result = json!({"status":"stale","revision":null});
+        let base =
+            baseline(&svc.ctx, &self.name, svc.public.as_deref()).map_err(|_| "base_changed")?;
+        if base.digest != self.meta["baseDigest"] {
+            return Err("base_changed");
+        }
+        let Ok(files) = self.tree.snapshot(&self.name) else {
+            self.result = failure(
+                "snapshot",
+                "work",
+                "仅允许普通文件 mod.json (≤16 KiB) 和 index.tsx (≤256 KiB)，禁止链接、子目录或额外文件",
+            );
+            return Ok(self.report());
+        };
+        self.inputs = Some(hashes(&files));
+        self.result = self.build(files, base, svc, authorized)?;
+        Ok(self.report())
+    }
+
+    fn build(
+        &mut self,
+        mut files: Files,
+        base: Baseline,
+        svc: &Service,
+        authorized: &impl Fn() -> bool,
+    ) -> RpcResult {
+        let caps = match draft::validate_manifest(&self.name, &files["mod.json"]) {
+            Ok(caps) => caps,
+            Err(err) => {
+                let msg = err.to_string();
+                let phase = if msg.contains("权限") || msg.contains("capabilities") {
+                    "permission"
+                } else {
+                    "manifest"
+                };
+                return Ok(failure(phase, "mod.json", &msg));
+            }
+        };
+        if self.tree.snapshot(&self.name).ok().as_ref() != Some(&files) {
+            return Err("stale");
+        }
+        let bundled =
+            match tokio::runtime::Handle::current().block_on(bundle_draft(&self.name, &files)) {
+                Ok(bundle) => bundle,
+                Err(err) => {
+                    return Ok(failure("bundle", "index.tsx", &err.to_string()));
+                }
+            };
+        if bundled.declared_caps != caps {
+            return Ok(failure(
+                "permission",
+                "mod.json",
+                "构建产物权限与允许的声明不一致",
+            ));
+        }
+        if !authorized() {
+            return Err("denied");
+        }
+        if !self.same_base(svc) {
+            return Err("base_changed");
+        }
+        if self.tree.snapshot(&self.name).ok().as_ref() != Some(&files) {
+            return Err("stale");
+        }
+        files.insert("layout.json".into(), base.layout);
+        files.insert("bundle.js".into(), bundled.js_code.into_bytes());
+        if let Some(map) = bundled.source_map {
+            files.insert("bundle.js.map".into(), map.into_bytes());
+        }
+        let revision = Ulid::new().to_string();
+        let runtime = runtime_digest(svc).map_err(|_| "runtime_not_ready")?;
+        let manifest = json!({"revision":revision,"draftId":self.meta["draftId"],"baseDigest":base.digest,"runtime":runtime,
+            "declaredCaps":caps,"files":hashes(&files),"algorithm":"BLAKE3","target":"web"});
+        let bytes = canonical(manifest).map_err(|_| "recovery_required")?;
+        let hash = digest(&bytes);
+        files.insert("integrity.json".into(), bytes);
+        if !authorized() {
+            return Err("denied");
+        }
+        let root = files::private_root(&base.cache, "candidates").map_err(|_| "denied")?;
+        let dir = Tree::new(root.join(&revision)).map_err(|_| "recovery_required")?;
+        for (name, data) in &files {
+            if data.len() > 16 * 1024 * 1024
+                || write_new(&dir.path.join(name), data, false).is_err()
+            {
+                let _ = dir.discard();
+                return Err("recovery_required");
+            }
+        }
+        if !authorized()
+            || !self.same_base(svc)
+            || !self
+                .tree
+                .snapshot(&self.name)
+                .is_ok_and(|input| Some(hashes(&input)) == self.inputs)
+        {
+            dir.discard().map_err(|_| "recovery_required")?;
+            return Err("stale");
+        }
+        self.candidate = Some((dir, hashes(&files)));
+        Ok(
+            json!({"status":"checked","revision":revision,"digest":hash,"runtimeDigest":runtime,"diagnostics":[],"typeChecked":false,"mounted":false}),
+        )
+    }
+}
+
+impl Service {
+    pub(super) fn draft(
+        &self,
+        view: &str,
+        token: Option<&str>,
+        method: &str,
+        p: &Value,
+    ) -> RpcResult {
+        let expected = match method {
+            "dev.draft.create" => &["viewId", "operationId", "modKey", "blockId"][..],
+            "dev.draft.status" => &["viewId", "draftId"],
+            "dev.build.check" | "dev.draft.discard" => &["viewId", "operationId", "draftId"],
+            _ => return Err("unsupported"),
+        };
+        if p.as_object().is_none_or(|obj| {
+            obj.len() != expected.len() || !expected.iter().all(|k| p[*k].is_string())
+        }) {
+            return Err("invalid_params");
+        }
+        let workspace = {
+            let ctl = self.control.lock().unwrap();
+            let grant = ctl.grant(view, token, std::time::Instant::now())?;
+            if grant.block != SLOT {
+                return Err("denied");
+            }
+            grant.workspace.clone().ok_or("denied")?
+        };
+        let authorized = || {
+            let connected = self.obs.lock().unwrap().connected(view);
+            connected
+                && self
+                    .control
+                    .lock()
+                    .unwrap()
+                    .grant(view, token, std::time::Instant::now())
+                    .is_ok()
+        };
+        if !authorized() {
+            return Err("denied");
+        }
+        let op = if method == "dev.draft.status" {
+            None
+        } else {
+            let id = p["operationId"]
+                .as_str()
+                .filter(|id| !id.is_empty() && id.len() <= 64)
+                .ok_or("invalid_params")?;
+            let signature = digest(&canonical(json!([method, p])).map_err(|_| "invalid_params")?);
+            let mut ws = workspace.lock().unwrap();
+            if let Some((sig, prior)) = ws.operations.get(id) {
+                if sig != &signature {
+                    return Err("invalid_params");
+                }
+                return prior.clone().unwrap_or(Err("busy"));
+            }
+            if ws.operations.len() >= 256 {
+                return Err("busy");
+            }
+            ws.operations.insert(id.into(), (signature, None));
+            Some(id)
+        };
+        let result = self.run_draft(&workspace, view, method, p, &authorized);
+        if !authorized() {
+            return Err("denied");
+        }
+        if let Some(id) = op {
+            let mut ws = workspace.lock().unwrap();
+            if result == Err("busy") {
+                ws.operations.remove(id);
+            } else {
+                ws.operations.get_mut(id).unwrap().1 = Some(result.clone());
+            }
+        }
+        result
+    }
+
+    fn run_draft(
+        &self,
+        workspace: &Mutex<Workspace>,
+        view: &str,
+        method: &str,
+        p: &Value,
+        authorized: &impl Fn() -> bool,
+    ) -> RpcResult {
+        let (event, result) = if method == "dev.draft.create" {
+            let name = p["modKey"].as_str().ok_or("invalid_params")?;
+            if p["blockId"] != SLOT {
+                return Err("denied");
+            }
+            draft::validate_name(name).map_err(|_| "invalid_params")?;
+            let Ok(base) = baseline(&self.ctx, name, self.public.as_deref()) else {
+                return Ok(failure(
+                    "layout",
+                    "layouts/main.json",
+                    "请检查活动布局、默认右栏、Mod 或布局重名、SDK 与开发目录隔离",
+                ));
+            };
+            if !authorized() {
+                return Err("denied");
+            }
+            let id = Ulid::new().to_string();
+            let draft = Draft::create(base, name, view, &id).map_err(|_| "recovery_required")?;
+            let report = draft.report();
+            workspace
+                .lock()
+                .unwrap()
+                .drafts
+                .insert(id, Arc::new(Mutex::new(draft)));
+            ("draft.created", report)
+        } else {
+            let id = p["draftId"].as_str().ok_or("invalid_params")?;
+            let draft = workspace
+                .lock()
+                .unwrap()
+                .drafts
+                .get(id)
+                .cloned()
+                .ok_or("target_unavailable")?;
+            let mut draft = draft.try_lock().map_err(|_| "busy")?;
+            if !workspace.lock().unwrap().drafts.contains_key(id) {
+                return Err("target_unavailable");
+            }
+            match method {
+                "dev.draft.status" => return Ok(draft.status(self)),
+                "dev.draft.discard" => {
+                    self.previews.close_for_draft(view, id);
+                    draft
+                        .clear_candidate()
+                        .and_then(|_| draft.tree.discard())
+                        .map_err(|_| "recovery_required")?;
+                    workspace.lock().unwrap().drafts.remove(id);
+                    (
+                        "draft.discarded",
+                        json!({"draftId":id,"status":"discarded"}),
+                    )
+                }
+                "dev.build.check" => {
+                    let result = draft.check(self, authorized)?;
+                    (
+                        if result["status"] == "checked" {
+                            "draft.checked"
+                        } else {
+                            "draft.failed"
+                        },
+                        result,
+                    )
+                }
+                _ => return Err("unsupported"),
+            }
+        };
+        self.obs
+            .lock()
+            .unwrap()
+            .draft_event(view, SLOT, SLOT, event, result["revision"].as_str());
+        Ok(result)
+    }
+}

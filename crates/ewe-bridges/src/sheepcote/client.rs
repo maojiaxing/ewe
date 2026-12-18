@@ -1,39 +1,75 @@
 //! `Sheepcote` 双模桥接运行时：
-//! - 默认通过 `LocalIpc` 附着独立运行的 `ewe --internal-worker`（或外部 `sheepcote core`），
-//!   保证误关/重启 `ewe` 桌面窗口时不中断正在运行的终端 PTY、ACP Agent Turn 与 Cloud 反向隧道；
+//! - 通过 Supervisor 发现本机 Worker；只持有客户端会话，不管理节点进程。
 //! - 支持 `LocalOnly` ↔ `CloudConnecting` ↔ `CloudConnected` ↔ `CloudDegraded` 四态状态机、
 //!   双游标（`local_cursor` / `cloud_cursor`）对账与后台指数退避自动重连；
 //! - 提供会话绑定的 `BridgeStream`（`open_stream`），消除跨会话 channel 号碰撞并支持 PTY/Agent 双向流。
 
+use super::daemon::{
+    ConnectionMode, build_and_register_embedded_worker, inspect_embedded_worker,
+    resolve_embedded_runtime_dir,
+};
 use super::protocol::{
     AgentTurnClientFrame, EventCursor, EventEnvelope, FeatureFlag, Frame, FrameKind, HelloParams,
     HelloResult, event_envelope_to_domain_event, turn_decision_to_client_frame,
 };
 use super::transport::{
-    OwnedChildProcess, connect_cloud_websocket, connect_local_ipc_framed,
-    ensure_local_worker_connected, load_client_token, load_node_token, load_or_create_machine_id,
-    spawn_worker_for_current_profile,
+    connect_cloud_websocket, connect_local_ipc_framed, load_client_token, worker_generation,
 };
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use ewe_core::bridge::{
     BoxFuture, Bridge, BridgeMode, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing,
-    DomainEvent, TurnControlDecision,
+    DomainEvent, ResolvedConnectionMode, TurnControlDecision,
 };
 use serde_json::{Value, json};
 use sheepcote_core::ports::PrincipalRecord;
 use sheepcote_runtime::{
-    SessionConfig, SessionHandle, SessionHandler, SessionRegistry, spawn_framed_session,
+    InstallMode, SessionConfig, SessionHandle, SessionHandler, SessionRegistry, StandardPaths,
+    spawn_framed_session,
+};
+use sheepcote_supervisor::embedded::{
+    EmbeddedSupervisor, ResolvedConnectionMode as SupervisorResolvedMode, resolve_connection_mode,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 
-struct ClientSessionHandler;
+/// 构造 `Sheepcote` 本地连接时的可选配置（支持 Mode A 托管与 Mode B 嵌入式 detached Worker）。
+#[derive(Debug, Clone)]
+pub struct LocalWorkerOptions {
+    pub config_dir: PathBuf,
+    pub connection_mode: ConnectionMode,
+    /// 可选覆盖嵌入式 `runtime_dir`（测试隔离用；默认 `$XDG_RUNTIME_DIR/ewe` 或 `<state_dir>/run`）。
+    pub embedded_runtime_dir: Option<PathBuf>,
+    /// 可选覆盖用于拉起 `_run-worker` 的可执行路径（默认 `std::env::current_exe()`）。
+    pub worker_exe: Option<PathBuf>,
+    /// 宿主期望的 Worker 版本号（用于版本漂移提示）。
+    pub expected_version: String,
+}
+
+impl LocalWorkerOptions {
+    pub fn new(config_dir: PathBuf, connection_mode: ConnectionMode) -> Self {
+        Self {
+            config_dir,
+            connection_mode,
+            embedded_runtime_dir: None,
+            worker_exe: None,
+            expected_version: env!("CARGO_PKG_VERSION").to_string(),
+        }
+    }
+}
+
+struct ClientSessionHandler(Option<Arc<Notify>>);
 
 #[async_trait::async_trait]
 impl SessionHandler for ClientSessionHandler {
+    async fn on_session_closed(&self, _: u64, _: &str) {
+        if let Some(closed) = &self.0 {
+            closed.notify_one();
+        }
+    }
+
     async fn handle_request(
         &self,
         _session: SessionHandle,
@@ -50,8 +86,19 @@ impl SessionHandler for ClientSessionHandler {
 }
 
 pub struct Sheepcote {
-    machine_id: String,
+    machine_id: RwLock<Option<String>>,
+    paths: StandardPaths,
+    config_dir: PathBuf,
     sheepcote_dir: PathBuf,
+    embedded_runtime_dir: PathBuf,
+    worker_exe: Option<PathBuf>,
+    expected_version: String,
+    configured_connection_mode: ConnectionMode,
+    resolved_connection_mode: RwLock<Option<ResolvedConnectionMode>>,
+    embedded_supervisor: AsyncMutex<Option<Arc<EmbeddedSupervisor>>>,
+    worker_version: RwLock<Option<String>>,
+    worker_update_available: AtomicBool,
+    ready: watch::Sender<()>,
     endpoint_label: RwLock<String>,
     cloud_url: RwLock<Option<String>>,
     mode: RwLock<BridgeMode>,
@@ -65,27 +112,46 @@ pub struct Sheepcote {
     local_cursor: Mutex<Option<EventCursor>>,
     cloud_cursor: Mutex<Option<EventCursor>>,
     cloud_reconnect_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
-    owned_worker: Mutex<Option<OwnedChildProcess>>,
+    local_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_requested: AtomicBool,
 }
 
 impl Sheepcote {
-    /// 同步构造客户端桥接对象（适配 `AppContext::init` 同步路径，绝不在主进程内构造 `WorkerRuntime`）。
-    /// 独立 `ewe --internal-worker` 的附着/拉起与可选上云均在 `start_async()` 中完成。
+    /// ewe 状态目录保存客户端凭据及嵌入式 Worker 状态；外部 Mode A 由 `StandardPaths` 决定。
     pub fn new_local_ipc(state_dir: &Path, cloud_url: Option<String>) -> Result<Arc<Self>> {
-        let sheepcote_dir = if state_dir.file_name().and_then(|n| n.to_str()) == Some("sheepcote") {
-            state_dir.to_path_buf()
-        } else {
-            state_dir.join("sheepcote")
-        };
-        let machine_id = match load_node_token(&sheepcote_dir)
-            .map(|t| t.machine_id)
-            .filter(|s| !s.trim().is_empty())
-        {
-            Some(mid) => mid,
-            None => load_or_create_machine_id(&sheepcote_dir)?,
-        };
+        let mode = super::daemon::connection_mode_from_env()?;
+        Self::new_with_options(
+            state_dir,
+            cloud_url,
+            LocalWorkerOptions::new(state_dir.to_path_buf(), mode),
+        )
+    }
 
+    pub fn new_with_options(
+        state_dir: &Path,
+        cloud_url: Option<String>,
+        options: LocalWorkerOptions,
+    ) -> Result<Arc<Self>> {
+        let mode = match std::env::var("SHEEPCOTE_INSTALL_MODE").as_deref() {
+            Ok("system") => InstallMode::System,
+            _ => InstallMode::User,
+        };
+        let paths = StandardPaths::for_mode(mode)?;
+        Ok(Self::with_paths_and_options(
+            state_dir, cloud_url, paths, options,
+        ))
+    }
+
+    fn with_paths_and_options(
+        state_dir: &Path,
+        cloud_url: Option<String>,
+        paths: StandardPaths,
+        options: LocalWorkerOptions,
+    ) -> Arc<Self> {
+        let sheepcote_dir = state_dir.join("sheepcote");
+        let embedded_runtime_dir = options
+            .embedded_runtime_dir
+            .unwrap_or_else(|| resolve_embedded_runtime_dir(state_dir));
         let effective_cloud_url = cloud_url.or_else(|| {
             load_client_token(&sheepcote_dir)
                 .map(|t| t.cloud_url)
@@ -96,11 +162,22 @@ impl Sheepcote {
         let (domain_events_tx, _) = broadcast::channel(512);
         let endpoint = effective_cloud_url
             .clone()
-            .unwrap_or_else(|| format!("local://{machine_id}"));
+            .unwrap_or_else(|| "local://worker".to_string());
 
-        Ok(Arc::new(Self {
-            machine_id,
+        Arc::new(Self {
+            machine_id: RwLock::new(None),
+            paths,
+            config_dir: options.config_dir,
             sheepcote_dir,
+            embedded_runtime_dir,
+            worker_exe: options.worker_exe,
+            expected_version: options.expected_version,
+            configured_connection_mode: options.connection_mode,
+            resolved_connection_mode: RwLock::new(None),
+            embedded_supervisor: AsyncMutex::new(None),
+            worker_version: RwLock::new(None),
+            worker_update_available: AtomicBool::new(false),
+            ready: watch::channel(()).0,
             endpoint_label: RwLock::new(endpoint),
             cloud_url: RwLock::new(effective_cloud_url),
             mode: RwLock::new(BridgeMode::LocalOnly),
@@ -114,96 +191,235 @@ impl Sheepcote {
             local_cursor: Mutex::new(None),
             cloud_cursor: Mutex::new(None),
             cloud_reconnect_cancel: Mutex::new(None),
-            owned_worker: Mutex::new(None),
+            local_task: Mutex::new(None),
             shutdown_requested: AtomicBool::new(false),
-        }))
+        })
     }
 
-    pub fn machine_id(&self) -> &str {
-        &self.machine_id
-    }
-
-    pub fn sheepcote_dir(&self) -> &Path {
-        &self.sheepcote_dir
+    pub fn subscribe_ready(&self) -> watch::Receiver<()> {
+        self.ready.subscribe()
     }
 
     pub fn mode(&self) -> BridgeMode {
         *self.mode.read().unwrap()
     }
 
+    pub fn connection_mode(&self) -> Option<ResolvedConnectionMode> {
+        *self.resolved_connection_mode.read().unwrap()
+    }
+
+    pub fn worker_version(&self) -> Option<String> {
+        self.worker_version.read().unwrap().clone()
+    }
+
+    pub fn worker_update_available(&self) -> bool {
+        self.worker_update_available.load(Ordering::Acquire)
+    }
+
     pub fn cloud_url(&self) -> Option<String> {
         self.cloud_url.read().unwrap().clone()
     }
 
-    /// 在 Tokio 运行时内启动异步初始化：
-    /// 1) 附着已有独立 Worker（或按当前构建模式自动拉起 `ewe --internal-worker`：release 为 detached，非 release 随宿主进程一起销毁）并升级为 Framed `LocalIpc` 会话
-    /// 2) 订阅本地事件流（推进 `local_cursor`）
-    /// 3) 若配置了 `--cloud-url`，触发独立 Worker 上行并启动 Cloud 连接 + 指数退避自动重连循环
-    pub async fn start_async(self: &Arc<Self>, bearer_token: Option<String>) -> Result<()> {
-        self.start_async_with_spawner(bearer_token, spawn_worker_for_current_profile)
-            .await
+    async fn resolve_local_worker(&self, allow_start: bool) -> Result<(PathBuf, String)> {
+        let resolved = match resolve_connection_mode(
+            self.configured_connection_mode,
+            &self.paths.runtime_dir,
+        )
+        .await
+        {
+            SupervisorResolvedMode::ManagedExternal => ResolvedConnectionMode::ManagedExternal,
+            SupervisorResolvedMode::EmbeddedLocal => ResolvedConnectionMode::EmbeddedLocal,
+        };
+        *self.resolved_connection_mode.write().unwrap() = Some(resolved);
+
+        match resolved {
+            ResolvedConnectionMode::ManagedExternal => {
+                let generation =
+                    worker_generation(&self.paths, &self.sheepcote_dir, allow_start).await?;
+                Ok((self.paths.runtime_dir.clone(), generation))
+            }
+            ResolvedConnectionMode::EmbeddedLocal => {
+                let generation = if allow_start {
+                    let sup = self.get_or_init_embedded_supervisor().await?;
+                    let res = sup.ensure_on_demand("worker").await?;
+                    if !res.ready {
+                        bail!("本机嵌入式 Worker 尚未就绪");
+                    }
+                    res.generation
+                } else {
+                    inspect_embedded_worker(&self.embedded_runtime_dir)?
+                };
+                Ok((self.embedded_runtime_dir.clone(), generation))
+            }
+        }
     }
 
-    /// 同 `start_async`，允许测试自定义 Worker 启动器（如进程内 `serve_local_ipc`）。
-    pub async fn start_async_with_spawner<F>(
-        self: &Arc<Self>,
-        bearer_token: Option<String>,
-        spawner: F,
-    ) -> Result<()>
-    where
-        F: FnOnce(&Path) -> Result<Option<OwnedChildProcess>>,
-    {
-        if self.shutdown_requested.load(Ordering::Acquire) {
-            return Ok(());
+    async fn get_or_init_embedded_supervisor(&self) -> Result<Arc<EmbeddedSupervisor>> {
+        let mut guard = self.embedded_supervisor.lock().await;
+        if let Some(sup) = guard.as_ref() {
+            return Ok(Arc::clone(sup));
         }
+        let exe = match &self.worker_exe {
+            Some(p) => p.clone(),
+            None => std::env::current_exe().context("获取当前 ewe 可执行路径失败")?,
+        };
+        let sup = build_and_register_embedded_worker(
+            &self.config_dir,
+            &self.sheepcote_dir,
+            self.embedded_runtime_dir.clone(),
+            &exe,
+            &self.expected_version,
+        )
+        .await?;
+        *guard = Some(Arc::clone(&sup));
+        Ok(sup)
+    }
 
-        let (transport, hello, owned_worker) =
-            ensure_local_worker_connected(&self.sheepcote_dir, "ewe-local", spawner).await?;
-
-        if let Some(child) = owned_worker {
-            if self.shutdown_requested.load(Ordering::Acquire) {
-                drop(child);
-                return Ok(());
-            }
-            *self.owned_worker.lock().unwrap() = Some(child);
-            if self.shutdown_requested.load(Ordering::Acquire) {
-                if let Some(mut c) = self.owned_worker.lock().unwrap().take() {
-                    c.terminate();
+    /// 首次本地启动才允许拉起本机节点。断线后只附着，不隐式重启也不重发业务请求。
+    pub fn start(self: &Arc<Self>, bearer_token: Option<String>) {
+        let mut task = self.local_task.lock().unwrap();
+        if task.is_some() || self.shutdown_requested.load(Ordering::Acquire) {
+            return;
+        }
+        let cloud = self.cloud_url();
+        if let Some(url) = &cloud {
+            let saved = load_client_token(&self.sheepcote_dir).filter(|t| t.cloud_url == *url);
+            let token = bearer_token.or_else(|| saved.as_ref()?.bearer_token.clone());
+            self.spawn_cloud_supervisor(
+                url.clone(),
+                token,
+                saved.and_then(|t| t.cloud_tls_fingerprint),
+            );
+        }
+        let weak = Arc::downgrade(self);
+        *task = Some(tokio::spawn(async move {
+            let mut first = true;
+            let mut delay = 1;
+            while let Some(this) = weak.upgrade() {
+                let result = async {
+                    let (runtime_dir, generation) =
+                        this.resolve_local_worker(first && cloud.is_none()).await?;
+                    this.attach_worker(&runtime_dir, &generation).await
                 }
-                return Ok(());
+                .await;
+                drop(this);
+                match result {
+                    Ok(closed) => {
+                        delay = 1;
+                        closed.notified().await;
+                        let Some(this) = weak.upgrade() else { break };
+                        this.local_session.lock().unwrap().take();
+                        *this.machine_id.write().unwrap() = None;
+                        if this.mode() != BridgeMode::CloudConnected {
+                            *this.handshake.lock().unwrap() = None;
+                            this.notify_connection();
+                        }
+                        log::warn!("[sheepcote] 本机 Worker 连接已断开，等待重新附着");
+                    }
+                    Err(err) => {
+                        if first && cloud.is_none() {
+                            log::warn!("[sheepcote] 本地节点未连接: {err:#}");
+                        } else {
+                            log::debug!("[sheepcote] 等待本机 Worker: {err:#}");
+                        }
+                        tokio::time::sleep(Duration::from_secs(delay)).await;
+                        delay = (delay * 2).min(15);
+                    }
+                }
+                first = false;
             }
-        }
+        }));
+    }
 
-        let local_sess = spawn_framed_session(
+    async fn attach_worker(
+        self: &Arc<Self>,
+        runtime_dir: &Path,
+        generation: &str,
+    ) -> Result<Arc<Notify>> {
+        let (transport, hello) = tokio::time::timeout(
+            Duration::from_secs(5),
+            connect_local_ipc_framed(runtime_dir, "ewe-local"),
+        )
+        .await
+        .context("Worker 握手超时")??;
+        let closed = Arc::new(Notify::new());
+        let sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
             transport,
-            Arc::new(ClientSessionHandler),
+            Arc::new(ClientSessionHandler(Some(closed.clone()))),
             self.local_registry.clone(),
-            SessionConfig {
-                is_initiator: true,
-                enable_keepalive: false,
-                ..SessionConfig::client_default()
-            },
+            SessionConfig::client_default(),
         );
-        local_sess.set_negotiated_features(hello.features.clone());
-        *self.local_session.lock().unwrap() = Some(local_sess.clone());
-        *self.handshake.lock().unwrap() = Some(hello);
-        self.spawn_event_pump(local_sess, false);
-
-        let maybe_cloud_url = { self.cloud_url.read().unwrap().clone() };
-        if let Some(url) = maybe_cloud_url {
-            let saved_tok = load_client_token(&self.sheepcote_dir);
-            let token = bearer_token
-                .or_else(|| saved_tok.as_ref().and_then(|t| t.bearer_token.clone()));
-            let tls_fp = saved_tok
+        sess.set_negotiated_features(hello.features.clone());
+        let result = async {
+            let status = sess
+                .call_rpc("system.status", json!({}))
+                .await?
+                .result
+                .context("Worker 未返回状态")?;
+            if status["role"] != "worker"
+                || status["managed"] != true
+                || status["ready"] != true
+                || status["draining"] == true
+                || status["generation"] != generation
+            {
+                bail!("Worker 未就绪或代次不一致");
+            }
+            let running_version = status["version"].as_str().map(str::to_string);
+            let update_available = self.connection_mode()
+                == Some(ResolvedConnectionMode::EmbeddedLocal)
+                && running_version
+                    .as_deref()
+                    .is_some_and(|v| !v.is_empty() && v != self.expected_version);
+            if update_available {
+                log::warn!(
+                    "[sheepcote] 本机嵌入式 Worker 版本 ({}) 与当前 ewe ({}) 不同；已保留现有连接，待用户确认后再更新",
+                    running_version.as_deref().unwrap_or("unknown"),
+                    self.expected_version
+                );
+            }
+            *self.worker_version.write().unwrap() = running_version;
+            self.worker_update_available
+                .store(update_available, Ordering::Release);
+            let profiles = sess
+                .call_rpc("agent.profile_list", json!({}))
+                .await?
+                .result
+                .context("Worker 未返回节点信息")?;
+            let id = profiles["machine_id"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .context("缺少 Worker machine_id")?;
+            if self
+                .local_cursor
+                .lock()
+                .unwrap()
                 .as_ref()
-                .and_then(|t| t.cloud_tls_fingerprint.clone());
-            self.spawn_cloud_supervisor(url, token, tls_fp);
+                .is_some_and(|c| c.epoch_id != hello.epoch_id)
+            {
+                *self.local_cursor.lock().unwrap() = None;
+            }
+            self.spawn_event_pump(sess.clone(), false).await?;
+            *self.machine_id.write().unwrap() = Some(id.to_string());
+            *self.local_session.lock().unwrap() = Some(sess.clone());
+            if self.shutdown_requested.load(Ordering::Acquire) {
+                bail!("ewe 正在关闭");
+            }
+            if self.mode() != BridgeMode::CloudConnected {
+                *self.endpoint_label.write().unwrap() = format!("local://{id}");
+                *self.handshake.lock().unwrap() = Some(hello);
+                self.ready.send_replace(());
+            }
+            Ok(closed)
         }
-        Ok(())
+        .await;
+        if result.is_err() {
+            sess.close();
+        }
+        result
     }
 
-    /// 动态触发或切换 Cloud 连接（后台协调 Worker 反向隧道 + 客户端 WS + 断网指数退避重连）。
+    /// ewe 只处理 Cloud 客户端连接；反向隧道属于受管 Worker。
     pub fn spawn_cloud_supervisor(
         self: &Arc<Self>,
         url: String,
@@ -230,14 +446,6 @@ impl Sheepcote {
                 };
 
                 this.set_mode(BridgeMode::CloudConnecting);
-
-                // 若存在 node_token.json，通过 LocalIpc 触发独立 Worker 热重载以拉起反向隧道
-                if load_node_token(&this.sheepcote_dir).is_some() {
-                    let local_opt = { this.local_session.lock().unwrap().clone() };
-                    if let Some(local) = local_opt {
-                        let _ = local.call_rpc("system.reload", json!({})).await;
-                    }
-                }
 
                 match this
                     .establish_cloud_session(
@@ -302,7 +510,10 @@ impl Sheepcote {
             sess.close();
         }
         *self.cloud_url.write().unwrap() = None;
-        *self.endpoint_label.write().unwrap() = format!("local://{}", self.machine_id);
+        *self.endpoint_label.write().unwrap() = format!(
+            "local://{}",
+            self.machine_id().as_deref().unwrap_or("worker")
+        );
         self.set_mode(BridgeMode::LocalOnly);
     }
 
@@ -322,34 +533,17 @@ impl Sheepcote {
         let sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
             transport,
-            Arc::new(ClientSessionHandler),
+            Arc::new(ClientSessionHandler(None)),
             self.cloud_registry.clone(),
             SessionConfig::client_default(),
         );
-        let hello = self.perform_hello(&sess, "ewe-cloud").await?;
-
-        // 若本机已配置反向隧道凭据，短暂等待本机 machine_id 在 Cloud 上线（避免切换瞬间本机报离线）
-        if load_node_token(&self.sheepcote_dir).is_some() {
-            for _ in 0..10 {
-                if let Ok(resp) = sess.call_rpc("machine.list", json!({})).await {
-                    let online = resp
-                        .result
-                        .and_then(|v| v.get("items").and_then(Value::as_array).cloned())
-                        .map(|items| {
-                            items.iter().any(|m| {
-                                m.get("machine_id").and_then(Value::as_str)
-                                    == Some(self.machine_id.as_str())
-                                    && m.get("online").and_then(Value::as_bool) == Some(true)
-                            })
-                        })
-                        .unwrap_or(false);
-                    if online {
-                        break;
-                    }
-                }
-                tokio::time::sleep(Duration::from_millis(200)).await;
+        let hello = match self.perform_hello(&sess, "ewe-cloud").await {
+            Ok(hello) => hello,
+            Err(err) => {
+                sess.close();
+                return Err(err);
             }
-        }
+        };
 
         // 重连前按 cloud_cursor 补拉遗漏事件
         let saved_cursor = self.cloud_cursor.lock().unwrap().clone();
@@ -362,19 +556,25 @@ impl Sheepcote {
             }
         }
 
+        if let Err(err) = self.spawn_event_pump(sess.clone(), true).await {
+            sess.close();
+            return Err(err);
+        }
+        if self.shutdown_requested.load(Ordering::Acquire)
+            || self.cloud_url().as_deref() != Some(url)
+        {
+            sess.close();
+            bail!("Cloud 连接已取消");
+        }
         *self.handshake.lock().unwrap() = Some(hello);
         *self.cloud_session.lock().unwrap() = Some(sess.clone());
         *self.endpoint_label.write().unwrap() = url.to_string();
         self.set_mode(BridgeMode::CloudConnected);
-        self.spawn_event_pump(sess.clone(), true);
+        self.ready.send_replace(());
         Ok(sess)
     }
 
-    async fn perform_hello(
-        &self,
-        sess: &SessionHandle,
-        client_name: &str,
-    ) -> Result<HelloResult> {
+    async fn perform_hello(&self, sess: &SessionHandle, client_name: &str) -> Result<HelloResult> {
         let params = HelloParams {
             client_name: Some(client_name.to_string()),
             protocol_generation: Some(1),
@@ -432,30 +632,25 @@ impl Sheepcote {
         }
     }
 
-    fn spawn_event_pump(self: &Arc<Self>, sess: SessionHandle, is_cloud: bool) {
+    async fn spawn_event_pump(self: &Arc<Self>, sess: SessionHandle, is_cloud: bool) -> Result<()> {
+        let cursor = if is_cloud {
+            self.cloud_cursor.lock().unwrap().clone()
+        } else {
+            self.local_cursor.lock().unwrap().clone()
+        };
+        let resp = sess
+            .call_rpc("events.subscribe", json!({ "cursor": cursor }))
+            .await?;
+        if let Some(err) = resp.error {
+            bail!("events.subscribe: {}", err.message);
+        }
+        let ch = resp
+            .result
+            .and_then(|v| v["channel"].as_u64())
+            .context("缺少事件通道")?;
+        let mut rx = sess.register_channel(ch as u32, 64);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
-            let init_cursor = weak.upgrade().and_then(|this| {
-                if is_cloud {
-                    this.cloud_cursor.lock().unwrap().clone()
-                } else {
-                    this.local_cursor.lock().unwrap().clone()
-                }
-            });
-            let sub_params = match init_cursor {
-                Some(c) => json!({ "cursor": c }),
-                None => json!({}),
-            };
-            let Ok(resp) = sess.call_rpc("events.subscribe", sub_params).await else {
-                return;
-            };
-            let Some(ch) = resp
-                .result
-                .and_then(|v| v.get("channel").and_then(|c| c.as_u64()))
-            else {
-                return;
-            };
-            let mut rx = sess.register_channel(ch as u32, 64);
             while let Some(frame) = rx.recv().await {
                 let Some(this) = weak.upgrade() else { break };
                 if frame.kind == FrameKind::Data {
@@ -477,51 +672,39 @@ impl Sheepcote {
                 }
             }
         });
+        Ok(())
+    }
+
+    fn notify_connection(&self) {
+        let _ = self
+            .domain_events_tx
+            .send(DomainEvent::ConnectionStateChanged {
+                mode: self.mode(),
+                cloud_url: self.cloud_url(),
+            });
     }
 
     fn set_mode(&self, next: BridgeMode) {
-        let changed = {
-            let mut guard = self.mode.write().unwrap();
-            if *guard == next {
-                false
-            } else {
-                *guard = next;
-                true
-            }
-        };
-        if changed {
-            let _ = self.domain_events_tx.send(DomainEvent::ConnectionStateChanged {
-                mode: next,
-                cloud_url: self.cloud_url.read().unwrap().clone(),
-            });
+        let previous = std::mem::replace(&mut *self.mode.write().unwrap(), next);
+        if previous == next {
+            return;
         }
-    }
-
-    async fn ensure_local_session_alive(&self) -> Result<SessionHandle> {
-        if let Some(sess) = self.local_session.lock().unwrap().clone() {
-            if !sess.is_closed() {
-                return Ok(sess);
+        if previous == BridgeMode::CloudConnected && next != BridgeMode::CloudConnected {
+            *self.endpoint_label.write().unwrap() = format!(
+                "local://{}",
+                self.machine_id().as_deref().unwrap_or("worker")
+            );
+            if self
+                .local_session
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| !s.is_closed())
+            {
+                self.ready.send_replace(());
             }
         }
-        // 本地 Worker 若被重启，按需自动重新连回 LocalIpc
-        let (transport, hello) = connect_local_ipc_framed(&self.sheepcote_dir, "ewe-local")
-            .await
-            .or_else(|_| Err(anyhow!("本机独立 Worker LocalIpc 会话已断开且重连失败")))?;
-        let local_sess = spawn_framed_session(
-            PrincipalRecord::local_admin(),
-            transport,
-            Arc::new(ClientSessionHandler),
-            self.local_registry.clone(),
-            SessionConfig {
-                is_initiator: true,
-                enable_keepalive: false,
-                ..SessionConfig::client_default()
-            },
-        );
-        local_sess.set_negotiated_features(hello.features.clone());
-        *self.local_session.lock().unwrap() = Some(local_sess.clone());
-        *self.handshake.lock().unwrap() = Some(hello);
-        Ok(local_sess)
+        self.notify_connection();
     }
 
     async fn active_session_for_request(&self, params: &Value) -> Result<(SessionHandle, bool)> {
@@ -537,11 +720,20 @@ impl Sheepcote {
 
         // LocalOnly / CloudConnecting / CloudDegraded：校验是否指定了非本机 machine
         if let Some(target_mid) = params.get("machine").and_then(Value::as_str) {
-            if !target_mid.is_empty() && target_mid != self.machine_id && target_mid != "local" {
+            if !target_mid.is_empty()
+                && target_mid != "local"
+                && self.machine_id().as_deref() != Some(target_mid)
+            {
                 bail!("云端离线（当前为本地模式），无法访问远端设备 `{target_mid}`");
             }
         }
-        let local = self.ensure_local_session_alive().await?;
+        let local = self
+            .local_session
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|s| !s.is_closed())
+            .context("本机 Worker 未连接，请检查 sheepcote supervisor status")?;
         Ok((local, false))
     }
 
@@ -690,19 +882,28 @@ impl Sheepcote {
         self.handshake.lock().unwrap().clone()
     }
 
-    /// 显式关闭本地/云端会话，并在非 release 托管模式下同步销毁由本进程拉起的 Worker 子进程。
+    /// 只关闭本客户端的会话，不改变 Supervisor 的运行意图。
+    /// 用户显式确认停止嵌入式 Worker（发送校验后的 OS 优雅退出信号，不杀 Holder 中的 PTY）。
+    pub async fn stop_embedded_worker(&self) -> Result<bool> {
+        if self.connection_mode() != Some(ResolvedConnectionMode::EmbeddedLocal) {
+            bail!("当前不是嵌入式 Worker 模式，请使用 sheepcote worker stop");
+        }
+        super::daemon::stop_embedded_service(
+            &self.embedded_runtime_dir,
+            "worker",
+            Duration::from_secs(5),
+        )
+        .await
+    }
+
     pub fn shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
         self.stop_cloud_supervisor();
-        if let Some(sess) = self.cloud_session.lock().unwrap().take() {
-            sess.close();
+        if let Some(task) = self.local_task.lock().unwrap().take() {
+            task.abort();
         }
-        if let Some(sess) = self.local_session.lock().unwrap().take() {
-            sess.close();
-        }
-        if let Some(mut child) = self.owned_worker.lock().unwrap().take() {
-            child.terminate();
-        }
+        self.local_registry.close_all();
+        self.cloud_registry.close_all();
     }
 }
 
@@ -722,11 +923,23 @@ impl Bridge for Sheepcote {
     }
 
     fn machine_id(&self) -> Option<String> {
-        Some(self.machine_id.clone())
+        self.machine_id.read().unwrap().clone()
     }
 
     fn mode(&self) -> BridgeMode {
         self.mode()
+    }
+
+    fn connection_mode(&self) -> Option<ResolvedConnectionMode> {
+        self.connection_mode()
+    }
+
+    fn worker_version(&self) -> Option<String> {
+        self.worker_version()
+    }
+
+    fn worker_update_available(&self) -> bool {
+        self.worker_update_available()
     }
 
     fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, Result<Value>> {
@@ -795,28 +1008,54 @@ impl Bridge for Sheepcote {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sheepcote::{SheepcoteModule, run_internal_worker};
+    use crate::sheepcote::SheepcoteModule;
     use ewe_core::host::{HostRegistry, host_methods};
+    use sheepcote_core::{config::WorkerConfig, local_transport::LocalEndpointKind};
+    use sheepcote_runtime::{SupervisorClient, WorkerRuntime};
 
     #[tokio::test]
-    async fn standalone_worker_survives_client_reconnect_and_serves_local_ipc_rpc() {
-        let dir = std::env::temp_dir().join(format!("ewe_bridge_ipc_test_{}", ulid::Ulid::new()));
-        let sheepcote_dir = dir.join("sheepcote");
-        std::fs::create_dir_all(&sheepcote_dir).unwrap();
-
-        // 1. 启动独立的 LocalIpc Worker 任务（模拟 detached `ewe --internal-worker`）
-        let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
-        let worker_dir = sheepcote_dir.clone();
+    async fn managed_worker_survives_client_reconnect_and_serves_local_rpc() {
+        let dir = std::env::temp_dir().join(format!("ewe-ipc-{}", std::process::id()));
+        let paths = StandardPaths::for_custom_root(&dir, InstallMode::User);
+        let worker = WorkerRuntime::new_managed(
+            "node-a".into(),
+            WorkerConfig {
+                state_dir: paths.worker_data_dir.clone(),
+                ..Default::default()
+            },
+            paths.runtime_dir.clone(),
+            "g1".into(),
+            "test".into(),
+            SupervisorClient::new(paths.runtime_dir.clone()),
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        let (sd_tx, sd_rx) = watch::channel(false);
+        let runtime_dir = paths.runtime_dir.clone();
         let worker_task = tokio::spawn(async move {
-            let _ = run_internal_worker(&worker_dir, None, sd_rx).await;
+            sheepcote_transport::serve_local_in_dir(
+                &runtime_dir,
+                LocalEndpointKind::WorkerRpc,
+                worker.clone(),
+                worker,
+                sd_rx,
+            )
+            .await
+            .unwrap();
         });
-
-        // 2. 第一个 ewe 客户端连接、创建本地 Agent 会话并验证 RPC + 别名
-        let sc1 = Sheepcote::new_local_ipc(&dir, None).unwrap();
-        let first_id = sc1.machine_id().to_string();
-        assert!(first_id.starts_with("m_"));
-
-        sc1.start_async_with_spawner(None, |_| Ok(None)).await.unwrap();
+        tokio::task::yield_now().await;
+        let sc1 = Sheepcote::with_paths_and_options(
+            &dir,
+            None,
+            paths.clone(),
+            LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
+        );
+        assert!(sc1.attach_worker(&paths.runtime_dir, "stale").await.is_err());
+        sc1.attach_worker(&paths.runtime_dir, "g1").await.unwrap();
+        let first_id = sc1.machine_id().unwrap();
+        assert_eq!(first_id, "node-a");
         assert_eq!(sc1.mode(), BridgeMode::LocalOnly);
         assert!(sc1.handshake_info().is_some());
 
@@ -866,17 +1105,27 @@ mod tests {
         drop(reg);
         drop(sc1);
 
-        let sc2 = Sheepcote::new_local_ipc(&dir, None).unwrap();
-        assert_eq!(sc2.machine_id(), first_id);
-        sc2.start_async_with_spawner(None, |_| Ok(None)).await.unwrap();
+        let sc2 = Sheepcote::with_paths_and_options(
+            &dir,
+            None,
+            paths.clone(),
+            LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
+        );
+        sc2.attach_worker(&paths.runtime_dir, "g1").await.unwrap();
+        assert_eq!(sc2.machine_id().as_deref(), Some(first_id.as_str()));
 
         // 之前创建的 Agent 会话仍在独立 Worker 中存活！
         let listed = sc2.rpc_call("agent.session_list", json!({})).await.unwrap();
         let items = listed["items"].as_array().unwrap();
-        assert!(items.iter().any(|s| s["session_id"].as_str() == Some(sid.as_str())));
+        assert!(
+            items
+                .iter()
+                .any(|s| s["session_id"].as_str() == Some(sid.as_str()))
+        );
 
+        sc2.shutdown();
         let _ = sd_tx.send(true);
-        let _ = worker_task.await;
+        worker_task.await.unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

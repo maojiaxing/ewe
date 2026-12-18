@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # 跨端 Mod TSX -> JS bundle 编译与权限预审（Desktop & Web 均可启用）
-bundler = ["dep:nsh-bundler", "dep:nsh-core", "dep:nsh-base"]
+bundler = ["dep:nsh-bundler", "dep:nsh-core", "dep:nsh-base", "dep:oxc", "dep:tempfile"]
 # 桌面端本地自签 `.nshpkg` 打包（仅 Desktop 需要）
 nshpkg = ["bundler", "dep:nsh-package"]
 # 浏览器端单文件 WASM 编译
@@ -22,6 +22,8 @@ serde_json.workspace = true
 notify.workspace = true
 log.workspace = true
 
+oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"], optional = true }
+tempfile = { version = "3.27", optional = true }
 nsh-bundler = { workspace = true, features = ["bundle"], optional = true }
 nsh-core = { workspace = true, optional = true }
 nsh-base = { workspace = true, optional = true }

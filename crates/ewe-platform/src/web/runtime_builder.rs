@@ -55,7 +55,7 @@ impl Drop for TempShimDir {
 
 fn command_exists(bin: &str) -> bool {
     Command::new(bin)
-        .arg("--version")
+        .arg(if bin == "zig" { "version" } else { "--version" })
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -120,14 +120,53 @@ fn clang_supports_wasm32(clang_bin: &Path) -> bool {
     ok
 }
 
-fn find_homebrew_or_llvm_clang() -> Option<(PathBuf, Option<PathBuf>)> {
-    let candidates = [
-        PathBuf::from("/opt/homebrew/opt/llvm/bin/clang"),
-        PathBuf::from("/usr/local/opt/llvm/bin/clang"),
-    ];
-    for cc in candidates {
+fn llvm_clang_candidates() -> Vec<PathBuf> {
+    #[allow(unused_mut)]
+    let mut out = Vec::new();
+    #[cfg(target_os = "macos")]
+    {
+        out.push(PathBuf::from("/opt/homebrew/opt/llvm/bin/clang"));
+        out.push(PathBuf::from("/usr/local/opt/llvm/bin/clang"));
+    }
+    #[cfg(windows)]
+    {
+        let pf = std::env::var_os("ProgramFiles")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+        let pf86 = std::env::var_os("ProgramFiles(x86)")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files (x86)"));
+        out.push(pf.join(r"LLVM\bin\clang.exe"));
+        out.push(pf86.join(r"LLVM\bin\clang.exe"));
+        for root in [&pf, &pf86] {
+            for year in ["2022", "2019"] {
+                for edition in ["BuildTools", "Community", "Professional", "Enterprise"] {
+                    let llvm = root
+                        .join("Microsoft Visual Studio")
+                        .join(year)
+                        .join(edition)
+                        .join(r"VC\Tools\Llvm");
+                    out.push(llvm.join(r"x64\bin\clang.exe"));
+                    out.push(llvm.join(r"bin\clang.exe"));
+                }
+            }
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            out.push(profile.join(r"scoop\apps\llvm\current\bin\clang.exe"));
+            out.push(profile.join(r"scoop\shims\clang.exe"));
+        }
+        for env_dir in ["ucrt64", "clang64", "mingw64"] {
+            out.push(PathBuf::from(r"C:\msys64").join(env_dir).join(r"bin\clang.exe"));
+        }
+    }
+    out
+}
+
+fn find_llvm_clang() -> Option<(PathBuf, Option<PathBuf>)> {
+    let ar_name = format!("llvm-ar{}", std::env::consts::EXE_SUFFIX);
+    for cc in llvm_clang_candidates() {
         if cc.is_file() && clang_supports_wasm32(&cc) {
-            let sibling_ar = cc.with_file_name("llvm-ar");
+            let sibling_ar = cc.with_file_name(&ar_name);
             let ar = if sibling_ar.is_file() {
                 Some(sibling_ar)
             } else if command_exists("llvm-ar") {
@@ -141,7 +180,46 @@ fn find_homebrew_or_llvm_clang() -> Option<(PathBuf, Option<PathBuf>)> {
     None
 }
 
-fn create_zig_wasm_shims() -> Result<WasmCToolchain> {
+fn find_zig_bin() -> Option<PathBuf> {
+    if command_exists("zig") {
+        return Some(PathBuf::from("zig"));
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
+            candidates.push(local.join(r"Microsoft\WinGet\Links\zig.exe"));
+        }
+        if let Some(profile) = std::env::var_os("USERPROFILE").map(PathBuf::from) {
+            candidates.push(profile.join(r"scoop\shims\zig.exe"));
+        }
+        for zig in candidates {
+            if zig.is_file() {
+                return Some(zig);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn render_windows_zig_cc_shim(zig_bin: &Path) -> String {
+    let zig = zig_bin.display();
+    // Use `%*` string replacement instead of `%1` shifting because `cmd.exe` splits `=` into
+    // separate tokens, which would mangle `--target=wasm32-unknown-unknown` and `-DFOO=1`.
+    format!(
+        "@echo off\r\n\
+         setlocal\r\n\
+         set \"ARGS=%*\"\r\n\
+         set \"ARGS=%ARGS:--target=wasm32-unknown-unknown=-target wasm32-freestanding%\"\r\n\
+         set \"ARGS=%ARGS:--target wasm32-unknown-unknown=-target wasm32-freestanding%\"\r\n\
+         set \"ARGS=%ARGS:-target wasm32-unknown-unknown=-target wasm32-freestanding%\"\r\n\
+         \"{zig}\" cc -fno-sanitize=all %ARGS%\r\n"
+    )
+}
+
+// Zig debug C 默认依赖 UBSan；freestanding wasm 没有相应运行库。
+fn create_zig_wasm_shims(zig_bin: &Path) -> Result<WasmCToolchain> {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -153,22 +231,20 @@ fn create_zig_wasm_shims() -> Result<WasmCToolchain> {
     let (cc_path, ar_path) = {
         let cc = dir.join("zig-wasm-cc.cmd");
         let ar = dir.join("zig-wasm-ar.cmd");
-        fs::write(
-            &cc,
-            "@echo off\r\nsetlocal enabledelayedexpansion\r\nset ARGS=\r\n:loop\r\nif \"%~1\"==\"\" goto run\r\nif \"%~1\"==\"--target=wasm32-unknown-unknown\" (\r\n  set ARGS=!ARGS! -target wasm32-freestanding\r\n) else (\r\n  set ARGS=!ARGS! %1\r\n)\r\nshift\r\ngoto loop\r\n:run\r\nzig cc !ARGS!\r\n",
-        )?;
-        fs::write(&ar, "@echo off\r\nzig ar %*\r\n")?;
+        fs::write(&cc, render_windows_zig_cc_shim(zig_bin))?;
+        fs::write(&ar, format!("@echo off\r\n\"{}\" ar %*\r\n", zig_bin.display()))?;
         (cc, ar)
     };
 
     #[cfg(not(windows))]
     let (cc_path, ar_path) = {
         use std::os::unix::fs::PermissionsExt;
+        let _ = zig_bin;
         let cc = dir.join("zig-wasm-cc");
         let ar = dir.join("zig-wasm-ar");
         fs::write(
             &cc,
-            "#!/usr/bin/env bash\nargs=()\nprev_target=0\nfor a in \"$@\"; do\n  if [ \"$prev_target\" = \"1\" ]; then\n    prev_target=0\n    case \"$a\" in\n      wasm32-unknown-unknown) args+=(\"wasm32-freestanding\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  else\n    case \"$a\" in\n      --target=wasm32-unknown-unknown) args+=(\"-target\" \"wasm32-freestanding\") ;;\n      -target|--target) prev_target=1; args+=(\"-target\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  fi\ndone\nexec zig cc \"${args[@]}\"\n",
+            "#!/usr/bin/env bash\nargs=()\nprev_target=0\nfor a in \"$@\"; do\n  if [ \"$prev_target\" = \"1\" ]; then\n    prev_target=0\n    case \"$a\" in\n      wasm32-unknown-unknown) args+=(\"wasm32-freestanding\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  else\n    case \"$a\" in\n      --target=wasm32-unknown-unknown) args+=(\"-target\" \"wasm32-freestanding\") ;;\n      -target|--target) prev_target=1; args+=(\"-target\") ;;\n      *) args+=(\"$a\") ;;\n    esac\n  fi\ndone\nexec zig cc -fno-sanitize=all \"${args[@]}\"\n",
         )?;
         fs::write(&ar, "#!/usr/bin/env bash\nexec zig ar \"$@\"\n")?;
         fs::set_permissions(&cc, fs::Permissions::from_mode(0o755))?;
@@ -186,7 +262,7 @@ fn create_zig_wasm_shims() -> Result<WasmCToolchain> {
 /// 解析可用的 `wasm32-unknown-unknown` C 工具链：
 /// 1. 若用户显式设置了 `CC_wasm32_unknown_unknown`，尊重用户配置；
 /// 2. 探测 `PATH` 中的 `clang` 是否真正支持 `--target=wasm32-unknown-unknown`；
-/// 3. 若不支持（如 macOS 系统 Apple Clang），自动查找 Homebrew LLVM `clang`/`llvm-ar`；
+/// 3. 若未找到或不支持，自动查找常见安装路径下的 LLVM `clang`/`llvm-ar`（Windows LLVM / VS / Scoop / MSYS2、macOS Homebrew）；
 /// 4. 若仍不可用，自动回退到 `zig cc -target wasm32-freestanding` 与 `zig ar`。
 fn resolve_wasm32_c_toolchain() -> Result<WasmCToolchain> {
     if std::env::var_os("CC_wasm32_unknown_unknown")
@@ -211,10 +287,10 @@ fn resolve_wasm32_c_toolchain() -> Result<WasmCToolchain> {
         });
     }
 
-    if let Some((cc, ar)) = find_homebrew_or_llvm_clang() {
+    if let Some((cc, ar)) = find_llvm_clang() {
         let ar = if ar_already_set { None } else { ar };
         log::info!(
-            "[web-runtime] 系统默认 clang 不支持 wasm32-unknown-unknown，已自动使用 LLVM clang: {} (ar={:?})",
+            "[web-runtime] 已自动使用 LLVM clang: {} (ar={:?})",
             cc.display(),
             ar
         );
@@ -225,20 +301,28 @@ fn resolve_wasm32_c_toolchain() -> Result<WasmCToolchain> {
         });
     }
 
-    if command_exists("zig") {
-        let mut shims = create_zig_wasm_shims()?;
+    if let Some(zig_bin) = find_zig_bin() {
+        let mut shims = create_zig_wasm_shims(&zig_bin)?;
         if ar_already_set {
             shims.ar = None;
         }
         log::info!(
-            "[web-runtime] 未检测到支持 wasm32-unknown-unknown 的 clang（如 macOS Apple Clang），已自动启用 zig cc / zig ar 进行 wasm32 编译"
+            "[web-runtime] 未检测到支持 wasm32-unknown-unknown 的 clang，已自动启用 {} cc / ar 进行 wasm32 编译",
+            zig_bin.display()
         );
         return Ok(shims);
     }
 
+    #[cfg(windows)]
+    let install_hint = "Windows: `winget install LLVM.LLVM` 或 `winget install zig.zig`（也可在 Visual Studio Installer 中勾选 \"C++ Clang tools for Windows\"）";
+    #[cfg(target_os = "macos")]
+    let install_hint = "macOS: `brew install llvm` 或 `brew install zig`（系统自带 Apple Clang 不含 wasm32 后端）";
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    let install_hint = "Linux: 安装 `clang` / `llvm`（如 `sudo apt install clang llvm`）或安装 `zig`";
+
     bail!(
-        "编译 nsh-platform-web (zstd-sys) 到 wasm32-unknown-unknown 需要支持 wasm32 目标的 `clang`（macOS 系统自带 Apple Clang 不含 wasm32 后端）或 `zig`。\n\
-         请安装 LLVM（macOS: `brew install llvm`）或 Zig（`brew install zig`），或通过 CC_wasm32_unknown_unknown / AR_wasm32_unknown_unknown 指定工具链后重试。"
+        "编译 nsh-platform-web (zstd-sys) 到 wasm32-unknown-unknown 需要支持 wasm32 目标的 `clang` 或 `zig`。\n\
+         请安装 LLVM 或 Zig（{install_hint}），或通过 CC_wasm32_unknown_unknown / AR_wasm32_unknown_unknown 指定工具链后重试。"
     );
 }
 
@@ -590,7 +674,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         if !command_exists("zig") {
             return;
         }
-        let toolchain = create_zig_wasm_shims().unwrap();
+        let toolchain = create_zig_wasm_shims(Path::new("zig")).unwrap();
         let cc = toolchain.cc.as_ref().unwrap();
         let ar = toolchain.ar.as_ref().unwrap();
 

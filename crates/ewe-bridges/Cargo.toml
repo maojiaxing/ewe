@@ -11,7 +11,10 @@ sheepcote = [
     "dep:sheepcote-proto",
     "dep:sheepcote-core",
     "dep:sheepcote-runtime",
+    "dep:sheepcote-supervisor",
     "dep:sheepcote-transport",
+    "dep:toml",
+    "dep:ulid",
 ]
 
 [dependencies]
@@ -20,14 +23,15 @@ anyhow.workspace = true
 thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 log.workspace = true
 bytes = "1"
-ulid = "1"
-toml = "0.8"
 async-trait = "0.1"
 
 sheepcote-proto = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, optional = true }
 sheepcote-core = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", optional = true }
-sheepcote-runtime = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["worker"], optional = true }
+sheepcote-runtime = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["worker", "holder"], optional = true }
+sheepcote-supervisor = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["embedded"], optional = true }
 sheepcote-transport = { git = "https://github.com/maojiaxing/sheepcote.git", branch = "main", default-features = false, features = ["websocket-client"], optional = true }
+toml = { version = "0.8", optional = true }
+ulid = { version = "1", optional = true }

@@ -49,7 +49,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "41ac571010bd60765c56085a4f1d412012a9be2663b1a2f2b19b49318653fd0d"
 dependencies = [
  "aes",
- "const-oid",
+ "const-oid 0.10.3",
 ]
 
 [[package]]
@@ -771,6 +771,12 @@ dependencies = [
 
 [[package]]
 name = "const-oid"
+version = "0.9.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2459377285ad874054d797f3ccebf984978aa39129f6eafde5cdc8315b612f8"
+
+[[package]]
+name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
@@ -981,6 +987,22 @@ dependencies = [
 
 [[package]]
 name = "curve25519-dalek"
+version = "4.1.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "97fb8b7c4503de7d6ae7b42ab72a5a59857b4c937ec27a3d4539dba95b5ab2be"
+dependencies = [
+ "cfg-if",
+ "cpufeatures 0.2.17",
+ "curve25519-dalek-derive",
+ "digest 0.10.7",
+ "fiat-crypto 0.2.9",
+ "rustc_version",
+ "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "curve25519-dalek"
 version = "5.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94c1aa5a9b7626ed65ac0cf5ea9d4f1547af89017fbac20bd4de40022fff516f"
@@ -989,7 +1011,7 @@ dependencies = [
  "cpufeatures 0.3.2",
  "curve25519-dalek-derive",
  "digest 0.11.3",
- "fiat-crypto",
+ "fiat-crypto 0.3.0",
  "rand_core 0.10.1",
  "rustc_version",
  "subtle",
@@ -1035,11 +1057,21 @@ checksum = "be1e0bca6c3637f992fc1cc7cbc52a78c1ef6db076dbf1059c4323d6a2048376"
 
 [[package]]
 name = "der"
+version = "0.7.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e7c1832837b905bbfb5101e07cc24c8deddf52f93225eee6ead5f4d63d53ddcb"
+dependencies = [
+ "const-oid 0.9.6",
+ "zeroize",
+]
+
+[[package]]
+name = "der"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a996a108feb8b427a6e12fcf6af4aa83409b79d72c15337d7741368131ee004"
 dependencies = [
- "const-oid",
+ "const-oid 0.10.3",
  "der_derive",
  "pem-rfc7468",
  "zeroize",
@@ -1095,7 +1127,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
 dependencies = [
  "block-buffer 0.12.2",
- "const-oid",
+ "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
 ]
@@ -1171,13 +1203,23 @@ version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b31635845eb6b8be1cc614f7362b617641f5cac177e88da15cc759461c832d53"
 dependencies = [
- "der",
+ "der 0.8.3",
  "digest 0.11.3",
  "elliptic-curve",
  "rfc6979",
- "signature",
- "spki",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
+]
+
+[[package]]
+name = "ed25519"
+version = "2.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "115531babc129696a58c64a4fef0a8bf9e9698629fb97e9e40767d235cfbcd53"
+dependencies = [
+ "pkcs8 0.10.2",
+ "signature 2.2.0",
 ]
 
 [[package]]
@@ -1186,8 +1228,22 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "29fcf32e6c73d1079f83ab4d782de2d81620346a5f38c6237a86a22f8368980a"
 dependencies = [
- "pkcs8",
- "signature",
+ "pkcs8 0.11.0",
+ "signature 3.0.0",
+]
+
+[[package]]
+name = "ed25519-dalek"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "70e796c081cee67dc755e1a36a0a172b897fab85fc3f6bc48307991f64e4eca9"
+dependencies = [
+ "curve25519-dalek 4.1.3",
+ "ed25519 2.2.3",
+ "serde",
+ "sha2 0.10.9",
+ "subtle",
+ "zeroize",
 ]
 
 [[package]]
@@ -1196,12 +1252,12 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ebaa1a2bf1290ab3bfe5a7b771d050ebffab2711c19a81691c683a5144a25de"
 dependencies = [
- "curve25519-dalek",
- "ed25519",
+ "curve25519-dalek 5.1.0",
+ "ed25519 3.0.0",
  "rand_core 0.10.1",
  "serde",
  "sha2 0.11.3",
- "signature",
+ "signature 3.0.0",
  "subtle",
  "zeroize",
 ]
@@ -1226,7 +1282,7 @@ dependencies = [
  "group",
  "hkdf",
  "hybrid-array",
- "pkcs8",
+ "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sec1",
  "subtle",
@@ -1360,7 +1416,7 @@ dependencies = [
  "log",
  "serde",
  "serde_json",
- "sheepcote-holder",
+ "tempfile",
  "tokio",
  "tracing",
 ]
@@ -1379,6 +1435,7 @@ dependencies = [
  "sheepcote-core",
  "sheepcote-proto",
  "sheepcote-runtime",
+ "sheepcote-supervisor",
  "sheepcote-transport",
  "thiserror 2.0.21",
  "tokio",
@@ -1403,9 +1460,11 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
+ "blake3",
  "ewe-core",
  "ewe-shell",
  "flate2",
+ "getrandom 0.3.4",
  "log",
  "notify",
  "nsh-base",
@@ -1415,6 +1474,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-web",
  "nsh-platform-windows",
+ "rustix",
  "serde",
  "serde_json",
  "tokio",
@@ -1434,8 +1494,10 @@ dependencies = [
  "nsh-bundler",
  "nsh-core",
  "nsh-package",
+ "oxc",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "wasm-bindgen",
 ]
@@ -1495,6 +1557,12 @@ dependencies = [
  "rand_core 0.10.1",
  "subtle",
 ]
+
+[[package]]
+name = "fiat-crypto"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "28dea519a9695b9977216879a3ebfddf92f1c08c05d984f8996aecd6ecdc811d"
 
 [[package]]
 name = "fiat-crypto"
@@ -3382,7 +3450,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7686827c80955f275229bb86dc5c94451d30369023d7fa104094325ccaf234"
 dependencies = [
  "base64 0.22.1",
- "ed25519-dalek",
+ "ed25519-dalek 3.0.0",
  "getrandom 0.3.4",
  "serde",
  "serde_json",
@@ -3501,7 +3569,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ebd8fbd07e2ff97a97015f0d066ad8246209da61aa3bfde547dc8a468c3b4b59"
 dependencies = [
  "base64 0.22.1",
- "ed25519-dalek",
+ "ed25519-dalek 3.0.0",
  "flate2",
  "semver",
  "serde",
@@ -4276,7 +4344,7 @@ checksum = "d17b851e6b3e378ab4ecb07fa2ed23f4d15f075735f8fec9fa1e7bdce5f8301f"
 dependencies = [
  "ecdsa",
  "elliptic-curve",
- "fiat-crypto",
+ "fiat-crypto 0.3.0",
  "primefield",
  "primeorder",
  "sha2 0.11.3",
@@ -4529,8 +4597,18 @@ version = "0.8.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6250dd7321adbe93d12b750aee0ced159fd13e77f625edcdf1cb6f83cd99f650"
 dependencies = [
- "der",
- "spki",
+ "der 0.8.3",
+ "spki 0.8.1",
+]
+
+[[package]]
+name = "pkcs8"
+version = "0.10.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f950b2377845cebe5cf8b5165cb3cc1a5e0fa5cfa3e1f7f55707d8fd82e0a7b7"
+dependencies = [
+ "der 0.7.10",
+ "spki 0.7.3",
 ]
 
 [[package]]
@@ -4539,8 +4617,8 @@ version = "0.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "451913da69c775a56034ea8d9003d27ee8948e12443eae7c038ba100a4f21cb7"
 dependencies = [
- "der",
- "spki",
+ "der 0.8.3",
+ "spki 0.8.1",
 ]
 
 [[package]]
@@ -4832,15 +4910,15 @@ dependencies = [
  "brotli",
  "cbc",
  "chacha20poly1305",
- "const-oid",
+ "const-oid 0.10.3",
  "crc32c",
  "crc32fast",
  "cshake",
  "ctr",
  "ctutils",
- "der",
+ "der 0.8.3",
  "ecdsa",
- "ed25519-dalek",
+ "ed25519-dalek 3.0.0",
  "elliptic-curve",
  "flate2",
  "half",
@@ -4858,7 +4936,7 @@ dependencies = [
  "p521",
  "pbkdf2",
  "phf 0.14.0",
- "pkcs8",
+ "pkcs8 0.11.0",
  "quickjs-jit",
  "rand 0.10.5",
  "rsa",
@@ -4868,7 +4946,7 @@ dependencies = [
  "shake",
  "simd-json",
  "simdutf8",
- "spki",
+ "spki 0.8.1",
  "sponge-cursor",
  "tokio",
  "tracing",
@@ -5726,16 +5804,16 @@ version = "0.10.0-rc.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "33405e321e16ef941ca66e254f6904c3aafd3c7ff001fb88bf11c73eb75c2b85"
 dependencies = [
- "const-oid",
+ "const-oid 0.10.3",
  "crypto-bigint",
  "crypto-primes",
  "digest 0.11.3",
  "pkcs1",
- "pkcs8",
+ "pkcs8 0.11.0",
  "rand_core 0.10.1",
  "sha2 0.11.3",
- "signature",
- "spki",
+ "signature 3.0.0",
+ "spki 0.8.1",
  "zeroize",
 ]
 
@@ -5980,7 +6058,7 @@ checksum = "d56d437c2f19203ce5f7122e507831de96f3d2d4d3be5af44a0b0a09d8a80e4d"
 dependencies = [
  "base16ct",
  "ctutils",
- "der",
+ "der 0.8.3",
  "hybrid-array",
  "subtle",
  "zeroize",
@@ -6271,48 +6349,25 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-core"
-version = "0.2.2"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
+version = "0.2.3"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e8af7898f9f4c1cb22f90f27532886a840577266"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
  "serde",
- "serde_json",
  "sheepcote-proto",
+ "sheepcote-supervisor",
  "thiserror 2.0.21",
  "tokio",
- "tokio-util",
  "toml",
  "tracing",
- "windows-sys 0.59.0",
-]
-
-[[package]]
-name = "sheepcote-holder"
-version = "0.2.2"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
-dependencies = [
- "anyhow",
- "bytes",
- "futures",
- "nix 0.29.0",
- "portable-pty",
- "serde",
- "serde_json",
- "sheepcote-core",
- "sheepcote-proto",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
- "tracing",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "sheepcote-proto"
-version = "0.2.2"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
+version = "0.2.3"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e8af7898f9f4c1cb22f90f27532886a840577266"
 dependencies = [
  "bytes",
  "schemars",
@@ -6324,8 +6379,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-runtime"
-version = "0.2.2"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
+version = "0.2.3"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e8af7898f9f4c1cb22f90f27532886a840577266"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6336,6 +6391,7 @@ dependencies = [
  "hex",
  "libghostty-vt",
  "nix 0.29.0",
+ "portable-pty",
  "rand 0.8.8",
  "redb",
  "serde",
@@ -6343,6 +6399,7 @@ dependencies = [
  "sha2 0.10.9",
  "sheepcote-core",
  "sheepcote-proto",
+ "sheepcote-supervisor",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -6352,9 +6409,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "sheepcote-supervisor"
+version = "0.2.3"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e8af7898f9f4c1cb22f90f27532886a840577266"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "base64 0.22.1",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "flate2",
+ "hex",
+ "nix 0.29.0",
+ "rand 0.8.8",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
+ "ulid",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "sheepcote-transport"
-version = "0.2.2"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#7cb16cebd4d278df0bcbb7aa6bb908f334c2f517"
+version = "0.2.3"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e8af7898f9f4c1cb22f90f27532886a840577266"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6410,6 +6493,15 @@ checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
 dependencies = [
  "errno",
  "libc",
+]
+
+[[package]]
+name = "signature"
+version = "2.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77549399552de45a898a580c1b41d445bf730df867cc44e6c0233bbc4b8329de"
+dependencies = [
+ "rand_core 0.6.4",
 ]
 
 [[package]]
@@ -6531,12 +6623,22 @@ dependencies = [
 
 [[package]]
 name = "spki"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d91ed6c858b01f942cd56b37a94b3e0a1798290327d1236e4d9cf4eaca44d29d"
+dependencies = [
+ "base64ct",
+ "der 0.7.10",
+]
+
+[[package]]
+name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7ef958a98b9d5da290cfc78946e9f3e61e1e62a18db0d92cac0b83cc161491a9"
 dependencies = [
  "base64ct",
- "der",
+ "der 0.8.3",
 ]
 
 [[package]]
@@ -6714,6 +6816,19 @@ checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
 dependencies = [
  "filetime",
  "libc",
+]
+
+[[package]]
+name = "tempfile"
+version = "3.27.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
+dependencies = [
+ "fastrand",
+ "getrandom 0.4.4",
+ "once_cell",
+ "rustix",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -8189,7 +8304,7 @@ version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e7e8131a03190127fb2263afc72b322ecadae46b6ff8c6f399ff5d02f5559af6"
 dependencies = [
- "curve25519-dalek",
+ "curve25519-dalek 5.1.0",
  "rand_core 0.10.1",
  "zeroize",
 ]

@@ -88,10 +88,12 @@ function ensureSubscribed(): void {
   if (subscribed) return;
   subscribed = true;
 
-  host.on("v1.theme.changed", (payload: any) => {
-    if (!payload) return;
-    colorsSignal.set(normalizeThemeColors(payload));
-    metaSignal.set(normalizeThemeMeta(payload));
+  queueMicrotask(() => {
+    host.on("v1.theme.changed", (payload: any) => {
+      if (!payload) return;
+      colorsSignal.set(normalizeThemeColors(payload));
+      metaSignal.set(normalizeThemeMeta(payload));
+    });
   });
 
   // 若宿主未通过启动参数预注入首帧主题，则兜底拉取一次当前主题

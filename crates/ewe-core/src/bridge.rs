@@ -61,15 +61,29 @@ pub enum BridgeMode {
     CloudDegraded,
 }
 
+/// 本地节点连接方式解析结果（与 `sheepcote-supervisor` 的 `ResolvedConnectionMode` 对齐）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResolvedConnectionMode {
+    ManagedExternal,
+    EmbeddedLocal,
+}
+
 /// 暴露给 UI / `LiveSnapshotStore` 的桥接连接状态快照
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConnectionSnapshot {
     pub mode: BridgeMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_mode: Option<ResolvedConnectionMode>,
     #[serde(default)]
     pub cloud_url: Option<String>,
     pub endpoint: String,
     #[serde(default)]
     pub machine_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_version: Option<String>,
+    #[serde(default)]
+    pub worker_update_available: bool,
 }
 
 /// 通过 `BridgeStream` 向后端发送的上行帧
@@ -206,6 +220,18 @@ pub trait Bridge: Send + Sync + 'static {
 
     fn mode(&self) -> BridgeMode {
         BridgeMode::LocalOnly
+    }
+
+    fn connection_mode(&self) -> Option<ResolvedConnectionMode> {
+        None
+    }
+
+    fn worker_version(&self) -> Option<String> {
+        None
+    }
+
+    fn worker_update_available(&self) -> bool {
+        false
     }
 
     /// 通用控制面 RPC 调用

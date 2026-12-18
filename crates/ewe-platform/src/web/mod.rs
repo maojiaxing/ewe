@@ -27,6 +27,7 @@ use ewe_core::{
     copy_store::{CopyId, CopyStorage, fnv1a64},
     host::{CommandInvocation, host_events, host_methods, is_host_method_allowed},
 };
+use ewe_shell::devtools::{HostCallOutcome, Observations, Slot, block_path};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -36,6 +37,7 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     services::ServeDir,
@@ -67,6 +69,8 @@ const EMBEDDED_NSH_BROWSER_LOADER_JS: &str =
 const EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/web-bridge.js");
 
+#[cfg(unix)]
+use crate::devtools::preview::{PreviewHub, PreviewReceipt};
 #[derive(Clone)]
 struct WebState {
     ctx: PlatformContext,
@@ -75,6 +79,15 @@ struct WebState {
     required_token: Option<String>,
     copy_storages: Arc<Mutex<HashMap<String, Arc<Mutex<CopyStorage>>>>>,
     runtime_ready_tx: tokio::sync::broadcast::Sender<()>,
+    dev: Option<DevWebState>,
+}
+
+#[derive(Clone)]
+struct DevWebState {
+    addr: SocketAddr,
+    obs: Arc<Mutex<Observations>>,
+    #[cfg(unix)]
+    previews: Arc<PreviewHub>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,7 +132,9 @@ fn is_authorized(
 fn unauthorized_response() -> Response {
     (
         StatusCode::UNAUTHORIZED,
-        Json(json!({ "ok": false, "error": "unauthorized: valid bearer token or ?token= required" })),
+        Json(
+            json!({ "ok": false, "error": "unauthorized: valid bearer token or ?token= required" }),
+        ),
     )
         .into_response()
 }
@@ -151,10 +166,25 @@ pub fn router(
     required_token: Option<String>,
     is_loopback: bool,
 ) -> Router {
-    let mods = WebModRegistry::new(
+    build_router(ctx, web_dir, required_token, is_loopback, None)
+}
+
+fn build_router(
+    ctx: PlatformContext,
+    web_dir: Option<PathBuf>,
+    required_token: Option<String>,
+    is_loopback: bool,
+    dev: Option<DevWebState>,
+) -> Router {
+    let mods = WebModRegistry::with_observations(
         ctx.user_mods_dir.clone(),
         ctx.user_frame_dir.clone(),
-        ctx.cache_dir.clone(),
+        if ctx.dev_defaults {
+            ctx.state_dir.clone()
+        } else {
+            ctx.cache_dir.clone()
+        },
+        dev.as_ref().map(|d| d.obs.clone()),
     );
     mods.start_watcher();
 
@@ -173,6 +203,7 @@ pub fn router(
         required_token,
         copy_storages: Arc::new(Mutex::new(HashMap::new())),
         runtime_ready_tx,
+        dev,
     };
     let base = Router::new()
         .route("/api/health", get(api_health))
@@ -220,7 +251,21 @@ pub async fn serve(
     web_dir: Option<PathBuf>,
     auth_token: Option<String>,
 ) -> Result<()> {
+    serve_with_devtools(addr, ctx, web_dir, auth_token, false).await
+}
+
+pub async fn serve_with_devtools(
+    addr: SocketAddr,
+    ctx: PlatformContext,
+    web_dir: Option<PathBuf>,
+    auth_token: Option<String>,
+    devtools: bool,
+) -> Result<()> {
     let is_loopback = addr.ip().is_loopback();
+    anyhow::ensure!(
+        !devtools || (is_loopback && cfg!(unix)),
+        "DevTools 目前只支持 Unix 本机 Web"
+    );
     let required_token = match auth_token.filter(|t| !t.trim().is_empty()) {
         Some(tok) => Some(tok),
         None if !is_loopback => {
@@ -233,8 +278,36 @@ pub async fn serve(
         None => None,
     };
 
-    let app = router(ctx, web_dir.clone(), required_token.clone(), is_loopback);
     let listener = tokio::net::TcpListener::bind(addr).await?;
+    let addr = listener.local_addr()?;
+    let dev = devtools.then(|| {
+        let obs = Observations::new(ulid::Ulid::new().to_string(), ctx.registry.method_names());
+        DevWebState {
+            addr,
+            obs: Arc::new(Mutex::new(obs)),
+            #[cfg(unix)]
+            previews: Arc::new(PreviewHub::default()),
+        }
+    });
+    #[cfg(unix)]
+    let _server = dev
+        .as_ref()
+        .map(|d| {
+            crate::devtools::start(
+                ctx.clone(),
+                d.obs.clone(),
+                d.previews.clone(),
+                web_dir.clone(),
+            )
+        })
+        .transpose()?;
+    let app = build_router(
+        ctx,
+        web_dir.clone(),
+        required_token.clone(),
+        is_loopback,
+        dev,
+    );
     let token_hint = match &required_token {
         Some(tok) => format!("，浏览器访问链接: http://{addr}/?token={tok}"),
         None => "（仅本机免鉴权）".to_string(),
@@ -273,7 +346,7 @@ async fn serve_mod_frame(State(state): State<WebState>) -> Html<String> {
 /// 2. XDG `cache_dir/nsh-web/`（`ewe web build-runtime` / `upgrade-runtime` 默认输出）
 /// 3. 可执行文件同级 `nsh/` 与 macOS `.app/Contents/Resources/nsh/`（Release 伴随分发）
 /// 4. 当前工作目录 `./assets/web/nsh/`（本地源码构建目录）
-fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
+pub(crate) fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = web_dir {
         dirs.push(d.join("nsh"));
@@ -475,6 +548,7 @@ async fn api_mod_bundle(
                 "name": bundle.name,
                 "version": bundle.version,
                 "fingerprint": bundle.fingerprint,
+                "revision": bundle.revision,
                 "declaredCaps": bundle.declared_caps,
                 "allowedMethods": bundle.allowed_methods,
                 "jsCode": bundle.js_code,
@@ -483,10 +557,8 @@ async fn api_mod_bundle(
             if let Ok(val) = HeaderValue::from_str(&etag) {
                 resp.headers_mut().insert(header::ETAG, val);
             }
-            resp.headers_mut().insert(
-                header::CACHE_CONTROL,
-                HeaderValue::from_static("no-cache"),
-            );
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
             resp
         }
         Err(err) => (
@@ -578,10 +650,65 @@ async fn ws_handler(
     if !is_authorized(state.required_token.as_deref(), &headers, &query) {
         return unauthorized_response();
     }
+    if let Some(dev) = &state.dev {
+        let addr = &dev.addr;
+        let host = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
+        let allowed = host == addr.to_string()
+            || host == format!("localhost:{}", addr.port())
+            || (addr.port() == 80 && (host == addr.ip().to_string() || host == "localhost"));
+        if !allowed || origin != Some(format!("http://{host}").as_str()) {
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    }
     ws.on_upgrade(move |socket| handle_ws(socket, state))
 }
 
+struct WebView {
+    id: String,
+    obs: Arc<Mutex<Observations>>,
+    #[cfg(unix)]
+    previews: Arc<PreviewHub>,
+}
+
+impl Drop for WebView {
+    fn drop(&mut self) {
+        self.obs.lock().unwrap().disconnect(&self.id);
+        #[cfg(unix)]
+        self.previews.disconnect_view(&self.id);
+    }
+}
+
 async fn handle_ws(mut socket: WebSocket, state: WebState) {
+    #[cfg(unix)]
+    let mut preview_rx: Option<tokio::sync::mpsc::Receiver<String>> = None;
+    let view = state.dev.as_ref().map(|dev| {
+        let id = ulid::Ulid::new().to_string();
+        dev.obs.lock().unwrap().connect(&id);
+        #[cfg(unix)]
+        {
+            preview_rx = Some(dev.previews.register_view(&id));
+        }
+        WebView {
+            id,
+            obs: dev.obs.clone(),
+            #[cfg(unix)]
+            previews: dev.previews.clone(),
+        }
+    });
+    if let Some(view) = &view {
+        let hello = json!({"type":"ewe:dev:view","viewId":view.id});
+        if socket
+            .send(Message::Text(hello.to_string().into()))
+            .await
+            .is_err()
+        {
+            return;
+        }
+    }
     let mut state_rx = state.ctx.state_tx.subscribe();
     let mut mod_rx = state.mods.subscribe_reload();
     let mut runtime_ready_rx = state.runtime_ready_tx.subscribe();
@@ -635,11 +762,68 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                     }
                 }
             }
+            preview_msg = async {
+                #[cfg(unix)]
+                {
+                    match &mut preview_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    std::future::pending::<Option<String>>().await
+                }
+            } => {
+                if let Some(text) = preview_msg {
+                    if socket.send(Message::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
+            }
             incoming = socket.recv() => {
                 match incoming {
                     Some(Ok(Message::Text(text))) => {
+                        #[cfg(unix)]
+                        if let Some(view) = &view && text.len() <= 4096
+                            && let Ok(receipt) = serde_json::from_str::<PreviewReceipt>(&text)
+                            && view.previews.receive_receipt(&view.id, receipt)
+                        {
+                            continue;
+                        }
+                        if let Some(view) = &view && text.len() <= 4096
+                            && let Ok(slot) = serde_json::from_str::<Slot>(&text) {
+                            let key = {
+                                let shell = state.ctx.shell.lock().unwrap();
+                                block_path(&shell.active_layout().root, &slot.block_id).map(|(key,_)| key)
+                            };
+                            if key.as_ref() == Some(&slot.mod_key) {
+                                view.obs.lock().unwrap().receive(&view.id, slot);
+                            }
+                            continue;
+                        }
                         if let Ok(req) = serde_json::from_str::<WsCallFrame>(&text) {
-                            let reply = dispatch_ws_call(&state, &req).await;
+                            let started = view.as_ref().map(|_| Instant::now());
+                            let (reply, outcome) = dispatch_ws_call(&state, &req).await;
+                            if let (Some(view), Some(started)) = (&view, started) {
+                                let authored = req
+                                    .copy_id
+                                    .as_deref()
+                                    .filter(|s| !s.is_empty())
+                                    .and_then(|block| {
+                                        let shell = state.ctx.shell.lock().unwrap();
+                                        block_path(&shell.active_layout().root, block)
+                                            .map(|(key, _)| key)
+                                    });
+                                record_ws_call(
+                                    authored.as_deref(),
+                                    &view.obs,
+                                    &view.id,
+                                    &req,
+                                    outcome,
+                                    started.elapsed(),
+                                );
+                            }
                             if socket.send(Message::Text(reply.to_string().into())).await.is_err() {
                                 break;
                             }
@@ -709,37 +893,62 @@ fn get_or_open_copy_storage(
     if let Some(existing) = map.get(&cache_key) {
         return Ok(Arc::clone(existing));
     }
-    let storage = CopyStorage::open(
-        &state.ctx.data_dir,
-        mod_key,
-        &json!({ "copyId": copy_key }),
-    )?;
+    let storage = CopyStorage::open(&state.ctx.data_dir, mod_key, &json!({ "copyId": copy_key }))?;
     let arc = Arc::new(Mutex::new(storage));
     map.insert(cache_key, Arc::clone(&arc));
     Ok(arc)
 }
 
-async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> Value {
+fn record_ws_call(
+    authored: Option<&str>,
+    obs: &Mutex<Observations>,
+    view_id: &str,
+    req: &WsCallFrame,
+    outcome: HostCallOutcome,
+    elapsed: Duration,
+) -> bool {
+    let (Some(block), Some(key)) = (
+        req.copy_id.as_deref().filter(|s| !s.is_empty()),
+        req.mod_key.as_deref().filter(|s| !s.is_empty()),
+    ) else {
+        return false;
+    };
+    if authored != Some(key) {
+        return false;
+    }
+    let elapsed_ms = elapsed.as_millis().min(u64::MAX as u128) as u64;
+    obs.lock()
+        .unwrap()
+        .host_call(view_id, block, key, &req.method, outcome, elapsed_ms)
+}
+
+async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCallOutcome) {
     // 1. 服务端能力白名单二次校验（来自 Mod 自身的 mod.json capabilities）
     if let Some(mod_key) = req.mod_key.as_deref().filter(|s| !s.is_empty()) {
         match state.mods.allowed_methods_for(mod_key).await {
             Ok(allowed) => {
                 if !is_host_method_allowed(&req.method, &allowed) {
-                    return json!({
-                        "type": "nsh:host:reply",
-                        "callId": req.call_id,
-                        "ok": false,
-                        "error": format!("ERR_ACCESS_DENIED: `{}` is not allowed for mod `{}`", req.method, mod_key),
-                    });
+                    return (
+                        json!({
+                            "type": "nsh:host:reply",
+                            "callId": req.call_id,
+                            "ok": false,
+                            "error": format!("ERR_ACCESS_DENIED: `{}` is not allowed for mod `{}`", req.method, mod_key),
+                        }),
+                        HostCallOutcome::Denied,
+                    );
                 }
             }
             Err(err) => {
-                return json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": false,
-                    "error": err.to_string(),
-                });
+                return (
+                    json!({
+                        "type": "nsh:host:reply",
+                        "callId": req.call_id,
+                        "ok": false,
+                        "error": err.to_string(),
+                    }),
+                    HostCallOutcome::Failed,
+                );
             }
         }
     }
@@ -754,12 +963,15 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> Value {
     if req.method == host_methods::SNAPSHOT_READ {
         let topic = req.data["topic"].as_str().unwrap_or("");
         if topic.is_empty() {
-            return json!({
-                "type": "nsh:host:reply",
-                "callId": req.call_id,
-                "ok": false,
-                "error": "missing topic",
-            });
+            return (
+                json!({
+                    "type": "nsh:host:reply",
+                    "callId": req.call_id,
+                    "ok": false,
+                    "error": "missing topic",
+                }),
+                HostCallOutcome::Failed,
+            );
         }
         let val = state
             .ctx
@@ -767,12 +979,15 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> Value {
             .lock()
             .unwrap()
             .read(CopyId(fnv1a64(copy_key.as_bytes())), topic);
-        return json!({
-            "type": "nsh:host:reply",
-            "callId": req.call_id,
-            "ok": true,
-            "data": val,
-        });
+        return (
+            json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": true,
+                "data": val,
+            }),
+            HostCallOutcome::Ok,
+        );
     }
 
     if matches!(
@@ -801,34 +1016,161 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> Value {
             }
         })();
         return match res {
-            Ok(data) => json!({
-                "type": "nsh:host:reply",
-                "callId": req.call_id,
-                "ok": true,
-                "data": data,
-            }),
-            Err(err) => json!({
-                "type": "nsh:host:reply",
-                "callId": req.call_id,
-                "ok": false,
-                "error": err.to_string(),
-            }),
+            Ok(data) => (
+                json!({
+                    "type": "nsh:host:reply",
+                    "callId": req.call_id,
+                    "ok": true,
+                    "data": data,
+                }),
+                HostCallOutcome::Ok,
+            ),
+            Err(err) => (
+                json!({
+                    "type": "nsh:host:reply",
+                    "callId": req.call_id,
+                    "ok": false,
+                    "error": err.to_string(),
+                }),
+                HostCallOutcome::Failed,
+            ),
         };
     }
 
     // 3. 共享 HostRegistry RPC 透传
     match state.ctx.registry.call(&req.method, req.data.clone()).await {
-        Ok(data) => json!({
-            "type": "nsh:host:reply",
-            "callId": req.call_id,
-            "ok": true,
-            "data": data,
-        }),
-        Err(error) => json!({
-            "type": "nsh:host:reply",
-            "callId": req.call_id,
-            "ok": false,
-            "error": error.to_string(),
-        }),
+        Ok(data) => (
+            json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": true,
+                "data": data,
+            }),
+            HostCallOutcome::Ok,
+        ),
+        Err(error) => (
+            json!({
+                "type": "nsh:host:reply",
+                "callId": req.call_id,
+                "ok": false,
+                "error": error.to_string(),
+            }),
+            HostCallOutcome::Failed,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn call_frame(method: &str, mod_key: Option<&str>, copy_id: Option<&str>) -> WsCallFrame {
+        WsCallFrame {
+            call_id: "secret-call-id".into(),
+            method: method.into(),
+            data: json!({ "secret": "do-not-log" }),
+            mod_key: mod_key.map(str::to_owned),
+            copy_id: copy_id.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn ws_call_summary_requires_matching_observed_slot_and_sanitizes_fields() {
+        let obs = Mutex::new(Observations::new(
+            "inst".into(),
+            vec![host_methods::AGENT_ACTIVE_GET.into()],
+        ));
+        {
+            let mut guard = obs.lock().unwrap();
+            guard.connect("v1");
+            let rev = guard.source("panel", "fp1");
+            assert!(guard.built("panel", &rev, "1.0"));
+            let loading: Slot = serde_json::from_value(json!({
+                "type": "ewe:dev:slot", "viewId": "v1", "blockId": "right-sidebar",
+                "modKey": "panel", "revision": rev, "loadId": 1, "state": "loading",
+                "width": 240, "height": 600, "visible": true,
+            }))
+            .unwrap();
+            guard.receive("v1", loading);
+        }
+
+        // 未绑定槽位、布局不匹配、或非观察视图均不记录
+        assert!(!record_ws_call(
+            Some("panel"),
+            &obs,
+            "v1",
+            &call_frame(host_methods::STATE_GET, None, Some("right-sidebar")),
+            HostCallOutcome::Ok,
+            Duration::from_millis(2),
+        ));
+        assert!(!record_ws_call(
+            Some("other"),
+            &obs,
+            "v1",
+            &call_frame(
+                host_methods::STATE_GET,
+                Some("panel"),
+                Some("right-sidebar")
+            ),
+            HostCallOutcome::Ok,
+            Duration::from_millis(2),
+        ));
+        assert!(!record_ws_call(
+            Some("panel"),
+            &obs,
+            "v2",
+            &call_frame(
+                host_methods::STATE_GET,
+                Some("panel"),
+                Some("right-sidebar")
+            ),
+            HostCallOutcome::Ok,
+            Duration::from_millis(2),
+        ));
+
+        // 匹配已观察槽位时记录已知方法、结果与耗时，不泄露参数或 callId
+        assert!(record_ws_call(
+            Some("panel"),
+            &obs,
+            "v1",
+            &call_frame(
+                host_methods::AGENT_ACTIVE_GET,
+                Some("panel"),
+                Some("right-sidebar"),
+            ),
+            HostCallOutcome::Ok,
+            Duration::from_millis(9),
+        ));
+        assert!(record_ws_call(
+            Some("panel"),
+            &obs,
+            "v1",
+            &call_frame("v1.unlisted.secret", Some("panel"), Some("right-sidebar")),
+            HostCallOutcome::Denied,
+            Duration::from_millis(1),
+        ));
+
+        let page = obs
+            .lock()
+            .unwrap()
+            .events("v1", "right-sidebar", "panel", 0);
+        let calls: Vec<&Value> = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["kind"] == "host.call")
+            .collect();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0]["method"], host_methods::AGENT_ACTIVE_GET);
+        assert_eq!(calls[0]["allowed"], true);
+        assert_eq!(calls[0]["status"], "ok");
+        assert_eq!(calls[0]["elapsedMs"], 9);
+        assert_eq!(calls[1]["method"], "unknown");
+        assert_eq!(calls[1]["allowed"], false);
+        assert_eq!(calls[1]["status"], "denied");
+        let serialized = page.to_string();
+        assert!(!serialized.contains("do-not-log"));
+        assert!(!serialized.contains("secret-call-id"));
+        assert!(!serialized.contains("v1.unlisted.secret"));
     }
 }

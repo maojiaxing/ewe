@@ -1,10 +1,14 @@
 //! ewe (/juː/) 跨端宿主统一入口（配置 / 数据 / 状态 / 缓存默认遵循 XDG Base Directory 规范）：
-//! - `ewe [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--worker-state-dir <dir>] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
+//! - `ewe [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
 //!   启动桌面宿主，并可同时在进程内开启 Web 服务供外部访问
-//! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--worker-state-dir <dir>] [--web-dir ./assets/web]`
+//! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-dir ./assets/web]`
 //!   以纯 Web 服务模式运行（缺少或升级 Web WASM 运行时时自动在后台构建并缓存到 XDG `cache_dir/nsh-web/`）
+//! - `ewe web --dev-defaults [--defaults-dir ./defaults]` 直接热加载受信任的仓库源码，使用临时状态与示例数据
 //! - `ewe web build-runtime [--out-dir <dir>] [--debug]`
 //!   CI 发布打包专用入口：显式输出 `nsh.wasm.gz` 与官方浏览器 JS 到指定目录（如 `--out-dir ./assets/web/nsh`）
+
+#[cfg(all(unix, feature = "web"))]
+mod dev;
 
 use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
@@ -41,103 +45,101 @@ async fn wait_shutdown_signal() {
     }
 }
 
-/// 监听父进程持有的 `stdin` 管道 EOF（跨平台：macOS / Linux / Windows）。
-/// 使用独立 OS 线程而非 Tokio blocking 池，避免收到 SIGTERM 提前退出时 `Runtime::drop` 阻塞。
-#[cfg(feature = "bridge-sheepcote")]
-fn spawn_parent_exit_watcher(shutdown_tx: tokio::sync::watch::Sender<bool>, label: &'static str) {
-    let _ = std::thread::Builder::new()
-        .name(format!("ewe-parent-watcher-{label}"))
-        .spawn(move || {
-            use std::io::Read;
-            let mut stdin = std::io::stdin().lock();
-            let mut buf = [0u8; 64];
-            loop {
-                match stdin.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(_) => continue,
-                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
-                    Err(_) => break,
-                }
-            }
-            log::info!("[{label}] 检测到父进程已退出（stdin EOF），触发优雅关闭");
-            let _ = shutdown_tx.send(true);
-        });
-}
-
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-
-    // 隐藏快速路径 1：由 Sheepcote Worker 拉起的 PTY holder 子进程
-    #[cfg(feature = "bridge-sheepcote")]
-    if args.first().map(String::as_str) == Some("--internal-holder") {
-        let state_dir = arg_value(&args, "--state-dir")
-            .map(PathBuf::from)
-            .context("--internal-holder 需要指定 --state-dir <dir>")?;
-        let exit_with_parent = args
-            .iter()
-            .any(|a| a == ewe_bridges::sheepcote::EXIT_WITH_PARENT_FLAG);
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(async move {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            if exit_with_parent {
-                spawn_parent_exit_watcher(shutdown_tx.clone(), "internal-holder");
-            }
-            tokio::spawn(async move {
-                wait_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            if *shutdown_rx.borrow() {
-                return Ok(());
-            }
-            sheepcote_holder::run_holder_daemon(
-                &state_dir,
-                sheepcote_holder::ring::DEFAULT_RING_CAPACITY,
-                shutdown_rx,
+    if args.first().is_some_and(|s| s == "_run-worker") {
+        #[cfg(feature = "bridge-sheepcote")]
+        {
+            env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("info,tracing::span=warn"),
             )
-            .await
-        });
+            .init();
+            let rt = tokio::runtime::Runtime::new()?;
+            return rt.block_on(async move {
+                let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    wait_shutdown_signal().await;
+                    let _ = sd_tx.send(true);
+                });
+                ewe_bridges::sheepcote::run_embedded_worker_cli(&args[1..], sd_rx).await
+            });
+        }
+        #[cfg(not(feature = "bridge-sheepcote"))]
+        anyhow::bail!("当前构建未启用 `bridge-sheepcote` feature");
+    }
+    if args.first().is_some_and(|s| s == "_run-holder") {
+        #[cfg(feature = "bridge-sheepcote")]
+        {
+            env_logger::Builder::from_env(
+                env_logger::Env::default().default_filter_or("info,tracing::span=warn"),
+            )
+            .init();
+            let rt = tokio::runtime::Runtime::new()?;
+            return rt.block_on(async move {
+                let (sd_tx, sd_rx) = tokio::sync::watch::channel(false);
+                tokio::spawn(async move {
+                    wait_shutdown_signal().await;
+                    let _ = sd_tx.send(true);
+                });
+                ewe_bridges::sheepcote::run_embedded_holder_cli(&args[1..], sd_rx).await
+            });
+        }
+        #[cfg(not(feature = "bridge-sheepcote"))]
+        anyhow::bail!("当前构建未启用 `bridge-sheepcote` feature");
+    }
+    if args.first().is_some_and(|s| s == "dev") {
+        #[cfg(all(unix, feature = "web"))]
+        std::process::exit(dev::run(&args[1..]));
+        #[cfg(not(all(unix, feature = "web")))]
+        {
+            println!(r#"{{"error":{{"kind":"unsupported"}}}}"#);
+            std::process::exit(2);
+        }
+    }
+    let dev_defaults = args.iter().any(|a| a == "--dev-defaults");
+    let devtools = dev_defaults || args.iter().any(|a| a == "--devtools");
+    if dev_defaults {
+        anyhow::ensure!(
+            !args.iter().any(|a| matches!(
+                a.as_str(),
+                "--config-dir" | "--data-dir" | "--state-dir" | "--cloud-url" | "--hub-url"
+            )),
+            "--dev-defaults 仅使用仓库源码、临时状态与示例数据，不接受个人配置或 Cloud 参数"
+        );
+    }
+    if devtools {
+        anyhow::ensure!(
+            cfg!(all(unix, feature = "web"))
+                && args.first().is_some_and(|s| s == "web")
+                && !args.get(1).is_some_and(|s| s == "build-runtime"),
+            "DevTools 目前只支持 Unix 上的 ewe web --devtools"
+        );
+        if let Some(raw) = arg_value(&args, "--addr").or_else(|| arg_value(&args, "--web-addr")) {
+            anyhow::ensure!(
+                raw.parse::<SocketAddr>()?.ip().is_loopback(),
+                "DevTools 仅支持 loopback 地址"
+            );
+        }
     }
 
-    // 隐藏快速路径 2：Sheepcote Worker 进程（release 独立守护；非 release 随 ewe 窗口/进程销毁）
-    #[cfg(feature = "bridge-sheepcote")]
-    if args.first().map(String::as_str) == Some("--internal-worker") {
-        let mut log_builder =
-            env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-                "info,rolldown=warn,tracing::span=warn",
-            ));
-        log_builder.init();
-
-        let state_dir = arg_value(&args, "--state-dir")
-            .map(PathBuf::from)
-            .context("--internal-worker 需要指定 --state-dir <dir>")?;
-        let config_path = arg_value(&args, "--config").map(PathBuf::from);
-        let exit_with_parent = args
-            .iter()
-            .any(|a| a == ewe_bridges::sheepcote::EXIT_WITH_PARENT_FLAG);
-        let rt = tokio::runtime::Runtime::new()?;
-        return rt.block_on(async move {
-            let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-            if exit_with_parent {
-                spawn_parent_exit_watcher(shutdown_tx.clone(), "internal-worker");
-            }
-            tokio::spawn(async move {
-                wait_shutdown_signal().await;
-                let _ = shutdown_tx.send(true);
-            });
-            ewe_bridges::sheepcote::run_internal_worker_with_options(
-                &state_dir,
-                config_path.as_deref(),
-                exit_with_parent,
-                shutdown_rx,
-            )
-            .await
-        });
+    if args
+        .first()
+        .is_some_and(|arg| arg.starts_with("--internal-"))
+    {
+        anyhow::bail!("ewe 不再提供内部守护进程入口，请使用 sheepcote supervisor start");
+    }
+    if args
+        .iter()
+        .any(|arg| arg == "--worker-state-dir" || arg.starts_with("--worker-state-dir="))
+    {
+        anyhow::bail!(
+            "Worker 已由 Sheepcote Supervisor 管理，请在 sheepcote.toml 的 [worker] 中设置 state_dir"
+        );
     }
 
-    let mut log_builder =
-        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(
-            "info,rolldown=warn,tracing::span=warn",
-        ));
+    let mut log_builder = env_logger::Builder::from_env(
+        env_logger::Env::default().default_filter_or("info,rolldown=warn,tracing::span=warn"),
+    );
     log_builder.init();
 
     // CI 发布打包专用子命令：显式构建官方 Web WASM 运行时到指定目录
@@ -197,13 +199,33 @@ fn main() -> Result<()> {
     let web_dir = arg_value(&args, "--web-dir").map(PathBuf::from);
     let web_token = arg_value(&args, "--web-token").or_else(|| std::env::var("EWE_WEB_TOKEN").ok());
     let cloud_url = arg_value(&args, "--cloud-url").or_else(|| arg_value(&args, "--hub-url"));
-    let worker_state_dir = arg_value(&args, "--worker-state-dir").map(PathBuf::from);
+    let connection_mode = arg_value(&args, "--connection-mode");
 
     // 统一在入口创建唯一 Tokio Runtime 并进入上下文，消除同步初始化阶段缺少 Reactor 的 panic
     let rt = tokio::runtime::Runtime::new()?;
     let _rt_guard = rt.enter();
 
-    let ctx = AppContext::init(&shipped_dir, paths, cloud_url, worker_state_dir)?;
+    #[cfg(feature = "web")]
+    let _scratch;
+    #[cfg(feature = "web")]
+    let ctx = if dev_defaults {
+        _scratch = tempfile::Builder::new().prefix("ewe-defaults-").tempdir()?;
+        AppContext::init_defaults(&shipped_dir, _scratch.path(), paths.cache_dir)?
+    } else {
+        AppContext::init_with_connection_mode(
+            &shipped_dir,
+            paths,
+            cloud_url,
+            connection_mode.as_deref(),
+        )?
+    };
+    #[cfg(not(feature = "web"))]
+    let ctx = AppContext::init_with_connection_mode(
+        &shipped_dir,
+        paths,
+        cloud_url,
+        connection_mode.as_deref(),
+    )?;
 
     match args.first().map(String::as_str) {
         Some("web") => {
@@ -219,7 +241,7 @@ fn main() -> Result<()> {
                 rt.block_on(async move {
                     ctx.spawn_bridge_projector();
                     let res = tokio::select! {
-                        res = ewe::web::serve(addr, pctx, web_dir, web_token) => res,
+                        res = ewe::web::serve_with_devtools(addr, pctx, web_dir, web_token, devtools) => res,
                         _ = wait_shutdown_signal() => Ok(()),
                     };
                     ctx.shutdown();
