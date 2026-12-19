@@ -8,7 +8,9 @@ use crate::desktop::mod_registry::DesktopModRegistry;
 use ewe_core::host::{CommandInvocation, host_methods};
 use ewe_shell::{
     engine::ShellEngine,
-    layout::{BlockContent, FloatingBlock, LayoutDocument, LayoutNode, NodeSize, PaneFrame, node_id},
+    layout::{
+        BlockContent, FloatingBlock, LayoutDocument, LayoutNode, NodeSize, PaneFrame, node_id,
+    },
     theme::ResolvedTheme,
 };
 use nsh_core::element::{Root, desktop as nsh_desktop};
@@ -25,20 +27,41 @@ struct HostShellState {
     ctx: PlatformContext,
     mods: Arc<DesktopModRegistry>,
     tokio_handle: Handle,
+    devtools: Option<Arc<ewe_devtools::SharedDevTools>>,
 }
 
 static HOST_SHELL_STATE: RwLock<Option<Arc<HostShellState>>> = RwLock::new(None);
 
-/// 构造桌面端原生主窗口的响应式 `Root` 组件。
+/// 校验桌面预览审阅弹窗 URL：仅允许本机 loopback `/__dev/preview.html?ticket=<48位十六进制>`。
+fn is_valid_loopback_preview_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("http://127.0.0.1:") else {
+        return false;
+    };
+    let Some((port_str, tail)) = rest.split_once("/__dev/preview.html?ticket=") else {
+        return false;
+    };
+    let Ok(port) = port_str.parse::<u16>() else {
+        return false;
+    };
+    port > 0
+        && tail.len() == 48
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// 构造桌面端原生主窗口的响应式 `Root` 组件（`devtools` 开启时同步支持 D1 预览审阅弹窗）。
 pub fn build_host_root(
     ctx: PlatformContext,
     mods: Arc<DesktopModRegistry>,
     tokio_handle: Handle,
+    devtools: Option<Arc<ewe_devtools::SharedDevTools>>,
 ) -> Root {
     *HOST_SHELL_STATE.write().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(HostShellState {
         ctx,
         mods,
         tokio_handle,
+        devtools,
     }));
     Root::new::<HostShellComponent>(|| ()).app_id("dev.ewe.desktop")
 }
@@ -186,15 +209,37 @@ impl Component for HostShellComponent {
         let open = signal(true);
         let last_sig = RefCell::new(initial_sig);
 
+        // D1：可选桌面内嵌 WebView 实时预览弹窗状态（WKWebView / WebView2，仅人工审阅，不承载自动化）
+        let initial_review = state
+            .devtools
+            .as_ref()
+            .and_then(|d| d.desktop_review_window())
+            .filter(|w| is_valid_loopback_preview_url(&w.url));
+        let review_open = signal(initial_review.is_some());
+        let review_title = signal(
+            initial_review
+                .as_ref()
+                .map(|w| w.title.clone())
+                .unwrap_or_else(|| "Mod Preview".to_string()),
+        );
+        let review_url = signal(
+            initial_review
+                .as_ref()
+                .map(|w| w.url.clone())
+                .unwrap_or_default(),
+        );
+        let last_review_seq = RefCell::new(initial_review.map(|w| w.open_seq));
+
         nsh_desktop::on_reopen(move || {
             open.set(true);
         });
 
-        // 仅在布局、主题、焦点分屏或 Frame Screen 发生结构性变化时重排宿主树，
+        // 仅在布局、主题、焦点分屏、Frame Screen 或预览审阅弹窗发生变化时更新对应信号，
         // 避免高频流式消息增量导致 Mod 槽位反复卸载/重挂。
         {
             let ctx = state.ctx.clone();
             let mods = Arc::clone(&state.mods);
+            let devtools = state.devtools.clone();
             on_host_event(HOST_REFRESH_EVENT, move |_| {
                 let (next_sig, next_title) = {
                     let guard = ctx.shell.lock().unwrap();
@@ -217,12 +262,33 @@ impl Component for HostShellComponent {
                     *prev = next_sig;
                     version.set(version.get_untracked().wrapping_add(1));
                 }
+                if let Some(dev) = &devtools {
+                    let next_review = dev
+                        .desktop_review_window()
+                        .filter(|w| is_valid_loopback_preview_url(&w.url));
+                    let next_seq = next_review.as_ref().map(|w| w.open_seq);
+                    let mut prev_seq = last_review_seq.borrow_mut();
+                    if *prev_seq != next_seq {
+                        *prev_seq = next_seq;
+                        match next_review {
+                            Some(win) => {
+                                review_title.set(win.title);
+                                review_url.set(win.url);
+                                review_open.set(true);
+                            }
+                            None => {
+                                review_open.set(false);
+                                review_url.set(String::new());
+                            }
+                        }
+                    }
+                }
             });
         }
 
         let shell = Arc::clone(&state.ctx.shell);
         let mods = Arc::clone(&state.mods);
-        nsh_desktop::window()
+        let main_window = nsh_desktop::window()
             .id("main")
             .title(title_sig)
             .default_size(size(px(1280.0), px(820.0)))
@@ -247,7 +313,51 @@ impl Component for HostShellComponent {
                     };
                     render_layout(&doc, &theme, focused.as_deref(), frame.as_deref(), &mods)
                 }))
-            })
+            });
+
+        let Some(devtools_for_popup) = state.devtools.clone() else {
+            return main_window.into_element();
+        };
+
+        let preview_window =
+            nsh_desktop::window()
+                .id("dev-preview")
+                .title(review_title)
+                .default_size(size(px(460.0), px(640.0)))
+                .open(review_open)
+                .on_open_change(move |ev| {
+                    review_open.set(ev.open);
+                    if !ev.open {
+                        devtools_for_popup.close_desktop_review_window();
+                    }
+                })
+                .content(move || {
+                    view()
+                    .size_full()
+                    .flex_col()
+                    .child(
+                        view()
+                            .h(px(28.0))
+                            .px(px(10.0))
+                            .items_center()
+                            .bg(rgb(0x1e2028))
+                            .child(
+                                text("Isolated Mod Preview (Read-only Review · No Production Data)")
+                                    .text_size(px(11.0))
+                                    .text_color(rgb(0xc8cdd8)),
+                            ),
+                    )
+                    .child(
+                        view()
+                            .flex_1()
+                            .min_h(px(0.0))
+                            .child(web_view(review_url).size_full()),
+                    )
+                });
+
+        view()
+            .child(main_window)
+            .child(preview_window)
             .into_element()
     }
 }
@@ -296,17 +406,15 @@ pub fn render_layout(
     active_frame_screen: Option<&str>,
     mods: &DesktopModRegistry,
 ) -> AnyElement {
-    let mut root = apply_bg(view().relative().size_full(), "background", theme).child(
-        render_node(
-            &doc.root,
-            theme,
-            ParentAxis::Column,
-            None,
-            focused_pane_id,
-            true,
-            mods,
-        ),
-    );
+    let mut root = apply_bg(view().relative().size_full(), "background", theme).child(render_node(
+        &doc.root,
+        theme,
+        ParentAxis::Column,
+        None,
+        focused_pane_id,
+        true,
+        mods,
+    ));
 
     for fl in &doc.floating {
         root = root.child(render_floating(fl, theme, mods));
@@ -314,10 +422,10 @@ pub fn render_layout(
 
     if let Some(screen) = active_frame_screen {
         let frame_key = format!("frame/{screen}");
-        let (card_w, card_h) = if screen == "settings" {
-            (900.0, 640.0)
-        } else {
-            (640.0, 480.0)
+        let (card_w, card_h) = match screen {
+            "settings" => (900.0, 640.0),
+            "devtools" => (960.0, 660.0),
+            _ => (640.0, 480.0),
         };
         let mut card = apply_bg(
             view()
@@ -626,4 +734,32 @@ fn render_floating(
     };
 
     slot.into_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_loopback_preview_url;
+
+    #[test]
+    fn preview_popup_url_allows_only_loopback_ticket_route() {
+        let ticket = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert!(is_valid_loopback_preview_url(&format!(
+            "http://127.0.0.1:8080/__dev/preview.html?ticket={ticket}"
+        )));
+        assert!(!is_valid_loopback_preview_url(&format!(
+            "https://127.0.0.1:8080/__dev/preview.html?ticket={ticket}"
+        )));
+        assert!(!is_valid_loopback_preview_url(&format!(
+            "http://example.com:8080/__dev/preview.html?ticket={ticket}"
+        )));
+        assert!(!is_valid_loopback_preview_url(
+            "http://127.0.0.1:8080/__dev/preview.html?ticket=short"
+        ));
+        assert!(!is_valid_loopback_preview_url(&format!(
+            "http://127.0.0.1:8080/api/state?ticket={ticket}"
+        )));
+        assert!(!is_valid_loopback_preview_url(&format!(
+            "http://127.0.0.1:0/__dev/preview.html?ticket={ticket}"
+        )));
+    }
 }

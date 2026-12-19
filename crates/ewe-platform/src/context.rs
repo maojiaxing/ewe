@@ -1,13 +1,8 @@
 //! 平台宿主运行时上下文（解耦 `ewe-platform` 与根二进制装配层 `bootstrap`）。
 
 use ewe_core::{
-    agent::AgentManager,
-    bot::BotStore,
-    bridge::ConnectionSnapshot,
-    copy_store::CopyCommandRouter,
-    host::HostRegistry,
-    project::ProjectStore,
-    snapshot::LiveSnapshotStore,
+    agent::AgentManager, bot::BotStore, bridge::ConnectionSnapshot, copy_store::CopyCommandRouter,
+    host::HostRegistry, project::ProjectStore, snapshot::LiveSnapshotStore,
     terminal::TerminalManager,
 };
 use ewe_shell::{engine::ShellEngine, paths::EwePaths};
@@ -45,5 +40,23 @@ impl PlatformContext {
     /// 通知桌面端与所有已连接的 Web 客户端刷新状态
     pub fn notify_state_changed(&self) {
         let _ = self.state_tx.send(());
+    }
+
+    /// 构造供独立 `ewe-devtools` crate 使用的最小宿主上下文视图。
+    #[cfg(any(feature = "web", feature = "desktop"))]
+    pub fn dev_context(&self) -> ewe_devtools::DevContext {
+        ewe_devtools::DevContext {
+            shell: Arc::clone(&self.shell),
+            agents: Arc::clone(&self.agents),
+            registry: Arc::clone(&self.registry),
+            dev_defaults: self.dev_defaults,
+            config_dir: self.config_dir.clone(),
+            data_dir: self.data_dir.clone(),
+            state_dir: self.state_dir.clone(),
+            cache_dir: self.cache_dir.clone(),
+            user_mods_dir: self.user_mods_dir.clone(),
+            user_frame_dir: self.user_frame_dir.clone(),
+            state_tx: self.state_tx.clone(),
+        }
     }
 }

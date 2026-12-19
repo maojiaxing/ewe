@@ -1,5 +1,8 @@
 //! 只连接已有端点；不要在这里初始化 AppContext、日志、配置或 Worker。
-use ewe_platform::devtools::ipc;
+#[path = "dev_mcp.rs"]
+mod mcp;
+
+use ewe_devtools::inspect_socket as ipc;
 use ipc::Connection;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -8,7 +11,104 @@ use tokio::time::timeout;
 
 type Result<T> = std::result::Result<T, String>;
 
+pub(super) struct InvokeError {
+    pub kind: String,
+    pub operation_id: Option<String>,
+}
+
+impl From<String> for InvokeError {
+    fn from(kind: String) -> Self {
+        Self {
+            kind,
+            operation_id: None,
+        }
+    }
+}
+
+impl From<&str> for InvokeError {
+    fn from(kind: &str) -> Self {
+        Self::from(kind.to_owned())
+    }
+}
+
+fn parse_mcp_target(args: &[String]) -> Option<Result<(Option<&str>, Option<&str>)>> {
+    let mut instance = None;
+    let mut view = None;
+    let mut words = Vec::new();
+    let mut bad = false;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(word) = iter.next() {
+        match word {
+            "--instance" if instance.is_none() => match iter.next() {
+                Some(v) => instance = Some(v),
+                None => bad = true,
+            },
+            "--view" if view.is_none() => match iter.next() {
+                Some(v) => view = Some(v),
+                None => bad = true,
+            },
+            x if x.starts_with('-') => {
+                bad = true;
+                if matches!(
+                    x,
+                    "--draft"
+                        | "--revision"
+                        | "--preview"
+                        | "--name"
+                        | "--operation-id"
+                        | "--block"
+                        | "--scope"
+                        | "--mod"
+                        | "--since"
+                        | "--test-id"
+                        | "--text"
+                        | "--expected-text"
+                        | "--state"
+                        | "--delta-y"
+                        | "--timeout-ms"
+                        | "--max-depth"
+                        | "--max-nodes"
+                        | "--run"
+                        | "--code"
+                        | "--artifact"
+                        | "--offset"
+                        | "--limit"
+                ) {
+                    let _ = iter.next();
+                }
+            }
+            x => words.push(x),
+        }
+    }
+    if words.as_slice() != ["mcp"] {
+        return None;
+    }
+    if bad {
+        Some(Err("invalid_params".into()))
+    } else {
+        Some(Ok((instance, view)))
+    }
+}
+
 pub fn run(args: &[String]) -> i32 {
+    if let Some(target) = parse_mcp_target(args) {
+        let (instance, view) = match target {
+            Ok(pair) => pair,
+            Err(kind) => {
+                eprintln!("{}", json!({"error":{"kind":kind}}));
+                return 2;
+            }
+        };
+        let status = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ())
+            .and_then(|rt| {
+                rt.block_on(mcp::serve_stdio(instance, view))
+                    .map_err(|_| ())
+            });
+        return if status.is_ok() { 0 } else { 2 };
+    }
     let result = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -16,7 +116,7 @@ pub fn run(args: &[String]) -> i32 {
         .and_then(|rt| rt.block_on(execute(args)));
     let (value, code) = match result {
         Ok(data) if data["status"] == "failed" => (data, 1),
-        Ok(data) if data["status"] == "stale" => (data, 4),
+        Ok(data) if matches!(data["status"].as_str(), Some("stale" | "timeout")) => (data, 4),
         Ok(data) => (data, 0),
         Err(kind) => {
             let code = match kind.as_str() {
@@ -43,6 +143,12 @@ async fn call(stream: &mut Connection, id: u32, method: &str, params: Value) -> 
         65
     } else if method == "dev.build.check" {
         60
+    } else if method == "dev.verify.run" {
+        40
+    } else if method == "dev.ui.capture" {
+        30
+    } else if method == "dev.ui.interact" {
+        15
     } else {
         5
     };
@@ -137,6 +243,70 @@ async fn execute(args: &[String]) -> Result<Value> {
                         .ok_or("invalid_params")?
                 )
             }
+            "--test-id" if p["testId"].is_null() => {
+                p["testId"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--text" if p["text"].is_null() => {
+                p["text"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--expected-text" if p["expectedText"].is_null() => {
+                p["expectedText"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--state" if p["state"].is_null() => {
+                p["state"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--delta-y" if p["deltaY"].is_null() => {
+                p["deltaY"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<f64>().ok())
+                        .filter(|n| n.is_finite())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--timeout-ms" if p["timeoutMs"].is_null() => {
+                p["timeoutMs"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--max-depth" if p["maxDepth"].is_null() => {
+                p["maxDepth"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--max-nodes" if p["maxNodes"].is_null() => {
+                p["maxNodes"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--run" if p["runId"].is_null() => {
+                p["runId"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--code" if p["code"].is_null() => {
+                p["code"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--artifact" if p["artifactId"].is_null() => {
+                p["artifactId"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--offset" if p["offset"].is_null() => {
+                p["offset"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--limit" if p["limit"].is_null() => {
+                p["limit"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
             x if x.starts_with('-') => return Err("invalid_params".into()),
             x => words.push(x),
         }
@@ -146,7 +316,12 @@ async fn execute(args: &[String]) -> Result<Value> {
         ["pair"]
             if matches!(
                 p["scope"].as_str(),
-                Some("inspect" | "inspect,draft" | "inspect,draft,preview")
+                Some(
+                    "inspect"
+                        | "inspect,draft"
+                        | "inspect,draft,preview"
+                        | "inspect,draft,preview,capture"
+                )
             ) && p["blockId"].is_string() =>
         {
             ("dev.pair", &["scope", "blockId"])
@@ -170,20 +345,60 @@ async fn execute(args: &[String]) -> Result<Value> {
             ("dev.draft.discard", &["draftId", "operationId"])
         }
         ["check"] if p["draftId"].is_string() => ("dev.build.check", &["draftId", "operationId"]),
-        ["preview", "open"] if p["draftId"].is_string() && p["revision"].is_string() => (
-            "dev.preview.open",
-            &["draftId", "revision", "operationId"],
-        ),
+        ["preview", "open"] if p["draftId"].is_string() && p["revision"].is_string() => {
+            ("dev.preview.open", &["draftId", "revision", "operationId"])
+        }
         ["preview", "status"] if p["previewId"].is_string() => {
             ("dev.preview.status", &["previewId"])
         }
         ["preview", "close"] if p["previewId"].is_string() => {
             ("dev.preview.close", &["previewId", "operationId"])
         }
-        ["fixture", "apply"] if p["previewId"].is_string() && p["name"].is_string() => (
-            "dev.fixture.apply",
-            &["previewId", "name", "operationId"],
+        ["fixture", "apply"] if p["previewId"].is_string() && p["name"].is_string() => {
+            ("dev.fixture.apply", &["previewId", "name", "operationId"])
+        }
+        ["ui", "tree"] if p["previewId"].is_string() => {
+            ("dev.ui.tree", &["previewId", "maxDepth", "maxNodes"])
+        }
+        ["ui", "get"] if p["previewId"].is_string() && p["testId"].is_string() => {
+            ("dev.ui.query", &["previewId", "testId"])
+        }
+        ["ui", action @ ("click" | "input" | "scroll" | "wait")]
+            if p["previewId"].is_string() && p["testId"].is_string() =>
+        {
+            p["action"] = json!(action);
+            (
+                "dev.ui.interact",
+                match *action {
+                    "click" => &["previewId", "action", "testId", "operationId"][..],
+                    "input" => &["previewId", "action", "testId", "text", "operationId"][..],
+                    "scroll" => &["previewId", "action", "testId", "deltaY", "operationId"][..],
+                    "wait" => &[
+                        "previewId",
+                        "action",
+                        "testId",
+                        "state",
+                        "expectedText",
+                        "timeoutMs",
+                        "operationId",
+                    ][..],
+                    _ => unreachable!(),
+                },
+            )
+        }
+        ["screenshot"] if p["previewId"].is_string() => ("dev.ui.capture", &["previewId"]),
+        ["artifact", "read"] if p["artifactId"].is_string() => {
+            ("dev.artifact.read", &["artifactId", "offset", "limit"])
+        }
+        ["verify"] if p["previewId"].is_string() => {
+            ("dev.verify.run", &["previewId", "operationId"])
+        }
+        ["verify", "status"] if p["runId"].is_string() => ("dev.verify.status", &["runId"]),
+        ["activate", "request"] if p["draftId"].is_string() && p["revision"].is_string() => (
+            "dev.activation.request",
+            &["draftId", "revision", "operationId"],
         ),
+        ["activate", "status"] if p["code"].is_string() => ("dev.activation.status", &["code"]),
         _ => return Err("invalid_params".into()),
     };
     if (follow && method != "dev.events.subscribe")
@@ -194,11 +409,82 @@ async fn execute(args: &[String]) -> Result<Value> {
     {
         return Err("invalid_params".into());
     }
+    invoke(
+        instance,
+        view,
+        method,
+        p,
+        keys,
+        follow,
+        true,
+        AuthMode::HumanCli,
+    )
+    .await
+    .map_err(|err| err.kind)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AuthMode {
+    HumanCli,
+    AgentHandle,
+}
+
+fn load_agent_handle_target() -> std::result::Result<(String, String, String), InvokeError> {
+    let path = std::env::var_os(ipc::AGENT_HANDLE_ENV)
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| InvokeError::from("denied"))?;
+    let val = ipc::read_agent_handle(Path::new(&path)).map_err(|_| InvokeError::from("denied"))?;
+    let instance_id = val["instanceId"]
+        .as_str()
+        .ok_or_else(|| InvokeError::from("denied"))?
+        .to_owned();
+    let view_id = val["viewId"]
+        .as_str()
+        .ok_or_else(|| InvokeError::from("denied"))?
+        .to_owned();
+    let token = val["token"]
+        .as_str()
+        .ok_or_else(|| InvokeError::from("denied"))?
+        .to_owned();
+    Ok((instance_id, view_id, token))
+}
+
+pub(super) async fn invoke(
+    instance: Option<&str>,
+    view: Option<&str>,
+    method: &str,
+    mut p: Value,
+    keys: &[&str],
+    follow: bool,
+    cli_stderr: bool,
+    auth_mode: AuthMode,
+) -> std::result::Result<Value, InvokeError> {
+    // 若已传入 Agent 会话句柄，先解析并用于定向路由；未传句柄时仍先探测本机宿主，
+    // 无实例返回 `not_running`，有实例再在鉴权阶段拒绝（`denied`），且绝不回退人类 CLI token。
+    let agent_binding = if auth_mode == AuthMode::AgentHandle && method != "dev.hello" {
+        if std::env::var_os(ipc::AGENT_HANDLE_ENV).is_some_and(|v| !v.is_empty()) {
+            let (h_instance, h_view, h_token) = load_agent_handle_target()?;
+            if instance.is_some_and(|v| v != h_instance) || view.is_some_and(|v| v != h_view) {
+                return Err("denied".into());
+            }
+            Some((h_instance, h_view, h_token))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let effective_instance = agent_binding
+        .as_ref()
+        .map(|(i, _, _)| i.as_str())
+        .or(instance);
+    let effective_view = agent_binding.as_ref().map(|(_, v, _)| v.as_str()).or(view);
+
     let dir = ipc::runtime_dir(false).map_err(|_| "denied")?;
     let mut hosts = Vec::new();
     let mut selected = None;
     for id in ipc::instances(&dir).map_err(|_| "denied")? {
-        if instance.is_some_and(|v| v != id) {
+        if effective_instance.is_some_and(|v| v != id) {
             continue;
         }
         match hello(&dir, &id).await {
@@ -207,7 +493,7 @@ async fn execute(args: &[String]) -> Result<Value> {
                 selected = Some(stream);
             }
             Err(err) if err == "not_running" => {}
-            Err(err) => return Err(err),
+            Err(err) => return Err(err.into()),
         }
     }
     if method == "dev.hello" {
@@ -220,7 +506,7 @@ async fn execute(args: &[String]) -> Result<Value> {
     };
     let id = info["instanceId"].as_str().ok_or("protocol_error")?;
     let views = info["views"].as_array().ok_or("protocol_error")?;
-    let view = match (view, views.as_slice()) {
+    let view = match (effective_view, views.as_slice()) {
         (Some(v), _) if views.iter().any(|s| s == v) => v,
         (Some(_), _) | (_, []) => return Err("target_unavailable".into()),
         (None, [v]) => v.as_str().ok_or("protocol_error")?,
@@ -229,6 +515,9 @@ async fn execute(args: &[String]) -> Result<Value> {
     p["viewId"] = json!(view);
     let mut stream = selected.ok_or("not_running")?;
     if method == "dev.pair" {
+        if auth_mode == AuthMode::AgentHandle {
+            return Err("denied".into());
+        }
         let mut result = call(&mut stream, 2, method, p).await?;
         let token = result
             .as_object_mut()
@@ -238,7 +527,13 @@ async fn execute(args: &[String]) -> Result<Value> {
             .map_err(|_| "denied")?;
         return Ok(result);
     }
-    let token = ipc::token(&dir, id, view).map_err(|_| "denied")?;
+    let token = match auth_mode {
+        AuthMode::AgentHandle => match &agent_binding {
+            Some((_, _, t)) => t.clone(),
+            None => return Err("denied".into()),
+        },
+        AuthMode::HumanCli => ipc::token(&dir, id, view).map_err(|_| "denied")?,
+    };
     call(
         &mut stream,
         2,
@@ -265,16 +560,23 @@ async fn execute(args: &[String]) -> Result<Value> {
             }
         }
     }
-    let operation = p.get("operationId").cloned();
-    let mut result = call(&mut stream, 3, method, p).await.inspect_err(|_| {
-        if let Some(id) = &operation {
+    let operation = p
+        .get("operationId")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut result = call(&mut stream, 3, method, p).await.map_err(|kind| {
+        if cli_stderr && let Some(id) = &operation {
             eprintln!("操作 ID：{id}，请先核对状态，再决定是否用 --operation-id 重试。");
+        }
+        InvokeError {
+            kind,
+            operation_id: operation.clone(),
         }
     })?;
     if let Some(id) = operation {
-        result["operationId"] = id;
+        result["operationId"] = json!(id);
     }
-    if method == "dev.unpair" {
+    if method == "dev.unpair" && auth_mode == AuthMode::HumanCli {
         ipc::forget(&dir, id, view).map_err(|_| "denied")?;
     }
     Ok(result)

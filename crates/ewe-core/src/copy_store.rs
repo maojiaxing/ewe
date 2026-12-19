@@ -14,6 +14,7 @@ const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
 const FNV_PRIME: u64 = 0x100000001b3;
 
 static COPY_SEQ: AtomicU64 = AtomicU64::new(1);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CopyId(pub u64);
@@ -29,13 +30,16 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
-        ".{}.tmp-{}",
+        ".{}.tmp-{}-{}",
         path.file_name().and_then(|s| s.to_str()).unwrap_or("file"),
-        std::process::id()
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed),
     );
     let tmp_path = path.with_file_name(tmp_name);
-    fs::write(&tmp_path, content)?;
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::write(&tmp_path, content).and_then(|_| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(())
 }
 
@@ -82,12 +86,33 @@ pub fn props_hash(props: &Value) -> Option<String> {
 
 /// 计算副本专属持久化文件路径：`data/<mod>/store.json` 或 `data/<mod>/store-<hash>.json`。
 pub fn copy_store_path(data_dir: &Path, mod_name: &str, props: &Value) -> PathBuf {
-    let safe_mod = mod_name.replace(['/', '\\'], "-");
+    let raw = mod_name.trim().replace(['/', '\\', '\0'], "-");
+    let safe_mod = if raw.is_empty() || raw == "." || raw == ".." || raw.starts_with('.') {
+        format!("mod-{:016x}", fnv1a64(mod_name.as_bytes()))
+    } else {
+        raw
+    };
     let file_name = match props_hash(props) {
         Some(h) => format!("store-{h}.json"),
         None => "store.json".to_string(),
     };
     data_dir.join("mods-data").join(safe_mod).join(file_name)
+}
+
+pub fn backup_corrupt_file(path: &Path) -> Option<PathBuf> {
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("data");
+    let backup = path.with_file_name(format!(
+        "{name}.corrupt.{ts}-{}",
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    match fs::rename(path, &backup) {
+        Ok(()) => Some(backup),
+        Err(_) => None,
+    }
 }
 
 /// 单个 Mod 副本专属的隔离 KV 存储。
@@ -103,7 +128,18 @@ impl CopyStorage {
         let values = if path.exists() {
             let raw = fs::read_to_string(&path)
                 .with_context(|| format!("读取副本存储失败: {}", path.display()))?;
-            serde_json::from_str(&raw).unwrap_or_default()
+            match serde_json::from_str(&raw) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    let backup = backup_corrupt_file(&path);
+                    log::error!(
+                        "[copy-store] 解析 {} 失败 ({err})，已备份至 {:?}",
+                        path.display(),
+                        backup
+                    );
+                    HashMap::new()
+                }
+            }
         } else {
             HashMap::new()
         };
@@ -225,5 +261,65 @@ mod tests {
         assert!(!router.send_to(c2, json!("focus")));
         assert_eq!(router.next_command(c1), Some(json!("focus")));
         assert_eq!(router.next_command(c2), None);
+    }
+
+    #[test]
+    fn copy_store_path_blocks_traversal_and_backs_up_corrupt_json() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-copy-store-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let escaped = copy_store_path(&base, "..", &Value::Null);
+        assert!(escaped.starts_with(base.join("mods-data")));
+        assert_ne!(escaped, base.join("store.json"));
+
+        let path = copy_store_path(&base, "chatbox", &Value::Null);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{not valid json").unwrap();
+
+        let mut storage = CopyStorage::open(&base, "chatbox", &Value::Null).unwrap();
+        assert_eq!(storage.get("k"), None);
+        let has_backup = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "expected corrupt backup file");
+
+        storage.set("k", json!(1)).unwrap();
+        assert_eq!(
+            CopyStorage::open(&base, "chatbox", &Value::Null)
+                .unwrap()
+                .get("k"),
+            Some(json!(1))
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn write_atomic_handles_concurrent_writers() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-atomic-test-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let target = base.join("state.json");
+        let handles: Vec<_> = (0..4)
+            .map(|t| {
+                let p = target.clone();
+                std::thread::spawn(move || {
+                    for i in 0..20 {
+                        write_atomic(&p, format!(r#"{{"t":{t},"i":{i}}}"#).as_bytes()).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let raw = fs::read_to_string(&target).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        assert!(parsed.is_object());
+        let _ = fs::remove_dir_all(&base);
     }
 }

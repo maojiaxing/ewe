@@ -38,14 +38,14 @@ impl EwePaths {
     {
         let home = resolve_home(&get_env);
 
-        let config_base = xdg_abs_dir(&get_env, "XDG_CONFIG_HOME")
-            .unwrap_or_else(|| home.join(".config"));
+        let config_base =
+            xdg_abs_dir(&get_env, "XDG_CONFIG_HOME").unwrap_or_else(|| home.join(".config"));
         let data_base = xdg_abs_dir(&get_env, "XDG_DATA_HOME")
             .unwrap_or_else(|| home.join(".local").join("share"));
         let state_base = xdg_abs_dir(&get_env, "XDG_STATE_HOME")
             .unwrap_or_else(|| home.join(".local").join("state"));
-        let cache_base = xdg_abs_dir(&get_env, "XDG_CACHE_HOME")
-            .unwrap_or_else(|| home.join(".cache"));
+        let cache_base =
+            xdg_abs_dir(&get_env, "XDG_CACHE_HOME").unwrap_or_else(|| home.join(".cache"));
 
         Self {
             config_dir: config_base.join(APP_DIR_NAME),
@@ -158,9 +158,7 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
     if settings_src.is_file() {
         if !settings_dst.exists() || is_legacy_demo_settings(&settings_dst) {
             if settings_dst.exists() {
-                log::info!(
-                    "[config-migrate] 检测到旧版实验性 settings.json，已升级为新版默认配置"
-                );
+                log::info!("[config-migrate] 检测到旧版实验性 settings.json，已升级为新版默认配置");
             }
             fs::copy(&settings_src, &settings_dst).with_context(|| {
                 format!(
@@ -211,7 +209,11 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
                     let dst = dst_dir.join(name);
                     if !dst.exists() {
                         fs::copy(&path, &dst).with_context(|| {
-                            format!("初始化默认目录失败: {} -> {}", path.display(), dst.display())
+                            format!(
+                                "初始化默认目录失败: {} -> {}",
+                                path.display(),
+                                dst.display()
+                            )
                         })?;
                     }
                 }
@@ -306,10 +308,7 @@ fn is_legacy_demo_settings(path: &Path) -> bool {
         .get("focus")
         .and_then(|v| v.get("dimUnfocused"))
         .is_some();
-    let has_demo_density = layouts
-        .get("main")
-        .and_then(|v| v.get("density"))
-        .is_some();
+    let has_demo_density = layouts.get("main").and_then(|v| v.get("density")).is_some();
     has_demo_focus && has_demo_density
 }
 
@@ -407,8 +406,16 @@ mod tests {
         fs::create_dir_all(shipped.join("themes")).unwrap();
         fs::write(shipped.join("settings.json"), r#"{"appearance":"light"}"#).unwrap();
         fs::write(shipped.join("keys.json"), r#"{"global":{}}"#).unwrap();
-        fs::write(shipped.join("layouts").join("main.json"), r#"{"name":"main"}"#).unwrap();
-        fs::write(shipped.join("themes").join("light.json"), r##"{"background":"#fcfcfb"}"##).unwrap();
+        fs::write(
+            shipped.join("layouts").join("main.json"),
+            r#"{"name":"main"}"#,
+        )
+        .unwrap();
+        fs::write(
+            shipped.join("themes").join("light.json"),
+            r##"{"background":"#fcfcfb"}"##,
+        )
+        .unwrap();
 
         // 预先写入用户的自定义 settings.json
         fs::write(config.join("settings.json"), r#"{"appearance":"dark"}"#).unwrap();
@@ -435,8 +442,16 @@ mod tests {
         fs::create_dir_all(shipped.join("layouts")).unwrap();
         fs::create_dir_all(config.join("layouts")).unwrap();
 
-        fs::write(shipped.join("settings.json"), r#"{"appearance":"dark","layouts":{"main":{"compactSidebar":false}}}"#).unwrap();
-        fs::write(shipped.join("keys.json"), r#"{"global":{"mod+k":["frame.open",{"screen":"search"}]}}"#).unwrap();
+        fs::write(
+            shipped.join("settings.json"),
+            r#"{"appearance":"dark","layouts":{"main":{"compactSidebar":false}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            shipped.join("keys.json"),
+            r#"{"global":{"mod+k":["frame.open",{"screen":"search"}]}}"#,
+        )
+        .unwrap();
         fs::write(
             shipped.join("layouts/main.json"),
             r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"sidebar","content":{"mod":"sidebar"}},{"type":"block","id":"chatbox","content":{"mod":"chatbox"}}]}}"#,
@@ -467,9 +482,21 @@ mod tests {
 
         seed_config_from_defaults(&shipped, &config).unwrap();
 
-        assert!(fs::read_to_string(config.join("settings.json")).unwrap().contains("\"dark\""));
-        assert!(fs::read_to_string(config.join("keys.json")).unwrap().contains("\"mod+k\""));
-        assert!(fs::read_to_string(config.join("layouts/main.json")).unwrap().contains("\"chatbox\""));
+        assert!(
+            fs::read_to_string(config.join("settings.json"))
+                .unwrap()
+                .contains("\"dark\"")
+        );
+        assert!(
+            fs::read_to_string(config.join("keys.json"))
+                .unwrap()
+                .contains("\"mod+k\"")
+        );
+        assert!(
+            fs::read_to_string(config.join("layouts/main.json"))
+                .unwrap()
+                .contains("\"chatbox\"")
+        );
         assert!(!config.join("layouts/focus.json").exists());
 
         let _ = fs::remove_dir_all(&shipped);

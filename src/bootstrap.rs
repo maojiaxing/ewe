@@ -153,6 +153,22 @@ impl AppContext {
             frame_dir
         };
 
+        if !dev_defaults {
+            #[cfg(any(feature = "web", feature = "desktop"))]
+            match ewe_devtools::recover_pending_activation(&state_dir, &config_dir) {
+                ewe_devtools::RecoveryOutcome::None => {}
+                ewe_devtools::RecoveryOutcome::Cleaned => {
+                    log::info!("[devtools-recovery] 已清理上次中断的未决启用产物，恢复原布局");
+                }
+                ewe_devtools::RecoveryOutcome::Busy => {
+                    log::warn!("[devtools-recovery] 配置根目录存在活跃启用写锁，跳过自动恢复");
+                }
+                ewe_devtools::RecoveryOutcome::RecoveryRequired(reason) => {
+                    log::warn!("[devtools-recovery] 停止自动恢复，请人工核对: {reason}");
+                }
+            }
+        }
+
         // 2. 初始化共享状态存储与跨端 UI 壳层（ewe-shell）
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let command_router = Arc::new(Mutex::new(CopyCommandRouter::new()));

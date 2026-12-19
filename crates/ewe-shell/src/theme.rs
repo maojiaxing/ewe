@@ -368,10 +368,22 @@ pub fn builtin_themes() -> HashMap<String, ThemeFile> {
             selection: "#f7e5dd".into(),
             cursor: Some("#c6613f".into()),
             ansi: [
-                "#20201f".into(), "#d03b3b".into(), "#199e70".into(), "#b8730a".into(),
-                "#2a78d6".into(), "#7161e0".into(), "#1d8a7a".into(), "#6d6b67".into(),
-                "#898781".into(), "#e05252".into(), "#22b07d".into(), "#d97757".into(),
-                "#4a90e2".into(), "#907ee8".into(), "#2ca894".into(), "#0b0b0b".into(),
+                "#20201f".into(),
+                "#d03b3b".into(),
+                "#199e70".into(),
+                "#b8730a".into(),
+                "#2a78d6".into(),
+                "#7161e0".into(),
+                "#1d8a7a".into(),
+                "#6d6b67".into(),
+                "#898781".into(),
+                "#e05252".into(),
+                "#22b07d".into(),
+                "#d97757".into(),
+                "#4a90e2".into(),
+                "#907ee8".into(),
+                "#2ca894".into(),
+                "#0b0b0b".into(),
             ],
             colors: HashMap::from([
                 ("canvas".into(), "#f3f3f0".into()),
@@ -406,10 +418,22 @@ pub fn builtin_themes() -> HashMap<String, ThemeFile> {
             selection: "#3a261f".into(),
             cursor: Some("#d97757".into()),
             ansi: [
-                "#1a1a19".into(), "#e05a5a".into(), "#34b887".into(), "#e8a848".into(),
-                "#6da7ec".into(), "#9688eb".into(), "#4ec4b2".into(), "#c3c2b7".into(),
-                "#6d6b67".into(), "#f08080".into(), "#5fd4a7".into(), "#f09978".into(),
-                "#86b6ef".into(), "#b4a9f5".into(), "#76dcd0".into(), "#f0efec".into(),
+                "#1a1a19".into(),
+                "#e05a5a".into(),
+                "#34b887".into(),
+                "#e8a848".into(),
+                "#6da7ec".into(),
+                "#9688eb".into(),
+                "#4ec4b2".into(),
+                "#c3c2b7".into(),
+                "#6d6b67".into(),
+                "#f08080".into(),
+                "#5fd4a7".into(),
+                "#f09978".into(),
+                "#86b6ef".into(),
+                "#b4a9f5".into(),
+                "#76dcd0".into(),
+                "#f0efec".into(),
             ],
             colors: HashMap::from([
                 ("canvas".into(), "#0b0b0b".into()),
@@ -440,7 +464,7 @@ pub fn builtin_themes() -> HashMap<String, ThemeFile> {
 
 fn parse_hex_rgb(hex: &str) -> (u8, u8, u8) {
     let s = hex.trim_start_matches('#');
-    if s.len() >= 6 {
+    if s.len() >= 6 && s.is_ascii() {
         let r = u8::from_str_radix(&s[0..2], 16).unwrap_or(128);
         let g = u8::from_str_radix(&s[2..4], 16).unwrap_or(128);
         let b = u8::from_str_radix(&s[4..6], 16).unwrap_or(128);
@@ -464,4 +488,15 @@ pub fn mix_hex(a: &str, b: &str, t: f32) -> String {
     let g = (g1 as f32 + (g2 as f32 - g1 as f32) * t).round() as u8;
     let b = (b1 as f32 + (b2 as f32 - b1 as f32) * t).round() as u8;
     format!("#{r:02x}{g:02x}{b:02x}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_hex_rgb_does_not_panic_on_non_ascii_input() {
+        assert_eq!(parse_hex_rgb("#黑色"), (128, 128, 128));
+        assert_eq!(parse_hex_rgb("#112233"), (0x11, 0x22, 0x33));
+    }
 }

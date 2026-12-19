@@ -88,6 +88,33 @@ pub struct Slot {
     height: f64,
 }
 
+impl Slot {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        view_id: String,
+        block_id: String,
+        mod_key: String,
+        load_id: u64,
+        revision: Option<String>,
+        state: State,
+        visible: bool,
+        width: f64,
+        height: f64,
+    ) -> Self {
+        Self {
+            view_id,
+            block_id,
+            mod_key,
+            load_id,
+            revision,
+            state,
+            visible,
+            width,
+            height,
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Observations {
     instance_id: String,
@@ -95,6 +122,7 @@ pub struct Observations {
     builds: HashMap<String, Build>,
     generation: u64,
     views: BTreeMap<String, HashMap<String, Slot>>,
+    view_platforms: HashMap<String, String>,
     diagnostics: VecDeque<Value>,
     seq: u64,
     events: VecDeque<Value>,
@@ -283,11 +311,98 @@ impl Observations {
     pub fn views(&self) -> Vec<String> {
         self.views.keys().cloned().collect()
     }
+    pub fn view_platform(&self, id: &str) -> Option<&str> {
+        self.view_platforms.get(id).map(String::as_str)
+    }
+    pub fn view_targets(&self) -> Vec<Value> {
+        self.views
+            .keys()
+            .map(|id| {
+                json!({
+                    "viewId": id,
+                    "platform": self.view_platforms.get(id).map(String::as_str).unwrap_or("web"),
+                })
+            })
+            .collect()
+    }
     pub fn connect(&mut self, id: &str) {
+        self.connect_with_platform(id, "web");
+    }
+    pub fn connect_with_platform(&mut self, id: &str, platform: &str) {
         self.views.insert(id.into(), HashMap::new());
+        self.view_platforms.insert(id.into(), platform.into());
     }
     pub fn disconnect(&mut self, id: &str) {
         self.views.remove(id);
+        self.view_platforms.remove(id);
+    }
+
+    /// 候选先建后换失败时记录诊断与事件，不覆盖仍处于挂载状态的旧槽位实例。
+    pub fn record_mount_error(
+        &mut self,
+        view: &str,
+        block: &str,
+        key: &str,
+        load_id: u64,
+        revision: Option<&str>,
+        message: &str,
+    ) {
+        if !self.views.contains_key(view) {
+            return;
+        }
+        let synth = Slot::new(
+            view.into(),
+            block.into(),
+            key.into(),
+            load_id,
+            revision.map(str::to_owned),
+            State::Error,
+            false,
+            0.0,
+            0.0,
+        );
+        self.record(key, revision, "mount", message, Some(&synth));
+        let diagnostic_id = self.seq;
+        self.push_event(json!({
+            "kind": "mount.failed",
+            "modKey": key,
+            "revision": revision,
+            "viewId": view,
+            "blockId": block,
+            "loadId": load_id,
+            "status": "failed",
+            "diagnosticId": diagnostic_id,
+        }));
+    }
+
+    /// 仅当目标槽位仍处于指定 `load_id` 的 `Loading` 状态时，将原生子视图确认为已挂载。
+    pub fn confirm_mounted(
+        &mut self,
+        view: &str,
+        block: &str,
+        key: &str,
+        load_id: u64,
+        revision: Option<&str>,
+    ) -> bool {
+        let Some(current) = self
+            .views
+            .get(view)
+            .and_then(|slots| slots.get(block))
+            .filter(|s| {
+                s.mod_key == key
+                    && s.load_id == load_id
+                    && s.state == State::Loading
+                    && s.revision.is_some()
+                    && (revision.is_none() || s.revision.as_deref() == revision)
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        let mut mounted = current;
+        mounted.state = State::Mounted;
+        self.receive(view, mounted);
+        true
     }
 
     pub fn receive(&mut self, view: &str, slot: Slot) {
@@ -335,12 +450,25 @@ impl Observations {
         {
             return;
         }
+        let is_web = self
+            .view_platforms
+            .get(view)
+            .map(String::as_str)
+            .unwrap_or("web")
+            == "web";
         let changed = fresh || old.is_some_and(|s| s.state != slot.state);
         slots.insert(slot.block_id.clone(), slot.clone());
         if changed {
             let diagnostic_id = if matches!(slot.state, Error | RuntimeError) {
                 let (phase, message) = if slot.state == Error {
-                    ("mount", "Web 槽位加载失败")
+                    (
+                        "mount",
+                        if is_web {
+                            "Web 槽位加载失败"
+                        } else {
+                            "桌面槽位加载失败"
+                        },
+                    )
                 } else {
                     ("runtime", "NSH 运行时异常")
                 };
@@ -428,6 +556,70 @@ impl Observations {
         }
         json!({"modKey":key,"sourceRevision":b.map(|b| &b.source),"builtRevision":b.and_then(|b| b.built.as_ref()),
                "builtVersion":b.and_then(|b| b.version.as_ref()),"latestAttempt":b.map(|b| &b.attempt),"instance":instance})
+    }
+
+    /// 面向只读 DevTools Frame 的脱敏总览（不含任何凭据或业务正文）。
+    pub fn panel_summary(&self, max_records: usize) -> Value {
+        let mut keys: std::collections::BTreeSet<&str> =
+            self.builds.keys().map(String::as_str).collect();
+        for slots in self.views.values() {
+            for slot in slots.values() {
+                keys.insert(slot.mod_key.as_str());
+            }
+        }
+        let mods: Vec<Value> = keys
+            .into_iter()
+            .map(|key| {
+                let b = self.builds.get(key);
+                let mut instances: Vec<Value> = self
+                    .views
+                    .values()
+                    .flat_map(|slots| slots.values())
+                    .filter(|s| s.mod_key == key)
+                    .map(|s| {
+                        json!({
+                            "viewId": s.view_id,
+                            "blockId": s.block_id,
+                            "loadId": s.load_id,
+                            "state": s.state,
+                            "mountedRevision": if s.state == State::Mounted { json!(s.revision) } else { Value::Null },
+                            "visible": s.state != State::Parked && s.visible && s.width > 0.0 && s.height > 0.0,
+                            "width": s.width,
+                            "height": s.height,
+                        })
+                    })
+                    .collect();
+                instances.sort_by(|a, b| {
+                    a["viewId"]
+                        .as_str()
+                        .cmp(&b["viewId"].as_str())
+                        .then_with(|| a["blockId"].as_str().cmp(&b["blockId"].as_str()))
+                });
+                json!({
+                    "modKey": key,
+                    "sourceRevision": b.map(|b| &b.source),
+                    "builtRevision": b.and_then(|b| b.built.as_ref()),
+                    "builtVersion": b.and_then(|b| b.version.as_ref()),
+                    "latestAttempt": b.map(|b| &b.attempt),
+                    "instances": instances,
+                })
+            })
+            .collect();
+
+        let take_tail = |buf: &VecDeque<Value>| -> Vec<Value> {
+            let skip = buf.len().saturating_sub(max_records);
+            buf.iter().skip(skip).cloned().collect()
+        };
+
+        json!({
+            "instanceId": self.instance_id,
+            "views": self.view_targets(),
+            "mods": mods,
+            "diagnostics": take_tail(&self.diagnostics),
+            "events": take_tail(&self.events),
+            "totalDiagnostics": self.seq,
+            "totalEvents": self.event_seq,
+        })
     }
 }
 
@@ -700,5 +892,72 @@ mod tests {
         assert_eq!(tail["more"], false);
         assert_eq!(tail["next"], 501);
         assert_eq!(tail["items"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn native_views_track_platform_confirm_mount_and_preserve_old_instance_on_error() {
+        let mut obs = Observations::new("inst".into(), vec![host_methods::AGENT_ACTIVE_GET.into()]);
+        obs.connect_with_platform("desk-1", "macos");
+        obs.connect("web-1");
+        assert_eq!(obs.view_platform("desk-1"), Some("macos"));
+        assert_eq!(obs.view_platform("web-1"), Some("web"));
+        assert_eq!(
+            obs.view_targets(),
+            vec![
+                json!({"viewId": "desk-1", "platform": "macos"}),
+                json!({"viewId": "web-1", "platform": "web"}),
+            ]
+        );
+
+        let rev1 = obs.source("panel", "fp1");
+        assert!(obs.built("panel", &rev1, "1.0"));
+        obs.receive(
+            "desk-1",
+            Slot::new(
+                "desk-1".into(),
+                "right-sidebar".into(),
+                "panel".into(),
+                1,
+                Some(rev1.clone()),
+                State::Loading,
+                true,
+                320.0,
+                600.0,
+            ),
+        );
+        // AppView::load 仅产生 loading，不得提前报告 mountedRevision
+        let loading = obs.inspect("desk-1", "right-sidebar", "panel");
+        assert_eq!(loading["instance"]["state"], "loading");
+        assert!(loading["instance"]["mountedRevision"].is_null());
+
+        // 错误 load_id 不能确认挂载；正确 load_id 确认挂载
+        assert!(!obs.confirm_mounted("desk-1", "right-sidebar", "panel", 99, Some(&rev1)));
+        assert!(obs.confirm_mounted("desk-1", "right-sidebar", "panel", 1, Some(&rev1)));
+        let mounted = obs.inspect("desk-1", "right-sidebar", "panel");
+        assert_eq!(mounted["instance"]["state"], "mounted");
+        assert_eq!(mounted["instance"]["mountedRevision"], rev1);
+        assert_eq!(mounted["instance"]["visible"], true);
+
+        // 候选包校验失败只写 mount 诊断，保留旧的已挂载证据
+        let rev2 = obs.source("panel", "fp2");
+        assert!(obs.built("panel", &rev2, "1.1"));
+        obs.record_mount_error(
+            "desk-1",
+            "right-sidebar",
+            "panel",
+            2,
+            Some(&rev2),
+            "桌面槽位校验候选包失败",
+        );
+        let after_err = obs.inspect("desk-1", "right-sidebar", "panel");
+        assert_eq!(after_err["instance"]["state"], "mounted");
+        assert_eq!(after_err["instance"]["mountedRevision"], rev1);
+        let diags = obs.diagnostics("desk-1", "right-sidebar", "panel", 0);
+        assert_eq!(diags["items"].as_array().unwrap().len(), 1);
+        assert_eq!(diags["items"][0]["phase"], "mount");
+        assert_eq!(diags["items"][0]["loadId"], 2);
+
+        obs.disconnect("desk-1");
+        assert_eq!(obs.view_platform("desk-1"), None);
     }
 }

@@ -220,9 +220,194 @@
         }
       }
 
+      function isSensitiveElement(el) {
+        if (!el || el.nodeType !== 1) return false;
+        if (el.tagName === "INPUT" && String(el.type || "").toLowerCase() === "password") return true;
+        if (el.dataset?.sensitive === "true") return true;
+        const ac = String(el.getAttribute("autocomplete") || "").toLowerCase();
+        return ac.includes("password") || ac.includes("one-time-code");
+      }
+
+      function isElementVisible(el) {
+        if (!el || !el.isConnected) return false;
+        const rect = el.getBoundingClientRect();
+        if (rect.width <= 0 || rect.height <= 0) return false;
+        if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return false;
+        const style = getComputedStyle(el);
+        if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse" || Number(style.opacity) === 0) {
+          return false;
+        }
+        if (typeof el.checkVisibility === "function" && !el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) {
+          return false;
+        }
+        return true;
+      }
+
+      function describeElement(el) {
+        const rect = el.getBoundingClientRect();
+        const tag = el.tagName.toLowerCase();
+        const sensitive = isSensitiveElement(el);
+        let text = "";
+        if (!sensitive) {
+          if (tag === "input" || tag === "textarea") {
+            text = String(el.value ?? "").slice(0, 512);
+          } else {
+            text = String(el.innerText ?? el.textContent ?? "").trim().slice(0, 512);
+          }
+        }
+        const role =
+          el.getAttribute("role") ||
+          (tag === "button" ? "button" : tag === "input" || tag === "textarea" ? "textbox" : null);
+        return {
+          testId: el.getAttribute("data-testid") || null,
+          tag,
+          role,
+          text,
+          visible: isElementVisible(el),
+          enabled: !el.disabled && el.getAttribute("aria-disabled") !== "true",
+          rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+        };
+      }
+
+      function findByTestId(testId) {
+        const matches = [];
+        for (const el of rootEl.querySelectorAll("[data-testid]")) {
+          if (el.getAttribute("data-testid") === testId) matches.push(el);
+        }
+        return matches;
+      }
+
+      function buildUiTree(maxDepth, maxNodes) {
+        let count = 0;
+        let truncated = false;
+        function walk(el, depth) {
+          if (count >= maxNodes) {
+            truncated = true;
+            return null;
+          }
+          count += 1;
+          const node = describeElement(el);
+          if (depth < maxDepth) {
+            const children = [];
+            for (const ch of el.children) {
+              const t = ch.tagName.toLowerCase();
+              if (t === "script" || t === "style") continue;
+              const childNode = walk(ch, depth + 1);
+              if (childNode) children.push(childNode);
+              if (truncated) break;
+            }
+            if (children.length > 0) node.children = children;
+          } else if (el.children.length > 0) {
+            truncated = true;
+          }
+          return node;
+        }
+        const tree = walk(rootEl, 0);
+        return { tree, nodeCount: count, truncated };
+      }
+
+      function handlePreviewUi(msg) {
+        const reply = (ok, result, error = null) => {
+          parent.postMessage(
+            {
+              type: "ewe:dev:preview:ui:reply",
+              requestId: msg.requestId,
+              instanceId,
+              modName,
+              loadId,
+              ok,
+              result,
+              error,
+            },
+            "*"
+          );
+        };
+        if (!mounted) {
+          reply(false, null, "stale");
+          return;
+        }
+        const action = msg.action;
+        const params = msg.params && typeof msg.params === "object" ? msg.params : {};
+        try {
+          if (action === "tree") {
+            const maxDepth = Math.max(1, Math.min(12, Number(params.maxDepth) || 6));
+            const maxNodes = Math.max(1, Math.min(200, Number(params.maxNodes) || 100));
+            reply(true, buildUiTree(maxDepth, maxNodes));
+            return;
+          }
+          const testId = typeof params.testId === "string" ? params.testId : "";
+          const matches = findByTestId(testId);
+          if (action === "query") {
+            reply(true, {
+              matchCount: matches.length,
+              node: matches.length === 1 ? describeElement(matches[0]) : null,
+            });
+            return;
+          }
+          if (matches.length === 0) {
+            reply(true, { status: "failed", reason: "not_found" });
+            return;
+          }
+          if (matches.length > 1) {
+            reply(true, { status: "failed", reason: "duplicate_test_id", matchCount: matches.length });
+            return;
+          }
+          const el = matches[0];
+          if (!isElementVisible(el)) {
+            reply(true, { status: "failed", reason: "not_visible" });
+            return;
+          }
+          if (el.disabled || el.getAttribute("aria-disabled") === "true") {
+            reply(true, { status: "failed", reason: "disabled" });
+            return;
+          }
+          if (action === "click") {
+            if (typeof el.focus === "function") el.focus();
+            el.click();
+            reply(true, { status: "ok" });
+            return;
+          }
+          if (action === "input") {
+            const target =
+              el.tagName === "INPUT" || el.tagName === "TEXTAREA"
+                ? el
+                : el.querySelector("input, textarea");
+            if (!target || isSensitiveElement(target)) {
+              reply(true, { status: "failed", reason: "not_editable" });
+              return;
+            }
+            const value = String(params.text ?? "");
+            const proto = target.tagName === "TEXTAREA" ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+            const setter = Object.getOwnPropertyDescriptor(proto, "value")?.set;
+            if (setter) setter.call(target, value);
+            else target.value = value;
+            target.dispatchEvent(new Event("input", { bubbles: true }));
+            target.dispatchEvent(new Event("change", { bubbles: true }));
+            reply(true, { status: "ok" });
+            return;
+          }
+          if (action === "scroll") {
+            const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : 200;
+            el.scrollTop = (el.scrollTop || 0) + deltaY;
+            el.dispatchEvent(new Event("scroll", { bubbles: false }));
+            reply(true, { status: "ok" });
+            return;
+          }
+          reply(false, null, "unsupported");
+        } catch {
+          reply(false, null, "stale");
+        }
+      }
+
       window.addEventListener("message", (ev) => {
         const m = ev.data;
         if (ev.source !== parent || !m || typeof m !== "object") return;
+
+        if (m.type === "ewe:dev:preview:ui" && instanceId.startsWith("preview:") &&
+            m.loadId === loadId && m.instanceId === instanceId && m.modName === modName) {
+          handlePreviewUi(m);
+          return;
+        }
 
         if (m.type === "nsh:mod:observe" && m.loadId === loadId) {
           observe = Boolean(m.observe);

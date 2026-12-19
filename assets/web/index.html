@@ -71,6 +71,13 @@
       max-height: 80vh;
       border-radius: 14px;
     }
+    #frame-overlay.screen-devtools #frame-box {
+      width: 940px;
+      max-width: 94vw;
+      height: 640px;
+      max-height: 88vh;
+      border-radius: 16px;
+    }
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
     #boot-overlay {
       --boot-bg: #151515;
@@ -283,6 +290,47 @@
       }
     }
 
+    function projectAgentSessionCount(raw) {
+      const count = Array.isArray(raw?.sessions) ? raw.sessions.length : 0;
+      const sessions = [];
+      for (let i = 0; i < count; i++) {
+        sessions.push({ id: `session-${i + 1}`, messages: [], pending_permissions: [] });
+      }
+      return { activeConversationId: "", conversation: null, sessions };
+    }
+
+    function eventPayloadForEntry(entry, name, payload) {
+      if (name === "v1.theme.changed" || name === "v1.keys.changed" || name === "v1.frame.focus" || name === "v1.frame.keydown") {
+        return { deliver: true, payload };
+      }
+      const allowed = entry.allowedMethods || [];
+      if (name === "v1.agent.changed") {
+        const scope = entry.agentScope || "none";
+        if (scope === "count_only") {
+          return { deliver: true, payload: projectAgentSessionCount(payload) };
+        }
+        return { deliver: scope === "full", payload };
+      }
+      const requiredMethod = {
+        "v1.state.changed": "v1.state.get",
+        "v1.settings.changed": "v1.settings.get",
+        "v1.projects.changed": "v1.projects.list",
+        "v1.bots.changed": "v1.bots.list",
+        "v1.agent.profiles.changed": "v1.agent.profiles.list",
+        "v1.connection.changed": "v1.connection.get",
+        "v1.terminals.changed": "v1.terminal.list",
+      }[name];
+      if (!requiredMethod) return { deliver: true, payload };
+      return { deliver: isMethodAllowed(requiredMethod, allowed), payload };
+    }
+
+    function sendFilteredEvent(entry, name, payload) {
+      if (!entry?.iframe?.contentWindow) return;
+      const res = eventPayloadForEntry(entry, name, payload);
+      if (!res.deliver) return;
+      entry.iframe.contentWindow.postMessage({ type: "nsh:host:event", name, payload: res.payload }, "*");
+    }
+
     async function deliverModToEntry(entry) {
       const { instanceId, modName, loadId } = entry;
       if (!entry.ready || !store.theme || entry.started) return;
@@ -291,6 +339,7 @@
         const bundle = await fetchModBundle(modName);
         if (iframePool.get(instanceId) !== entry) return;
         entry.allowedMethods = bundle.allowedMethods || [];
+        entry.agentScope = bundle.agentScope || "none";
         entry.revision = typeof bundle.revision === "string" ? bundle.revision : null;
         reportSlot(entry);
         entry.iframe.contentWindow?.postMessage(
@@ -307,7 +356,7 @@
           },
           "*"
         );
-        broadcastToIframe(entry.iframe);
+        broadcastToEntry(entry);
       } catch (err) {
         if (iframePool.get(instanceId) !== entry) return;
         console.error(`[shell] load mod ${modName} failed:`, err);
@@ -521,48 +570,30 @@
       });
     }
 
-    function broadcastToIframe(iframe) {
-      if (!iframe.contentWindow) return;
+    function broadcastToEntry(entry) {
+      if (!entry?.iframe?.contentWindow) return;
       const snap = enrichedSnapshot(store.state);
-      if (snap) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.state.changed", payload: snap }, "*");
-      }
-      if (store.theme) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.theme.changed", payload: store.theme }, "*");
-      }
-      if (store.settings) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.settings.changed", payload: store.settings }, "*");
-      }
-      iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.keys.changed", payload: { global: effectiveGlobalKeys() } }, "*");
-      if (store.agent) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.agent.changed", payload: store.agent }, "*");
-      }
-      if (store.projects) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.projects.changed", payload: store.projects }, "*");
-      }
-      if (store.bots) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.bots.changed", payload: store.bots }, "*");
-      }
-      if (store.agentProfiles) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.agent.profiles.changed", payload: store.agentProfiles }, "*");
-      }
-      if (store.connection) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.connection.changed", payload: store.connection }, "*");
-      }
-      if (store.terminals) {
-        iframe.contentWindow.postMessage({ type: "nsh:host:event", name: "v1.terminals.changed", payload: store.terminals }, "*");
-      }
+      if (snap) sendFilteredEvent(entry, "v1.state.changed", snap);
+      if (store.theme) sendFilteredEvent(entry, "v1.theme.changed", store.theme);
+      if (store.settings) sendFilteredEvent(entry, "v1.settings.changed", store.settings);
+      sendFilteredEvent(entry, "v1.keys.changed", { global: effectiveGlobalKeys() });
+      if (store.agent) sendFilteredEvent(entry, "v1.agent.changed", store.agent);
+      if (store.projects) sendFilteredEvent(entry, "v1.projects.changed", store.projects);
+      if (store.bots) sendFilteredEvent(entry, "v1.bots.changed", store.bots);
+      if (store.agentProfiles) sendFilteredEvent(entry, "v1.agent.profiles.changed", store.agentProfiles);
+      if (store.connection) sendFilteredEvent(entry, "v1.connection.changed", store.connection);
+      if (store.terminals) sendFilteredEvent(entry, "v1.terminals.changed", store.terminals);
     }
 
     function broadcastEvent(name, payload) {
-      for (const { iframe } of iframePool.values()) {
-        iframe.contentWindow?.postMessage({ type: "nsh:host:event", name, payload }, "*");
+      for (const entry of iframePool.values()) {
+        sendFilteredEvent(entry, name, payload);
       }
     }
 
     function broadcastState() {
-      for (const { iframe } of iframePool.values()) {
-        broadcastToIframe(iframe);
+      for (const entry of iframePool.values()) {
+        broadcastToEntry(entry);
       }
     }
 
@@ -772,6 +803,7 @@
       overlay.classList.toggle("screen-search", screen === "search");
       overlay.classList.toggle("screen-settings", screen === "settings");
       overlay.classList.toggle("screen-palette", screen === "palette");
+      overlay.classList.toggle("screen-devtools", screen === "devtools");
       if (screen === lastFrameScreen) return;
       lastFrameScreen = screen;
 
@@ -918,6 +950,7 @@
         state: "loading",
         error: null,
         lastReport: null,
+        pendingUi: new Set(),
         resizeObs: new ResizeObserver(() => reportPreview(entry)),
       };
       entry.resizeObs.observe(iframe);
@@ -987,11 +1020,56 @@
       const entry = previewPool.get(previewId);
       if (!entry) return;
       previewPool.delete(previewId);
+      entry.pendingUi?.clear();
       entry.resizeObs?.disconnect();
       entry.state = "closed";
       if (notify) reportPreview(entry);
       entry.panel.remove();
       syncPreviewDockVisibility();
+    }
+
+    function sendPreviewUiReply(payload) {
+      if (!devViewId || ws?.readyState !== WebSocket.OPEN) return;
+      ws.send(JSON.stringify({ type: "ewe:dev:preview:ui:reply", ...payload }));
+    }
+
+    function handlePreviewUiRequest(msg) {
+      if (!devViewId || typeof msg.requestId !== "string" || typeof msg.previewId !== "string") return;
+      const entry = previewPool.get(msg.previewId);
+      if (!entry) {
+        sendPreviewUiReply({
+          requestId: msg.requestId,
+          previewId: msg.previewId,
+          loadId: msg.loadId,
+          ok: false,
+          error: "target_unavailable",
+        });
+        return;
+      }
+      if (entry.loadId !== msg.loadId || entry.state !== "mounted" || !entry.iframe.contentWindow) {
+        sendPreviewUiReply({
+          requestId: msg.requestId,
+          previewId: entry.previewId,
+          loadId: msg.loadId,
+          ok: false,
+          error: "stale",
+        });
+        return;
+      }
+      reportPreview(entry);
+      entry.pendingUi.add(msg.requestId);
+      entry.iframe.contentWindow.postMessage(
+        {
+          type: "ewe:dev:preview:ui",
+          requestId: msg.requestId,
+          instanceId: entry.instanceId,
+          modName: entry.modKey,
+          loadId: entry.loadId,
+          action: msg.action,
+          params: msg.params || {},
+        },
+        "*"
+      );
     }
 
     function closeAllPreviews() {
@@ -1035,6 +1113,20 @@
         }
         return true;
       }
+      if (m.type === "ewe:dev:preview:ui:reply") {
+        if (typeof m.requestId !== "string" || !entry.pendingUi.has(m.requestId)) return true;
+        entry.pendingUi.delete(m.requestId);
+        reportPreview(entry);
+        sendPreviewUiReply({
+          requestId: m.requestId,
+          previewId: entry.previewId,
+          loadId: entry.loadId,
+          ok: Boolean(m.ok),
+          result: m.result ?? null,
+          error: typeof m.error === "string" ? m.error : null,
+        });
+        return true;
+      }
       if (m.type === "nsh:host:call") {
         // 严格隔离：仅响应白名单模拟宿主查询，绝不转发至生产 WS 或 HostRegistry。
         const reply = (payload) =>
@@ -1067,6 +1159,10 @@
       }
       if (msg.type === "ewe:dev:preview:close" && typeof msg.previewId === "string") {
         closePreview(msg.previewId, false);
+        return;
+      }
+      if (msg.type === "ewe:dev:preview:ui") {
+        handlePreviewUiRequest(msg);
         return;
       }
       if (msg.type === "nsh:host:event") {
@@ -1265,6 +1361,7 @@
       sock.addEventListener("close", async () => {
         if (ws !== sock) return;
         setDevView(null);
+        wsOutbox.length = 0;
         for (const [id, pending] of wsPending.entries()) {
           wsPending.delete(id);
           if (pending.iframe) {
@@ -1314,21 +1411,6 @@
         return;
       }
 
-      if (m.type === "nsh:host:framekey") {
-        if (!isKnownIframeSource(ev.source)) return;
-        const screen = store.state?.active_frame_screen;
-        if (!screen) return;
-        const frameEntry = iframePool.get(`frame:${screen}`);
-        if (frameEntry?.iframe?.contentWindow) {
-          frameEntry.iframe.focus();
-          frameEntry.iframe.contentWindow.postMessage(
-            { type: "nsh:host:event", name: "v1.frame.keydown", payload: { key: m.key, code: m.code } },
-            "*"
-          );
-        }
-        return;
-      }
-
       const entry = iframePool.get(m.instanceId);
       if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modName) return;
       if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return;
@@ -1356,7 +1438,7 @@
         }
         reportSlot(entry);
         updateBootOverlay();
-        if (entry.state === "mounted") broadcastToIframe(entry.iframe);
+        if (entry.state === "mounted") broadcastToEntry(entry);
         return;
       }
 

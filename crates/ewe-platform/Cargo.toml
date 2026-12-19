@@ -12,22 +12,24 @@ crate-type = ["rlib"]
 default = []
 desktop = [
     "ewe-shell/nshpkg",
+    "dep:ewe-devtools",
     "dep:nsh-core",
     "dep:nsh-base",
     "dep:nsh-engine",
     "dep:nsh-package",
     "dep:nsh-platform-macos",
     "dep:nsh-platform-windows",
+    "dep:ulid",
+    "dep:getrandom",
 ]
 web = [
     "ewe-shell/bundler",
+    "dep:ewe-devtools",
     "dep:axum",
     "dep:tower-http",
     "dep:flate2",
     "dep:ulid",
-    "dep:rustix",
     "dep:getrandom",
-    "dep:blake3",
 ]
 # 发布单文件 Release 时按需开启：把预先构建好的 assets/web/nsh/* 内嵌到二进制中
 embed-web-wasm = []
@@ -36,11 +38,12 @@ embed-web-wasm = []
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 ewe-core = { path = "../ewe-core" }
 ewe-shell = { path = "../ewe-shell" }
+ewe-devtools = { path = "../ewe-devtools", optional = true }
 
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["process"] }
 notify.workspace = true
 log.workspace = true
 
@@ -55,11 +58,10 @@ axum = { version = "0.8", features = ["ws"], optional = true }
 tower-http = { version = "0.6", features = ["fs", "cors"], optional = true }
 flate2 = { version = "1", optional = true }
 ulid = { version = "1", optional = true }
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1", features = ["process", "fs"], optional = true }
 getrandom = { version = "0.3", optional = true }
-blake3 = { version = "1", optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+ewe-devtools = { path = "../ewe-devtools", features = ["test-hooks"] }
 
 # macOS 特有平台怪癖与 AppKit 宿主
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -7,7 +7,7 @@
 //! - `frame/` 跨布局壳层目录每次启动强制重建，保证命令面板与设置页永不损坏。
 
 use anyhow::{Context, Result};
-use ewe_core::copy_store::{fnv1a64, write_atomic};
+use ewe_core::copy_store::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -45,23 +45,37 @@ pub fn fingerprint_dir(dir: &Path) -> Result<String> {
     collect_files(dir, dir, &mut files)?;
     files.sort();
 
-    let mut buffer = Vec::new();
+    // 逐文件流式更新 FNV-1a，避免把整目录文件拼进单个 Vec<u8> 造成峰值内存飙升。
+    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const FNV_PRIME: u64 = 0x100000001b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    let mut feed = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= b as u64;
+            hash = hash.wrapping_mul(FNV_PRIME);
+        }
+    };
+
     for rel in files {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        buffer.extend_from_slice(rel_str.as_bytes());
-        buffer.push(0);
-        let bytes = fs::read(dir.join(&rel))
-            .with_context(|| format!("读取文件失败: {}", dir.join(&rel).display()))?;
-        buffer.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
-        buffer.extend_from_slice(&bytes);
-        buffer.push(0xff);
+        feed(rel_str.as_bytes());
+        feed(&[0]);
+        let path = dir.join(&rel);
+        let bytes = fs::read(&path)
+            .with_context(|| format!("读取文件失败: {}", path.display()))?;
+        feed(&(bytes.len() as u64).to_le_bytes());
+        feed(&bytes);
+        feed(&[0xff]);
     }
 
-    Ok(format!("{:016x}", fnv1a64(&buffer)))
+    Ok(format!("{hash:016x}"))
 }
 
 fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
-    if !current.is_dir() {
+    let Ok(meta) = fs::symlink_metadata(current) else {
+        return Ok(());
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() {
         return Ok(());
     }
     for entry in fs::read_dir(current)? {
@@ -70,10 +84,14 @@ fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             collect_files(root, &path, out)?;
-        } else if path.is_file() {
+        } else if ft.is_file() {
             let rel = path.strip_prefix(root)?.to_path_buf();
             out.push(rel);
         }
@@ -89,15 +107,27 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(name);
-        if src_path.is_dir() {
+        if ft.is_dir() {
             copy_dir_recursive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
+        } else if ft.is_file() {
             fs::copy(&src_path, &dst_path)?;
         }
     }
     Ok(())
+}
+
+fn is_safe_mod_dir_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains('/')
+        && !name.contains('\\')
+        && name != ".."
 }
 
 fn pick_backup_name(user_mods_dir: &Path, name: &str) -> String {
@@ -153,7 +183,9 @@ pub fn sync_shipped_mods(shipped_mods_dir: &Path, user_mods_dir: &Path) -> Resul
                     fingerprint: shipped_fp,
                 },
             );
-            report.actions.push(SyncAction::Installed { name: name.clone() });
+            report
+                .actions
+                .push(SyncAction::Installed { name: name.clone() });
             continue;
         }
 
@@ -166,7 +198,9 @@ pub fn sync_shipped_mods(shipped_mods_dir: &Path, user_mods_dir: &Path) -> Resul
                     fingerprint: shipped_fp,
                 },
             );
-            report.actions.push(SyncAction::UpToDate { name: name.clone() });
+            report
+                .actions
+                .push(SyncAction::UpToDate { name: name.clone() });
             continue;
         }
 
@@ -187,7 +221,9 @@ pub fn sync_shipped_mods(shipped_mods_dir: &Path, user_mods_dir: &Path) -> Resul
                 },
             );
             report.notes.push(format!("已静默升级官方 Mod `{name}`"));
-            report.actions.push(SyncAction::Upgraded { name: name.clone() });
+            report
+                .actions
+                .push(SyncAction::Upgraded { name: name.clone() });
         } else {
             let backup_name = pick_backup_name(user_mods_dir, name);
             fs::rename(&target_dir, user_mods_dir.join(&backup_name))?;
@@ -210,11 +246,14 @@ pub fn sync_shipped_mods(shipped_mods_dir: &Path, user_mods_dir: &Path) -> Resul
     }
 
     for (old_name, prev_record) in &prev_manifest.mods {
-        if shipped_names.contains_key(old_name) {
+        if shipped_names.contains_key(old_name) || !is_safe_mod_dir_name(old_name) {
             continue;
         }
         let old_dir = user_mods_dir.join(old_name);
-        if !old_dir.exists() {
+        let Ok(meta) = fs::symlink_metadata(&old_dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
             continue;
         }
         let local_fp = fingerprint_dir(&old_dir)?;

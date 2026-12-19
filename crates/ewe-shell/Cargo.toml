@@ -11,8 +11,6 @@ default = []
 bundler = ["dep:nsh-bundler", "dep:nsh-core", "dep:nsh-base", "dep:oxc", "dep:tempfile"]
 # 桌面端本地自签 `.nshpkg` 打包（仅 Desktop 需要）
 nshpkg = ["bundler", "dep:nsh-package"]
-# 浏览器端单文件 WASM 编译
-wasm = ["dep:wasm-bindgen", "dep:nsh-bundler"]
 
 [dependencies]
 ewe-core = { path = "../ewe-core" }
@@ -28,7 +26,6 @@ nsh-bundler = { workspace = true, features = ["bundle"], optional = true }
 nsh-core = { workspace = true, optional = true }
 nsh-base = { workspace = true, optional = true }
 nsh-package = { workspace = true, optional = true }
-wasm-bindgen = { version = "0.2", optional = true }
 
 [dev-dependencies]
 tokio.workspace = true

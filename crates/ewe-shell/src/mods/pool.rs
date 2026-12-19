@@ -34,6 +34,10 @@ impl<V> ModInstancePool<V> {
         }
     }
 
+    pub fn get(&self, instance_id: &str) -> Option<Arc<ModInstance<V>>> {
+        self.items.lock().unwrap().get(instance_id).cloned()
+    }
+
     pub fn get_or_spawn<F>(
         &self,
         instance_id: &str,
@@ -67,6 +71,48 @@ impl<V> ModInstancePool<V> {
         });
         map.insert(instance_id.to_string(), Arc::clone(&inst));
         Ok(inst)
+    }
+
+    /// 候选先建后换：先用 `spawn` 构建新实例，成功后再替换旧实例并返回被换出的旧实例。
+    /// 若 `spawn` 失败，保留原有实例与快照/命令路由不变。
+    pub fn replace<F>(
+        &self,
+        instance_id: &str,
+        mod_name: &str,
+        props: Value,
+        snapshots: &mut LiveSnapshotStore,
+        router: &mut CopyCommandRouter,
+        spawn: F,
+    ) -> anyhow::Result<(Arc<ModInstance<V>>, Option<Arc<ModInstance<V>>>)>
+    where
+        F: FnOnce(CopyId, Arc<Mutex<CopyStorage>>) -> anyhow::Result<V>,
+    {
+        let copy_id = next_copy_id();
+        let storage = Arc::new(Mutex::new(CopyStorage::open(
+            &self.data_dir,
+            mod_name,
+            &props,
+        )?));
+        let view = spawn(copy_id, Arc::clone(&storage))?;
+
+        let inst = Arc::new(ModInstance {
+            copy_id,
+            instance_id: instance_id.to_string(),
+            mod_name: mod_name.to_string(),
+            props,
+            storage,
+            view,
+        });
+        let prev = self
+            .items
+            .lock()
+            .unwrap()
+            .insert(instance_id.to_string(), Arc::clone(&inst));
+        if let Some(old) = &prev {
+            snapshots.drop_copy(old.copy_id);
+            router.drop_copy(old.copy_id);
+        }
+        Ok((inst, prev))
     }
 
     /// 仅对 `LiveReads` 命中的脏副本执行回调，避免全量广播重绘。
@@ -107,5 +153,73 @@ impl<V> ModInstancePool<V> {
         for inst in self.items.lock().unwrap().values() {
             f(inst);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn replace_keeps_previous_instance_when_candidate_fails() {
+        let dir = std::env::temp_dir().join(format!("ewe-pool-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let pool = ModInstancePool::new(&dir);
+        let mut snaps = LiveSnapshotStore::new();
+        let mut router = CopyCommandRouter::new();
+
+        let v1 = pool
+            .get_or_spawn("right-sidebar", "stats", json!({}), |_, _| Ok("v1"))
+            .unwrap();
+        assert_eq!(v1.view, "v1");
+
+        // 候选失败时必须保留原实例，且不销毁原 copy_id
+        let err = pool.replace(
+            "right-sidebar",
+            "stats",
+            json!({}),
+            &mut snaps,
+            &mut router,
+            |_, _| anyhow::bail!("verify failed"),
+        );
+        assert!(err.is_err());
+        let still_v1 = pool
+            .get_or_spawn("right-sidebar", "stats", json!({}), |_, _| Ok("unexpected"))
+            .unwrap();
+        assert_eq!(still_v1.view, "v1");
+        assert_eq!(still_v1.copy_id, v1.copy_id);
+
+        // 候选成功时原子替换并返回旧实例供调用方安全停止
+        let (v2, prev) = pool
+            .replace(
+                "right-sidebar",
+                "stats",
+                json!({}),
+                &mut snaps,
+                &mut router,
+                |_, _| Ok("v2"),
+            )
+            .unwrap();
+        assert_eq!(v2.view, "v2");
+        assert_eq!(prev.unwrap().copy_id, v1.copy_id);
+
+        // 同槽位切换到不同 Mod（如正式启用/回退）时可通过 get 检测并原子替换
+        assert_eq!(pool.get("right-sidebar").unwrap().mod_name, "stats");
+        let (v3, prev2) = pool
+            .replace(
+                "right-sidebar",
+                "right-sidebar",
+                json!({}),
+                &mut snaps,
+                &mut router,
+                |_, _| Ok("placeholder"),
+            )
+            .unwrap();
+        assert_eq!(v3.mod_name, "right-sidebar");
+        assert_eq!(prev2.unwrap().mod_name, "stats");
+        assert_eq!(pool.get("right-sidebar").unwrap().mod_name, "right-sidebar");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

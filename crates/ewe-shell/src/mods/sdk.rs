@@ -228,7 +228,10 @@ pub fn write_sdk_package_with(stage_dir: &Path, submodules: &[SdkSubmodule]) -> 
     let pkg_dir = stage_dir.join("node_modules").join(SDK_PACKAGE_NAME);
     fs::create_dir_all(&pkg_dir)?;
 
-    fs::write(pkg_dir.join("package.json"), render_package_json(submodules)?)?;
+    fs::write(
+        pkg_dir.join("package.json"),
+        render_package_json(submodules)?,
+    )?;
 
     for sub in submodules {
         for file in sub.files {
@@ -401,9 +404,15 @@ mod tests {
             flat_light.get("background").map(String::as_str),
             Some("#fcfcfb")
         );
-        assert_eq!(flat_light.get("accent").map(String::as_str), Some("#c6613f"));
+        assert_eq!(
+            flat_light.get("accent").map(String::as_str),
+            Some("#c6613f")
+        );
         assert_eq!(flat_light.get("ansi0").map(String::as_str), Some("#20201f"));
-        assert_eq!(flat_light.get("ansi15").map(String::as_str), Some("#0b0b0b"));
+        assert_eq!(
+            flat_light.get("ansi15").map(String::as_str),
+            Some("#0b0b0b")
+        );
 
         let night = &builtins["night"];
         let resolved_night = night.derive("night", "builtin", &[]);
@@ -414,7 +423,13 @@ mod tests {
             flat_night.get("background").map(String::as_str),
             Some("#151515")
         );
-        assert_eq!(flat_night.get("accent").map(String::as_str), Some("#d97757"));
-        assert_eq!(flat_night.get("canvas").map(String::as_str), Some("#0b0b0b"));
+        assert_eq!(
+            flat_night.get("accent").map(String::as_str),
+            Some("#d97757")
+        );
+        assert_eq!(
+            flat_night.get("canvas").map(String::as_str),
+            Some("#0b0b0b")
+        );
     }
 }

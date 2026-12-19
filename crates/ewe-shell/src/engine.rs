@@ -12,6 +12,7 @@ use crate::{
 };
 use anyhow::{Context, Result, bail};
 use ewe_core::{
+    copy_store::write_atomic,
     host::CommandInvocation,
     snapshot::{LiveSnapshotStore, topics},
 };
@@ -59,18 +60,6 @@ pub struct ShellEngine {
 }
 
 impl ShellEngine {
-    pub fn load_from_dir(
-        config_dir: &Path,
-        snapshots: Arc<Mutex<LiveSnapshotStore>>,
-    ) -> Result<Self> {
-        Self::load_from_paths(
-            config_dir,
-            &config_dir.join(".state"),
-            &config_dir.join("frame"),
-            snapshots,
-        )
-    }
-
     pub fn load_from_paths(
         config_dir: &Path,
         state_dir: &Path,
@@ -217,6 +206,19 @@ impl ShellEngine {
         self.sync_live_snapshot();
     }
 
+    /// 从内存中移除指定布局（用于未确认派生布局的失败回退或撤销）。
+    pub fn remove_layout(&mut self, name: &str) -> bool {
+        if name == self.active_layout_name {
+            return false;
+        }
+        let removed = self.layouts.remove(name).is_some();
+        if removed {
+            self.click_states.remove(name);
+            self.sync_live_snapshot();
+        }
+        removed
+    }
+
     /// 响应 `config_dir` 中单个配置文件变更（`layouts/*.json` / `themes/*.json` / `settings.json` / `keys.json`）。
     pub fn reload_config_path(&mut self, path: &Path) -> bool {
         if !path.is_file() || path.extension().and_then(|s| s.to_str()) != Some("json") {
@@ -284,7 +286,7 @@ impl ShellEngine {
                 let layouts_dir = self.config_dir.join("layouts");
                 fs::create_dir_all(&layouts_dir)?;
                 let formatted = serde_json::to_string_pretty(&doc)?;
-                fs::write(layouts_dir.join(format!("{name}.json")), formatted)?;
+                write_atomic(&layouts_dir.join(format!("{name}.json")), formatted.as_bytes())?;
                 self.layouts.insert(name, doc);
                 self.last_error = None;
                 self.sync_live_snapshot();
@@ -353,11 +355,7 @@ impl ShellEngine {
             .or_else(|| self.themes.get(fallback_name).map(|tf| (fallback_name, tf)))
             .expect("内置兜底主题 light/night 必须存在");
 
-        theme_file.derive(
-            final_name,
-            source,
-            &[&self.settings.colors, &layout.colors],
-        )
+        theme_file.derive(final_name, source, &[&self.settings.colors, &layout.colors])
     }
 
     pub fn available_themes_for_active_layout(&self) -> Vec<String> {
@@ -410,11 +408,14 @@ impl ShellEngine {
             }
             "font_size" => {
                 let sz = value.as_f64().context("font_size 必须为数字")? as f32;
+                if !sz.is_finite() {
+                    bail!("font_size 必须为有限数字");
+                }
                 self.settings.font_size = sz.clamp(10.0, 28.0);
             }
             "line_height" => {
                 let lh = value.as_f64().context("line_height 必须为数字")? as f32;
-                if !(0.8..=2.0).contains(&lh) {
+                if !lh.is_finite() || !(0.8..=2.0).contains(&lh) {
                     bail!("line_height 超出有效范围 (0.8..=2.0): {lh}");
                 }
                 self.settings.line_height = lh;
@@ -515,6 +516,9 @@ impl ShellEngine {
             "layout.resize" => {
                 let id = cmd.args["id"].as_str().context("缺少 args.id")?.to_string();
                 let px = cmd.args["px"].as_f64().context("缺少 args.px")? as f32;
+                if !px.is_finite() {
+                    bail!("args.px 必须为有限数字");
+                }
                 let authored_size = self.active_layout().find_node_size_px(&id);
                 let layout_name = self.active_layout_name.clone();
                 let clicks = self.click_states.entry(layout_name.clone()).or_default();
@@ -614,6 +618,7 @@ impl ShellEngine {
                     Appearance::Light
                 };
                 self.persist_click_state(&layout_name)?;
+                self.persist_settings()?;
                 Ok(json!(self.resolve_theme()))
             }
             "theme.toggle" => {
@@ -647,8 +652,8 @@ impl ShellEngine {
         let dir = self.state_dir.join("layouts");
         fs::create_dir_all(&dir)?;
         if let Some(st) = self.click_states.get(layout_name) {
-            let body = serde_json::to_string_pretty(st)?;
-            fs::write(self.click_state_path(layout_name), body)?;
+            let body = serde_json::to_vec_pretty(st)?;
+            write_atomic(&self.click_state_path(layout_name), &body)?;
         }
         Ok(())
     }
@@ -658,8 +663,8 @@ impl ShellEngine {
             return Ok(());
         }
         let path = self.config_dir.join("settings.json");
-        let body = serde_json::to_string_pretty(&self.settings)?;
-        fs::write(path, body)?;
+        let body = serde_json::to_vec_pretty(&self.settings)?;
+        write_atomic(&path, &body)?;
         Ok(())
     }
 }
@@ -708,7 +713,10 @@ mod tests {
                 args: json!({ "screen": "search" }),
             })
             .unwrap();
-        assert_eq!(engine.snapshot().active_frame_screen.as_deref(), Some("search"));
+        assert_eq!(
+            engine.snapshot().active_frame_screen.as_deref(),
+            Some("search")
+        );
         engine
             .dispatch_command(CommandInvocation {
                 name: "frame.close".into(),

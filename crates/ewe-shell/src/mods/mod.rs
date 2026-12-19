@@ -13,5 +13,3 @@ pub mod sync;
 pub mod builder;
 #[cfg(feature = "nshpkg")]
 pub mod signer;
-#[cfg(all(target_arch = "wasm32", feature = "wasm"))]
-pub mod wasm;

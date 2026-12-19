@@ -1,6 +1,6 @@
 # ewe DevTools 实现方案
 
-**状态：M1 只读检查、M2 右栏统计草稿与检查、M3 隔离预览与固定夹具已接入 Unix Web（限本机已配对的受控预览，同页 iframe 不提供外部网络或 CPU/内存强隔离，不用于不受信代码）；M4–M6 仍为提案。** 代码基线 `ewe@aeffb4b`、NSH 0.9.0。实际命令见 [README](../../README.md#web-devtools本机只读检查unix)，下文其余接口和限额为目标契约。本文细化[自进化总计划](self_evolution_design.md)中的 [P1：Mod 自进化](mod_self_evolution_design.md)，以本文为 DevTools 接口和验收依据。
+**状态：M1–M5（只读检查、右栏草稿与检查、隔离预览与固定夹具、UI 查询/受限交互与 `session-count-reactivity` 验收、受信任启用/脱敏投影/发布日志与回退恢复）已接入 Unix Web；M6 已接入桌面端统一 `SharedDevTools`、`DesktopModRegistry` 构建观测、`desktop/bridge` 调用观测、macOS/Windows 原生槽位实现、`ewe dev mcp` stdio 适配器及内置只读面板 `frame/devtools`。桌面与 Web 后续统一采用「Web 预览 + Rust 直连 CDP 无头浏览器验证 + 桌面原生签包与挂载复核」路线（Release 二进制不开启 `nsh-platform-*/dev`，宿主不引入 Playwright/Node 运行时）；当前剩余项见[§11.4 当前任务清单](#114-当前任务清单)。** 代码基线 `ewe@aeffb4b`、NSH 0.9.0。实际命令见 [README](../../README.md#web-devtools本机只读检查unix)，下文其余接口和限额为目标契约。本文细化[自进化总计划](self_evolution_design.md)中的 [P1：Mod 自进化](mod_self_evolution_design.md)，以本文为 DevTools 接口和验收依据。
 
 ### 当前优先：仓库默认功能
 
@@ -69,7 +69,7 @@
 | `src/dev.rs`、`src/main.rs` | 解析 CLI、选择实例、发起本地请求、格式化输出和退出码。不得在 CLI 里重新加载一份 `ShellEngine` |
 | `src/bootstrap.rs`、`crates/ewe-platform/src/context.rs` | 宿主创建、传递与关闭 `Option<Arc<DevService>>`；Desktop + Web 同开仍是同一个服务 |
 | `crates/ewe-shell/src/devtools/` | 与平台无关的状态归并、诊断、草稿校验、候选身份、测试场景与报告。构建沿用 `bundler` / `nshpkg` 特性门控 |
-| `crates/ewe-platform/src/devtools/` | 本机 IPC、对端校验、授权、请求分派、平台目标登记、预览操作和启用事务。仅原生宿主编译，不带入 wasm32 |
+| `crates/ewe-devtools/` | 独立 DevTools crate：通过 `runtime_hooks.rs` 与 `ewe-platform` 解耦，包含 `inspect_socket.rs`（本机 IPC 与对端校验）、`service.rs`（授权与分派）、`headless/{cdp,artifacts}.rs`、`preview.rs`、`drafts/{files}.rs`、`verify.rs`、`activation.rs`。仅原生宿主编译，不带入 wasm32 |
 | `crates/ewe-platform/src/web/`、`assets/web/` | 定向窗口消息、隔离预览、NSH 适配、观测回执、可信外壳确认入口 |
 | `crates/ewe-platform/src/desktop/` | 构建回执、主线程槽位生命周期、尺寸、原生预览和捕获；不把 `Rc<AppView>` 传给 Tokio 线程 |
 | `defaults/AGENTS.md`、`defaults/skills/ewe-mod-development/SKILL.md` | 精简规则、开发入口和按需读取的操作手册；功能以运行时协商为准 |
@@ -241,6 +241,24 @@
 
 macOS 为候选创建独立 `AppView`、受限 `HostChannel`、临时存储和独立实例池。构建线程只传产物与数据；主线程完成视图挂接和测量。`AppView::load` 返回只意味着已请求加载，须另取运行结果。正式替换前不要驱逐唯一的旧实例。Windows 先实现实际 `host.mod_slot` 注册、子视图生命周期和回执，再启用对应能力。原生 JS 运行时若不能满足隔离要求，只对明确受信的候选开放。
 
+### 7.4 架构决议：统一 Web 预览 + Rust 直连 CDP 无头验证
+
+不在发行版桌面/Web 二进制中默认开启 `nsh-platform-*/dev`（避免引入 `nsh-dev`/`nsh-testing` 体积膨胀及合成输入、测试导出的攻击面），也不在宿主运行时引入 Node.js / Playwright 依赖。跨端开发预览与 Agent 自动化验收统一走 Web 预览 + Rust 轻量 CDP（Chrome DevTools Protocol）客户端，原生桌面端负责最终签包与槽位挂载复核：
+
+1. **Rust 直连 CDP（`crates/ewe-devtools/src/headless/cdp.rs`）**：复用工作区已有 `tokio-tungstenite` / `tokio` / `serde_json`，按顺序探测本机浏览器（`EWE_CHROMIUM` → macOS Chrome/Chromium/Edge → Windows Edge/Chrome → Linux `chromium`/`google-chrome`）。未检测到浏览器时保持 `dev.ui.capture` 返回 `unsupported`。仅封装受限 CDP 原语（`Target.createBrowserContext` / `Target.createTarget`、`Emulation.setDeviceMetricsOverride`、`Page.navigate`、`Page.captureScreenshot(clip)`、`Fetch.enable`、`Runtime`/`Log` 异常捕获），不向 Agent 暴露任意 JS 执行。
+2. **独立无头预览页路由（`/__dev/preview.html`）**：不依赖人类打开的生产 Web 标签页，通过绑定单个 `previewId` 的一次性短效 Ticket 访问；页面仅加载固定 NSH 运行时、单个候选 bundle 与模拟 `AgentState`/`Theme`，不携带正式 Web Token、Cookie、生产布局或业务快照。既供无头 Chromium 打开，也可在人工审阅时用系统浏览器打开（如需更一体化的桌面内审阅，未来可按需套轻量 `WKWebView`/`WebView2` 弹窗，但不把自动化与截图耦合到 WebView）。
+3. **浏览器进程级强隔离与资源收敛**：
+   - 独立 OS 进程（`--headless=new --remote-debugging-port=0 --user-data-dir=<临时空目录> --no-first-run`）+ 独立 `BrowserContext`；
+   - 通过 CDP `Fetch.enable` 仅放行 `127.0.0.1:<当前端口>` 的静态运行时与本次候选 bundle，直接中止所有外网请求、本地其他端口及 `/api/*`、`/ws` 业务端点；
+   - 启动、导航、单步、截图与关闭 Context 均有界超时；超时、断连或遇企业受管策略禁用远程调试时立即清理整个浏览器进程组并返回可定位诊断；
+   - 运行时仍在构建时返回 `runtime_not_ready`，不误判为 Mod 故障。
+4. **裁剪截图与独立验证证据**：
+   - `dev.ui.capture` 需配对授予 `capture` 范围，按预览容器实际几何 `clip` 裁剪并限制最大分辨率/像素数（防大尺寸 OOM），仅写入 `<cache_dir>/devtools/artifacts/<artifactId>.png` 并返回制品 ID、尺寸与摘要，禁止指定任意路径；预览关闭或过期自动清理。
+   - `verify_run` 优先通过无头 CDP 产出 `evidenceSource=browser` 证据并附亮/暗主题裁剪图 `artifactId`，无浏览器时显式降级为 `frame_dom` 并保留 `unverified` 标注。
+5. **桌面端无缝联动与正式复核**：
+   - 桌面开启 `--devtools` 时可按需自动拉起进程内 `127.0.0.1:0` loopback Web 服务并共享同一 `SharedDevTools`，用于跑 Web 预览与无头验证；
+   - 用户确认启用后，桌面视图同步调用 `DesktopModRegistry::rebuild_one()` 签出 `.nshpkg`，通过桌面 `Observations` 复核真实原生槽位的构建、挂载、可见性与无运行错误，失败按既有事务日志回退。
+
 ## 8. 自验证：观测、交互和断言
 
 ### 8.1 NSH 0.9.0 的实现选择
@@ -388,4 +406,34 @@ cargo check -p ewe --no-default-features --features desktop
 | M3 前 | 验证预览资源策略、事件隔离和运行时能否共存 | 禁止不受信代码预览；需要时改用隔离浏览器进程 |
 | M5 前 | 验证正式快照裁剪、用户确认来源、无覆盖发布和恢复行为 | 只交付隔离预览与变更摘要，不允许正式启用 |
 
-**最小可合并改动**：先让 `ewe dev inspect --block right-sidebar --json` 能在一个真实 Web 页面里准确区分“磁盘新版编译失败、旧版仍在显示”和“没有可用实例”。这是后续预览、诊断和自动验收共同依赖的事实来源。
+### 11.4 当前任务清单
+
+#### 已完成基线（M1–M6 核心主干）
+- [x] **M1 只读自省**：`ewe dev` 快速 CLI、Unix 私有 socket 发现与配对、宿主终端确认与撤销、`inspect` / `capabilities` / `layout tree` / `mods` / `diagnostics` / `events`、三层布局与编译失败保留旧帧观测。
+- [x] **M2 草稿与检查**：隔离草稿目录、防链接/越界快照、权限白名单、内存派生布局校验、独立暂存真实打包、BLAKE3 候选绑定、操作 ID 去重与 `ewe-mod-development` Skill。
+- [x] **M3 隔离预览与夹具**：Web 定向预览通道、独立 `sandbox="allow-scripts"` iframe、模拟 `AgentState`/`Theme` 白名单与 `two-sessions` / `three-sessions` / `empty-sessions` / `theme-*` 夹具。
+- [x] **M4 行为验收（`frame_dom`）**：`ui tree` / `ui get` / `ui click|input|scroll|wait`、`session-count-reactivity` 固定场景（`2 → 3 → 0` + 亮暗主题 + 生产会话未改写）。
+- [x] **M5 受信任启用与恢复**：脱敏会话计数投影、宿主终端 `activate` / `reject` / `rollback`、`ConfigLock` 文件锁、`activation.json` 预写日志、不覆盖发布、正式复核与崩溃恢复。
+- [x] **M6 桌面观测、MCP 与只读面板**：`SharedDevTools`（Desktop + Web 共享）、`DesktopModRegistry` 构建观测、`desktop/bridge` 调用观测、macOS 先建后换槽位回执、Windows `host.mod_slot` 槽位实现、`ewe dev mcp` stdio 适配器、只读可视化面板 `frame/devtools`。
+
+#### 后续任务（按实施优先级排序）
+
+**Phase A：独立无头预览与 Rust CDP 截图闭环**
+- [x] **A1. Rust 轻量 CDP 客户端（`crates/ewe-devtools/src/headless/cdp.rs`）**：复用 `tokio-tungstenite` 实现浏览器自动探测（含 `EWE_CHROMIUM`）、懒启动与进程组回收、独立 `BrowserContext`、受限命令封装与全链路超时控制；显式识别受管浏览器禁调试错误。
+- [x] **A2. 独立无头预览路由（`/__dev/preview.html` + 一次性 Ticket）**：解耦生产 Web 标签页，不传递正式 Web Token / Cookie；在 CDP 层启用 `Fetch.enable` 仅放行当前端口静态运行时与目标候选 bundle，阻断外网与生产业务接口；检查 Web 运行时就绪并返回 `runtime_not_ready`。
+- [x] **A3. 补齐 `dev.ui.capture` 裁剪截图与制品生命周期**：配对增加 `capture` scope，按预览容器 `clip` 裁剪并限制最大像素数，写入 `<cache_dir>/devtools/artifacts/` 返回 `artifactId` + 尺寸 + 摘要；新增只读制品读取接口（CLI / MCP 受限输出），预览关闭或过期自动清理。
+- [x] **A4. 独立浏览器验证证据（`verify.rs`）**：`verify_run` 优先使用无头 CDP 产出 `evidenceSource=browser` 断言、捕获浏览器 console/runtime 异常并附亮/暗主题裁剪图 `artifactId`；无可用浏览器时明确降级为 `frame_dom` 并保留 `unverified` 项。
+
+**Phase B：桌面端统一闭环与原生复核**
+- [x] **B1. 桌面内置 loopback 预览服务**：`ewe --devtools` 未显式指定 `--web-addr` 时可按需自动绑定 `127.0.0.1:0`（带随机内部鉴权）挂载到共享 `SharedDevTools`，让桌面宿主也能直接跑 Web 草稿检查与无头预览验收。
+- [x] **B2. 桌面正式启用与原生复核（`activation.rs`）**：扩展启用事务支持桌面目标——发布新 Mod 后触发 `DesktopModRegistry::rebuild_one()` 签出 `.nshpkg`，切换派生布局后复核桌面 `viewId` 的挂载/可见/无错误回执，失败按同一事务日志回退。
+- [ ] **B3. 实机验证 macOS 与 Windows 原生槽位**：在真实 macOS / Windows 环境验证 `slot_macos.rs`、`slot_windows.rs`、`frame/devtools` 弹层渲染与原生启用回退流程。
+
+**Phase C：跨平台传输与安全边界收口**
+- [x] **C1. Windows 本机 IPC 与文件安全原语**：在 `crates/ewe-devtools/src/inspect_socket.rs` 实现仅当前用户 SID DACL 且拒绝远程连接的 Named Pipe；在 `drafts/files.rs` 与 `activation.rs` 补齐 Win32 重解析点拒绝（`FILE_FLAG_OPEN_REPARSE_POINT`）和独占锁（`LockFileEx`），解除 `#[cfg(unix)]` 门控。
+- [x] **C2. Agent 独立授权句柄与提示词按需装配**：将 `ewe dev mcp` / Agent 会话授权与人类 CLI 凭据分离（仅受控会话句柄传递短期权限，不共享人类 token 文件）；在 `crates/ewe-core/src/agent.rs` 仅对已授权开发会话注入 Skill/SDK 路径与目标提示。
+
+**Phase D：按需增强（不阻塞主闭环）**
+- [x] **D1. 桌面内嵌 WebView 实时预览弹窗（可选）**：仅当需要留在桌面窗口内人工交互审阅预览时，借 `WKWebView`/`WebView2` 加载 `/__dev/preview.html`（不承载自动化与截图）。
+- [ ] **D2. 项目级 `.ewe/` 来源与首次信任确认**：支持仓库级扩展发现与独立信任授权，未获明确信任前不执行项目代码，不覆盖个人配置。
+- [ ] **D3. 真机/真实浏览器回归补全**：补充 CDP 断网拦截、截图裁剪与尺寸上限、僵尸浏览器回收、桌面启用中断恢复及 `--dev-defaults` 浏览器回归测试。

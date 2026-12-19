@@ -4,6 +4,7 @@
 //!   自动防抖重编对应 `.nshpkg`（单调递增 `build_number`）、递增全局 `revision` 并触发宿主刷新。
 
 use anyhow::{Context, Result, bail};
+use ewe_shell::devtools::Observations;
 use ewe_shell::mods::{
     builder::{BuiltMod, build_mod_dir},
     signer::LocalSigner,
@@ -22,8 +23,10 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 #[derive(Debug, Clone)]
 pub struct DesktopBuiltEntry {
     pub built: BuiltMod,
+    pub version: String,
     pub fingerprint: String,
     pub build_number: u64,
+    pub revision: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -48,6 +51,7 @@ pub struct DesktopModRegistry {
     revision: AtomicU64,
     reload_tx: broadcast::Sender<DesktopModEvent>,
     _watcher: Mutex<Option<RecommendedWatcher>>,
+    observations: Option<Arc<Mutex<Observations>>>,
 }
 
 impl DesktopModRegistry {
@@ -56,6 +60,22 @@ impl DesktopModRegistry {
         user_frame_dir: PathBuf,
         packages_cache_dir: PathBuf,
         signer: Arc<LocalSigner>,
+    ) -> Arc<Self> {
+        Self::with_observations(
+            user_mods_dir,
+            user_frame_dir,
+            packages_cache_dir,
+            signer,
+            None,
+        )
+    }
+
+    pub fn with_observations(
+        user_mods_dir: PathBuf,
+        user_frame_dir: PathBuf,
+        packages_cache_dir: PathBuf,
+        signer: Arc<LocalSigner>,
+        observations: Option<Arc<Mutex<Observations>>>,
     ) -> Arc<Self> {
         let (reload_tx, _) = broadcast::channel(64);
         Arc::new(Self {
@@ -68,6 +88,7 @@ impl DesktopModRegistry {
             revision: AtomicU64::new(1),
             reload_tx,
             _watcher: Mutex::new(None),
+            observations,
         })
     }
 
@@ -98,6 +119,19 @@ impl DesktopModRegistry {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// 主动失效指定 Mod 的内存条目并删除对应签名包（供启用失败/回退立即生效，不依赖删除事件）。
+    pub fn invalidate(&self, key: &str) -> bool {
+        let Some(entry) = self.entries.lock().unwrap().remove(key) else {
+            return false;
+        };
+        let _ = fs::remove_file(&entry.built.pkg_path);
+        self.revision.fetch_add(1, Ordering::AcqRel);
+        let _ = self.reload_tx.send(DesktopModEvent::Removed {
+            key: key.to_owned(),
+        });
+        true
     }
 
     /// 扫描 `mods/*` 与 `frame/*` 全部目录并编译签名为 `.nshpkg`。
@@ -149,25 +183,49 @@ impl DesktopModRegistry {
             return Ok(None);
         }
 
-        let fp = fingerprint_dir(&dir)
-            .with_context(|| format!("计算桌面 Mod `{key}` 指纹失败"))?;
+        let fp = fingerprint_dir(&dir).with_context(|| format!("计算桌面 Mod `{key}` 指纹失败"))?;
+        let obs_revision = self
+            .observations
+            .as_ref()
+            .map(|obs| obs.lock().unwrap().source(&key, &fp));
         let prev = self.entries.lock().unwrap().get(&key).cloned();
         if let Some(ref existing) = prev
             && existing.fingerprint == fp
         {
+            if let (Some(obs), Some(rev)) = (&self.observations, &obs_revision) {
+                let _ = obs.lock().unwrap().built(&key, rev, &existing.version);
+            }
             return Ok(None);
         }
 
         let next_build = prev.map(|e| e.build_number + 1).unwrap_or(1);
         let slug = key.replace('/', "-");
-        let built = build_mod_dir(
+        let built_res = build_mod_dir(
             &slug,
             &dir,
             &self.packages_cache_dir,
             &self.signer,
             next_build,
         )
-        .await?;
+        .await;
+        if let (Some(obs), Some(rev)) = (&self.observations, &obs_revision) {
+            let current = fingerprint_dir(&dir)?;
+            if current != fp {
+                obs.lock().unwrap().source(&key, &current);
+                bail!("桌面 Mod `{key}` 源码在编译期间已变化");
+            }
+            if let Err(err) = &built_res {
+                let (phase, message) = desktop_build_diagnostic(err);
+                obs.lock().unwrap().failed(&key, rev, phase, message);
+            }
+        }
+        let built = built_res?;
+        let version = read_mod_version(&dir);
+        if let (Some(obs), Some(rev)) = (&self.observations, &obs_revision) {
+            if !obs.lock().unwrap().built(&key, rev, &version) {
+                bail!("桌面 Mod `{key}` 源码在加载期间已变化");
+            }
+        }
 
         log::info!(
             "[desktop-mods] 已构建 `{}` (build={}, fp={}) -> {}",
@@ -179,8 +237,10 @@ impl DesktopModRegistry {
 
         let entry = DesktopBuiltEntry {
             built,
+            version,
             fingerprint: fp.clone(),
             build_number: next_build,
+            revision: obs_revision,
         };
         self.entries.lock().unwrap().insert(key.clone(), entry);
         self.revision.fetch_add(1, Ordering::AcqRel);
@@ -288,6 +348,48 @@ impl DesktopModRegistry {
     }
 }
 
+impl ewe_devtools::ModBuildHook for DesktopModRegistry {
+    fn compile_and_verify<'a>(
+        &'a self,
+        mod_key: &'a str,
+        expected_caps: &'a serde_json::Value,
+    ) -> ewe_devtools::BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let _ = self.rebuild_one(mod_key).await?;
+            let entry = self
+                .get(mod_key)
+                .ok_or_else(|| anyhow::anyhow!("未找到桌面 Mod `{mod_key}` 构建产物"))?;
+            anyhow::ensure!(
+                entry.built.pkg_path.is_file() && entry.built.declared_caps == *expected_caps,
+                "桌面 Mod `{mod_key}` 签包缺失或权限声明与获准候选不一致"
+            );
+            Ok(entry.revision)
+        })
+    }
+
+    fn invalidate(&self, mod_key: &str) {
+        let _ = DesktopModRegistry::invalidate(self, mod_key);
+    }
+}
+
+fn read_mod_version(dir: &Path) -> String {
+    fs::read_to_string(dir.join("mod.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| val["version"].as_str().map(str::to_owned))
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "0.0.0".to_string())
+}
+
+fn desktop_build_diagnostic(err: &anyhow::Error) -> (&'static str, &'static str) {
+    let text = format!("{err:#}");
+    if text.contains("mod.json") || text.contains("manifest") {
+        ("manifest", "桌面 Mod 清单无效")
+    } else {
+        ("bundle", "桌面 Mod 构建失败")
+    }
+}
+
 fn validate_segment(seg: &str) -> Result<()> {
     if seg.is_empty()
         || seg.starts_with('.')
@@ -311,7 +413,8 @@ mod tests {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let base = std::env::temp_dir().join(format!("ewe-desk-mods-{}-{nanos}", std::process::id()));
+        let base =
+            std::env::temp_dir().join(format!("ewe-desk-mods-{}-{nanos}", std::process::id()));
         let mods_dir = base.join("mods");
         let frame_dir = base.join("frame");
         let pkgs_dir = base.join("packages");
@@ -344,7 +447,9 @@ mod tests {
             .expect("timed out waiting for new mod auto-build")
             .unwrap();
         match ev1 {
-            DesktopModEvent::Rebuilt { key, build_number, .. } => {
+            DesktopModEvent::Rebuilt {
+                key, build_number, ..
+            } => {
                 assert_eq!(key, "hello-mod");
                 assert_eq!(build_number, 1);
             }
@@ -366,7 +471,9 @@ mod tests {
             .expect("timed out waiting for modified mod auto-rebuild")
             .unwrap();
         match ev2 {
-            DesktopModEvent::Rebuilt { key, build_number, .. } => {
+            DesktopModEvent::Rebuilt {
+                key, build_number, ..
+            } => {
                 assert_eq!(key, "hello-mod");
                 assert_eq!(build_number, 2);
             }
@@ -375,6 +482,83 @@ mod tests {
         let built2 = reg.get("hello-mod").unwrap();
         assert!(built2.built.pkg_path.is_file());
         assert_ne!(built1.built.pkg_path, built2.built.pkg_path);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn observations_preserve_last_built_revision_when_rebuild_fails() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let base =
+            std::env::temp_dir().join(format!("ewe-desk-obs-{}-{nanos}", std::process::id()));
+        let mods_dir = base.join("mods");
+        let frame_dir = base.join("frame");
+        let pkgs_dir = base.join("packages");
+        let keys_dir = base.join("keys");
+        let mod_dir = mods_dir.join("stats");
+        fs::create_dir_all(&mod_dir).unwrap();
+        fs::create_dir_all(&frame_dir).unwrap();
+        fs::write(
+            mod_dir.join("mod.json"),
+            r#"{"id":"mod.local.stats","name":"Stats","version":"0.1.0","entry":"index.tsx"}"#,
+        )
+        .unwrap();
+        fs::write(
+            mod_dir.join("index.tsx"),
+            r#"import { mount, Text, View } from "nsh"; mount(() => <View><Text>ok</Text></View>);"#,
+        )
+        .unwrap();
+
+        let obs = Arc::new(Mutex::new(Observations::new(
+            "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            vec![],
+        )));
+        obs.lock().unwrap().connect_with_platform("desk-1", "macos");
+
+        let signer = Arc::new(LocalSigner::load_or_init(&keys_dir).unwrap());
+        let reg = DesktopModRegistry::with_observations(
+            mods_dir,
+            frame_dir,
+            pkgs_dir,
+            signer,
+            Some(obs.clone()),
+        );
+        assert!(reg.rebuild_one("stats").await.unwrap().is_some());
+        let entry1 = reg.get("stats").unwrap();
+        let rev1 = entry1.revision.clone().expect("built revision recorded");
+
+        // 破坏 TSX 后重编失败，但仍保留旧构建产物与 builtRevision，并记录脱敏诊断
+        fs::write(mod_dir.join("index.tsx"), "export default <<<broken").unwrap();
+        assert!(reg.rebuild_one("stats").await.is_err());
+        assert_eq!(reg.get("stats").unwrap().build_number, 1);
+
+        let inspected = obs
+            .lock()
+            .unwrap()
+            .inspect("desk-1", "right-sidebar", "stats");
+        assert_eq!(inspected["builtRevision"], rev1);
+        assert_ne!(inspected["sourceRevision"], rev1);
+        assert_eq!(inspected["latestAttempt"]["status"], "failed");
+        let diags = obs
+            .lock()
+            .unwrap()
+            .diagnostics("desk-1", "right-sidebar", "stats", 0);
+        assert_eq!(diags["items"].as_array().unwrap().len(), 1);
+        assert_eq!(diags["items"][0]["phase"], "bundle");
+
+        // 修复后恢复构建并推进 builtRevision
+        fs::write(
+            mod_dir.join("index.tsx"),
+            r#"import { mount, Text, View } from "nsh"; mount(() => <View><Text>fixed</Text></View>);"#,
+        )
+        .unwrap();
+        assert!(reg.rebuild_one("stats").await.unwrap().is_some());
+        let entry2 = reg.get("stats").unwrap();
+        assert_eq!(entry2.build_number, 2);
+        assert_ne!(entry2.revision.as_deref(), Some(rev1.as_str()));
 
         let _ = fs::remove_dir_all(&base);
     }

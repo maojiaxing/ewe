@@ -106,7 +106,6 @@ pub struct Sheepcote {
     local_session: Mutex<Option<SessionHandle>>,
     cloud_registry: SessionRegistry,
     cloud_session: Mutex<Option<SessionHandle>>,
-    raw_events_tx: broadcast::Sender<EventEnvelope>,
     domain_events_tx: broadcast::Sender<DomainEvent>,
     handshake: Mutex<Option<HelloResult>>,
     local_cursor: Mutex<Option<EventCursor>>,
@@ -158,7 +157,6 @@ impl Sheepcote {
                 .filter(|u| !u.trim().is_empty())
         });
 
-        let (raw_events_tx, _) = broadcast::channel(512);
         let (domain_events_tx, _) = broadcast::channel(512);
         let endpoint = effective_cloud_url
             .clone()
@@ -185,7 +183,6 @@ impl Sheepcote {
             local_session: Mutex::new(None),
             cloud_registry: SessionRegistry::new(),
             cloud_session: Mutex::new(None),
-            raw_events_tx,
             domain_events_tx,
             handshake: Mutex::new(None),
             local_cursor: Mutex::new(None),
@@ -221,15 +218,13 @@ impl Sheepcote {
     }
 
     async fn resolve_local_worker(&self, allow_start: bool) -> Result<(PathBuf, String)> {
-        let resolved = match resolve_connection_mode(
-            self.configured_connection_mode,
-            &self.paths.runtime_dir,
-        )
-        .await
-        {
-            SupervisorResolvedMode::ManagedExternal => ResolvedConnectionMode::ManagedExternal,
-            SupervisorResolvedMode::EmbeddedLocal => ResolvedConnectionMode::EmbeddedLocal,
-        };
+        let resolved =
+            match resolve_connection_mode(self.configured_connection_mode, &self.paths.runtime_dir)
+                .await
+            {
+                SupervisorResolvedMode::ManagedExternal => ResolvedConnectionMode::ManagedExternal,
+                SupervisorResolvedMode::EmbeddedLocal => ResolvedConnectionMode::EmbeddedLocal,
+            };
         *self.resolved_connection_mode.write().unwrap() = Some(resolved);
 
         match resolved {
@@ -352,11 +347,14 @@ impl Sheepcote {
         );
         sess.set_negotiated_features(hello.features.clone());
         let result = async {
-            let status = sess
-                .call_rpc("system.status", json!({}))
-                .await?
-                .result
-                .context("Worker 未返回状态")?;
+            let status = tokio::time::timeout(
+                Duration::from_secs(10),
+                sess.call_rpc("system.status", json!({})),
+            )
+            .await
+            .context("等待 Worker system.status 超时")??
+            .result
+            .context("Worker 未返回状态")?;
             if status["role"] != "worker"
                 || status["managed"] != true
                 || status["ready"] != true
@@ -381,11 +379,14 @@ impl Sheepcote {
             *self.worker_version.write().unwrap() = running_version;
             self.worker_update_available
                 .store(update_available, Ordering::Release);
-            let profiles = sess
-                .call_rpc("agent.profile_list", json!({}))
-                .await?
-                .result
-                .context("Worker 未返回节点信息")?;
+            let profiles = tokio::time::timeout(
+                Duration::from_secs(10),
+                sess.call_rpc("agent.profile_list", json!({})),
+            )
+            .await
+            .context("等待 Worker agent.profile_list 超时")??
+            .result
+            .context("Worker 未返回节点信息")?;
             let id = profiles["machine_id"]
                 .as_str()
                 .filter(|s| !s.is_empty())
@@ -469,9 +470,20 @@ impl Sheepcote {
                                     }
                                 }
                                 _ = ticker.tick() => {
-                                    if sess.is_closed()
-                                        || sess.call_rpc("system.ping", json!({})).await.is_err()
-                                    {
+                                    let ping_ok = !sess.is_closed()
+                                        && matches!(
+                                            tokio::time::timeout(
+                                                Duration::from_secs(10),
+                                                sess.call_rpc("system.ping", json!({})),
+                                            )
+                                            .await,
+                                            Ok(Ok(_))
+                                        );
+                                    if !ping_ok {
+                                        if *cancel_rx.borrow() {
+                                            sess.close();
+                                            return;
+                                        }
                                         log::warn!("[sheepcote] Cloud 连接中断，切换至本地降级模式 (CloudDegraded) 并将自动重连");
                                         sess.close();
                                         *this.cloud_session.lock().unwrap() = None;
@@ -483,6 +495,9 @@ impl Sheepcote {
                         }
                     }
                     Err(err) => {
+                        if *cancel_rx.borrow() {
+                            break;
+                        }
                         log::warn!(
                             "[sheepcote] 连接 Cloud({url}) 失败（保持本地降级模式，稍后重试）: {err}"
                         );
@@ -529,7 +544,12 @@ impl Sheepcote {
         bearer_token: Option<&str>,
         tls_fingerprint: Option<&str>,
     ) -> Result<SessionHandle> {
-        let transport = connect_cloud_websocket(url, bearer_token, tls_fingerprint).await?;
+        let transport = tokio::time::timeout(
+            Duration::from_secs(10),
+            connect_cloud_websocket(url, bearer_token, tls_fingerprint),
+        )
+        .await
+        .context("连接 Cloud WebSocket 超时")??;
         let sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
             transport,
@@ -537,13 +557,23 @@ impl Sheepcote {
             self.cloud_registry.clone(),
             SessionConfig::client_default(),
         );
-        let hello = match self.perform_hello(&sess, "ewe-cloud").await {
-            Ok(hello) => hello,
-            Err(err) => {
+        let hello = match tokio::time::timeout(
+            Duration::from_secs(10),
+            self.perform_hello(&sess, "ewe-cloud"),
+        )
+        .await
+        {
+            Ok(Ok(hello)) => hello,
+            Ok(Err(err)) => {
                 sess.close();
                 return Err(err);
             }
+            Err(_) => {
+                sess.close();
+                bail!("Cloud 握手超时");
+            }
         };
+        sess.set_negotiated_features(hello.features.clone());
 
         // 重连前按 cloud_cursor 补拉遗漏事件
         let saved_cursor = self.cloud_cursor.lock().unwrap().clone();
@@ -623,7 +653,6 @@ impl Sheepcote {
         if let Some(events) = res.get("events").and_then(Value::as_array) {
             for item in events {
                 if let Ok(env) = serde_json::from_value::<EventEnvelope>(item.clone()) {
-                    let _ = self.raw_events_tx.send(env.clone());
                     let _ = self
                         .domain_events_tx
                         .send(event_envelope_to_domain_event(env));
@@ -662,7 +691,6 @@ impl Sheepcote {
                         if !is_cloud && current_mode == BridgeMode::CloudConnected {
                             continue;
                         }
-                        let _ = this.raw_events_tx.send(env.clone());
                         let _ = this
                             .domain_events_tx
                             .send(event_envelope_to_domain_event(env));
@@ -787,11 +815,11 @@ impl Sheepcote {
                             .send(BridgeStreamFrame::Stderr(frame.payload.to_vec()))
                             .is_err()
                         {
+                            sess_in.send_close(channel, None);
                             break;
                         }
                     }
                     FrameKind::Close => {
-                        let _ = in_tx.send(BridgeStreamFrame::Closed);
                         break;
                     }
                     _ => {}
@@ -803,6 +831,7 @@ impl Sheepcote {
         // 上行泵：严格发送到同一个 `sess` 的 `channel`
         let sess_out = sess.clone();
         tokio::spawn(async move {
+            let mut explicit_close = false;
             while let Some(msg) = out_rx.recv().await {
                 match msg {
                     BridgeStreamOutgoing::Data(bytes) => {
@@ -826,9 +855,13 @@ impl Sheepcote {
                     }
                     BridgeStreamOutgoing::Close => {
                         sess_out.send_close(channel, None);
+                        explicit_close = true;
                         break;
                     }
                 }
+            }
+            if !explicit_close {
+                sess_out.send_close(channel, None);
             }
         });
 
@@ -845,10 +878,6 @@ impl Sheepcote {
             bail!("流通道 {channel} 发送失败（会话已关闭）");
         }
         Ok(())
-    }
-
-    pub fn subscribe_raw_events(&self) -> broadcast::Receiver<EventEnvelope> {
-        self.raw_events_tx.subscribe()
     }
 
     pub async fn poll_events_raw(&self) -> Result<Value> {
@@ -1052,7 +1081,11 @@ mod tests {
             paths.clone(),
             LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
         );
-        assert!(sc1.attach_worker(&paths.runtime_dir, "stale").await.is_err());
+        assert!(
+            sc1.attach_worker(&paths.runtime_dir, "stale")
+                .await
+                .is_err()
+        );
         sc1.attach_worker(&paths.runtime_dir, "g1").await.unwrap();
         let first_id = sc1.machine_id().unwrap();
         assert_eq!(first_id, "node-a");
@@ -1126,6 +1159,26 @@ mod tests {
         sc2.shutdown();
         let _ = sd_tx.send(true);
         worker_task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cancelled_cloud_supervisor_does_not_overwrite_local_only_mode() {
+        let dir = std::env::temp_dir().join(format!("ewe-cloud-cancel-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = StandardPaths::for_custom_root(&dir, InstallMode::User);
+        let sc = Sheepcote::with_paths_and_options(
+            &dir,
+            None,
+            paths,
+            LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
+        );
+        // 触发一个会立即连接失败的 Cloud URL，并在失败落地前立即 disconnect_cloud
+        sc.spawn_cloud_supervisor("ws://127.0.0.1:1/ws".to_string(), None, None);
+        sc.disconnect_cloud();
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(sc.mode(), BridgeMode::LocalOnly);
+        sc.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

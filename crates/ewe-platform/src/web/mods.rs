@@ -251,6 +251,11 @@ impl WebModRegistry {
         Ok(())
     }
 
+    /// 主动失效指定 Mod 的内存缓存条目（不依赖文件系统删除事件）。
+    pub fn invalidate(&self, key: &str) {
+        self.entries.lock().unwrap().remove(key);
+    }
+
     /// 获取某个 Mod 的已批准 RPC 白名单（优先读缓存，否则触发编译）。
     pub async fn allowed_methods_for(&self, key: &str) -> Result<Vec<String>> {
         if let Some(hit) = self.entries.lock().unwrap().get(key).cloned() {
@@ -382,6 +387,27 @@ impl WebModRegistry {
     }
 }
 
+impl ewe_devtools::ModBuildHook for WebModRegistry {
+    fn compile_and_verify<'a>(
+        &'a self,
+        mod_key: &'a str,
+        expected_caps: &'a serde_json::Value,
+    ) -> ewe_devtools::BoxFuture<'a, Result<Option<String>>> {
+        Box::pin(async move {
+            let bundle = self.get_or_compile(mod_key).await?;
+            anyhow::ensure!(
+                bundle.declared_caps == *expected_caps,
+                "Web Mod `{mod_key}` 权限声明与获准候选不一致"
+            );
+            Ok(bundle.revision.clone())
+        })
+    }
+
+    fn invalidate(&self, mod_key: &str) {
+        WebModRegistry::invalidate(self, mod_key);
+    }
+}
+
 // 编译器原文可能含源码、令牌或绝对路径，只保留确认过的相对文件名和错误类别。
 fn build_diagnostic(err: &anyhow::Error) -> (&'static str, String) {
     if let Some(e) = err.downcast_ref::<serde_json::Error>() {
@@ -457,6 +483,7 @@ mod tests {
             "frame/search",
             "frame/palette",
             "frame/settings",
+            "frame/devtools",
         ] {
             let bundle = reg
                 .get_or_compile(key)

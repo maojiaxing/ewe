@@ -7,9 +7,10 @@
 #![cfg(target_os = "macos")]
 
 use crate::context::PlatformContext;
-use crate::desktop::bridge;
+use crate::desktop::bridge::{self, SlotObserver};
 use crate::desktop::mod_registry::DesktopModRegistry;
 use ewe_core::copy_store::CopyId;
+use ewe_shell::devtools::{Observations, Slot, State};
 use ewe_shell::mods::{builder::BuiltMod, pool::ModInstancePool};
 use nsh_engine::{HostChannel, verify_package};
 use nsh_package::TrustStore;
@@ -24,17 +25,22 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 use tokio::runtime::Handle;
 
 /// 跨线程可读的活跃子 Mod `HostChannel` 注册表（供 Tokio 状态广播任务推送增量/全量事件）。
-pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel)>>>;
+pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel, Arc<Vec<String>>)>>>;
 
 /// 池化保活的 macOS 子 Mod 运行实例句柄。
 pub struct MacModView {
     pub app_view: Rc<AppView>,
     pub channel: HostChannel,
     pub build_number: u64,
+    pub revision: Option<String>,
+    pub load_id: u64,
 }
 
 /// 主线程共享的 Mod 槽位运行时上下文。
@@ -46,6 +52,8 @@ pub struct MacSlotRuntime {
     pub tokio_handle: Handle,
     pub pool: ModInstancePool<MacModView>,
     pub active_channels: ActiveModChannels,
+    pub obs: Option<(Arc<Mutex<Observations>>, String)>,
+    next_load_id: AtomicU64,
 }
 
 impl MacSlotRuntime {
@@ -55,6 +63,7 @@ impl MacSlotRuntime {
         trust_store: TrustStore,
         tokio_handle: Handle,
         active_channels: ActiveModChannels,
+        obs: Option<(Arc<Mutex<Observations>>, String)>,
     ) -> Self {
         let assets_root = ctx.paths.packages_cache_dir().join("assets");
         let pool = ModInstancePool::new(ctx.paths.mods_data_dir());
@@ -66,6 +75,56 @@ impl MacSlotRuntime {
             tokio_handle,
             pool,
             active_channels,
+            obs,
+            next_load_id: AtomicU64::new(1),
+        }
+    }
+
+    fn alloc_load_id(&self) -> u64 {
+        self.next_load_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn report_slot(
+        &self,
+        block_id: &str,
+        mod_key: &str,
+        load_id: u64,
+        revision: Option<String>,
+        state: State,
+        visible: bool,
+        width: f64,
+        height: f64,
+    ) {
+        if let Some((obs, view_id)) = &self.obs {
+            obs.lock().unwrap().receive(
+                view_id,
+                Slot::new(
+                    view_id.clone(),
+                    block_id.to_owned(),
+                    mod_key.to_owned(),
+                    load_id,
+                    revision,
+                    state,
+                    visible,
+                    width.max(0.0),
+                    height.max(0.0),
+                ),
+            );
+        }
+    }
+
+    fn report_mount_error(
+        &self,
+        block_id: &str,
+        mod_key: &str,
+        load_id: u64,
+        revision: Option<&str>,
+        message: &str,
+    ) {
+        if let Some((obs, view_id)) = &self.obs {
+            obs.lock()
+                .unwrap()
+                .record_mount_error(view_id, block_id, mod_key, load_id, revision, message);
         }
     }
 
@@ -103,6 +162,8 @@ struct MacModSlot {
     mod_build: u64,
     props: Value,
     mounted_key: Option<(String, String, u64)>,
+    mounted_load_id: u64,
+    mounted_revision: Option<String>,
     attached_view: Option<Retained<NSView>>,
 }
 
@@ -117,124 +178,175 @@ impl MacModSlot {
             mod_build: 0,
             props: Value::Object(Default::default()),
             mounted_key: None,
+            mounted_load_id: 0,
+            mounted_revision: None,
             attached_view: None,
         }
     }
 
+    fn container_geometry(&self) -> (bool, f64, f64) {
+        let bounds = self.container.bounds();
+        let visible =
+            self.container.window().is_some() && !self.container.isHiddenOrHasHiddenAncestor();
+        (visible, bounds.size.width, bounds.size.height)
+    }
+
     fn ensure_mounted(&mut self) {
-        let (Some(instance_id), Some(mod_name)) =
-            (self.instance_id.clone(), self.mod_name.clone())
+        let (Some(instance_id), Some(mod_name)) = (self.instance_id.clone(), self.mod_name.clone())
         else {
             return;
         };
 
-        let latest_build = self.runtime.mods.build_number(&mod_name).max(self.mod_build);
+        let latest_build = self
+            .runtime
+            .mods
+            .build_number(&mod_name)
+            .max(self.mod_build);
         let target_key = (instance_id.clone(), mod_name.clone(), latest_build);
         if self.mounted_key.as_ref() == Some(&target_key) {
             return;
         }
 
-        // 若该 Mod 已热重编出新 build_number，先停止并驱逐旧池化实例再加载新 .nshpkg
-        if let Some((_, _, prev_build)) = &self.mounted_key
-            && *prev_build != latest_build
-        {
-            let mut snaps = self.runtime.ctx.snapshots.lock().unwrap();
-            let mut router = self.runtime.ctx.command_router.lock().unwrap();
-            if let Some(old) = self.runtime.pool.remove(&instance_id, &mut snaps, &mut router) {
-                old.view.app_view.stop();
-                self.runtime.active_channels.lock().unwrap().remove(&instance_id);
-                log::info!(
-                    "[mod-slot] 热重载 `{mod_name}` (instanceId={instance_id}, build {} -> {})",
-                    prev_build,
-                    latest_build
-                );
-            }
-        }
-
-        // 若旧槽位挂载了其他视图，先 detach
-        if let Some(prev) = self.attached_view.take() {
-            prev.removeFromSuperview();
-        }
+        // 同槽位热重编或切换为不同 Mod（如正式启用/回退）均走候选先建后换，不复用旧池化实例。
+        let needs_replace = self.runtime.pool.get(&instance_id).is_some_and(|inst| {
+            inst.mod_name != mod_name || inst.view.build_number != latest_build
+        });
+        let candidate_revision = self
+            .runtime
+            .mods
+            .get(&mod_name)
+            .and_then(|entry| entry.revision);
+        let load_id = self.runtime.alloc_load_id();
 
         let mtm = self.mtm;
         let runtime = Rc::clone(&self.runtime);
         let bounds = self.container.bounds();
         let props = self.props.clone();
 
-        let inst = match runtime.pool.get_or_spawn(
-            &instance_id,
-            &mod_name,
-            props.clone(),
-            |copy_id, storage| {
-                let entry = runtime
-                    .mods
-                    .get(&mod_name)
-                    .ok_or_else(|| anyhow::anyhow!("未找到已构建 Mod `{mod_name}`"))?;
-                let built = &entry.built;
-                let pkg_bytes = fs::read(&built.pkg_path)?;
-                let loaded = verify_package(&runtime.trust_store, &pkg_bytes, &runtime.assets_root)
-                    .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
+        let spawn_candidate = |copy_id, storage| -> anyhow::Result<MacModView> {
+            let entry = runtime
+                .mods
+                .get(&mod_name)
+                .ok_or_else(|| anyhow::anyhow!("未找到已构建 Mod `{mod_name}`"))?;
+            let built = &entry.built;
+            let pkg_bytes = fs::read(&built.pkg_path)?;
+            let loaded = verify_package(&runtime.trust_store, &pkg_bytes, &runtime.assets_root)
+                .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
 
-                let channel = HostChannel::default();
-                {
-                    let shell = runtime.ctx.shell.lock().unwrap();
-                    bridge::apply_mod_launch_params(&channel, &shell, &props);
+            let channel = HostChannel::default();
+            {
+                let shell = runtime.ctx.shell.lock().unwrap();
+                bridge::apply_mod_launch_params(&channel, &shell, &props);
+            }
+
+            let approved = Arc::new(approved_host_methods(built));
+            let observer = runtime.obs.as_ref().map(|(obs, view_id)| SlotObserver {
+                obs: Arc::clone(obs),
+                view_id: view_id.clone(),
+                block_id: instance_id.clone(),
+                mod_key: mod_name.clone(),
+                load_id,
+                revision: entry.revision.clone(),
+            });
+            bridge::wire_mod_channel_with_observer(
+                &channel,
+                copy_id,
+                storage,
+                Arc::clone(&approved),
+                &runtime.ctx,
+                runtime.tokio_handle.clone(),
+                observer,
+            );
+
+            let init_w = bounds.size.width.max(1.0) as i32;
+            let init_h = bounds.size.height.max(1.0) as i32;
+            let child_opts = AppOptions {
+                app_id: built.mod_id.clone(),
+                title: built.folder_name.clone(),
+                size: (init_w, init_h),
+                asset_base: Some(AssetBase::Directory(loaded.assets)),
+                // 空 Components 隔离：子 Mod 无法递归挂载宿主 native 组件
+                components: Components::default(),
+                limits: Limits::default(),
+                data_dir: Some(runtime.ctx.data_dir.join("mods").join(&built.folder_name)),
+                host: channel.clone(),
+                ..AppOptions::default()
+            };
+
+            let app_view = AppView::new(mtm, child_opts);
+            app_view.load(App::Js(loaded.bundle));
+            bridge::push_full_state_for_mod(&channel, &runtime.ctx, Some(&approved));
+
+            runtime
+                .active_channels
+                .lock()
+                .unwrap()
+                .insert(instance_id.clone(), (copy_id, channel.clone(), approved));
+
+            log::info!(
+                "[mod-slot] 已请求加载 `{mod_name}` (instanceId={instance_id}, copyId={}, loadId={load_id})",
+                copy_id.0
+            );
+
+            Ok(MacModView {
+                app_view,
+                channel,
+                build_number: entry.build_number,
+                revision: entry.revision,
+                load_id,
+            })
+        };
+
+        // 候选先建后换：先验证并构造新实例，成功后再切换视图并停止旧实例；失败时保留旧实例不变。
+        let (inst, replaced_old) = if needs_replace {
+            let mut snaps = self.runtime.ctx.snapshots.lock().unwrap();
+            let mut router = self.runtime.ctx.command_router.lock().unwrap();
+            match self.runtime.pool.replace(
+                &instance_id,
+                &mod_name,
+                props.clone(),
+                &mut snaps,
+                &mut router,
+                spawn_candidate,
+            ) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    log::error!(
+                        "[mod-slot] 热重载候选 `{mod_name}` ({instance_id}) 失败，保留旧实例: {err}"
+                    );
+                    self.runtime.report_mount_error(
+                        &instance_id,
+                        &mod_name,
+                        load_id,
+                        candidate_revision.as_deref(),
+                        "macOS 槽位热重载候选包失败，已保留旧实例",
+                    );
+                    return;
                 }
-
-                let approved = Arc::new(approved_host_methods(built));
-                bridge::wire_mod_channel(
-                    &channel,
-                    copy_id,
-                    storage,
-                    approved,
-                    &runtime.ctx,
-                    runtime.tokio_handle.clone(),
-                );
-
-                let init_w = bounds.size.width.max(1.0) as i32;
-                let init_h = bounds.size.height.max(1.0) as i32;
-                let child_opts = AppOptions {
-                    app_id: built.mod_id.clone(),
-                    title: built.folder_name.clone(),
-                    size: (init_w, init_h),
-                    asset_base: Some(AssetBase::Directory(loaded.assets)),
-                    // 空 Components 隔离：子 Mod 无法递归挂载宿主 native 组件
-                    components: Components::default(),
-                    limits: Limits::default(),
-                    data_dir: Some(runtime.ctx.data_dir.join("mods").join(&built.folder_name)),
-                    host: channel.clone(),
-                    ..AppOptions::default()
-                };
-
-                let app_view = AppView::new(mtm, child_opts);
-                app_view.load(App::Js(loaded.bundle));
-                bridge::push_full_state(&channel, &runtime.ctx);
-
-                runtime
-                    .active_channels
-                    .lock()
-                    .unwrap()
-                    .insert(instance_id.clone(), (copy_id, channel.clone()));
-
-                log::info!(
-                    "[mod-slot] 已挂载 `{mod_name}` (instanceId={instance_id}, copyId={})",
-                    copy_id.0
-                );
-
-                Ok(MacModView {
-                    app_view,
-                    channel,
-                    build_number: entry.build_number,
-                })
-            },
-        ) {
-            Ok(inst) => inst,
-            Err(err) => {
-                log::error!("[mod-slot] 启动 Mod `{mod_name}` ({instance_id}) 失败: {err}");
-                return;
+            }
+        } else {
+            match self.runtime.pool.get_or_spawn(
+                &instance_id,
+                &mod_name,
+                props.clone(),
+                spawn_candidate,
+            ) {
+                Ok(inst) => (inst, None),
+                Err(err) => {
+                    log::error!("[mod-slot] 启动 Mod `{mod_name}` ({instance_id}) 失败: {err}");
+                    self.runtime.report_mount_error(
+                        &instance_id,
+                        &mod_name,
+                        load_id,
+                        candidate_revision.as_deref(),
+                        "macOS 槽位加载候选包失败",
+                    );
+                    return;
+                }
             }
         };
 
+        // 先挂载新视图，再移除旧视图并停止旧引擎
         let child_ns = inst.view.app_view.view();
         child_ns.removeFromSuperview();
         child_ns.setFrame(self.container.bounds());
@@ -243,8 +355,33 @@ impl MacModSlot {
                 | NSAutoresizingMaskOptions::ViewHeightSizable,
         );
         self.container.addSubview(&child_ns);
-        self.attached_view = Some(child_ns);
+        if let Some(prev) = self.attached_view.replace(child_ns) {
+            prev.removeFromSuperview();
+        }
+        if let Some(old) = replaced_old {
+            old.view.app_view.stop();
+            log::info!(
+                "[mod-slot] 已完成热重载切换 `{mod_name}` (instanceId={instance_id}, build {} -> {})",
+                old.view.build_number,
+                latest_build
+            );
+        }
+
         self.mounted_key = Some(target_key);
+        self.mounted_load_id = inst.view.load_id;
+        self.mounted_revision = inst.view.revision.clone();
+        let (visible, width, height) = self.container_geometry();
+        // `AppView::load` 仅表示已请求加载；后续由 `SlotObserver` 在观察到子 Mod 真实调用后确认 `Mounted`。
+        self.runtime.report_slot(
+            &instance_id,
+            &mod_name,
+            inst.view.load_id,
+            inst.view.revision.clone(),
+            State::Loading,
+            visible,
+            width,
+            height,
+        );
     }
 }
 
@@ -284,6 +421,20 @@ impl Drop for MacModSlot {
         if let Some(child_ns) = self.attached_view.take() {
             // 卸载时仅 detach 不 destroy，保活子 Mod 引擎实例
             child_ns.removeFromSuperview();
+        }
+        if let (Some(instance_id), Some(mod_name)) = (&self.instance_id, &self.mod_name)
+            && self.mounted_load_id > 0
+        {
+            self.runtime.report_slot(
+                instance_id,
+                mod_name,
+                self.mounted_load_id,
+                self.mounted_revision.clone(),
+                State::Parked,
+                false,
+                0.0,
+                0.0,
+            );
         }
     }
 }

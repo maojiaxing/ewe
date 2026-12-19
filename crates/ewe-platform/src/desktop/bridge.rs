@@ -5,17 +5,55 @@
 use crate::context::PlatformContext;
 use ewe_core::{
     copy_store::{CopyId, CopyStorage},
-    host::{host_events, host_methods, is_host_method_allowed},
+    host::{
+        authorize_snapshot_topic, host_events, host_methods, is_host_method_allowed,
+        project_agent_session_count, uses_redacted_agent_projection,
+    },
     snapshot::LiveSnapshotStore,
 };
 use ewe_shell::{
+    devtools::{HostCallOutcome, Observations},
     engine::ShellEngine,
     mods::sdk::{PARAM_THEME_COLORS, PARAM_THEME_META},
 };
 use nsh_engine::HostChannel;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tokio::runtime::Handle;
+
+/// 桌面子 Mod 槽位观测上下文：用于记录 `host.call` 摘要并在收到真实 JS 调用时确认原生挂载。
+#[derive(Clone)]
+pub struct SlotObserver {
+    pub obs: Arc<Mutex<Observations>>,
+    pub view_id: String,
+    pub block_id: String,
+    pub mod_key: String,
+    pub load_id: u64,
+    pub revision: Option<String>,
+}
+
+impl SlotObserver {
+    fn record_call(&self, method: &str, outcome: HostCallOutcome, started: Instant) {
+        let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let mut obs = self.obs.lock().unwrap();
+        let _ = obs.confirm_mounted(
+            &self.view_id,
+            &self.block_id,
+            &self.mod_key,
+            self.load_id,
+            self.revision.as_deref(),
+        );
+        let _ = obs.host_call(
+            &self.view_id,
+            &self.block_id,
+            &self.mod_key,
+            method,
+            outcome,
+            elapsed_ms,
+        );
+    }
+}
 
 /// 构造子 Mod 启动参数（`host.params`）：
 /// - 保留布局节点透传的 `block_props` 顶层字段（如 `conversationId`、`projectId`）；
@@ -59,6 +97,16 @@ pub fn push_state_and_theme(channel: &HostChannel, shell: &ShellEngine) {
 
 /// 推送与 Web 端完全一致的全量壳层与领域状态事件（含 Agent / Projects / Bots）。
 pub fn push_full_state(channel: &HostChannel, ctx: &PlatformContext) {
+    push_full_state_for_mod(channel, ctx, None);
+}
+
+/// 按 Mod 获准方法范围推送状态：仅允许会话统计脱敏投影的 Mod 只接收脱敏会话数组与主题，不广播正文/项目/终端。
+pub fn push_full_state_for_mod(
+    channel: &HostChannel,
+    ctx: &PlatformContext,
+    approved_methods: Option<&[String]>,
+) {
+    let redacted = approved_methods.is_some_and(uses_redacted_agent_projection);
     let (snap, resolved_theme, settings, keys) = {
         let guard = ctx.shell.lock().unwrap();
         (
@@ -68,18 +116,28 @@ pub fn push_full_state(channel: &HostChannel, ctx: &PlatformContext) {
             guard.keys.clone(),
         )
     };
-    let agent_state = ctx.agents.lock().unwrap().active_state_json();
+    let raw_agent = ctx.agents.lock().unwrap().active_state_json();
+    let agent_state = if redacted {
+        project_agent_session_count(&raw_agent)
+    } else {
+        raw_agent
+    };
+
+    let _ = channel.send(host_events::THEME_CHANGED, json!(resolved_theme));
+    let _ = channel.send(host_events::AGENT_CHANGED, agent_state);
+    if redacted {
+        return;
+    }
+
     let projects = json!(ctx.projects.lock().unwrap().list());
     let bots = json!(ctx.bots.lock().unwrap().list());
     let terminals = json!(ctx.terminals.lock().unwrap().list());
     let connection = json!(ctx.connection.lock().unwrap().clone());
     let agent_profiles = ctx.agent_profiles.lock().unwrap().clone();
 
-    let _ = channel.send(host_events::THEME_CHANGED, json!(resolved_theme));
     let _ = channel.send(host_events::SETTINGS_CHANGED, json!(settings));
     let _ = channel.send(host_events::KEYS_CHANGED, json!(keys));
     let _ = channel.send(host_events::STATE_CHANGED, json!(snap));
-    let _ = channel.send(host_events::AGENT_CHANGED, agent_state);
     let _ = channel.send(host_events::PROJECTS_CHANGED, projects);
     let _ = channel.send(host_events::BOTS_CHANGED, bots);
     let _ = channel.send(host_events::TERMINALS_CHANGED, terminals);
@@ -121,24 +179,66 @@ pub fn wire_mod_channel(
     ctx: &PlatformContext,
     tokio_handle: Handle,
 ) {
+    wire_mod_channel_with_observer(
+        channel,
+        copy_id,
+        storage,
+        approved_methods,
+        ctx,
+        tokio_handle,
+        None,
+    );
+}
+
+pub fn wire_mod_channel_with_observer(
+    channel: &HostChannel,
+    copy_id: CopyId,
+    storage: Arc<Mutex<CopyStorage>>,
+    approved_methods: Arc<Vec<String>>,
+    ctx: &PlatformContext,
+    tokio_handle: Handle,
+    observer: Option<SlotObserver>,
+) {
+    let redacted_agent = uses_redacted_agent_projection(&approved_methods);
     // 1. 批量绑定所有注册到统一 HostRegistry 的共享 v1.* 方法
     for method in ctx.registry.method_names() {
         let registry = Arc::clone(&ctx.registry);
         let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle.clone();
         let method_name = method.clone();
+        let obs = observer.clone();
         channel.handle(&method, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(&method_name, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(&method_name, HostCallOutcome::Denied, started);
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let registry = Arc::clone(&registry);
             let m = method_name.clone();
             let payload = call.data().clone();
+            let obs = obs.clone();
             rt.spawn(async move {
                 match registry.call(&m, payload).await {
-                    Ok(val) => call.resolve(val),
-                    Err(e) => call.reject(e.to_string()),
+                    Ok(val) => {
+                        let out = if redacted_agent && m == host_methods::AGENT_ACTIVE_GET {
+                            project_agent_session_count(&val)
+                        } else {
+                            val
+                        };
+                        if let Some(o) = &obs {
+                            o.record_call(&m, HostCallOutcome::Ok, started);
+                        }
+                        call.resolve(out);
+                    }
+                    Err(e) => {
+                        if let Some(o) = &obs {
+                            o.record_call(&m, HostCallOutcome::Failed, started);
+                        }
+                        call.reject(e.to_string());
+                    }
                 }
             });
         });
@@ -149,20 +249,59 @@ pub fn wire_mod_channel(
         let snapshots = Arc::clone(&ctx.snapshots);
         let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle.clone();
+        let obs = observer.clone();
         channel.handle(host_methods::SNAPSHOT_READ, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(host_methods::SNAPSHOT_READ, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(
+                        host_methods::SNAPSHOT_READ,
+                        HostCallOutcome::Denied,
+                        started,
+                    );
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let snapshots = Arc::clone(&snapshots);
+            let allowed = Arc::clone(&allowed);
+            let obs = obs.clone();
             rt.spawn(async move {
                 let topic = call.data()["topic"].as_str().unwrap_or("");
                 if topic.is_empty() {
+                    if let Some(o) = &obs {
+                        o.record_call(
+                            host_methods::SNAPSHOT_READ,
+                            HostCallOutcome::Failed,
+                            started,
+                        );
+                    }
                     call.reject("missing topic");
                     return;
                 }
-                let val = snapshots.lock().unwrap().read(copy_id, topic);
-                call.resolve(val);
+                let raw = snapshots.lock().unwrap().read(copy_id, topic);
+                match authorize_snapshot_topic(topic, &allowed, raw) {
+                    Ok(val) => {
+                        if let Some(o) = &obs {
+                            o.record_call(
+                                host_methods::SNAPSHOT_READ,
+                                HostCallOutcome::Ok,
+                                started,
+                            );
+                        }
+                        call.resolve(val);
+                    }
+                    Err(err) => {
+                        if let Some(o) = &obs {
+                            o.record_call(
+                                host_methods::SNAPSHOT_READ,
+                                HostCallOutcome::Denied,
+                                started,
+                            );
+                        }
+                        call.reject(err.to_string());
+                    }
+                }
             });
         });
     }
@@ -172,15 +311,24 @@ pub fn wire_mod_channel(
         let storage = Arc::clone(&storage);
         let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle.clone();
+        let obs = observer.clone();
         channel.handle(host_methods::STORAGE_GET, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(host_methods::STORAGE_GET, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(host_methods::STORAGE_GET, HostCallOutcome::Denied, started);
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let storage = Arc::clone(&storage);
+            let obs = obs.clone();
             rt.spawn(async move {
                 let key = call.data()["key"].as_str().unwrap_or("");
                 let val = storage.lock().unwrap().get(key).unwrap_or(Value::Null);
+                if let Some(o) = &obs {
+                    o.record_call(host_methods::STORAGE_GET, HostCallOutcome::Ok, started);
+                }
                 call.resolve(val);
             });
         });
@@ -189,22 +337,45 @@ pub fn wire_mod_channel(
         let storage = Arc::clone(&storage);
         let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle.clone();
+        let obs = observer.clone();
         channel.handle(host_methods::STORAGE_SET, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(host_methods::STORAGE_SET, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(host_methods::STORAGE_SET, HostCallOutcome::Denied, started);
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let storage = Arc::clone(&storage);
+            let obs = obs.clone();
             rt.spawn(async move {
                 let key = call.data()["key"].as_str().unwrap_or("").to_string();
                 let value = call.data().get("value").cloned().unwrap_or(Value::Null);
                 if key.is_empty() {
+                    if let Some(o) = &obs {
+                        o.record_call(host_methods::STORAGE_SET, HostCallOutcome::Failed, started);
+                    }
                     call.reject("missing key");
                     return;
                 }
                 match storage.lock().unwrap().set(key, value) {
-                    Ok(()) => call.resolve(json!({ "ok": true })),
-                    Err(e) => call.reject(e.to_string()),
+                    Ok(()) => {
+                        if let Some(o) = &obs {
+                            o.record_call(host_methods::STORAGE_SET, HostCallOutcome::Ok, started);
+                        }
+                        call.resolve(json!({ "ok": true }));
+                    }
+                    Err(e) => {
+                        if let Some(o) = &obs {
+                            o.record_call(
+                                host_methods::STORAGE_SET,
+                                HostCallOutcome::Failed,
+                                started,
+                            );
+                        }
+                        call.reject(e.to_string());
+                    }
                 }
             });
         });
@@ -213,17 +384,45 @@ pub fn wire_mod_channel(
         let storage = Arc::clone(&storage);
         let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle.clone();
+        let obs = observer.clone();
         channel.handle(host_methods::STORAGE_REMOVE, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(host_methods::STORAGE_REMOVE, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(
+                        host_methods::STORAGE_REMOVE,
+                        HostCallOutcome::Denied,
+                        started,
+                    );
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let storage = Arc::clone(&storage);
+            let obs = obs.clone();
             rt.spawn(async move {
                 let key = call.data()["key"].as_str().unwrap_or("");
                 match storage.lock().unwrap().remove(key) {
-                    Ok(prev) => call.resolve(json!({ "removed": prev.is_some() })),
-                    Err(e) => call.reject(e.to_string()),
+                    Ok(prev) => {
+                        if let Some(o) = &obs {
+                            o.record_call(
+                                host_methods::STORAGE_REMOVE,
+                                HostCallOutcome::Ok,
+                                started,
+                            );
+                        }
+                        call.resolve(json!({ "removed": prev.is_some() }));
+                    }
+                    Err(e) => {
+                        if let Some(o) = &obs {
+                            o.record_call(
+                                host_methods::STORAGE_REMOVE,
+                                HostCallOutcome::Failed,
+                                started,
+                            );
+                        }
+                        call.reject(e.to_string());
+                    }
                 }
             });
         });
@@ -232,22 +431,104 @@ pub fn wire_mod_channel(
     // 4. 副本级：v1.command.next
     {
         let router = Arc::clone(&ctx.command_router);
-        let allowed = approved_methods;
+        let allowed = Arc::clone(&approved_methods);
         let rt = tokio_handle;
+        let obs = observer.clone();
         channel.handle(host_methods::COMMAND_NEXT, move |call| {
+            let started = Instant::now();
             if !is_host_method_allowed(host_methods::COMMAND_NEXT, &allowed) {
+                if let Some(o) = &obs {
+                    o.record_call(host_methods::COMMAND_NEXT, HostCallOutcome::Denied, started);
+                }
                 call.reject("ERR_ACCESS_DENIED");
                 return;
             }
             let router = Arc::clone(&router);
+            let obs = obs.clone();
             rt.spawn(async move {
                 let next = router
                     .lock()
                     .unwrap()
                     .next_command(copy_id)
                     .unwrap_or(Value::Null);
+                if let Some(o) = &obs {
+                    o.record_call(host_methods::COMMAND_NEXT, HostCallOutcome::Ok, started);
+                }
                 call.resolve(next);
             });
+        });
+    }
+
+    // 5. 只读 DevTools Frame 专用面板总览（不注册到 HostRegistry，仅限内置 `frame/devtools` 槽位）
+    if let Some(obs) = observer.filter(|o| o.mod_key == "frame/devtools") {
+        let ctx = ctx.clone();
+        let allowed = approved_methods;
+        channel.handle("v1.devtools.panel.get", move |call| {
+            let started = Instant::now();
+            if !is_host_method_allowed("v1.devtools.panel.get", &allowed) {
+                obs.record_call("v1.devtools.panel.get", HostCallOutcome::Denied, started);
+                call.reject("ERR_ACCESS_DENIED");
+                return;
+            }
+            let mut summary = obs.obs.lock().unwrap().panel_summary(60);
+            let (active, available, has_error, last_error, authored, effective) = {
+                let shell = ctx.shell.lock().unwrap();
+                let mut names: Vec<String> = shell.layouts.keys().cloned().collect();
+                names.sort();
+                (
+                    shell.active_layout_name.clone(),
+                    names,
+                    shell.last_error.is_some(),
+                    shell.last_error.clone(),
+                    shell.active_layout().root.clone(),
+                    shell.effective_layout().root.clone(),
+                )
+            };
+            let absolute = |path: &std::path::Path| std::path::absolute(path).ok();
+            let host_platform = if cfg!(target_os = "macos") {
+                "macos"
+            } else if cfg!(target_os = "windows") {
+                "windows"
+            } else {
+                "desktop"
+            };
+            let data = json!({
+                "enabled": true,
+                "runtime": {
+                    "instanceId": summary["instanceId"].take(),
+                    "hostPlatform": host_platform,
+                    "mode": if ctx.dev_defaults { "defaults" } else { "user" },
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "views": summary["views"].take(),
+                    "modules": ctx.registry.module_names(),
+                    "registeredHostMethodsCount": ctx.registry.method_names().len(),
+                    "paths": {
+                        "config": absolute(&ctx.config_dir),
+                        "mods": absolute(&ctx.user_mods_dir),
+                        "frame": absolute(&ctx.user_frame_dir),
+                        "sdk": absolute(&ctx.config_dir.join("ewe.d.ts")),
+                    },
+                },
+                "mods": summary["mods"].take(),
+                "layout": {
+                    "active": active,
+                    "available": available,
+                    "hasError": has_error,
+                    "lastError": last_error,
+                    "authored": authored,
+                    "effective": effective,
+                },
+                "console": {
+                    "diagnostics": summary["diagnostics"].take(),
+                    "events": summary["events"].take(),
+                    "totalDiagnostics": summary["totalDiagnostics"].take(),
+                    "totalEvents": summary["totalEvents"].take(),
+                },
+                "previews": [],
+                "tests": [],
+            });
+            obs.record_call("v1.devtools.panel.get", HostCallOutcome::Ok, started);
+            call.resolve(data);
         });
     }
 }

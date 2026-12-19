@@ -1411,6 +1411,7 @@ dependencies = [
  "env_logger",
  "ewe-bridges",
  "ewe-core",
+ "ewe-devtools",
  "ewe-platform",
  "ewe-shell",
  "log",
@@ -1437,7 +1438,6 @@ dependencies = [
  "sheepcote-runtime",
  "sheepcote-supervisor",
  "sheepcote-transport",
- "thiserror 2.0.21",
  "tokio",
  "toml",
  "ulid",
@@ -1455,13 +1455,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "ewe-devtools"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "blake3",
+ "ewe-core",
+ "ewe-shell",
+ "futures-util",
+ "getrandom 0.3.4",
+ "log",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tokio-tungstenite 0.29.0",
+ "ulid",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "ewe-platform"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "blake3",
  "ewe-core",
+ "ewe-devtools",
  "ewe-shell",
  "flate2",
  "getrandom 0.3.4",
@@ -1474,7 +1495,6 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-web",
  "nsh-platform-windows",
- "rustix",
  "serde",
  "serde_json",
  "tokio",
@@ -1499,7 +1519,6 @@ dependencies = [
  "serde_json",
  "tempfile",
  "tokio",
- "wasm-bindgen",
 ]
 
 [[package]]

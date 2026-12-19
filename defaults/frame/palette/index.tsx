@@ -7,6 +7,7 @@ const COMMANDS = [
   { label: "Search", hint: "⌘K", name: "frame.open", args: { screen: "search" } },
   { label: "Toggle Sidebar", hint: "⌘B", name: "layout.toggle", args: { id: "sidebar" } },
   { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
+  { label: "Open DevTools", hint: "Inspect", name: "frame.open", args: { screen: "devtools" } },
   { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
   { label: "Reset Layout State", hint: "Layout", name: "layout.state.reset", args: {} },
 ];

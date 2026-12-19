@@ -29,13 +29,33 @@ pub struct ModManifest {
 /// 未声明时依次查找 `index.tsx`、`index.ts`。
 pub fn resolve_entry(source_dir: &Path, configured: Option<&str>) -> Result<String> {
     if let Some(entry) = configured.map(str::trim).filter(|s| !s.is_empty()) {
-        if source_dir.join(entry).is_file() {
-            return Ok(entry.to_string());
+        let rel = Path::new(entry);
+        if rel.is_absolute()
+            || rel.components().any(|c| {
+                matches!(
+                    c,
+                    std::path::Component::ParentDir
+                        | std::path::Component::RootDir
+                        | std::path::Component::Prefix(_)
+                )
+            })
+        {
+            bail!("Mod 入口文件 `{entry}` 不允许使用绝对路径或 `..`");
         }
-        bail!("Mod 入口文件 `{entry}` 不存在");
+        let target = source_dir.join(rel);
+        let meta = fs::symlink_metadata(&target)
+            .with_context(|| format!("Mod 入口文件 `{entry}` 不存在"))?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            bail!("Mod 入口文件 `{entry}` 必须为目录内普通文件");
+        }
+        return Ok(entry.to_string());
     }
     for candidate in ["index.tsx", "index.ts"] {
-        if source_dir.join(candidate).is_file() {
+        let target = source_dir.join(candidate);
+        if fs::symlink_metadata(&target)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+        {
             return Ok(candidate.to_string());
         }
     }
@@ -81,11 +101,15 @@ fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
         if name.to_string_lossy().starts_with('.') {
             continue;
         }
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            bail!("Mod 目录不允许包含符号链接: {}", entry.path().display());
+        }
         let s = entry.path();
         let d = dst.join(name);
-        if s.is_dir() {
+        if ft.is_dir() {
             copy_dir_all(&s, &d)?;
-        } else if s.is_file() {
+        } else if ft.is_file() {
             fs::copy(&s, &d)?;
         }
     }

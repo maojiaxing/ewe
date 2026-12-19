@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-preview-state="loading">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ewe dev preview</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    html, body, #preview-root {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #151515;
+      color: #f0efec;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+    #preview-root {
+      position: relative;
+    }
+    .preview-error {
+      padding: 16px;
+      margin: 16px;
+      border-radius: 10px;
+      border: 1px solid rgba(248, 113, 113, 0.45);
+      background: rgba(248, 113, 113, 0.1);
+      color: #fca5a5;
+      font-size: 12.5px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    }
+  </style>
+</head>
+<body>
+  <div id="preview-root"></div>
+  <script id="ewe-preview-config" type="application/json">__EWE_PREVIEW_CONFIG__</script>
+  <script type="module">
+    const rootEl = document.getElementById("preview-root");
+    const docEl = document.documentElement;
+    let stateUrl = "";
+    let stateReported = false;
+
+    function reportState(state, detail = "") {
+      if (stateReported || !stateUrl) return;
+      stateReported = true;
+      fetch(stateUrl, {
+        method: "POST",
+        cache: "no-store",
+        credentials: "omit",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          state,
+          error: detail ? String(detail).slice(0, 240) : null,
+        }),
+      }).catch(() => {});
+    }
+
+    function setState(state, detail = "") {
+      docEl.dataset.previewState = state;
+      if (detail) docEl.dataset.previewError = String(detail).slice(0, 240);
+      if (state === "mounted") {
+        requestAnimationFrame(() => requestAnimationFrame(() => reportState("mounted")));
+      } else if (state === "error" || state === "runtime_error" || state === "runtime_not_ready") {
+        reportState(state, detail);
+      }
+    }
+
+    function renderError(state, title, err) {
+      const detail = err?.stack || err?.message || String(err || title);
+      setState(state, detail);
+      rootEl.innerHTML = "";
+      const box = document.createElement("div");
+      box.className = "preview-error";
+      box.textContent = `${title}\n${detail}`;
+      rootEl.appendChild(box);
+    }
+
+    function flattenThemeTokens(themeObj) {
+      const tokens = themeObj?.tokens || {};
+      const flat = {};
+      for (const [k, v] of Object.entries(tokens)) {
+        if (typeof v === "string") flat[k] = v;
+      }
+      if (Array.isArray(tokens.ansi)) {
+        tokens.ansi.forEach((hex, idx) => {
+          if (typeof hex === "string") flat[`ansi${idx}`] = hex;
+        });
+      }
+      return flat;
+    }
+
+    (async function bootStandalonePreview() {
+      let cfg;
+      try {
+        cfg = JSON.parse(document.getElementById("ewe-preview-config").textContent || "{}");
+      } catch (err) {
+        renderError("error", "无效的预览配置", err);
+        return;
+      }
+
+      docEl.dataset.previewId = String(cfg.previewId || "");
+      docEl.dataset.revision = String(cfg.revision || "");
+      docEl.dataset.loadId = String(cfg.loadId || 1);
+
+      let agentState = cfg.fixture?.agent || {
+        activeConversationId: "",
+        conversation: null,
+        sessions: [],
+      };
+      let themeState = cfg.fixture?.theme || {
+        name: "preview-dark",
+        is_dark: true,
+        source: "fixture",
+        tokens: {},
+      };
+      function applyThemeStyles(themeObj) {
+        const bg = themeObj?.tokens?.background || (themeObj?.is_dark === false ? "#f7f6f3" : "#151515");
+        const fg = themeObj?.tokens?.foreground || (themeObj?.is_dark === false ? "#1c1b18" : "#f0efec");
+        docEl.style.background = bg;
+        document.body.style.background = bg;
+        document.body.style.color = fg;
+        rootEl.style.background = bg;
+      }
+      applyThemeStyles(themeState);
+
+      const nshBase = String(cfg.nshBase || "/nsh").replace(/\/+$/, "");
+      const bundleUrl = String(cfg.bundleUrl || "");
+      const cmdUrl = String(cfg.cmdUrl || "");
+      stateUrl = String(cfg.stateUrl || "");
+
+      function mockHostCall(method) {
+        if (method === "v1.agent.active.get") {
+          return Promise.resolve(structuredClone(agentState));
+        }
+        if (method === "v1.theme.get") {
+          return Promise.resolve(structuredClone(themeState));
+        }
+        return Promise.reject(new Error(`preview host denies method: ${method}`));
+      }
+
+      try {
+        const probe = await fetch(`${nshBase}/nsh.js`, { cache: "no-store", credentials: "omit" });
+        if (probe.status === 503) {
+          const text = await probe.text().catch(() => "runtime_not_ready");
+          renderError("runtime_not_ready", "Web 运行时尚未就绪", text);
+          return;
+        }
+        if (!probe.ok) {
+          renderError("error", "加载 NSH 运行时失败", `HTTP ${probe.status}`);
+          return;
+        }
+
+        const bundleResp = await fetch(bundleUrl, { cache: "no-store", credentials: "omit" });
+        if (!bundleResp.ok) {
+          renderError("error", "加载候选产物失败", `HTTP ${bundleResp.status}`);
+          return;
+        }
+        const jsCode = await bundleResp.text();
+
+        const { createPlayer } = await import(`${nshBase}/nsh.js`);
+        const params = {
+          __ewe_theme: flattenThemeTokens(themeState),
+          __ewe_theme_meta: {
+            name: themeState.name || "preview-dark",
+            is_dark: Boolean(themeState.is_dark),
+            source: themeState.source || "fixture",
+          },
+        };
+        const capsJson =
+          cfg.declaredCaps && typeof cfg.declaredCaps === "object"
+            ? JSON.stringify(cfg.declaredCaps)
+            : "";
+
+        let mounted = false;
+        let startupError = null;
+        rootEl.innerHTML = "";
+        const player = await createPlayer(rootEl, {
+          wasm: `${nshBase}/nsh.wasm`,
+          baseURL: `${nshBase}/`,
+          embedded: true,
+          dark: Boolean(themeState.is_dark),
+          idiom: "desktop",
+          overlay: false,
+          onError: (err) => {
+            console.error(`[dev-preview] runtime error in ${cfg.modKey}:`, err);
+            if (mounted) setState("runtime_error", err?.message || String(err));
+            else startupError = err;
+          },
+          host: {
+            call: (method) => mockHostCall(method),
+            post: (method) => {
+              mockHostCall(method).catch(() => {});
+            },
+          },
+        });
+
+        try {
+          player.hostEvent("v1.theme.changed", structuredClone(themeState));
+          player.hostEvent("v1.agent.changed", structuredClone(agentState));
+        } catch (err) {
+          console.error("[dev-preview] initial hostEvent failed:", err);
+        }
+
+        const modBlobUrl = URL.createObjectURL(
+          new Blob([jsCode], { type: "text/javascript;charset=utf-8" })
+        );
+        try {
+          await player.runModule(modBlobUrl, {
+            appId: cfg.modId || cfg.modKey || "preview-mod",
+            capabilities: capsJson,
+            params,
+          });
+        } finally {
+          URL.revokeObjectURL(modBlobUrl);
+        }
+
+        mounted = true;
+        if (startupError) {
+          setState("runtime_error", startupError?.message || String(startupError));
+        } else {
+          setState("mounted");
+          if (cmdUrl) {
+            (async function pollCommands() {
+              while (true) {
+                let resp;
+                try {
+                  resp = await fetch(cmdUrl, { cache: "no-store", credentials: "omit" });
+                } catch {
+                  break;
+                }
+                if (resp.status === 204) continue;
+                if (!resp.ok) break;
+                let cmd;
+                try {
+                  cmd = await resp.json();
+                } catch {
+                  break;
+                }
+                if (cmd && cmd.type === "fixture") {
+                  if (cmd.kind === "agent" && cmd.payload) {
+                    agentState = cmd.payload;
+                    player.hostEvent("v1.agent.changed", structuredClone(agentState));
+                  } else if (cmd.kind === "theme" && cmd.payload) {
+                    themeState = cmd.payload;
+                    applyThemeStyles(themeState);
+                    player.hostEvent("v1.theme.changed", structuredClone(themeState));
+                  }
+                }
+              }
+            })();
+          }
+        }
+      } catch (err) {
+        console.error(`[dev-preview] failed to mount ${cfg.modKey}:`, err);
+        renderError("error", `预览加载失败 (${cfg.modKey || "mod"})`, err);
+      }
+    })();
+  </script>
+</body>
+</html>

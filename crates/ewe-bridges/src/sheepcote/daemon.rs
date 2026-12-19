@@ -142,17 +142,19 @@ pub async fn stop_embedded_service(
 }
 
 /// `ewe _run-worker` 入口：以独立 detached 进程运行 `WorkerRuntime`，并按需通过 `EmbeddedHolderEnsurer` 拉起 `ewe _run-holder`。
-pub async fn run_embedded_worker_cli(args: &[String], shutdown: watch::Receiver<bool>) -> Result<()> {
-    let runtime_dir = PathBuf::from(
-        req_arg(args, "--runtime-dir")?,
-    );
+pub async fn run_embedded_worker_cli(
+    args: &[String],
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
+    let runtime_dir = PathBuf::from(req_arg(args, "--runtime-dir")?);
     let state_dir = opt_arg(args, "--state-dir")
         .map(PathBuf::from)
         .unwrap_or_else(|| runtime_dir.join("worker-state"));
     let config_path = opt_arg(args, "--config").map(PathBuf::from);
-    let generation = opt_arg(args, "--generation")
-        .unwrap_or_else(|| format!("worker-{}", ulid::Ulid::new()));
-    let version = opt_arg(args, "--version").unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
+    let generation =
+        opt_arg(args, "--generation").unwrap_or_else(|| format!("worker-{}", ulid::Ulid::new()));
+    let version =
+        opt_arg(args, "--version").unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let supervisor_pid = opt_arg(args, "--supervisor-pid")
         .map(|s| s.parse::<u32>().context("解析 --supervisor-pid 失败"))
         .transpose()?;
@@ -197,7 +199,10 @@ pub async fn run_embedded_worker_cli(args: &[String], shutdown: watch::Receiver<
 }
 
 /// `ewe _run-holder` 入口：以独立 detached 进程运行 PTY Holder（`managed = true`）。
-pub async fn run_embedded_holder_cli(args: &[String], shutdown: watch::Receiver<bool>) -> Result<()> {
+pub async fn run_embedded_holder_cli(
+    args: &[String],
+    shutdown: watch::Receiver<bool>,
+) -> Result<()> {
     let runtime_dir = PathBuf::from(req_arg(args, "--runtime-dir")?);
     ensure_private_dir(&runtime_dir)?;
 
@@ -212,7 +217,8 @@ pub async fn run_embedded_holder_cli(args: &[String], shutdown: watch::Receiver<
         opts.ring_capacity = ring.parse().context("解析 --ring-bytes 失败")?;
     }
     if let Some(idle_ms) = opt_arg(args, "--idle-timeout-ms") {
-        opts.idle_timeout = Duration::from_millis(idle_ms.parse().context("解析 --idle-timeout-ms 失败")?);
+        opts.idle_timeout =
+            Duration::from_millis(idle_ms.parse().context("解析 --idle-timeout-ms 失败")?);
     }
     if let Some(pid) = opt_arg(args, "--supervisor-pid") {
         opts.supervisor_pid = Some(pid.parse().context("解析 --supervisor-pid 失败")?);
@@ -282,7 +288,13 @@ fn default_shell_exec_prefixes() -> Vec<Vec<String>> {
                 }
             }
         }
-        for abs in ["/bin/zsh", "/bin/bash", "/bin/sh", "/usr/bin/zsh", "/usr/bin/bash"] {
+        for abs in [
+            "/bin/zsh",
+            "/bin/bash",
+            "/bin/sh",
+            "/usr/bin/zsh",
+            "/usr/bin/bash",
+        ] {
             if Path::new(abs).exists() {
                 push(abs.to_string());
             }
@@ -320,8 +332,7 @@ fn load_or_create_machine_id(state_dir: &Path) -> Result<String> {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<()> {
-    std::fs::create_dir_all(dir)
-        .with_context(|| format!("创建运行目录失败: {}", dir.display()))?;
+    std::fs::create_dir_all(dir).with_context(|| format!("创建运行目录失败: {}", dir.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

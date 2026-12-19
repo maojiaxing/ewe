@@ -570,7 +570,7 @@ export function createChatboxStore() {
   const saveProjectInstructions = async (instructions: string) => {
     const id = selectedProjectId() || "proj-default";
     const existing = projects().find((p) => p.id === id);
-    await host.call("v1.projects.save", {
+    await host.call("v1.projects.upsert", {
       id,
       name: existing?.name || "Workspace",
       instructions,

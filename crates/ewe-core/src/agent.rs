@@ -10,6 +10,7 @@ use crate::{
         AgentTurnState, Bridge, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing,
         TurnControlDecision,
     },
+    copy_store::{backup_corrupt_file, write_atomic},
     host::{HostModule, HostRegistry, host_methods},
     project::ProjectStore,
     snapshot::{LiveSnapshotStore, topics},
@@ -267,11 +268,42 @@ impl Conversation {
     }
 }
 
+/// 仅驻留内存的已授权 DevTools 会话提示上下文（不落盘、不含任何凭据或令牌）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DevSessionPromptContext {
+    pub instance_id: String,
+    pub view_id: String,
+    pub block_id: String,
+    pub scope: String,
+    pub sdk_path: PathBuf,
+    pub skill_path: PathBuf,
+}
+
+impl DevSessionPromptContext {
+    /// 装配精简的开发会话索引段落（仅提供目标与只读 Skill/SDK 路径，不暴露任何凭据）。
+    pub fn format_prompt_section(&self) -> String {
+        format!(
+            "[DevTools Session]\n\
+             Authorized ewe DevTools session (credentials are bound via the MCP session handle; never read human CLI token files or write directly to production config).\n\
+             - Target: instanceId={} viewId={} blockId={} scope={}\n\
+             - Skill (read on demand): {}\n\
+             - SDK declarations (read-only): {}",
+            self.instance_id,
+            self.view_id,
+            self.block_id,
+            self.scope,
+            self.skill_path.display(),
+            self.sdk_path.display(),
+        )
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentManager {
     conversations: BTreeMap<String, Conversation>,
     active_conversation_id: String,
     persist_path: Option<PathBuf>,
+    dev_sessions: HashMap<String, DevSessionPromptContext>,
 }
 
 impl Default for AgentManager {
@@ -280,6 +312,7 @@ impl Default for AgentManager {
             conversations: BTreeMap::new(),
             active_conversation_id: "session-1".to_string(),
             persist_path: None,
+            dev_sessions: HashMap::new(),
         }
     }
 }
@@ -296,32 +329,67 @@ impl AgentManager {
             conversations: BTreeMap::new(),
             active_conversation_id: "session-1".to_string(),
             persist_path: Some(path.clone()),
+            dev_sessions: HashMap::new(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
-            if let Ok(mut list) = serde_json::from_str::<Vec<Conversation>>(&raw) {
-                for conv in &mut list {
-                    // 进程重启后内存通道已失效，需等桥接重连再重新 attach
-                    conv.active_channel = None;
+            match serde_json::from_str::<Vec<Conversation>>(&raw) {
+                Ok(mut list) => {
+                    let mut max_seq = 1u64;
+                    for conv in &mut list {
+                        // 进程重启后内存通道已失效，需等桥接重连再重新 attach
+                        conv.active_channel = None;
+                        if let Some(n) = conv
+                            .id
+                            .strip_prefix("session-")
+                            .and_then(|s| s.parse::<u64>().ok())
+                        {
+                            max_seq = max_seq.max(n);
+                        }
+                    }
+                    SESSION_SEQ.fetch_max(max_seq.saturating_add(1), Ordering::Relaxed);
+                    for conv in list {
+                        mgr.conversations.insert(conv.id.clone(), conv);
+                    }
+                    if let Some(latest) = mgr.sessions().first() {
+                        mgr.active_conversation_id = latest.id.clone();
+                    }
                 }
-                for conv in list {
-                    mgr.conversations.insert(conv.id.clone(), conv);
-                }
-                if let Some(latest) = mgr.sessions().first() {
-                    mgr.active_conversation_id = latest.id.clone();
+                Err(err) => {
+                    let backup = backup_corrupt_file(&path);
+                    log::error!(
+                        "解析历史会话文件 {} 失败 ({err})，已备份至 {:?}",
+                        path.display(),
+                        backup
+                    );
                 }
             }
         }
         mgr
     }
 
-    pub fn save_to_disk(&self) {
-        let Some(ref path) = self.persist_path else {
-            return;
-        };
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let items: Vec<&Conversation> = self
+    pub fn dev_session_context(&self, conversation_id: &str) -> Option<&DevSessionPromptContext> {
+        self.dev_sessions.get(conversation_id)
+    }
+
+    pub fn set_dev_session_context(
+        &mut self,
+        conversation_id: impl Into<String>,
+        ctx: DevSessionPromptContext,
+    ) {
+        self.dev_sessions.insert(conversation_id.into(), ctx);
+    }
+
+    pub fn clear_dev_session_context(&mut self, conversation_id: &str) {
+        self.dev_sessions.remove(conversation_id);
+    }
+
+    pub fn clear_all_dev_session_contexts(&mut self) {
+        self.dev_sessions.clear();
+    }
+
+    pub fn prepare_disk_snapshot(&self) -> Option<(PathBuf, Vec<Conversation>)> {
+        let path = self.persist_path.clone()?;
+        let items: Vec<Conversation> = self
             .conversations
             .values()
             .filter(|c| {
@@ -329,14 +397,16 @@ impl AgentManager {
                     || c.backend_session_id.is_some()
                     || c.active_turn_id.is_some()
             })
+            .cloned()
             .collect();
-        if let Ok(json) = serde_json::to_string_pretty(&items) {
-            // 进程中断时保留上一份完整的消息与游标。
-            let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-            if let Err(err) = std::fs::write(&tmp, json).and_then(|_| std::fs::rename(&tmp, path)) {
-                log::warn!("保存会话失败: {err}");
-            }
-        }
+        Some((path, items))
+    }
+
+    pub fn save_to_disk(&self) {
+        let Some((path, items)) = self.prepare_disk_snapshot() else {
+            return;
+        };
+        write_conversations_snapshot(&path, &items);
     }
 
     pub fn find_by_backend_session_id(&self, backend_session_id: &str) -> Option<String> {
@@ -493,13 +563,21 @@ impl AgentManager {
             .filter(|c| !c.messages.is_empty())
             .cloned()
             .collect();
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+        list.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         list
     }
 
     pub fn list(&self) -> Vec<Conversation> {
         let mut list: Vec<Conversation> = self.conversations.values().cloned().collect();
-        list.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| b.id.cmp(&a.id)));
+        list.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         list
     }
 
@@ -518,7 +596,10 @@ impl AgentManager {
         conversation_id: Option<&str>,
         project_id: Option<String>,
     ) -> Conversation {
-        match conversation_id.map(str::trim).filter(|s| !s.is_empty() && *s != "new") {
+        match conversation_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != "new")
+        {
             Some(id) => {
                 self.active_conversation_id = id.to_string();
                 let mut conv = self
@@ -538,8 +619,12 @@ impl AgentManager {
     /// 删除指定会话；若删除的是当前激活会话，则自动切到一个新的空白会话。
     pub fn delete_session(&mut self, conversation_id: &str) -> bool {
         let removed = self.conversations.remove(conversation_id).is_some();
+        self.dev_sessions.remove(conversation_id);
         if self.active_conversation_id == conversation_id {
             self.active_conversation_id = next_session_id();
+        }
+        if removed {
+            self.save_to_disk();
         }
         removed
     }
@@ -622,12 +707,7 @@ impl AgentManager {
         });
     }
 
-    pub fn append_assistant_delta(
-        &mut self,
-        conversation_id: &str,
-        turn_id: &str,
-        delta: &str,
-    ) {
+    pub fn append_assistant_delta(&mut self, conversation_id: &str, turn_id: &str, delta: &str) {
         self.append_assistant_delta_with_steps(conversation_id, turn_id, delta, Vec::new());
     }
 
@@ -646,7 +726,8 @@ impl AgentManager {
                 if !steps.is_empty() {
                     last.steps.extend(steps);
                 }
-                conv.context_tokens = estimate_tokens(&conv.messages);
+                let added = (delta.chars().count() as u64) / 3;
+                conv.context_tokens = conv.context_tokens.saturating_add(added.max(1));
                 return;
             }
         }
@@ -661,7 +742,8 @@ impl AgentManager {
             turn_id: Some(turn_id.to_string()),
             steps,
         });
-        conv.context_tokens = estimate_tokens(&conv.messages);
+        let added = ((delta.chars().count() as u64) / 3).max(1);
+        conv.context_tokens = conv.context_tokens.saturating_add(added);
     }
 
     /// 向指定 Turn 的助手消息追加流式思考增量（`thought_delta`）。
@@ -680,7 +762,9 @@ impl AgentManager {
                 && last.turn_id.as_deref() == Some(turn_id)
                 && last.content.trim().is_empty()
             {
-                last.thinking.get_or_insert_with(String::new).push_str(delta);
+                last.thinking
+                    .get_or_insert_with(String::new)
+                    .push_str(delta);
                 if let Some(ms) = duration_ms {
                     last.thinking_duration_ms = Some(ms);
                 }
@@ -751,29 +835,6 @@ impl AgentManager {
         }
         conv.updated_at = next_update_seq();
         self.save_to_disk();
-    }
-
-    /// 向指定 Turn 的助手消息追加一条结构化工具/动作执行步骤（供 Bridge 流式事件或本地执行调用）。
-    pub fn append_tool_step(&mut self, conversation_id: &str, turn_id: &str, step: ToolStep) {
-        let conv = self.get_or_create(conversation_id);
-        conv.updated_at = next_update_seq();
-        if let Some(last) = conv.messages.last_mut() {
-            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
-                last.steps.push(step);
-                return;
-            }
-        }
-        conv.messages.push(ChatMessage {
-            id: format!("msg-a-{}", conv.messages.len() + 1),
-            role: MessageRole::Assistant,
-            level: None,
-            content: String::new(),
-            thinking: None,
-            thinking_duration_ms: None,
-            bot_tag: conv.active_bot_tag.clone(),
-            turn_id: Some(turn_id.to_string()),
-            steps: vec![step],
-        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -893,11 +954,7 @@ impl AgentManager {
 
     /// 在无外部 Bridge 的本地预览模式下，注入一个完整示例会话与配套 Project / Bot，
     /// 用于直观展示对话排版、Markdown 代码块、双层嵌套工具轨迹、Inspector 面板与全局搜索。
-    pub fn seed_showcase_session(
-        &mut self,
-        projects: &mut ProjectStore,
-        bots: &mut BotStore,
-    ) {
+    pub fn seed_showcase_session(&mut self, projects: &mut ProjectStore, bots: &mut BotStore) {
         if !self.conversations.is_empty() {
             return;
         }
@@ -947,7 +1004,8 @@ mvn clean install -Palimaven,changsha,cs,gz
                 tag: "coder".to_string(),
                 name: "Code Assistant".to_string(),
                 description: "Repository analysis & patch authoring".to_string(),
-                system_prompt: "Focus on concise root-cause analysis and minimal diffs.".to_string(),
+                system_prompt: "Focus on concise root-cause analysis and minimal diffs."
+                    .to_string(),
                 model: Some("claude-sonnet".to_string()),
                 tools: vec!["shell".into(), "read".into(), "search".into()],
                 metadata: serde_json::Value::Null,
@@ -1581,6 +1639,14 @@ fn extract_efforts_from_event(event: &Value) -> (Option<String>, Vec<AgentEffort
     (None, Vec::new())
 }
 
+fn write_conversations_snapshot(path: &Path, items: &[Conversation]) {
+    if let Ok(json) = serde_json::to_vec_pretty(items)
+        && let Err(err) = write_atomic(path, &json)
+    {
+        log::warn!("保存会话失败: {err}");
+    }
+}
+
 /// 启动后台流消费任务：将 `agent.turn_attach` 下行的 `AgentTurnStreamEnvelope`
 /// 实时投影到 `AgentManager`、`LiveSnapshotStore` 与 `on_changed`。
 pub fn spawn_turn_stream_consumer(
@@ -1595,10 +1661,13 @@ pub fn spawn_turn_stream_consumer(
     let (channel, tx, mut rx) = stream.into_split();
     {
         let mut guard = manager.lock().unwrap();
-        active_streams
+        if let Some(old_tx) = active_streams
             .lock()
             .unwrap()
-            .insert(conversation_id.clone(), tx.clone());
+            .insert(conversation_id.clone(), tx.clone())
+        {
+            let _ = old_tx.send(BridgeStreamOutgoing::Close);
+        }
         guard.set_active_turn_and_channel(&conversation_id, Some(turn_id.clone()), Some(channel));
         guard.save_to_disk();
         guard.sync_snapshot(&mut snapshots.lock().unwrap());
@@ -1608,6 +1677,8 @@ pub fn spawn_turn_stream_consumer(
     tokio::spawn(async move {
         let mut saw_terminal = false;
         let mut last_checkpoint: Option<std::time::Instant> = None;
+        let mut last_publish: Option<std::time::Instant> = None;
+        let mut pending_save: Option<tokio::task::JoinHandle<()>> = None;
         let mut thinking_started_at: Option<std::time::Instant> = None;
         while let Some(frame) = rx.recv().await {
             match frame {
@@ -1620,6 +1691,8 @@ pub fn spawn_turn_stream_consumer(
                         continue;
                     };
                     let mut changed = false;
+                    let mut disk_snapshot: Option<(PathBuf, Vec<Conversation>)> = None;
+                    let mut should_notify_now = false;
                     {
                         let mut guard = manager.lock().unwrap();
                         // 重连后同一 turn 甚至可能复用相同的数字通道。
@@ -1714,16 +1787,18 @@ pub fn spawn_turn_stream_consumer(
                                     .get("tool_call_id")
                                     .and_then(Value::as_str)
                                     .map(str::to_string);
-                                let kind = normalize_tool_kind(
-                                    event.get("kind").and_then(Value::as_str),
-                                );
+                                let kind =
+                                    normalize_tool_kind(event.get("kind").and_then(Value::as_str));
                                 let title = event
                                     .get("title")
                                     .and_then(Value::as_str)
                                     .unwrap_or("Tool call")
                                     .to_string();
                                 let status = normalize_tool_status(
-                                    event.get("status").and_then(Value::as_str).unwrap_or("running"),
+                                    event
+                                        .get("status")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("running"),
                                 );
                                 let target = event
                                     .get("locations")
@@ -1949,19 +2024,45 @@ pub fn spawn_turn_stream_consumer(
                             }
                             _ => {}
                         }
-                        // 高频增量合并落盘，断流时再保存最后一批消息及其游标。
+                        // 高频增量合并落盘，在锁外后台线程写入以避免阻塞 Tokio 工作线程。
                         if !saw_terminal
                             && (ev_type.starts_with("permission_")
                                 || last_checkpoint.is_none_or(|t| t.elapsed().as_millis() >= 500))
                         {
-                            guard.save_to_disk();
+                            disk_snapshot = guard.prepare_disk_snapshot();
                             last_checkpoint = Some(std::time::Instant::now());
                         }
                         if changed {
-                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                            let is_delta = matches!(
+                                ev_type,
+                                "text_delta" | "thought_delta" | "thinking_delta"
+                            );
+                            let burst_pending = is_delta
+                                && !saw_terminal
+                                && !rx.is_empty()
+                                && last_publish.is_some_and(|t| t.elapsed().as_millis() < 50);
+                            if !burst_pending {
+                                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                                last_publish = Some(std::time::Instant::now());
+                                should_notify_now = true;
+                            }
                         }
                     }
-                    if changed {
+                    if let Some((path, items)) = disk_snapshot {
+                        // 保证后台落盘严格有序，避免旧检查点覆盖更新后的 conversations.json。
+                        if let Some(prev) = pending_save.take() {
+                            let _ = prev.await;
+                        }
+                        let handle = tokio::task::spawn_blocking(move || {
+                            write_conversations_snapshot(&path, &items);
+                        });
+                        if ev_type.starts_with("permission_") {
+                            let _ = handle.await;
+                        } else {
+                            pending_save = Some(handle);
+                        }
+                    }
+                    if should_notify_now {
                         on_changed();
                     }
                     if saw_terminal {
@@ -1971,6 +2072,9 @@ pub fn spawn_turn_stream_consumer(
                 BridgeStreamFrame::Stderr(_) => {}
                 BridgeStreamFrame::Closed => break,
             }
+        }
+        if let Some(prev) = pending_save.take() {
+            let _ = prev.await;
         }
         let mut should_notify = false;
         {
@@ -2067,9 +2171,7 @@ impl HostModule for AgentModule {
                         let guard = manager.lock().unwrap();
                         if let Some(id) = payload["conversationId"].as_str() {
                             Ok(json!(
-                                guard
-                                    .get(id)
-                                    .unwrap_or_else(|| Conversation::new(id))
+                                guard.get(id).unwrap_or_else(|| Conversation::new(id))
                             ))
                         } else {
                             Ok(json!(guard.sessions()))
@@ -2139,7 +2241,10 @@ impl HostModule for AgentModule {
                             .unwrap_or_else(|| {
                                 manager.lock().unwrap().active_conversation_id().to_string()
                             });
-                        let title = payload.get("title").and_then(|v| v.as_str()).map(str::to_string);
+                        let title = payload
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
                         let permission_mode = payload
                             .get("permissionMode")
                             .and_then(|v| v.as_str())
@@ -2216,23 +2321,57 @@ impl HostModule for AgentModule {
         {
             let manager = Arc::clone(&self.manager);
             let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
+            let active_streams = Arc::clone(&self.active_streams);
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
                 host_methods::AGENT_DELETE,
                 Arc::new(move |payload| {
                     let manager = Arc::clone(&manager);
                     let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
+                    let active_streams = Arc::clone(&active_streams);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let conversation_id = payload["conversationId"]
                             .as_str()
-                            .context("缺少 payload.conversationId")?;
-                        let (deleted, state) = {
+                            .context("缺少 payload.conversationId")?
+                            .to_string();
+                        let (deleted, state, running_turn) = {
                             let mut guard = manager.lock().unwrap();
-                            let deleted = guard.delete_session(conversation_id);
+                            let running = guard.get(&conversation_id).and_then(|c| {
+                                matches!(
+                                    c.turn_state,
+                                    Some(
+                                        AgentTurnState::Running | AgentTurnState::WaitingPermission
+                                    )
+                                )
+                                .then(|| (c.backend_session_id, c.active_turn_id))
+                            });
+                            let deleted = guard.delete_session(&conversation_id);
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            (deleted, guard.active_state_json())
+                            (deleted, guard.active_state_json(), running)
                         };
+                        if let Some(tx) = active_streams.lock().unwrap().remove(&conversation_id) {
+                            let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                                TurnControlDecision::Cancel {
+                                    reason: Some("conversation_deleted".into()),
+                                },
+                            ));
+                            let _ = tx.send(BridgeStreamOutgoing::Close);
+                        }
+                        if let (Some(br), Some((Some(sid), Some(tid)))) = (bridge, running_turn) {
+                            let _ = br
+                                .rpc(
+                                    "agent.turn_cancel",
+                                    json!({
+                                        "session_id": sid,
+                                        "turn_id": tid,
+                                        "reason": "conversation_deleted",
+                                    }),
+                                )
+                                .await;
+                        }
                         on_changed();
                         Ok(json!({
                             "deleted": deleted,
@@ -2326,13 +2465,6 @@ impl HostModule for AgentModule {
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
 
-                        let project = project_id
-                            .as_deref()
-                            .and_then(|id| projects.lock().unwrap().get(id));
-                        let bot = bot_tag
-                            .as_deref()
-                            .and_then(|tag| bots.lock().unwrap().resolve_tag(tag));
-
                         let (mut turn_id, mut conv) = {
                             let mut guard = manager.lock().unwrap();
                             let out = guard.record_user_turn_with_model(
@@ -2345,6 +2477,14 @@ impl HostModule for AgentModule {
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             out
                         };
+                        let project = project_id
+                            .as_deref()
+                            .or(conv.project_id.as_deref())
+                            .and_then(|id| projects.lock().unwrap().get(id));
+                        let bot = bot_tag
+                            .as_deref()
+                            .or(conv.active_bot_tag.as_deref())
+                            .and_then(|tag| bots.lock().unwrap().resolve_tag(tag));
                         on_changed();
 
                         if let Some(br) = bridge {
@@ -2398,7 +2538,9 @@ impl HostModule for AgentModule {
                                 );
                                 guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                conv = guard.active_conversation();
+                                conv = guard
+                                    .get(&conversation_id)
+                                    .unwrap_or_else(|| Conversation::new(&conversation_id));
                                 drop(guard);
                                 on_changed();
                                 return Ok(json!({
@@ -2407,10 +2549,11 @@ impl HostModule for AgentModule {
                                 }));
                             };
 
-                            // 2) 若尚未绑定后端 session，或 profile / cwd 发生变化，调用 agent.session_open
+                            // 2) 若尚未绑定后端 session，或 profile / cwd / machine 发生变化，调用 agent.session_open
                             let need_open = conv.backend_session_id.is_none()
                                 || conv.profile_id.as_deref() != Some(profile_id.as_str())
-                                || (target_cwd.is_some() && conv.cwd != target_cwd);
+                                || (target_cwd.is_some() && conv.cwd != target_cwd)
+                                || (target_machine.is_some() && conv.machine_id != target_machine);
                             let backend_session_id = if need_open {
                                 let mut open_params = json!({
                                     "profile_id": profile_id,
@@ -2432,6 +2575,20 @@ impl HostModule for AgentModule {
                                             .and_then(Value::as_str)
                                             .map(str::to_string)
                                         else {
+                                            let mut guard = manager.lock().unwrap();
+                                            guard.push_system_notice(
+                                                &conversation_id,
+                                                Some(&turn_id),
+                                                SystemNoticeLevel::Error,
+                                                "启动 Agent 会话失败：响应缺少 session_id",
+                                            );
+                                            guard.set_turn_state(
+                                                &conversation_id,
+                                                AgentTurnState::Failed,
+                                            );
+                                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                                            drop(guard);
+                                            on_changed();
                                             bail!("agent.session_open 返回缺少 session_id");
                                         };
                                         let mid = sess_val
@@ -2448,7 +2605,9 @@ impl HostModule for AgentModule {
                                             target_cwd.clone(),
                                         );
                                         guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                        conv = guard.active_conversation();
+                                        conv = guard
+                                            .get(&conversation_id)
+                                            .unwrap_or_else(|| Conversation::new(&conversation_id));
                                         sid
                                     }
                                     Err(err) => {
@@ -2462,7 +2621,9 @@ impl HostModule for AgentModule {
                                         );
                                         guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
                                         guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                        conv = guard.active_conversation();
+                                        conv = guard
+                                            .get(&conversation_id)
+                                            .unwrap_or_else(|| Conversation::new(&conversation_id));
                                         drop(guard);
                                         on_changed();
                                         return Ok(json!({
@@ -2475,7 +2636,7 @@ impl HostModule for AgentModule {
                                 conv.backend_session_id.clone().unwrap()
                             };
 
-                            // 3) 装配 Project 指令与 Bot 提示词并调用标准 agent.turn_start
+                            // 3) 装配 Project 指令、Bot 提示词、已授权开发会话索引并调用标准 agent.turn_start
                             let mut prompt_sections = Vec::new();
                             if let Some(ref p) = project {
                                 if !p.instructions.trim().is_empty() {
@@ -2494,6 +2655,14 @@ impl HostModule for AgentModule {
                                         b.system_prompt.trim()
                                     ));
                                 }
+                            }
+                            if let Some(dev_ctx) = manager
+                                .lock()
+                                .unwrap()
+                                .dev_session_context(&conversation_id)
+                                .cloned()
+                            {
+                                prompt_sections.push(dev_ctx.format_prompt_section());
                             }
                             prompt_sections.push(text.clone());
                             let prompt_text = prompt_sections.join("\n\n");
@@ -2531,6 +2700,7 @@ impl HostModule for AgentModule {
                                         .and_then(Value::as_str)
                                         .map(str::to_string);
                                     if steer_mode.as_deref() == Some("queued") {
+                                        manager.lock().unwrap().save_to_disk();
                                         return Ok(json!({
                                             "turnId": Value::Null,
                                             "mode": "queued",
@@ -2566,7 +2736,13 @@ impl HostModule for AgentModule {
                                                 Arc::clone(&active_streams),
                                                 Arc::clone(&on_changed),
                                             );
-                                            conv = manager.lock().unwrap().active_conversation();
+                                            conv = manager
+                                                .lock()
+                                                .unwrap()
+                                                .get(&conversation_id)
+                                                .unwrap_or_else(|| {
+                                                    Conversation::new(&conversation_id)
+                                                });
                                             if steer_mode.is_some() {
                                                 return Ok(json!({
                                                     "turnId": turn_id,
@@ -2590,7 +2766,11 @@ impl HostModule for AgentModule {
                                             );
                                             guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
                                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                            conv = guard.active_conversation();
+                                            conv = guard
+                                                .get(&conversation_id)
+                                                .unwrap_or_else(|| {
+                                                    Conversation::new(&conversation_id)
+                                                });
                                             drop(guard);
                                             on_changed();
                                         }
@@ -2605,9 +2785,18 @@ impl HostModule for AgentModule {
                                         SystemNoticeLevel::Error,
                                         &format!("调用 Bridge `{}` 失败: {err}", br.name()),
                                     );
-                                    guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
+                                    if rpc_method != "agent.turn_steer"
+                                        || guard
+                                            .conversations
+                                            .get(&conversation_id)
+                                            .is_none_or(|c| c.active_channel.is_none())
+                                    {
+                                        guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
+                                    }
                                     guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                    conv = guard.active_conversation();
+                                    conv = guard
+                                        .get(&conversation_id)
+                                        .unwrap_or_else(|| Conversation::new(&conversation_id));
                                     drop(guard);
                                     on_changed();
                                 }
@@ -2682,7 +2871,9 @@ impl HostModule for AgentModule {
                             );
                             guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            conv = guard.active_conversation();
+                            conv = guard
+                                .get(&conversation_id)
+                                .unwrap_or_else(|| Conversation::new(&conversation_id));
                             on_changed();
                         }
 
@@ -2787,13 +2978,19 @@ impl HostModule for AgentModule {
                             let info = guard.get(&conversation_id).map(|c| {
                                 (c.active_channel, c.backend_session_id, c.active_turn_id)
                             });
-                            guard.set_turn_state(&conversation_id, AgentTurnState::Cancelled);
-                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                            if info.is_some() {
+                                guard.set_turn_state(&conversation_id, AgentTurnState::Cancelled);
+                                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                            }
                             info.unwrap_or((None, None, None))
                         };
                         on_changed();
 
-                        if let Some(tx) = active_streams.lock().unwrap().get(&conversation_id).cloned()
+                        if let Some(tx) = active_streams
+                            .lock()
+                            .unwrap()
+                            .get(&conversation_id)
+                            .cloned()
                         {
                             let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
                                 TurnControlDecision::Cancel {
@@ -2813,7 +3010,8 @@ impl HostModule for AgentModule {
                                 )
                                 .await;
                         }
-                        if let (Some(br), Some(sid), Some(tid)) = (bridge, backend_sid, active_tid) {
+                        if let (Some(br), Some(sid), Some(tid)) = (bridge, backend_sid, active_tid)
+                        {
                             let _ = br
                                 .rpc(
                                     "agent.turn_cancel",
@@ -3037,7 +3235,10 @@ mod tests {
         assert_eq!(conv.messages.len(), 3);
         assert_eq!(conv.messages[1].steps.len(), 1);
         assert_eq!(conv.messages[1].steps[0].status, "done");
-        assert_eq!(conv.messages[1].content, "I will inspect commit abc123 next.");
+        assert_eq!(
+            conv.messages[1].content,
+            "I will inspect commit abc123 next."
+        );
         assert_eq!(conv.messages[2].steps.len(), 1);
         assert_eq!(conv.messages[2].steps[0].id.as_deref(), Some("call-2"));
         assert_eq!(conv.messages[2].content, "Root cause found.");
@@ -3090,7 +3291,10 @@ mod tests {
             notify,
         ));
 
-        let init = reg.call(host_methods::AGENT_ACTIVE_GET, json!({})).await.unwrap();
+        let init = reg
+            .call(host_methods::AGENT_ACTIVE_GET, json!({}))
+            .await
+            .unwrap();
         assert_eq!(init["sessions"].as_array().unwrap().len(), 0);
         let first_id = init["activeConversationId"].as_str().unwrap().to_string();
 
@@ -3101,7 +3305,10 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(sent["conversation"]["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            sent["conversation"]["messages"].as_array().unwrap().len(),
+            2
+        );
         assert_eq!(sent["conversation"]["turn_state"], "completed");
         assert!(sent["conversation"]["context_tokens"].as_u64().unwrap() > 0);
         assert_eq!(
@@ -3136,20 +3343,41 @@ mod tests {
         assert_eq!(updated["conversation"]["permission_mode"], "auto");
         assert_eq!(updated["conversation"]["branch"], "test");
 
-        let after_send = reg.call(host_methods::AGENT_ACTIVE_GET, json!({})).await.unwrap();
-        assert_eq!(after_send["sessions"].as_array().unwrap().len(), 1);
-        assert_eq!(after_send["sessions"][0]["title"], "Merge conflict analysis");
-
-        let created = reg
-            .call(host_methods::AGENT_ACTIVE_SET, json!({ "conversationId": null }))
+        let after_send = reg
+            .call(host_methods::AGENT_ACTIVE_GET, json!({}))
             .await
             .unwrap();
-        let second_id = created["activeConversationId"].as_str().unwrap().to_string();
+        assert_eq!(after_send["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after_send["sessions"][0]["title"],
+            "Merge conflict analysis"
+        );
+
+        let created = reg
+            .call(
+                host_methods::AGENT_ACTIVE_SET,
+                json!({ "conversationId": null }),
+            )
+            .await
+            .unwrap();
+        let second_id = created["activeConversationId"]
+            .as_str()
+            .unwrap()
+            .to_string();
         assert_ne!(second_id, first_id);
-        assert_eq!(created["conversation"]["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            created["conversation"]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
 
         let deleted = reg
-            .call(host_methods::AGENT_DELETE, json!({ "conversationId": first_id }))
+            .call(
+                host_methods::AGENT_DELETE,
+                json!({ "conversationId": first_id }),
+            )
             .await
             .unwrap();
         assert_eq!(deleted["deleted"], true);
@@ -3452,8 +3680,12 @@ mod tests {
                             "machine_id": "m_local",
                             "items": [{ "profile_id": "claude-code", "available": true, "auth_status": "authenticated" }]
                         })),
-                        "agent.session_open" => Ok(json!({ "session_id": "as_steer", "machine_id": "m_local", "profile_id": "claude-code" })),
-                        "agent.turn_start" => Ok(json!({ "turn_id": "at_1", "session_id": "as_steer", "state": "running" })),
+                        "agent.session_open" => Ok(
+                            json!({ "session_id": "as_steer", "machine_id": "m_local", "profile_id": "claude-code" }),
+                        ),
+                        "agent.turn_start" => Ok(
+                            json!({ "turn_id": "at_1", "session_id": "as_steer", "state": "running" }),
+                        ),
                         "agent.turn_steer" => Ok(json!({
                             "turn_id": "at_2",
                             "session_id": "as_steer",
@@ -3469,7 +3701,10 @@ mod tests {
                 method: &str,
                 params: Value,
             ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
-                self.calls.lock().unwrap().push((method.to_string(), params));
+                self.calls
+                    .lock()
+                    .unwrap()
+                    .push((method.to_string(), params));
                 let (in_tx, in_rx) = mpsc::unbounded_channel();
                 let (out_tx, _out_rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
                 let ch = {
@@ -3545,7 +3780,10 @@ mod tests {
 
         {
             let recorded = calls.lock().unwrap();
-            let steer_call = recorded.iter().find(|(m, _)| m == "agent.turn_steer").unwrap();
+            let steer_call = recorded
+                .iter()
+                .find(|(m, _)| m == "agent.turn_steer")
+                .unwrap();
             assert_eq!(steer_call.1["delivery"], "steer");
             assert_eq!(steer_call.1["session_id"], "as_steer");
         }
@@ -3611,8 +3849,18 @@ mod tests {
     fn push_system_notice_sets_role_and_level() {
         let mut mgr = AgentManager::new();
         mgr.push_system_notice("c_sys", None, SystemNoticeLevel::Info, "Switched model");
-        mgr.push_system_notice("c_sys", Some("t1"), SystemNoticeLevel::Warning, "Rate limited");
-        mgr.push_system_notice("c_sys", Some("t1"), SystemNoticeLevel::Error, "Session failed");
+        mgr.push_system_notice(
+            "c_sys",
+            Some("t1"),
+            SystemNoticeLevel::Warning,
+            "Rate limited",
+        );
+        mgr.push_system_notice(
+            "c_sys",
+            Some("t1"),
+            SystemNoticeLevel::Error,
+            "Session failed",
+        );
 
         let conv = mgr.get("c_sys").unwrap();
         assert_eq!(conv.messages.len(), 3);
@@ -3675,8 +3923,10 @@ mod tests {
                 "event": { "type": "turn_completed", "stop_reason": "end_turn", "final_text": "" }
             }),
         ] {
-            tx.send(BridgeStreamFrame::Data(serde_json::to_vec(&payload).unwrap()))
-                .unwrap();
+            tx.send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&payload).unwrap(),
+            ))
+            .unwrap();
         }
         tokio::time::sleep(std::time::Duration::from_millis(30)).await;
 
@@ -3684,10 +3934,322 @@ mod tests {
         assert_eq!(conv.messages.len(), 3);
         assert_eq!(conv.messages[0].role, MessageRole::System);
         assert_eq!(conv.messages[0].level, Some(SystemNoticeLevel::Info));
-        assert_eq!(conv.messages[0].content, "You switched to model gpt-5.3-codex.");
+        assert_eq!(
+            conv.messages[0].content,
+            "You switched to model gpt-5.3-codex."
+        );
         assert_eq!(conv.messages[1].level, Some(SystemNoticeLevel::Warning));
         assert_eq!(conv.messages[1].content, "Context nearly full");
         assert_eq!(conv.messages[2].level, Some(SystemNoticeLevel::Error));
         assert_eq!(conv.messages[2].content, "Upstream disconnected");
+    }
+
+    #[tokio::test]
+    async fn dev_session_prompt_is_injected_only_for_authorized_conversations() {
+        use crate::bridge::{BoxFuture, DomainEvent};
+        use tokio::sync::broadcast;
+
+        struct DevPromptBridge {
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+            events_tx: broadcast::Sender<DomainEvent>,
+        }
+        impl Bridge for DevPromptBridge {
+            fn name(&self) -> &'static str {
+                "dev-prompt-mock"
+            }
+            fn endpoint(&self) -> String {
+                "local://m_local".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                let method = method.to_string();
+                self.calls.lock().unwrap().push((method.clone(), params));
+                Box::pin(async move {
+                    match method.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "machine_id": "m_local",
+                            "items": [{ "profile_id": "claude-code", "available": true, "auth_status": "authenticated" }]
+                        })),
+                        "agent.session_open" => Ok(
+                            json!({ "session_id": "as_dev", "machine_id": "m_local", "profile_id": "claude-code" }),
+                        ),
+                        "agent.turn_start" => Ok(
+                            json!({ "turn_id": "at_dev", "session_id": "as_dev", "state": "running" }),
+                        ),
+                        other => anyhow::bail!("unexpected rpc: {other}"),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                let (_in_tx, in_rx) = mpsc::unbounded_channel();
+                let (out_tx, _out_rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+                Box::pin(async move { Ok(BridgeStream::new(1, out_tx, in_rx)) })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!({ "events": [] })) })
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+                self.events_tx.subscribe()
+            }
+        }
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let (events_tx, _) = broadcast::channel(8);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let bridge: Arc<dyn Bridge> = Arc::new(DevPromptBridge {
+            calls: Arc::clone(&calls),
+            events_tx,
+        });
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        // 1) 未授权普通会话不注入 DevTools 提示
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c_normal", "text": "hello normal" }),
+            )
+            .await
+            .unwrap();
+
+        // 2) 仅对已授权会话注入 Skill/SDK 路径与目标提示
+        manager.lock().unwrap().set_dev_session_context(
+            "c_dev",
+            DevSessionPromptContext {
+                instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+                view_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+                block_id: "right-sidebar".into(),
+                scope: "inspect,draft,preview".into(),
+                sdk_path: PathBuf::from("/tmp/ewe/ewe.d.ts"),
+                skill_path: PathBuf::from("/tmp/ewe/skills/ewe-mod-development/SKILL.md"),
+            },
+        );
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c_dev", "text": "build stats mod" }),
+            )
+            .await
+            .unwrap();
+
+        // 3) 撤销授权后立即停止注入
+        manager.lock().unwrap().clear_dev_session_context("c_dev");
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c_dev", "text": "after revoke" }),
+            )
+            .await
+            .unwrap();
+
+        let calls = calls.lock().unwrap();
+        let turn_prompts: Vec<String> = calls
+            .iter()
+            .filter(|(method, _)| method == "agent.turn_start")
+            .map(|(_, params)| params["prompt"][0]["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(turn_prompts.len(), 3);
+        assert!(!turn_prompts[0].contains("[DevTools Session]"));
+        assert!(turn_prompts[1].contains("[DevTools Session]"));
+        assert!(turn_prompts[1].contains("instanceId=01ARZ3NDEKTSV4RRFFQ69G5FAV"));
+        assert!(turn_prompts[1].contains("viewId=01ARZ3NDEKTSV4RRFFQ69G5FAW"));
+        assert!(turn_prompts[1].contains("/tmp/ewe/ewe.d.ts"));
+        assert!(turn_prompts[1].contains("/tmp/ewe/skills/ewe-mod-development/SKILL.md"));
+        assert!(turn_prompts[1].ends_with("build stats mod"));
+        assert!(!turn_prompts[2].contains("[DevTools Session]"));
+    }
+
+    #[test]
+    fn reload_advances_session_seq_persists_delete_and_backs_up_corrupt_file() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-agent-persist-test-{}-{}",
+            std::process::id(),
+            next_update_seq()
+        ));
+        let path = base.join("conversations.json");
+
+        {
+            let mut mgr = AgentManager::load_or_new(&path);
+            let _ = mgr.record_user_turn("session-42", None, None, "hello".into());
+            mgr.save_to_disk();
+        }
+        {
+            let mut reloaded = AgentManager::load_or_new(&path);
+            let created = reloaded.create_new_session(None);
+            let num: u64 = created
+                .id
+                .strip_prefix("session-")
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(num > 42, "new session id should advance past 42: {}", created.id);
+            assert!(reloaded.delete_session("session-42"));
+        }
+        {
+            let after_delete = AgentManager::load_or_new(&path);
+            assert!(
+                after_delete.get("session-42").is_none(),
+                "deleted session must stay deleted after reload"
+            );
+        }
+
+        // 损坏 JSON 时自动备份而非静默覆盖
+        std::fs::write(&path, "not-valid-json").unwrap();
+        let reloaded = AgentManager::load_or_new(&path);
+        assert!(reloaded.sessions().is_empty());
+        let has_backup = std::fs::read_dir(&base)
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().contains(".corrupt."));
+        assert!(has_backup, "expected corrupt conversations backup");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn agent_send_uses_target_conversation_even_if_active_tab_switches_mid_flight() {
+        struct SwitchingBridge {
+            manager: Arc<Mutex<AgentManager>>,
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+        impl Bridge for SwitchingBridge {
+            fn name(&self) -> &'static str {
+                "switching"
+            }
+            fn endpoint(&self) -> String {
+                "mock".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let manager = Arc::clone(&self.manager);
+                let calls = Arc::clone(&self.calls);
+                let m = method.to_string();
+                Box::pin(async move {
+                    calls.lock().unwrap().push((m.clone(), params));
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "items": [{"profile_id": "pi-acp", "available": true, "auth_status": "ready"}]
+                        })),
+                        "agent.session_open" => {
+                            // 模拟用户在 session_open 期间切换到另一个 auto 模式会话
+                            manager.lock().unwrap().select_session(Some("conv-b"), None);
+                            Ok(json!({ "session_id": "s-a" }))
+                        }
+                        "agent.turn_start" => Ok(json!({ "turn_id": "t-a" })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(&self, _: &str, _: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async move {
+                    let (tx, _rx_out) = mpsc::unbounded_channel();
+                    let (_tx_in, rx) = mpsc::unbounded_channel();
+                    Ok(BridgeStream::new(1, tx, rx))
+                })
+            }
+            fn send_turn_decision(&self, _: u32, _: TurnControlDecision) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                let (tx, rx) = tokio::sync::broadcast::channel(4);
+                drop(tx);
+                rx
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async move { Ok(json!({})) })
+            }
+        }
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        {
+            let mut g = manager.lock().unwrap();
+            g.update_metadata(
+                "conv-a",
+                None,
+                Some("manual".into()),
+                None,
+                Some(Some("model-a".into())),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            g.update_metadata(
+                "conv-b",
+                None,
+                Some("auto".into()),
+                None,
+                Some(Some("model-b".into())),
+                None,
+                None,
+                None,
+                None,
+                None,
+            );
+            g.select_session(Some("conv-a"), None);
+        }
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let bridge: Arc<dyn Bridge> = Arc::new(SwitchingBridge {
+            manager: Arc::clone(&manager),
+            calls: Arc::clone(&calls),
+        });
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        let res = registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "conv-a", "text": "hi a" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["conversation"]["id"], "conv-a");
+        let start = calls
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(m, _)| m == "agent.turn_start")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(start["approval_mode"], "hybrid");
+        assert_eq!(start["model"], "model-a");
     }
 }

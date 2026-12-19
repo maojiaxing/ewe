@@ -87,9 +87,9 @@ impl LiveSnapshotStore {
         let Some(reads) = self.live_reads.get(&copy_id) else {
             return false;
         };
-        reads.iter().any(|(topic, seen_rev)| {
-            self.revisions.get(topic).copied().unwrap_or(0) != *seen_rev
-        })
+        reads
+            .iter()
+            .any(|(topic, seen_rev)| self.revisions.get(topic).copied().unwrap_or(0) != *seen_rev)
     }
 
     /// 副本已同步最新脏主题后，将已推送主题的版本号推进到当前版本。

@@ -1,6 +1,6 @@
 # ewe 自进化计划：从 Mod 热加载到跨重启任务恢复
 
-**状态：P0 适配中，当前优先完善仓库 `defaults/` 中已有功能。Unix Web 已接入源码直连、M1 只读检查、M2 独立草稿和 M3 受控隔离预览；M4–M6 暂缓。** 参考 [HazAT/ultimate](https://github.com/HazAT/ultimate) 的使用体验：用户在对话中提出需求，Agent 修改正在使用的工作台，验证结果，再回到原会话报告。优先让 Agent 可靠地补全用户指定的功能，不默认授予自动合并、安装或更新权限。
+**状态：P0 适配中，当前优先完善仓库 `defaults/` 中已有功能。P1 / DevTools 已完成 M1–M5（Unix Web 只读自省、草稿与检查、隔离预览与夹具、UI 查询/受限交互与固定验收、受信任启用与崩溃恢复）及 M6 主干（桌面共享 `SharedDevTools` 与构建/槽位观测、`ewe dev mcp`、只读面板 `frame/devtools`）；后续统一采用「Web 预览 + Rust 直连 CDP 无头验证 + 桌面原生签包复核」路线，详见 [DevTools 当前任务清单](devtools_design.md#114-当前任务清单)。** 参考 [HazAT/ultimate](https://github.com/HazAT/ultimate) 的使用体验：用户在对话中提出需求，Agent 修改正在使用的工作台，验证结果，再回到原会话报告。优先让 Agent 可靠地补全用户指定的功能，不默认授予自动合并、安装或更新权限。
 
 初始基线：`ewe@aeffb4b`。现已接入 [Sheepcote `e8af789`](https://github.com/maojiaxing/sheepcote/commit/e8af7898f9f4c1cb22f90f27532886a840577266)（支持 `ConnectionMode::Auto`：检测到外部 Mode A Supervisor/Worker 时优先连接，否则通过 `EmbeddedSupervisor` 按需拉起 detached `ewe _run-worker` / `_run-holder`），见 [Cargo.lock](../../Cargo.lock) 和[集成与迁移说明](sheepcote_integration_design.md)。P0 的进程与会话恢复不等于 P3 的任务恢复。
 
@@ -61,11 +61,13 @@ P0 与上游同步推进。P1 的 Mod 开发与验证不依赖 Supervisor 发布
 **次要路径**：以下会话统计场景用于验证独立扩展能力，非默认开发流程。
 
 - [x] 补全 [AGENTS.md](../../defaults/AGENTS.md) 与 SDK 示例，让 Agent 能找到实际生效的 Mod、布局和类型声明。区分出厂 `defaults/`、用户 XDG 配置和启动时重建的 `frame/`，避免改错副本。
-- [x] P1a 首个 Web 场景：通过本机配对读取指定槽位的源码、构建、挂载与可见性；[双页面浏览器测试](../../tests/devtools-web.cjs)覆盖编译失败时旧帧保留与新页面无旧帧。
-- [x] P1b / M2：人工授权后在隔离草稿中准备会话统计 Mod，核对权限、布局、SDK、真实打包和候选摘要，支持事件查询与丢弃。M3 隔离预览暂缓，不在生产页面运行草稿。
-- [ ] 通过受限的本地开发接口提供运行版本、有效路径、布局、Mod 来源与加载版本、编译和运行诊断。复用 [ShellEngine](../../crates/ewe-shell/src/engine.rs) 与 [Mod 构建器](../../crates/ewe-shell/src/mods/builder.rs)，不要把“文件写入成功”当作“新版本已经加载”。
-- [ ] 在用户授权范围内检查界面、截图和执行最小交互验证。失败时返回可定位的诊断并保留上一个可用版本；验证修复后的实际加载结果。
-- [ ] 增加可随仓库提交的 `.ewe/` 项目扩展。首次加载前明确征得信任，展示来源及请求权限，未授权不执行项目代码；不覆盖个人配置。
+- [x] P1a / M1：通过本机配对与受限 IPC 读取运行版本、有效路径、三层布局、Mod 来源与加载版本、编译/挂载/运行诊断及事件；[双页面浏览器测试](../../tests/devtools-web.cjs)覆盖编译失败时旧帧保留与新页面无旧帧。
+- [x] P1b / M2–M3：人工授权后在隔离草稿中准备会话统计 Mod，核对权限、布局、SDK、真实打包和候选摘要；支持定向隔离预览、固定夹具与丢弃，不污染生产配置。
+- [x] P1c / M4–M5（Web `frame_dom` 闭环）：支持预览 UI 查询/受限交互、`session-count-reactivity` 固定验收（`2 → 3 → 0` + 亮暗主题）、脱敏会话计数投影、宿主交互终端启用确认、发布日志、正式复核与崩溃回退恢复。
+- [x] P1d / M6（桌面观测、MCP 与只读面板）：接入桌面统一 `SharedDevTools`、`DesktopModRegistry` 与 `desktop/bridge` 观测、macOS/Windows 原生槽位实现、`ewe dev mcp` stdio 适配器及内置只读 `frame/devtools` 面板。
+- [ ] **统一无头浏览器验证与裁剪截图（Phase A）**：通过 Rust 轻量 CDP 客户端（复用 `tokio-tungstenite`，不引入 Playwright/Node、Release 不开 `nsh-platform-*/dev`）驱动独立无头预览页（`/__dev/preview.html` + `Fetch.enable` 断网封锁），补齐 `dev.ui.capture` 裁剪截图与 `evidenceSource=browser` 独立证据。
+- [ ] **桌面闭环与跨平台收口（Phase B–C）**：桌面 `--devtools` 自动拉起 loopback Web 预览、`activation.rs` 接 `DesktopModRegistry` 签包与原生槽位复核、实机验证 macOS/Windows、补齐 Windows Named Pipe / Win32 文件锁与 Agent 独立授权句柄。
+- [ ] **项目级扩展与回归（Phase D）**：增加可随仓库提交的 `.ewe/` 项目扩展（首次加载前明确征得信任、展示来源及请求权限，未授权不执行项目代码、不覆盖个人配置），补全真实浏览器与故障恢复回归。
 
 **独立扩展验收**：只通过对话创建面板，无需重启 ewe；新建会话后统计值正确变化。注入一次 TSX 编译错误和一次无效布局，确认旧界面可用、Agent 能读取错误并修复。重开项目后仍能找到获准加载的扩展。
 

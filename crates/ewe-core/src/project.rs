@@ -133,8 +133,8 @@ impl HostModule for ProjectModule {
                     let snapshots = Arc::clone(&snapshots);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
-                        let project: Project = serde_json::from_value(payload)
-                            .context("解析 Project 定义失败")?;
+                        let project: Project =
+                            serde_json::from_value(payload).context("解析 Project 定义失败")?;
                         let saved = {
                             let mut guard = store.lock().unwrap();
                             let saved = guard.upsert(project);

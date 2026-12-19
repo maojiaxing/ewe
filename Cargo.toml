@@ -11,8 +11,8 @@ path = "src/main.rs"
 
 [features]
 default = ["desktop", "web", "bridge-sheepcote"]
-desktop = ["bridge-sheepcote", "ewe-platform/desktop"]
-web = ["bridge-sheepcote", "ewe-platform/web", "dep:tempfile"]
+desktop = ["bridge-sheepcote", "ewe-platform/desktop", "dep:ewe-devtools"]
+web = ["bridge-sheepcote", "ewe-platform/web", "dep:ewe-devtools", "dep:tempfile"]
 embed-web-wasm = ["ewe-platform/embed-web-wasm"]
 bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote"]
 
@@ -20,6 +20,7 @@ bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote"]
 ewe-core = { path = "crates/ewe-core" }
 ewe-shell = { path = "crates/ewe-shell" }
 ewe-platform = { path = "crates/ewe-platform" }
+ewe-devtools = { path = "crates/ewe-devtools", optional = true }
 ewe-bridges = { path = "crates/ewe-bridges", default-features = false, optional = true }
 
 anyhow.workspace = true
@@ -36,6 +37,7 @@ resolver = "3"
 members = [
     "crates/ewe-core",
     "crates/ewe-shell",
+    "crates/ewe-devtools",
     "crates/ewe-platform",
     "crates/ewe-bridges",
 ]
@@ -56,7 +58,6 @@ nsh-platform-macos = "0.9.0"
 nsh-platform-windows = "0.9.0"
 
 anyhow = "1"
-thiserror = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal", "io-util"] }

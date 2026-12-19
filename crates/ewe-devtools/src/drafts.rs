@@ -1,25 +1,29 @@
 //! M2：一次配对内的草稿与候选。磁盘上的 meta.json 不是授权或候选身份来源。
-use super::{
-    RpcResult, Service,
-    files::{self, Files, Tree, digest, hashes, read, write_new},
+pub(crate) mod files;
+
+use crate::{
+    runtime_hooks::DevContext,
+    service::{RpcResult, Service},
 };
-use crate::context::PlatformContext;
 use anyhow::{Result, ensure};
 use ewe_shell::{
     draft,
     layout::{LayoutDocument, LayoutNode},
     mods::{builder::bundle_draft, sdk},
 };
+use files::{Files, Tree, digest, hashes, read, write_new};
 use serde_json::{Value, json};
+use std::fs::File;
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File},
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 use ulid::Ulid;
 
-const SKILL: &[u8] = include_bytes!("../../../../defaults/skills/ewe-mod-development/SKILL.md");
+pub(crate) const SKILL: &[u8] =
+    include_bytes!("../../../defaults/skills/ewe-mod-development/SKILL.md");
 pub(super) const SLOT: &str = "right-sidebar";
 pub(super) const METHODS: &[&str] = &[
     "dev.draft.create",
@@ -32,6 +36,7 @@ pub(super) const METHODS: &[&str] = &[
 pub(super) struct Workspace {
     drafts: HashMap<String, Arc<Mutex<Draft>>>,
     operations: HashMap<String, (String, Option<RpcResult>)>,
+    operation_order: std::collections::VecDeque<String>,
 }
 
 pub(super) struct CheckedCandidate {
@@ -59,9 +64,21 @@ pub(super) fn begin_operation(
         return Ok(Some(prior.clone().unwrap_or(Err("busy"))));
     }
     if ws.operations.len() >= 256 {
-        return Err("busy");
+        // 淘汰最早一条已完成的幂等记录，避免活跃会话满 256 次后永久返回 busy。
+        let evict_idx = ws
+            .operation_order
+            .iter()
+            .position(|k| ws.operations.get(k).is_some_and(|(_, res)| res.is_some()));
+        if let Some(idx) = evict_idx
+            && let Some(old_id) = ws.operation_order.remove(idx)
+        {
+            ws.operations.remove(&old_id);
+        } else {
+            return Err("busy");
+        }
     }
     ws.operations.insert(id.into(), (signature, None));
+    ws.operation_order.push_back(id.into());
     Ok(None)
 }
 
@@ -69,6 +86,7 @@ pub(super) fn finish_operation(workspace: &Mutex<Workspace>, id: &str, result: &
     let mut ws = workspace.lock().unwrap();
     if result == &Err("busy") {
         ws.operations.remove(id);
+        ws.operation_order.retain(|k| k != id);
     } else if let Some(entry) = ws.operations.get_mut(id) {
         entry.1 = Some(result.clone());
     }
@@ -114,6 +132,91 @@ pub(super) fn load_checked_candidate(
     })
 }
 
+pub(super) struct ActivationCandidate {
+    pub(super) mod_key: String,
+    pub(super) revision: String,
+    pub(super) digest: String,
+    pub(super) layout_name: String,
+    pub(super) mod_json: Vec<u8>,
+    pub(super) index_tsx: Vec<u8>,
+    pub(super) layout_json: Vec<u8>,
+    pub(super) declared_caps: Value,
+}
+
+/// 校验并返回已检查且未过期的完整候选包（供 M5 受信任启用确认与发布前复核使用）。
+pub(super) fn load_activation_candidate(
+    svc: &Service,
+    workspace: &Mutex<Workspace>,
+    draft_id: &str,
+    revision: &str,
+) -> Result<ActivationCandidate, &'static str> {
+    let draft = workspace
+        .lock()
+        .unwrap()
+        .drafts
+        .get(draft_id)
+        .cloned()
+        .ok_or("target_unavailable")?;
+    let draft = draft.try_lock().map_err(|_| "busy")?;
+    let base = baseline(&svc.ctx, &draft.name, svc.public.lock().unwrap().as_deref())
+        .map_err(|_| "base_changed")?;
+    if base.digest != draft.meta["baseDigest"] {
+        return Err("base_changed");
+    }
+    let status = draft.status(svc);
+    if status["status"] != "checked" || status["revision"].as_str() != Some(revision) {
+        return Err("stale");
+    }
+    let Some((dir, hashes_map)) = &draft.candidate else {
+        return Err("stale");
+    };
+    if !dir.matches(hashes_map) {
+        return Err("stale");
+    }
+    let mod_json = read(&dir.path.join("mod.json"), 16 * 1024).map_err(|_| "stale")?;
+    let index_tsx = read(&dir.path.join("index.tsx"), 256 * 1024).map_err(|_| "stale")?;
+    let layout_json = read(&dir.path.join("layout.json"), 1024 * 1024).map_err(|_| "stale")?;
+    let integrity_bytes =
+        read(&dir.path.join("integrity.json"), 1024 * 1024).map_err(|_| "stale")?;
+    let integrity: Value = serde_json::from_slice(&integrity_bytes).map_err(|_| "stale")?;
+    let layout_doc: LayoutDocument =
+        serde_json::from_slice(&layout_json).map_err(|_| "base_changed")?;
+    if layout_doc.validate().is_err() {
+        return Err("base_changed");
+    }
+    let caps = draft::validate_manifest(&draft.name, &mod_json).map_err(|_| "stale")?;
+    if caps != integrity["declaredCaps"] {
+        return Err("stale");
+    }
+    Ok(ActivationCandidate {
+        mod_key: draft.name.clone(),
+        revision: revision.to_owned(),
+        digest: digest(&integrity_bytes),
+        layout_name: layout_doc.name,
+        mod_json,
+        index_tsx,
+        layout_json,
+        declared_caps: caps,
+    })
+}
+
+/// 复核草稿与候选产物是否仍与指定 `revision` 一致且未过期（不读回 bundle 正文）。
+pub(super) fn is_candidate_fresh(
+    svc: &Service,
+    workspace: &Mutex<Workspace>,
+    draft_id: &str,
+    revision: &str,
+) -> bool {
+    let Some(draft) = workspace.lock().unwrap().drafts.get(draft_id).cloned() else {
+        return false;
+    };
+    let Ok(draft) = draft.try_lock() else {
+        return false;
+    };
+    let status = draft.status(svc);
+    status["status"] == "checked" && status["revision"].as_str() == Some(revision)
+}
+
 struct Draft {
     name: String,
     tree: Tree,
@@ -146,7 +249,7 @@ fn canonical(mut value: Value) -> Result<Vec<u8>> {
 }
 
 // 同时核对内存中最后一次成功加载的布局和磁盘，不能把 last_good 当成磁盘基线。
-fn baseline(ctx: &PlatformContext, name: &str, public: Option<&Path>) -> Result<Baseline> {
+fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Baseline> {
     let (authored, effective, options, layouts) = {
         let shell = ctx.shell.lock().unwrap();
         ensure!(shell.last_error.is_none() && shell.active_layout_name == "main");
@@ -193,11 +296,11 @@ fn baseline(ctx: &PlatformContext, name: &str, public: Option<&Path>) -> Result<
     ensure!(placeholder.symlink_metadata()?.is_dir() && fs::read_dir(&placeholder)?.count() == 2);
     ensure!(
         read(&placeholder.join("mod.json"), 16384)?
-            == include_bytes!("../../../../defaults/mods/right-sidebar/mod.json")
+            == include_bytes!("../../../defaults/mods/right-sidebar/mod.json")
     );
     ensure!(
         read(&placeholder.join("index.tsx"), 262144)?
-            == include_bytes!("../../../../defaults/mods/right-sidebar/index.tsx")
+            == include_bytes!("../../../defaults/mods/right-sidebar/index.tsx")
     );
     let mut installed = HashSet::from([name.to_owned()]);
     let expected_id = format!("mod.local.{name}");
@@ -257,12 +360,16 @@ fn baseline(ctx: &PlatformContext, name: &str, public: Option<&Path>) -> Result<
 
 // 与 Web 资源路由保持同样的搜索优先级。只读现有产物，不触发运行时构建。
 fn runtime_digest(svc: &Service) -> Result<String> {
-    use crate::web::{nsh_runtime_search_dirs, runtime_builder::OFFICIAL_BROWSER_JS_FILES};
-    let roots = nsh_runtime_search_dirs(&svc.ctx.cache_dir, svc.public.as_deref());
+    let runtime = svc
+        .web_runtime()
+        .ok_or_else(|| anyhow::anyhow!("web runtime unavailable"))?;
+    let public = svc.public.lock().unwrap().clone();
+    let roots = runtime.runtime_search_dirs(&svc.ctx.cache_dir, public.as_deref());
     let mut hash = blake3::Hasher::new();
     let mut names = vec!["nsh.wasm".to_owned(), "nsh.js".to_owned()];
     names.extend(
-        OFFICIAL_BROWSER_JS_FILES
+        runtime
+            .browser_js_files()
             .iter()
             .map(|f| format!("browser/{f}")),
     );
@@ -359,7 +466,7 @@ impl Draft {
     }
 
     fn same_base(&self, svc: &Service) -> bool {
-        baseline(&svc.ctx, &self.name, svc.public.as_deref())
+        baseline(&svc.ctx, &self.name, svc.public.lock().unwrap().as_deref())
             .is_ok_and(|b| b.digest == self.meta["baseDigest"])
     }
 
@@ -377,8 +484,8 @@ impl Draft {
         self.clear_candidate().map_err(|_| "recovery_required")?;
         self.inputs = None;
         self.result = json!({"status":"stale","revision":null});
-        let base =
-            baseline(&svc.ctx, &self.name, svc.public.as_deref()).map_err(|_| "base_changed")?;
+        let base = baseline(&svc.ctx, &self.name, svc.public.lock().unwrap().as_deref())
+            .map_err(|_| "base_changed")?;
         if base.digest != self.meta["baseDigest"] {
             return Err("base_changed");
         }
@@ -529,31 +636,21 @@ impl Service {
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 64)
                 .ok_or("invalid_params")?;
-            let signature = digest(&canonical(json!([method, p])).map_err(|_| "invalid_params")?);
-            let mut ws = workspace.lock().unwrap();
-            if let Some((sig, prior)) = ws.operations.get(id) {
-                if sig != &signature {
-                    return Err("invalid_params");
-                }
-                return prior.clone().unwrap_or(Err("busy"));
+            let signature = operation_signature(method, p)?;
+            if let Some(prior) = begin_operation(&workspace, id, signature)? {
+                return prior;
             }
-            if ws.operations.len() >= 256 {
-                return Err("busy");
-            }
-            ws.operations.insert(id.into(), (signature, None));
             Some(id)
         };
         let result = self.run_draft(&workspace, view, method, p, &authorized);
         if !authorized() {
+            if let Some(id) = op {
+                finish_operation(&workspace, id, &Err("busy"));
+            }
             return Err("denied");
         }
         if let Some(id) = op {
-            let mut ws = workspace.lock().unwrap();
-            if result == Err("busy") {
-                ws.operations.remove(id);
-            } else {
-                ws.operations.get_mut(id).unwrap().1 = Some(result.clone());
-            }
+            finish_operation(&workspace, id, &result);
         }
         result
     }
@@ -572,7 +669,7 @@ impl Service {
                 return Err("denied");
             }
             draft::validate_name(name).map_err(|_| "invalid_params")?;
-            let Ok(base) = baseline(&self.ctx, name, self.public.as_deref()) else {
+            let Ok(base) = baseline(&self.ctx, name, self.public.lock().unwrap().as_deref()) else {
                 return Ok(failure(
                     "layout",
                     "layouts/main.json",
@@ -637,5 +734,22 @@ impl Service {
             .unwrap()
             .draft_event(view, SLOT, SLOT, event, result["revision"].as_str());
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod op_tests {
+    use super::*;
+
+    #[test]
+    fn operations_evicts_completed_entries_after_cap() {
+        let ws = Mutex::new(Workspace::default());
+        for i in 0..260 {
+            let id = format!("op-{i}");
+            let sig = format!("sig-{i}");
+            assert!(begin_operation(&ws, &id, sig).unwrap().is_none());
+            finish_operation(&ws, &id, &Ok(json!({ "i": i })));
+        }
+        assert!(ws.lock().unwrap().operations.len() <= 256);
     }
 }

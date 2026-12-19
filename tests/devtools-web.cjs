@@ -220,11 +220,107 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     const fxTheme = dev('fixture', 'apply', '--preview', opened.previewId, '--name', 'theme-light', '--operation-id', 'm3-fx-light');
     assert.equal(fxTheme.fixtureSeq, 4);
     assert.equal(dev('fixture', 'apply', '--preview', opened.previewId, '--name', 'not-a-fixture').error.kind, 'invalid_params');
+
+    // M4：在隔离预览上测试 ui tree/get/wait、screenshot 降级、固定验收场景 session-count-reactivity 及反例（固定数字、重复 testID、隐藏、过期）。
+    const uiTree = dev('ui', 'tree', '--preview', opened.previewId);
+    assert.equal(uiTree.evidenceSource, 'frame_dom');
+    assert.ok(uiTree.tree && uiTree.nodeCount > 0);
+    const uiMissing = dev('ui', 'get', '--preview', opened.previewId, '--test-id', 'missing-node');
+    assert.equal(uiMissing.status, 'failed');
+    assert.equal(uiMissing.reason, 'not_found');
+    assert.equal(dev('screenshot', '--preview', opened.previewId).error.kind, 'denied');
+    const verifyPass = dev('verify', '--preview', opened.previewId, '--operation-id', 'm4-verify-pass');
+    assert.equal(verifyPass.status, 'passed', JSON.stringify(verifyPass));
+    assert.equal(verifyPass.scenario, 'session-count-reactivity');
+    assert.ok(['browser', 'frame_dom'].includes(verifyPass.evidenceSource), JSON.stringify(verifyPass));
+    assert.ok(Array.isArray(verifyPass.unverified) && verifyPass.unverified.includes('theme_readability'));
+    assert.equal(verifyPass.checks.find(c => c.name === 'initial')?.observed, '会话 2');
+    assert.equal(verifyPass.checks.find(c => c.name === 'reactive_update')?.observed, '会话 3');
+    assert.equal(verifyPass.checks.find(c => c.name === 'empty_state')?.observed, '会话 0');
+    assert.equal(verifyPass.checks.find(c => c.name === 'theme_switch')?.status, 'passed');
+    assert.equal(verifyPass.checks.find(c => c.name === 'theme_readability')?.status, 'needs_review');
+    const verifyStatus = dev('verify', 'status', '--run', verifyPass.runId);
+    assert.equal(verifyStatus.runId, verifyPass.runId);
+    assert.equal(verifyStatus.status, 'passed');
+    const uiGot = dev('ui', 'get', '--preview', opened.previewId, '--test-id', 'session-count');
+    assert.equal(uiGot.status, 'ok');
+    assert.equal(uiGot.node.text, '会话 0');
+    assert.equal(uiGot.node.visible, true);
+    const uiWaited = dev(
+      'ui', 'wait', '--preview', opened.previewId,
+      '--test-id', 'session-count', '--state', 'text', '--expected-text', '会话 0',
+      '--timeout-ms', '1000', '--operation-id', 'm4-wait-ok'
+    );
+    assert.equal(uiWaited.status, 'ok');
+
+    // M4 反例 1：修改草稿使当前预览候选过期，verify/ui 必须返回 stale。
+    const previewEntry = `${previewDraft.workDir}/index.tsx`;
+    const previewOrigCode = fs.readFileSync(previewEntry, 'utf8');
+    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
+      mount(() => <View testID="session-count"><Text>会话 2</Text></View>);`);
+    assert.equal(dev('ui', 'get', '--preview', opened.previewId, '--test-id', 'session-count').error.kind, 'stale');
+    assert.equal(dev('verify', '--preview', opened.previewId, '--operation-id', 'm4-verify-stale').error.kind, 'stale');
     const closed = dev('preview', 'close', '--preview', opened.previewId, '--operation-id', 'm3-close');
     assert.equal(closed.state, 'closed');
     assert.equal(await page.locator(`[data-preview-id="${opened.previewId}"]`).count(), 0);
+
+    // M4 反例 2：固定数字不随夹具更新 -> reactive_update 必须 failed。
+    const staticCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-static-check');
+    assert.equal(staticCheck.status, 'checked');
+    const staticPreview = dev('preview', 'open', '--draft', previewDraft.draftId, '--revision', staticCheck.revision, '--operation-id', 'm4-static-open');
+    const staticVerify = dev('verify', '--preview', staticPreview.previewId, '--operation-id', 'm4-static-verify');
+    assert.equal(staticVerify.status, 'failed', JSON.stringify(staticVerify));
+    assert.equal(staticVerify.checks.find(c => c.name === 'reactive_update')?.status, 'failed');
+    assert.equal(staticVerify.checks.find(c => c.name === 'reactive_update')?.observed, '会话 2');
+    dev('preview', 'close', '--preview', staticPreview.previewId, '--operation-id', 'm4-static-close');
+
+    // M4 反例 3：重复 testID -> failed (duplicate_test_id)。
+    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
+      mount(() => <View><View testID="session-count"><Text>会话 2</Text></View><View testID="session-count"><Text>会话 2</Text></View></View>);`);
+    const dupCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-dup-check');
+    assert.equal(dupCheck.status, 'checked');
+    const dupPreview = dev('preview', 'open', '--draft', previewDraft.draftId, '--revision', dupCheck.revision, '--operation-id', 'm4-dup-open');
+    const dupVerify = dev('verify', '--preview', dupPreview.previewId, '--operation-id', 'm4-dup-verify');
+    assert.equal(dupVerify.status, 'failed', JSON.stringify(dupVerify));
+    assert.equal(dupVerify.checks.find(c => c.name === 'initial')?.reason, 'duplicate_test_id');
+    dev('preview', 'close', '--preview', dupPreview.previewId, '--operation-id', 'm4-dup-close');
+
+    // M4 反例 4：隐藏节点 -> failed (not_visible)。
+    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
+      mount(() => <View testID="session-count" style={{ opacity: 0 }}><Text>会话 2</Text></View>);`);
+    const hiddenCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-hidden-check');
+    assert.equal(hiddenCheck.status, 'checked');
+    const hiddenPreview = dev('preview', 'open', '--draft', previewDraft.draftId, '--revision', hiddenCheck.revision, '--operation-id', 'm4-hidden-open');
+    const hiddenVerify = dev('verify', '--preview', hiddenPreview.previewId, '--operation-id', 'm4-hidden-verify');
+    assert.equal(hiddenVerify.status, 'failed', JSON.stringify(hiddenVerify));
+    assert.equal(hiddenVerify.checks.find(c => c.name === 'initial')?.reason, 'not_visible');
+    dev('preview', 'close', '--preview', hiddenPreview.previewId, '--operation-id', 'm4-hidden-close');
+
+    fs.writeFileSync(previewEntry, previewOrigCode);
+    // M5：提交启用确认提案，由宿主交互终端确认启用、正式窗口复核、再由宿主终端回退并确认生产配置恢复原样。
+    const actCheck = dev('check', ...previewIdArgs, '--operation-id', 'm5-check');
+    assert.equal(actCheck.status, 'checked');
+    const actLogStart = log.length;
+    const actReq = dev(
+      'activate', 'request',
+      '--draft', previewDraft.draftId,
+      '--revision', actCheck.revision,
+      '--operation-id', 'm5-req'
+    );
+    assert.equal(actReq.status, 'pending_confirmation', JSON.stringify(actReq));
+    const actCode = await until(() => log.slice(actLogStart).match(/activate (\w{8})/)?.[1]);
+    assert.equal(actCode, actReq.code);
+    server.stdin.write(`activate ${actCode}\n`);
+    await until(() => dev('activate', 'status', '--code', actCode).status === 'activated');
+    assert.ok(fs.existsSync(`${config}/mods/session-stats/mod.json`));
+    assert.ok(fs.existsSync(`${config}/layouts/main-session-stats.json`));
+    assert.equal(dev('layout', 'tree').name, 'main-session-stats');
+    server.stdin.write('rollback\n');
+    await until(() => dev('layout', 'tree').name === 'main');
+    assert.ok(!fs.existsSync(`${config}/mods/session-stats`));
+    assert.ok(!fs.existsSync(`${config}/layouts/main-session-stats.json`));
     assert.equal(dev('draft', 'discard', ...previewIdArgs, '--operation-id', 'm3-discard').status, 'discarded');
-    console.log('M3: isolated preview iframe, synthetic 2 -> 3 -> 0 fixtures, theme switch and clean close');
+    console.log('M3+M4+M5: isolated preview, verify pass & negative cases, trusted activation & rollback');
     // 恢复 M2 剩余检查（基线变化与旧草稿清理）
     await pair(first, 'allow', 'inspect,draft');
     const freshDraft = dev(...create, '--operation-id', 'm2-after-m3');

@@ -6,7 +6,7 @@
 
 use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -174,8 +174,156 @@ impl HostRegistry {
     }
 }
 
+/// 生产模式下对 `v1.agent.active.get` / `v1.agent.changed` 做最小化脱敏投影。
+/// 仅包含会话数量所需的骨架字段，不暴露消息正文、项目、路径、终端或待审批内容。
+pub fn project_agent_session_count(raw: &Value) -> Value {
+    let count = raw
+        .get("sessions")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    let sessions: Vec<Value> = (0..count)
+        .map(|i| {
+            json!({
+                "id": format!("session-{}", i + 1),
+                "messages": [],
+                "pending_permissions": [],
+            })
+        })
+        .collect();
+    json!({
+        "activeConversationId": "",
+        "conversation": null,
+        "sessions": sessions,
+    })
+}
+
+/// 判定 Mod 是否仅获准读取脱敏会话计数投影（声明 `v1.agent.active.get` 但未声明任何会话正文/写权限）。
+pub fn uses_redacted_agent_projection(allowed_methods: &[String]) -> bool {
+    let reads_active = is_host_method_allowed(host_methods::AGENT_ACTIVE_GET, allowed_methods);
+    if !reads_active {
+        return false;
+    }
+    let privileged = [
+        host_methods::AGENT_HISTORY,
+        host_methods::AGENT_SEND,
+        host_methods::AGENT_STEER,
+        host_methods::AGENT_CANCEL,
+        host_methods::AGENT_APPROVE,
+        host_methods::AGENT_ACTIVE_SET,
+        host_methods::AGENT_UPDATE,
+        host_methods::AGENT_DELETE,
+    ];
+    !privileged
+        .iter()
+        .any(|m| is_host_method_allowed(m, allowed_methods))
+}
+
+/// 校验 Mod 是否有权通过 `v1.snapshot.read` 读取指定主题，并在需要时做脱敏投影。
+pub fn authorize_snapshot_topic(
+    topic: &str,
+    allowed_methods: &[String],
+    value: Value,
+) -> Result<Value> {
+    use crate::snapshot::topics;
+    let required = match topic {
+        topics::THEME | topics::KEYS => None,
+        topics::LAYOUT | topics::FOCUSED | topics::FRAME => Some(host_methods::STATE_GET),
+        topics::LAYOUT_OPTIONS => Some(host_methods::OPTIONS_GET),
+        topics::SETTINGS => Some(host_methods::SETTINGS_GET),
+        topics::PROJECTS => Some(host_methods::PROJECTS_LIST),
+        topics::BOTS => Some(host_methods::BOTS_LIST),
+        topics::TERMINALS => Some(host_methods::TERMINAL_LIST),
+        topics::AGENTS => Some(host_methods::AGENT_ACTIVE_GET),
+        topics::AGENT_PROFILES => Some(host_methods::AGENT_PROFILES_LIST),
+        topics::CONNECTION => Some(host_methods::CONNECTION_GET),
+        _ => Some(host_methods::STATE_GET),
+    };
+    if let Some(method) = required
+        && !is_host_method_allowed(method, allowed_methods)
+    {
+        bail!("ERR_ACCESS_DENIED: snapshot topic `{topic}` requires `{method}`");
+    }
+    if topic == topics::AGENTS && uses_redacted_agent_projection(allowed_methods) {
+        return Ok(project_agent_session_count(&value));
+    }
+    Ok(value)
+}
+
 /// 跨平台（Desktop / Web / WASM）通用的显式模块注册接口
 pub trait HostModule {
     fn name(&self) -> &'static str;
     fn register(&self, reg: &mut HostRegistry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redacted_agent_projection_exposes_only_session_count() {
+        let count_only = vec![
+            host_methods::AGENT_ACTIVE_GET.to_string(),
+            host_methods::THEME_GET.to_string(),
+        ];
+        assert!(uses_redacted_agent_projection(&count_only));
+
+        let full = vec![
+            host_methods::AGENT_ACTIVE_GET.to_string(),
+            host_methods::AGENT_HISTORY.to_string(),
+        ];
+        assert!(!uses_redacted_agent_projection(&full));
+        assert!(!uses_redacted_agent_projection(&[
+            host_methods::THEME_GET.to_string()
+        ]));
+
+        let raw = json!({
+            "activeConversationId": "conv-secret",
+            "conversation": {"id": "conv-secret", "title": "secret title", "messages": [{"content": "SECRET"}]},
+            "sessions": [
+                {"id": "c1", "title": "s1", "cwd": "/private/repo", "messages": [{"content": "hi"}]},
+                {"id": "c2", "title": "s2", "cwd": "/private/repo2", "messages": []}
+            ]
+        });
+        let projected = project_agent_session_count(&raw);
+        assert_eq!(projected["sessions"].as_array().unwrap().len(), 2);
+        assert!(projected["conversation"].is_null());
+        assert_eq!(projected["activeConversationId"], "");
+        let serialized = projected.to_string();
+        assert!(!serialized.contains("SECRET"));
+        assert!(!serialized.contains("/private/repo"));
+        assert!(!serialized.contains("conv-secret"));
+    }
+
+    #[test]
+    fn snapshot_topic_authorization_blocks_unapproved_topics_and_redacts_agents() {
+        use crate::snapshot::topics;
+        let raw_agents = json!({
+            "activeConversationId": "c1",
+            "conversation": {"id": "c1", "messages": [{"content": "SECRET"}]},
+            "sessions": [{"id": "c1", "messages": [{"content": "SECRET"}]}]
+        });
+
+        let snapshot_only = vec![host_methods::SNAPSHOT_READ.to_string()];
+        assert!(
+            authorize_snapshot_topic(topics::AGENTS, &snapshot_only, raw_agents.clone()).is_err()
+        );
+        assert!(authorize_snapshot_topic(topics::SETTINGS, &snapshot_only, json!({})).is_err());
+
+        let count_only = vec![
+            host_methods::SNAPSHOT_READ.to_string(),
+            host_methods::AGENT_ACTIVE_GET.to_string(),
+        ];
+        let redacted =
+            authorize_snapshot_topic(topics::AGENTS, &count_only, raw_agents.clone()).unwrap();
+        assert!(!redacted.to_string().contains("SECRET"));
+        assert_eq!(redacted["sessions"].as_array().unwrap().len(), 1);
+
+        let full = vec![
+            host_methods::SNAPSHOT_READ.to_string(),
+            host_methods::AGENT_ACTIVE_GET.to_string(),
+            host_methods::AGENT_HISTORY.to_string(),
+        ];
+        let full_out = authorize_snapshot_topic(topics::AGENTS, &full, raw_agents).unwrap();
+        assert!(full_out.to_string().contains("SECRET"));
+    }
 }

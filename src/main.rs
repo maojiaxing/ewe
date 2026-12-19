@@ -7,7 +7,7 @@
 //! - `ewe web build-runtime [--out-dir <dir>] [--debug]`
 //!   CI 发布打包专用入口：显式输出 `nsh.wasm.gz` 与官方浏览器 JS 到指定目录（如 `--out-dir ./assets/web/nsh`）
 
-#[cfg(all(unix, feature = "web"))]
+#[cfg(any(feature = "web", feature = "desktop"))]
 mod dev;
 
 use anyhow::{Context, Result};
@@ -88,9 +88,9 @@ fn main() -> Result<()> {
         anyhow::bail!("当前构建未启用 `bridge-sheepcote` feature");
     }
     if args.first().is_some_and(|s| s == "dev") {
-        #[cfg(all(unix, feature = "web"))]
+        #[cfg(any(feature = "web", feature = "desktop"))]
         std::process::exit(dev::run(&args[1..]));
-        #[cfg(not(all(unix, feature = "web")))]
+        #[cfg(not(any(feature = "web", feature = "desktop")))]
         {
             println!(r#"{{"error":{{"kind":"unsupported"}}}}"#);
             std::process::exit(2);
@@ -100,6 +100,11 @@ fn main() -> Result<()> {
     let devtools = dev_defaults || args.iter().any(|a| a == "--devtools");
     if dev_defaults {
         anyhow::ensure!(
+            args.first().is_some_and(|s| s == "web")
+                && !args.get(1).is_some_and(|s| s == "build-runtime"),
+            "--dev-defaults 仅支持 ewe web --dev-defaults"
+        );
+        anyhow::ensure!(
             !args.iter().any(|a| matches!(
                 a.as_str(),
                 "--config-dir" | "--data-dir" | "--state-dir" | "--cloud-url" | "--hub-url"
@@ -108,11 +113,11 @@ fn main() -> Result<()> {
         );
     }
     if devtools {
+        let is_build_runtime = args.first().is_some_and(|s| s == "web")
+            && args.get(1).is_some_and(|s| s == "build-runtime");
         anyhow::ensure!(
-            cfg!(all(unix, feature = "web"))
-                && args.first().is_some_and(|s| s == "web")
-                && !args.get(1).is_some_and(|s| s == "build-runtime"),
-            "DevTools 目前只支持 Unix 上的 ewe web --devtools"
+            cfg!(any(feature = "web", feature = "desktop")) && !is_build_runtime,
+            "DevTools 仅支持 ewe --devtools 或 ewe web --devtools"
         );
         if let Some(raw) = arg_value(&args, "--addr").or_else(|| arg_value(&args, "--web-addr")) {
             anyhow::ensure!(
@@ -269,6 +274,7 @@ fn main() -> Result<()> {
                         web_addr,
                         web_dir,
                         web_token,
+                        devtools,
                     },
                     rt,
                 );

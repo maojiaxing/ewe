@@ -52,11 +52,15 @@ impl HostModule for SheepcoteModule {
                 Arc::new(move |payload| {
                     let client = Arc::clone(&client);
                     Box::pin(async move {
-                        let channel = payload["channel"]
+                        let raw_ch = payload["channel"]
                             .as_u64()
-                            .context("缺少 payload.channel")? as u32;
+                            .context("缺少 payload.channel")?;
+                        let channel = u32::try_from(raw_ch).context("payload.channel 超出 u32 范围")?;
                         let frame: AgentTurnClientFrame = serde_json::from_value(
-                            payload.get("frame").cloned().context("缺少 payload.frame")?,
+                            payload
+                                .get("frame")
+                                .cloned()
+                                .context("缺少 payload.frame")?,
                         )?;
                         client.send_turn_frame(channel, frame).await?;
                         Ok(serde_json::json!({ "ok": true }))

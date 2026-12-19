@@ -46,19 +46,31 @@ impl TerminalManager {
         turn: u64,
     ) {
         let id = terminal_id.into();
-        let entry = self
-            .sessions
-            .entry(id.clone())
-            .or_insert_with(|| TerminalSession {
-                id,
-                machine_id: machine_id.into(),
-                title: String::new(),
-                status,
-                turn,
-                channel: None,
-            });
-        entry.status = status;
-        entry.turn = turn;
+        let mid = machine_id.into();
+        match self.sessions.get_mut(&id) {
+            Some(entry) => {
+                if entry.machine_id.is_empty() && !mid.is_empty() {
+                    entry.machine_id = mid;
+                }
+                if turn >= entry.turn {
+                    entry.status = status;
+                    entry.turn = turn;
+                }
+            }
+            None => {
+                self.sessions.insert(
+                    id.clone(),
+                    TerminalSession {
+                        id,
+                        machine_id: mid,
+                        title: String::new(),
+                        status,
+                        turn,
+                        channel: None,
+                    },
+                );
+            }
+        }
     }
 
     pub fn remove(&mut self, terminal_id: &str) -> bool {
@@ -178,9 +190,17 @@ impl HostModule for TerminalModule {
                             .or_else(|| payload["terminalId"].as_str())
                             .context("缺少 terminal_id")?
                             .to_string();
-                        let res = br
-                            .rpc("terminal.kill", json!({ "terminal_id": terminal_id }))
-                            .await?;
+                        let mut params = json!({ "terminal_id": terminal_id });
+                        if let Some(machine) = payload
+                            .get("machine")
+                            .or_else(|| payload.get("machine_id"))
+                            .or_else(|| payload.get("machineId"))
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                        {
+                            params["machine"] = json!(machine);
+                        }
+                        let res = br.rpc("terminal.kill", params).await?;
                         {
                             let mut guard = manager.lock().unwrap();
                             guard.remove(&terminal_id);
@@ -192,5 +212,25 @@ impl HostModule for TerminalModule {
                 }),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn upsert_status_does_not_regress_older_turn_and_fills_machine_id() {
+        let mut mgr = TerminalManager::new();
+        mgr.upsert_status("", "t1", TerminalStatus::Working, 2);
+        mgr.upsert_status("m1", "t1", TerminalStatus::Idle, 0);
+        let list = mgr.list();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].status, TerminalStatus::Working);
+        assert_eq!(list[0].turn, 2);
+        assert_eq!(list[0].machine_id, "m1");
+
+        mgr.upsert_status("m1", "t1", TerminalStatus::Done, 3);
+        assert_eq!(mgr.list()[0].status, TerminalStatus::Done);
     }
 }

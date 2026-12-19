@@ -40,15 +40,39 @@ pub enum LayoutOptionDef {
     },
 }
 
+// 绕开 serde internally-tagged enum + serde_json/arbitrary_precision 反序列化浮点数的已知限制。
+fn de_f32<'de, D>(deserializer: D) -> std::result::Result<f32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    val.as_f64()
+        .map(|n| n as f32)
+        .ok_or_else(|| serde::de::Error::custom("expected number"))
+}
+
+fn de_opt_f32<'de, D>(deserializer: D) -> std::result::Result<Option<f32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    if val.is_null() {
+        return Ok(None);
+    }
+    val.as_f64()
+        .map(|n| Some(n as f32))
+        .ok_or_else(|| serde::de::Error::custom("expected number or null"))
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodePatch {
     #[serde(default)]
     pub hidden: Option<bool>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<NodeSize>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f32")]
     pub gap: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f32")]
     pub padding: Option<f32>,
     #[serde(default)]
     pub background: Option<String>,
@@ -58,20 +82,20 @@ pub struct NodePatch {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PaneFramePatch {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f32")]
     pub gap: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f32")]
     pub radius: Option<f32>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_opt_f32")]
     pub veil: Option<f32>,
 }
 
 /// 对应 herdr-app `tab` block 或分屏容器中的 Pane Frame 外框定义
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneFrame {
-    #[serde(default = "default_pane_gap")]
+    #[serde(default = "default_pane_gap", deserialize_with = "de_f32")]
     pub gap: f32,
-    #[serde(default = "default_pane_radius")]
+    #[serde(default = "default_pane_radius", deserialize_with = "de_f32")]
     pub radius: f32,
     #[serde(default = "default_pane_bg")]
     pub background: String,
@@ -80,7 +104,7 @@ pub struct PaneFrame {
     #[serde(default)]
     pub focus: Option<BorderSpec>,
     /// 非焦点分屏淡化遮罩强度（0.0 = 关闭，推荐 0.15~0.35）
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_f32")]
     pub veil: f32,
     /// 单分屏时是否仍绘制外框与标题栏
     #[serde(default)]
@@ -122,6 +146,7 @@ fn default_pane_bg() -> String {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BorderSpec {
+    #[serde(deserialize_with = "de_f32")]
     pub width: f32,
     pub color: String,
 }
@@ -130,7 +155,7 @@ pub struct BorderSpec {
 pub struct PaneHeaderSpec {
     #[serde(rename = "mod")]
     pub mod_name: String,
-    #[serde(default = "default_header_height")]
+    #[serde(default = "default_header_height", deserialize_with = "de_f32")]
     pub height: f32,
     #[serde(default = "default_header_pos")]
     pub position: String, // "top" | "bottom"
@@ -148,12 +173,38 @@ fn default_header_reveal() -> String {
     "always".to_string()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum NodeSize {
     PxObj { px: f32 },
     WeightObj { weight: f32 },
     PxNumber(f32),
+}
+
+// 绕开 serde internally-tagged enum + untagged enum 在启用 serde_json/arbitrary_precision 时的反序列化缺陷。
+impl<'de> Deserialize<'de> for NodeSize {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let val = serde_json::Value::deserialize(deserializer)?;
+        if let Some(n) = val.as_f64() {
+            return Ok(NodeSize::PxNumber(n as f32));
+        }
+        if let Some(obj) = val.as_object()
+            && obj.len() == 1
+        {
+            if let Some(n) = obj.get("px").and_then(serde_json::Value::as_f64) {
+                return Ok(NodeSize::PxObj { px: n as f32 });
+            }
+            if let Some(n) = obj.get("weight").and_then(serde_json::Value::as_f64) {
+                return Ok(NodeSize::WeightObj { weight: n as f32 });
+            }
+        }
+        Err(serde::de::Error::custom(
+            "expected NodeSize number, {\"px\": n}, or {\"weight\": n}",
+        ))
+    }
 }
 
 impl NodeSize {
@@ -187,13 +238,13 @@ pub struct FloatingBlock {
 pub enum LayoutNode {
     Row {
         id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<NodeSize>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         flex: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         gap: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         padding: Option<f32>,
         #[serde(default)]
         background: Option<String>,
@@ -208,13 +259,13 @@ pub enum LayoutNode {
     },
     Column {
         id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<NodeSize>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         flex: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         gap: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         padding: Option<f32>,
         #[serde(default)]
         background: Option<String>,
@@ -228,9 +279,9 @@ pub enum LayoutNode {
     },
     Stack {
         id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<NodeSize>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         flex: Option<f32>,
         #[serde(default)]
         background: Option<String>,
@@ -241,11 +292,11 @@ pub enum LayoutNode {
     },
     Block {
         id: String,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         size: Option<NodeSize>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         flex: Option<f32>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "de_opt_f32")]
         padding: Option<f32>,
         #[serde(default)]
         background: Option<String>,
@@ -321,6 +372,8 @@ impl LayoutClickState {
                 _ => false,
             }
         });
+        self.authored_hidden
+            .retain(|id, _| self.hidden.contains_key(id));
         self.sizes.retain(|id, _| {
             let current = doc.find_node_size_px(id);
             match self.authored_sizes.get(id) {
@@ -328,6 +381,8 @@ impl LayoutClickState {
                 None => false,
             }
         });
+        self.authored_sizes
+            .retain(|id, _| self.sizes.contains_key(id));
         self.active_stacks.retain(|id, _| {
             let current = doc.find_stack_active(id);
             match (current, self.authored_stacks.get(id)) {
@@ -335,13 +390,25 @@ impl LayoutClickState {
                 _ => false,
             }
         });
+        self.authored_stacks
+            .retain(|id, _| self.active_stacks.contains_key(id));
+        self.floating_edges
+            .retain(|id, _| doc.floating.iter().any(|fl| fl.id == *id));
     }
 }
 
 impl LayoutDocument {
     pub fn validate(&self) -> Result<()> {
-        if self.name.trim().is_empty() {
-            bail!("layout.name 不能为空");
+        let name = self.name.trim();
+        if name.is_empty()
+            || name != self.name
+            || name.len() > 64
+            || name.starts_with('.')
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            bail!("layout.name 必须为单个安全文件名（仅允许字母、数字、-、_）");
         }
         let mut seen = HashSet::new();
         validate_node(&self.root, &mut seen)?;
@@ -386,9 +453,7 @@ impl LayoutDocument {
                     }
                 }
                 LayoutOptionDef::Choice { default, set, .. } => {
-                    let val = chosen
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(default.as_str());
+                    let val = chosen.and_then(|v| v.as_str()).unwrap_or(default.as_str());
                     if let Some(patches) = set.get(val) {
                         for (node_id, patch) in patches {
                             apply_patch_recursive(&mut resolved.root, node_id, patch);
@@ -734,5 +799,34 @@ fn find_stack_recursive(node: &LayoutNode, stack_id: &str) -> Option<String> {
             .iter()
             .find_map(|c| find_stack_recursive(c, stack_id)),
         LayoutNode::Block { .. } => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_document_roundtrips_canonical_json() {
+        let doc: LayoutDocument =
+            serde_json::from_str(include_str!("../../../defaults/layouts/main.json")).unwrap();
+        let mut val = serde_json::to_value(&doc).unwrap();
+        val.sort_all_objects();
+        let bytes = serde_json::to_vec(&val).unwrap();
+        let reparsed: LayoutDocument = serde_json::from_slice(&bytes).unwrap();
+        reparsed.validate().unwrap();
+        assert_eq!(reparsed.name, "main");
+    }
+
+    #[test]
+    fn layout_validate_rejects_path_traversal_names() {
+        let mut doc: LayoutDocument =
+            serde_json::from_str(include_str!("../../../defaults/layouts/main.json")).unwrap();
+        for bad in ["", "../settings", "a/b", "a\\b", ".hidden", "foo bar"] {
+            doc.name = bad.to_string();
+            assert!(doc.validate().is_err(), "expected error for name `{bad}`");
+        }
+        doc.name = "my_custom-layout2".to_string();
+        doc.validate().unwrap();
     }
 }
