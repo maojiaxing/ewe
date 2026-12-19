@@ -108,6 +108,47 @@ struct DevWebState {
     obs: Arc<Mutex<Observations>>,
     previews: Arc<PreviewHub>,
     shared: Arc<ewe_devtools::SharedDevTools>,
+    /// 仅注入顶层受信任外壳 HTML 的随机一次性会话令牌，供 `/__dev/shell/*` 鉴权（绝不暴露给 iframe 或普通 Mod）。
+    shell_nonce: String,
+}
+
+fn generate_shell_nonce() -> String {
+    let mut bytes = [0u8; 32];
+    if getrandom::fill(&mut bytes).is_ok() {
+        bytes.iter().map(|b| format!("{b:02x}")).collect()
+    } else {
+        format!("{}{}", ulid::Ulid::new(), ulid::Ulid::new())
+    }
+}
+
+fn verify_shell_trust_headers(headers: &HeaderMap, dev: &DevWebState) -> bool {
+    if !is_dev_loopback_host(headers, &dev.addr) {
+        return false;
+    }
+    let Some(nonce) = headers
+        .get("x-ewe-shell-nonce")
+        .and_then(|v| v.to_str().ok())
+    else {
+        return false;
+    };
+    if !ct_eq(nonce, &dev.shell_nonce) {
+        return false;
+    }
+    if let Some(sfs) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok()) {
+        if sfs != "same-origin" {
+            return false;
+        }
+    }
+    if let Some(origin) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) {
+        let port = dev.addr.port();
+        let ok = origin == format!("http://127.0.0.1:{port}")
+            || origin == format!("http://localhost:{port}")
+            || origin == format!("http://[::1]:{port}");
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Deserialize)]
@@ -246,12 +287,17 @@ fn build_router(
         .route("/__dev/preview.html", get(serve_dev_preview_html))
         .route("/__dev/preview.bundle.js", get(serve_dev_preview_bundle))
         .route("/__dev/preview.state", post(serve_dev_preview_state))
-        .route("/__dev/preview.cmd", get(serve_dev_preview_cmd));
+        .route("/__dev/preview.cmd", get(serve_dev_preview_cmd))
+        .route("/__dev/shell/approvals", get(serve_dev_shell_approvals))
+        .route("/__dev/shell/decide", post(serve_dev_shell_decide))
+        .route("/__dev/shell/agent-grant", post(serve_dev_shell_agent_grant))
+        .route("/__dev/shell/trust", post(serve_dev_shell_trust));
 
     let app = match web_dir {
-        Some(dir) => {
-            base.fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))
-        }
+        Some(dir) => base
+            .route("/", get(embedded_index))
+            .route("/index.html", get(embedded_index))
+            .fallback_service(ServeDir::new(dir).append_index_html_on_directories(true)),
         None => base
             .route("/", get(embedded_index))
             .route("/index.html", get(embedded_index)),
@@ -407,6 +453,7 @@ async fn prepare_web_server(
         obs: shared.obs.clone(),
         previews: shared.previews.clone(),
         shared: shared.clone(),
+        shell_nonce: generate_shell_nonce(),
     });
 
     let mods = WebModRegistry::with_observations(
@@ -462,10 +509,19 @@ async fn prepare_web_server(
     Ok((listener, addr, app, owned_devtools))
 }
 
-async fn embedded_index() -> Response {
+async fn embedded_index(State(state): State<WebState>, headers: HeaderMap) -> Response {
+    let raw = read_text_with_fallback(state.web_dir.as_deref(), "index.html", EMBEDDED_INDEX_HTML);
+    let nonce = state
+        .dev
+        .as_ref()
+        .filter(|d| is_dev_loopback_host(&headers, &d.addr))
+        .map(|d| d.shell_nonce.as_str())
+        .unwrap_or("");
+    let html = raw.replace("__EWE_SHELL_NONCE__", nonce);
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
         .header(header::X_FRAME_OPTIONS, "SAMEORIGIN")
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
         .header(header::REFERRER_POLICY, "no-referrer")
@@ -473,8 +529,181 @@ async fn embedded_index() -> Response {
             header::CONTENT_SECURITY_POLICY,
             "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-src 'self'; frame-ancestors 'self'; base-uri 'none'; form-action 'none'",
         )
-        .body(Body::from(EMBEDDED_INDEX_HTML))
+        .body(Body::from(html))
         .unwrap_or_else(|_| Html(EMBEDDED_INDEX_HTML).into_response())
+}
+
+async fn serve_dev_shell_approvals(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(dev) = &state.dev else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !verify_shell_trust_headers(&headers, dev) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let mut payload = dev.shared.pending_approvals_for_host_shell();
+    let untrusted = state.ctx.trust.lock().unwrap().pending_untrusted();
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("untrustedProjects".into(), json!(untrusted));
+    }
+    (StatusCode::OK, Json(payload)).into_response()
+}
+
+async fn serve_dev_shell_decide(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(dev) = &state.dev else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !verify_shell_trust_headers(&headers, dev) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let kind = body["kind"].as_str().unwrap_or_default();
+    let code = body["code"].as_str().unwrap_or_default();
+    let allow = body["allow"].as_bool().unwrap_or(false);
+    match kind {
+        "pair" => {
+            let ok = dev.shared.decide_pair_from_host(code, allow);
+            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+        }
+        "activate" => {
+            if allow {
+                match dev.shared.confirm_activation_from_host(code).await {
+                    Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))).into_response(),
+                    Err(err) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": err }))).into_response(),
+                }
+            } else {
+                let ok = dev.shared.reject_activation_from_host(code);
+                (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+            }
+        }
+        "rollback" => match dev.shared.rollback_last_from_host() {
+            Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))).into_response(),
+            Err(err) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": err }))).into_response(),
+        },
+        "revoke_all" => {
+            dev.shared.revoke_all_from_host();
+            (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_kind" }))).into_response(),
+    }
+}
+
+async fn serve_dev_shell_agent_grant(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(dev) = &state.dev else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !verify_shell_trust_headers(&headers, dev) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let action = body["action"].as_str().unwrap_or_default();
+    let session_id = body["sessionId"].as_str().unwrap_or_default();
+    match action {
+        "grant" => {
+            let view_id = body["viewId"].as_str().unwrap_or_default();
+            let block_id = body["blockId"].as_str().unwrap_or("right-sidebar");
+            let scope = body["scope"].as_str().unwrap_or("inspect,draft,preview,capture");
+            match dev
+                .shared
+                .grant_agent_session_from_host(session_id, view_id, block_id, scope)
+            {
+                Ok(handle) => (
+                    StatusCode::OK,
+                    Json(json!({
+                        "ok": true,
+                        "grantId": handle.grant_id,
+                        "sessionId": handle.session_id,
+                        "viewId": handle.view_id,
+                        "blockId": handle.block_id,
+                        "scope": handle.scope,
+                        "expiresInSecs": handle.expires_in_secs,
+                    })),
+                )
+                    .into_response(),
+                Err(err) => (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "revoke" => {
+            let ok = dev.shared.revoke_agent_session_from_host(session_id);
+            (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
+        }
+        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_action" }))).into_response(),
+    }
+}
+
+async fn serve_dev_shell_trust(
+    State(state): State<WebState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> Response {
+    let Some(dev) = &state.dev else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !verify_shell_trust_headers(&headers, dev) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let action = body["action"].as_str().unwrap_or_default();
+    let Some(root_str) = body["root"].as_str().filter(|s| !s.is_empty()) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "missing_root" }))).into_response();
+    };
+    let root = PathBuf::from(root_str);
+    match action {
+        "approve" => {
+            let digest = body["digest"].as_str().unwrap_or_default();
+            let caps: Vec<String> = body["capabilities"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_else(|| vec!["bots".to_string(), "mods".to_string()]);
+            match state.ctx.trust.lock().unwrap().approve(&root, digest, caps.clone()) {
+                Ok(rec) => {
+                    if caps.iter().any(|c| c == "bots") {
+                        state
+                            .ctx
+                            .bots
+                            .lock()
+                            .unwrap()
+                            .load_dir(&rec.root.join(".agents/bots"), "workspace");
+                    }
+                    state.ctx.notify_state_changed();
+                    (StatusCode::OK, Json(json!({ "ok": true, "record": rec }))).into_response()
+                }
+                Err(err) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({ "ok": false, "error": err.to_string() })),
+                )
+                    .into_response(),
+            }
+        }
+        "revoke" => match state.ctx.trust.lock().unwrap().revoke(&root) {
+            Ok(removed) => {
+                state.ctx.notify_state_changed();
+                (StatusCode::OK, Json(json!({ "ok": removed }))).into_response()
+            }
+            Err(err) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({ "ok": false, "error": err.to_string() })),
+            )
+                .into_response(),
+        },
+        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_action" }))).into_response(),
+    }
 }
 
 fn sanitize_host_for_csp(headers: &HeaderMap) -> Option<String> {
@@ -1834,6 +2063,7 @@ mod tests {
             command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
             projects: Arc::new(Mutex::new(ProjectStore::new())),
             bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
             terminals: Arc::new(Mutex::new(TerminalManager::new())),
             agents: Arc::new(Mutex::new(AgentManager::new())),
             connection: Arc::new(Mutex::new(ConnectionSnapshot {
@@ -1918,8 +2148,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    fn cdp_test_serial_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
     #[tokio::test]
     async fn standalone_preview_route_enforces_ticket_runtime_ready_and_cdp_fetch_isolation() {
+        let _cdp_guard = cdp_test_serial_lock().lock().await;
         use ewe_core::{
             agent::AgentManager,
             bot::BotStore,
@@ -1975,6 +2211,7 @@ mod tests {
             command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
             projects: Arc::new(Mutex::new(ProjectStore::new())),
             bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
             terminals: Arc::new(Mutex::new(TerminalManager::new())),
             agents: Arc::new(Mutex::new(AgentManager::new())),
             connection: Arc::new(Mutex::new(ConnectionSnapshot {
@@ -2020,6 +2257,7 @@ mod tests {
             obs: shared.obs.clone(),
             previews: shared.previews.clone(),
             shared: shared.clone(),
+            shell_nonce: generate_shell_nonce(),
         });
 
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
@@ -2286,6 +2524,7 @@ mod tests {
             command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
             projects: Arc::new(Mutex::new(ProjectStore::new())),
             bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
             terminals: Arc::new(Mutex::new(TerminalManager::new())),
             agents: Arc::new(Mutex::new(AgentManager::new())),
             connection: Arc::new(Mutex::new(ConnectionSnapshot {
@@ -2348,6 +2587,295 @@ mod tests {
         ok_headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
         assert!(is_request_host_allowed(&state, &ok_headers));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn verify_shell_trust_headers_enforces_nonce_host_and_same_origin() {
+        let addr = SocketAddr::from(([127, 0, 0, 1], 9123));
+        let root = std::env::temp_dir().join(format!("ewe-shell-hdr-{}", ulid::Ulid::new()));
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        let snapshots = Arc::new(Mutex::new(ewe_core::snapshot::LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ewe_shell::engine::ShellEngine::load_from_paths(
+                &config_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots.clone(),
+            )
+            .unwrap(),
+        ));
+        let (state_tx, _) = tokio::sync::broadcast::channel(4);
+        let ctx = PlatformContext {
+            shell,
+            snapshots,
+            command_router: Arc::new(Mutex::new(ewe_core::copy_store::CopyCommandRouter::new())),
+            projects: Arc::new(Mutex::new(ewe_core::project::ProjectStore::new())),
+            bots: Arc::new(Mutex::new(ewe_core::bot::BotStore::new())),
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
+            terminals: Arc::new(Mutex::new(ewe_core::terminal::TerminalManager::new())),
+            agents: Arc::new(Mutex::new(ewe_core::agent::AgentManager::new())),
+            connection: Arc::new(Mutex::new(ewe_core::bridge::ConnectionSnapshot {
+                mode: ewe_core::bridge::BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: String::new(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!([]))),
+            registry: Arc::new(ewe_core::host::HostRegistry::new()),
+            paths: ewe_shell::paths::EwePaths {
+                config_dir: config_dir.clone(),
+                data_dir: root.join("data"),
+                state_dir: state_dir.clone(),
+                cache_dir: root.join("cache"),
+            },
+            dev_defaults: false,
+            config_dir,
+            data_dir: root.join("data"),
+            state_dir,
+            cache_dir: root.join("cache"),
+            user_mods_dir: defaults_dir.join("mods"),
+            user_frame_dir: defaults_dir.join("frame"),
+            state_tx,
+        };
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let shared = rt
+            .block_on(async { ewe_devtools::start_shared(ctx.dev_context(), "web", None) })
+            .unwrap();
+        let dev = DevWebState {
+            addr,
+            obs: shared.obs.clone(),
+            previews: shared.previews.clone(),
+            shared,
+            shell_nonce: "secret-nonce-123".into(),
+        };
+
+        // 缺少 nonce 拒绝
+        let mut h = HeaderMap::new();
+        h.insert(header::HOST, HeaderValue::from_static("127.0.0.1:9123"));
+        assert!(!verify_shell_trust_headers(&h, &dev));
+
+        // 正确 nonce + host + same-origin 通过
+        h.insert("x-ewe-shell-nonce", HeaderValue::from_static("secret-nonce-123"));
+        h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
+        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9123"));
+        assert!(verify_shell_trust_headers(&h, &dev));
+
+        // 跨站 Origin 或 cross-site Sec-Fetch-Site 拒绝
+        let mut bad_origin = h.clone();
+        bad_origin.insert(header::ORIGIN, HeaderValue::from_static("null"));
+        assert!(!verify_shell_trust_headers(&bad_origin, &dev));
+
+        let mut bad_sfs = h.clone();
+        bad_sfs.insert("sec-fetch-site", HeaderValue::from_static("cross-site"));
+        assert!(!verify_shell_trust_headers(&bad_sfs, &dev));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn trusted_shell_approval_bar_renders_and_captures_via_devtools_cdp() {
+        let _cdp_guard = cdp_test_serial_lock().lock().await;
+        let Some(binary) = ewe_devtools::headless::cdp::detect_browser() else {
+            eprintln!("skipping CDP trusted approval bar test: no chromium binary found");
+            return;
+        };
+
+        let root = std::env::temp_dir().join(format!("ewe-cdp-shell-bar-{}", ulid::Ulid::new()));
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        let repo_dir = root.join("untrusted-repo");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::create_dir_all(repo_dir.join(".agents/bots")).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        fs::write(
+            repo_dir.join(".agents/bots/demo.md"),
+            "---\nname: demo\ntag: demo\n---\nhello",
+        )
+        .unwrap();
+
+        let mut trust_store =
+            ewe_core::trust::ProjectTrustStore::load_or_new(state_dir.join("trusted_projects.json"));
+        let scan = ewe_core::trust::ProjectTrustStore::scan_workspace(&repo_dir).unwrap();
+        trust_store.record_untrusted(scan);
+
+        let snapshots = Arc::new(Mutex::new(ewe_core::snapshot::LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ewe_shell::engine::ShellEngine::load_from_paths(
+                &config_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots.clone(),
+            )
+            .unwrap(),
+        ));
+        let (state_tx, _) = tokio::sync::broadcast::channel(8);
+        let ctx = PlatformContext {
+            shell,
+            snapshots,
+            command_router: Arc::new(Mutex::new(ewe_core::copy_store::CopyCommandRouter::new())),
+            projects: Arc::new(Mutex::new(ewe_core::project::ProjectStore::new())),
+            bots: Arc::new(Mutex::new(ewe_core::bot::BotStore::new())),
+            trust: Arc::new(Mutex::new(trust_store)),
+            terminals: Arc::new(Mutex::new(ewe_core::terminal::TerminalManager::new())),
+            agents: Arc::new(Mutex::new(ewe_core::agent::AgentManager::new())),
+            connection: Arc::new(Mutex::new(ewe_core::bridge::ConnectionSnapshot {
+                mode: ewe_core::bridge::BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: String::new(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!([]))),
+            registry: Arc::new(ewe_core::host::HostRegistry::new()),
+            paths: ewe_shell::paths::EwePaths {
+                config_dir: config_dir.clone(),
+                data_dir: data_dir.clone(),
+                state_dir: state_dir.clone(),
+                cache_dir: cache_dir.clone(),
+            },
+            dev_defaults: false,
+            config_dir,
+            data_dir,
+            state_dir,
+            cache_dir: cache_dir.clone(),
+            user_mods_dir: defaults_dir.join("mods"),
+            user_frame_dir: defaults_dir.join("frame"),
+            state_tx,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let shared = ewe_devtools::start_shared(ctx.dev_context(), "web", None).unwrap();
+        let mods = WebModRegistry::with_observations(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            cache_dir,
+            Some(shared.obs.clone()),
+        );
+        shared.attach_web(mods.clone(), Arc::new(WebRuntimeProbe), None, addr);
+        let dev = Some(DevWebState {
+            addr,
+            obs: shared.obs.clone(),
+            previews: shared.previews.clone(),
+            shared: shared.clone(),
+            shell_nonce: generate_shell_nonce(),
+        });
+
+        let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let state = WebState {
+            ctx,
+            mods,
+            web_dir: None,
+            bound_addr: Some(addr),
+            required_token: None,
+            copy_storages: Arc::new(Mutex::new(HashMap::new())),
+            runtime_ready_tx,
+            dev,
+        };
+        let app = Router::new()
+            .route("/", get(embedded_index))
+            .route("/__dev/shell/approvals", get(serve_dev_shell_approvals))
+            .route("/__dev/shell/decide", post(serve_dev_shell_decide))
+            .route("/__dev/shell/trust", post(serve_dev_shell_trust))
+            .with_state(state);
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mgr = Arc::new(ewe_devtools::headless::cdp::CdpManager::new(
+            Some(binary),
+            ewe_devtools::headless::cdp::CdpTimeouts::default(),
+        ));
+        let policy = ewe_devtools::headless::cdp::FetchPolicy::loopback(
+            addr.port(),
+            vec!["/".into(), "/__dev/shell/".into()],
+        );
+        let page = mgr
+            .open_isolated_page(
+                policy,
+                ewe_devtools::headless::cdp::Viewport {
+                    width: 960,
+                    height: 360,
+                    device_scale_factor: 1.0,
+                },
+            )
+            .await
+            .unwrap();
+
+        page.navigate(&format!("http://127.0.0.1:{}/", addr.port()))
+            .await
+            .unwrap();
+
+        // 轮询等待顶层外壳通过 X-Ewe-Shell-Nonce 拉取 /__dev/shell/approvals 并渲染出审批条
+        let mut bar_obs = None;
+        for _ in 0..25 {
+            if let Ok(obs) = page.query_test_id("trusted-approval-bar").await
+                && obs.visible
+                && obs
+                    .text
+                    .as_deref()
+                    .is_some_and(|t| t.contains("未信任工作区扩展"))
+            {
+                bar_obs = Some(obs);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        let bar = bar_obs
+            .expect("expected trusted-approval-bar to render untrusted workspace banner via CDP");
+        assert_eq!(bar.match_count, 1);
+        assert!(
+            bar.text
+                .as_deref()
+                .is_some_and(|t| t.contains(".agents/bots/demo.md")),
+            "bar={bar:?}"
+        );
+
+        let btn = page.query_test_id("trust-approve-btn").await.unwrap();
+        assert_eq!(btn.match_count, 1);
+        assert!(btn.visible, "approve button should be visible: {btn:?}");
+        assert_eq!(btn.text.as_deref().map(str::trim), Some("信任并加载"));
+
+        let shot = page
+            .capture_screenshot(ewe_devtools::headless::cdp::ScreenshotClip {
+                x: 0.0,
+                y: 0.0,
+                width: 960.0,
+                height: 160.0,
+                scale: 1.0,
+            })
+            .await
+            .unwrap();
+        assert!(shot.width >= 900 && shot.height >= 120 && !shot.png.is_empty());
+
+        page.close().await.unwrap();
+        mgr.shutdown().await;
+        server_task.abort();
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -68,9 +68,17 @@ pub struct AgentSessionHandle {
     pub expires_in_secs: u64,
 }
 
+pub(crate) struct PendingPair {
+    pub(crate) code: String,
+    pub(crate) view_id: String,
+    pub(crate) block_id: String,
+    pub(crate) scope: String,
+    pub(crate) tx: oneshot::Sender<bool>,
+}
+
 #[derive(Default)]
 pub(crate) struct Control {
-    pending: Option<(String, oneshot::Sender<bool>)>,
+    pending: Option<PendingPair>,
     last_request: Option<Instant>,
     revocations: u64,
     pub(crate) grants: HashMap<String, Grant>,
@@ -242,6 +250,107 @@ impl SharedDevTools {
     /// D1：查询当前打开的桌面内嵌预览弹窗状态。
     pub fn desktop_review_window(&self) -> Option<preview::DesktopReviewWindow> {
         self.previews.desktop_review_window()
+    }
+
+    /// 仅由受信任宿主外壳（Web 顶层页经 nonce 鉴权 / 桌面原生壳）调用：返回待确认项与当前会话授权状态。
+    /// 绝不注册进 `HostRegistry` 或暴露给普通 Mod / `frame/devtools`。
+    pub fn pending_approvals_for_host_shell(&self) -> Value {
+        let now = Instant::now();
+        let (pending_pair, agent_grants) = {
+            let ctl = self.service.control.lock().unwrap();
+            let pair = ctl.pending.as_ref().filter(|p| !p.tx.is_closed()).map(|p| {
+                json!({
+                    "code": p.code,
+                    "viewId": p.view_id,
+                    "blockId": p.block_id,
+                    "scope": p.scope,
+                })
+            });
+            let agents: Vec<Value> = ctl
+                .agent_grants
+                .iter()
+                .filter(|(_, ag)| ag.grant.expires > now)
+                .map(|(sid, ag)| {
+                    json!({
+                        "sessionId": sid,
+                        "viewId": ag.view_id,
+                        "blockId": ag.grant.block,
+                        "expiresInSecs": ag.grant.expires.saturating_duration_since(now).as_secs(),
+                    })
+                })
+                .collect();
+            (pair, agents)
+        };
+        json!({
+            "instanceId": self.service.id,
+            "pendingPair": pending_pair,
+            "pendingActivation": self.service.activations.pending_summary(),
+            "lastActivation": self.service.activations.last_completed_summary(),
+            "agentGrants": agent_grants,
+        })
+    }
+
+    pub fn decide_pair_from_host(&self, code: &str, allow: bool) -> bool {
+        let mut ctl = self.service.control.lock().unwrap();
+        if ctl.pending.as_ref().is_some_and(|p| p.code == code) {
+            let pending = ctl.pending.take().unwrap();
+            let _ = pending.tx.send(allow);
+            drop(ctl);
+            self.service.ctx.notify_state_changed();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub async fn confirm_activation_from_host(&self, code: &str) -> Result<Value, &'static str> {
+        let res = self.service.confirm_activation_from_host_tty(code).await;
+        self.service.ctx.notify_state_changed();
+        res
+    }
+
+    pub fn reject_activation_from_host(&self, code: &str) -> bool {
+        let ok = self.service.reject_activation_from_host_tty(code);
+        if ok {
+            self.service.ctx.notify_state_changed();
+        }
+        ok
+    }
+
+    pub fn rollback_last_from_host(&self) -> Result<Value, &'static str> {
+        let res = self.service.rollback_last_from_host_tty();
+        self.service.ctx.notify_state_changed();
+        res
+    }
+
+    pub fn grant_agent_session_from_host(
+        &self,
+        session_id: &str,
+        view_id: &str,
+        block_id: &str,
+        scope: &str,
+    ) -> Result<AgentSessionHandle> {
+        let handle = self
+            .service
+            .grant_agent_session(session_id, view_id, block_id, scope, None)?;
+        self.service.ctx.notify_state_changed();
+        Ok(handle)
+    }
+
+    pub fn revoke_agent_session_from_host(&self, session_id: &str) -> bool {
+        let ok = self.service.revoke_agent_session(session_id);
+        if ok {
+            self.service.ctx.notify_state_changed();
+        }
+        ok
+    }
+
+    pub fn revoke_all_from_host(&self) {
+        self.service.revoke_all_grants();
+        self.service.activations.clear_pending();
+        self.service.previews.close_all();
+        self.service.shutdown_preview_worker();
+        self.service.ctx.notify_state_changed();
     }
 
     /// 供内置只读 `frame/devtools` 面板读取的脱敏状态总览（不暴露任何凭据、配对码、启用码或业务正文）。
@@ -503,9 +612,9 @@ fn start_inner(
                         }
                         [action @ ("allow" | "deny"), code] => {
                             let mut control = service.control.lock().unwrap();
-                            if control.pending.as_ref().is_some_and(|(c, _)| c == code) {
-                                let (_, tx) = control.pending.take().unwrap();
-                                let _ = tx.send(*action == "allow");
+                            if control.pending.as_ref().is_some_and(|p| p.code == *code) {
+                                let pending = control.pending.take().unwrap();
+                                let _ = pending.tx.send(*action == "allow");
                             }
                         }
                         ["activate", code]
@@ -801,9 +910,18 @@ impl Service {
         }
         let code = Ulid::new().to_string()[18..].to_string();
         let (tx, rx) = oneshot::channel();
+        let scope_label = if capture {
+            "inspect,draft,preview,capture"
+        } else if preview {
+            "inspect,draft,preview"
+        } else if draft {
+            "inspect,draft"
+        } else {
+            "inspect"
+        };
         let generation = {
             let mut ctl = self.control.lock().unwrap();
-            if ctl.pending.as_ref().is_some_and(|(_, tx)| !tx.is_closed())
+            if ctl.pending.as_ref().is_some_and(|p| !p.tx.is_closed())
                 || ctl
                     .last_request
                     .is_some_and(|t| t.elapsed() < Duration::from_secs(2))
@@ -811,9 +929,16 @@ impl Service {
                 return Err("busy");
             }
             ctl.last_request = Some(Instant::now());
-            ctl.pending = Some((code.clone(), tx));
+            ctl.pending = Some(PendingPair {
+                code: code.clone(),
+                view_id: view.to_owned(),
+                block_id: block.to_owned(),
+                scope: scope_label.to_owned(),
+                tx,
+            });
             ctl.revocations
         };
+        self.ctx.notify_state_changed();
         ipc::write(
             stream,
             &json!({"jsonrpc":"2.0","method":"dev.pair.pending","params":{"code":code}}),

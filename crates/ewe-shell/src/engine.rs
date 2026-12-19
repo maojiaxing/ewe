@@ -154,11 +154,13 @@ impl ShellEngine {
             KeysConfig::default()
         };
 
-        let active_layout_name = if layouts.contains_key("main") {
-            "main".to_string()
-        } else {
-            layouts.keys().next().cloned().unwrap()
-        };
+        let active_layout_name = settings
+            .default_layout
+            .as_deref()
+            .filter(|name| layouts.contains_key(*name))
+            .map(str::to_string)
+            .or_else(|| layouts.contains_key("main").then(|| "main".to_string()))
+            .unwrap_or_else(|| layouts.keys().next().cloned().unwrap());
 
         let mut engine = Self {
             config_dir: config_dir.to_path_buf(),

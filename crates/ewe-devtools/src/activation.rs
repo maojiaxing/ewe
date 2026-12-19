@@ -129,6 +129,25 @@ impl ActivationHub {
             .map(|p| p.code.clone())
     }
 
+    /// 供宿主可信外壳读取当前待确认的启用提案摘要（绝不暴露给普通 Mod 或 `frame/devtools`）。
+    pub(super) fn pending_summary(&self) -> Option<Value> {
+        let code = self.pending_code()?;
+        self.status(&code)
+    }
+
+    pub(super) fn last_completed_summary(&self) -> Option<Value> {
+        self.last_completed.lock().unwrap().as_ref().map(|c| {
+            json!({
+                "operationId": c.operation_id,
+                "viewId": c.view_id,
+                "modKey": c.record.mod_key,
+                "layoutName": c.record.layout_name,
+                "originalLayout": c.record.original_layout,
+                "revision": c.record.revision,
+            })
+        })
+    }
+
     pub(super) fn take_pending(&self, code: &str) -> Option<PendingProposal> {
         let mut guard = self.pending.lock().unwrap();
         if guard.as_ref().is_some_and(|p| p.code == code) {
@@ -595,6 +614,7 @@ impl Service {
             "unverified": unverified,
         });
         self.activations.record_status(&code, summary.clone());
+        self.ctx.notify_state_changed();
 
         eprintln!(
             "[devtools] 正式启用确认请求 ({code})：\n  \

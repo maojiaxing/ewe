@@ -304,6 +304,11 @@ pub struct AgentManager {
     active_conversation_id: String,
     persist_path: Option<PathBuf>,
     dev_sessions: HashMap<String, DevSessionPromptContext>,
+    /// 内存记录每个会话当前后端 session 绑定时的 `access` 级别（`"read_only"` / `"workspace"`），
+    /// 避免在普通会话与只读 `@bot` 之间切换时复用宽松权限的后端 session。
+    session_access: HashMap<String, String>,
+    /// 内存记录每个会话当前激活 Bot 声明的 `disallowedTools`，供审批流兜底硬拦截。
+    disallowed_tools: HashMap<String, Vec<String>>,
 }
 
 impl Default for AgentManager {
@@ -313,6 +318,8 @@ impl Default for AgentManager {
             active_conversation_id: "session-1".to_string(),
             persist_path: None,
             dev_sessions: HashMap::new(),
+            session_access: HashMap::new(),
+            disallowed_tools: HashMap::new(),
         }
     }
 }
@@ -330,6 +337,8 @@ impl AgentManager {
             active_conversation_id: "session-1".to_string(),
             persist_path: Some(path.clone()),
             dev_sessions: HashMap::new(),
+            session_access: HashMap::new(),
+            disallowed_tools: HashMap::new(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Vec<Conversation>>(&raw) {
@@ -385,6 +394,30 @@ impl AgentManager {
 
     pub fn clear_all_dev_session_contexts(&mut self) {
         self.dev_sessions.clear();
+    }
+
+    pub fn session_access(&self, conversation_id: &str) -> Option<&str> {
+        self.session_access.get(conversation_id).map(String::as_str)
+    }
+
+    pub fn set_session_access(&mut self, conversation_id: impl Into<String>, access: impl Into<String>) {
+        self.session_access.insert(conversation_id.into(), access.into());
+    }
+
+    pub fn disallowed_tools(&self, conversation_id: &str) -> &[String] {
+        self.disallowed_tools
+            .get(conversation_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
+    }
+
+    pub fn set_disallowed_tools(&mut self, conversation_id: impl Into<String>, tools: Vec<String>) {
+        let id = conversation_id.into();
+        if tools.is_empty() {
+            self.disallowed_tools.remove(&id);
+        } else {
+            self.disallowed_tools.insert(id, tools);
+        }
     }
 
     pub fn prepare_disk_snapshot(&self) -> Option<(PathBuf, Vec<Conversation>)> {
@@ -924,7 +957,10 @@ impl AgentManager {
         conv.turn_state = Some(state);
         if matches!(
             state,
-            AgentTurnState::Completed | AgentTurnState::Cancelled | AgentTurnState::Failed
+            AgentTurnState::Completed
+                | AgentTurnState::Cancelled
+                | AgentTurnState::Failed
+                | AgentTurnState::Unknown
         ) {
             conv.pending_permissions.clear();
             conv.active_channel = None;
@@ -1862,32 +1898,55 @@ pub fn spawn_turn_stream_consumer(
                                         .and_then(Value::as_str)
                                         .unwrap_or("Permission requested")
                                         .to_string();
-                                    let options = event
-                                        .get("options")
-                                        .and_then(Value::as_array)
-                                        .map(|arr| {
-                                            arr.iter()
-                                                .filter_map(|o| {
-                                                    o.get("name")
-                                                        .or_else(|| o.get("option_id"))
-                                                        .and_then(Value::as_str)
-                                                        .map(str::to_string)
-                                                })
-                                                .collect()
-                                        })
-                                        .unwrap_or_default();
-                                    guard.push_pending_permission(
-                                        &conversation_id,
-                                        PendingPermission {
-                                            request_id: req_id.to_string(),
-                                            conversation_id: conversation_id.clone(),
-                                            turn_id: turn_id.clone(),
-                                            channel,
-                                            summary,
-                                            options,
-                                        },
-                                    );
-                                    changed = true;
+                                    let kind = event.get("kind").and_then(Value::as_str);
+                                    let disallowed = guard.disallowed_tools(&conversation_id).to_vec();
+                                    if is_tool_disallowed(&disallowed, kind, &summary) {
+                                        let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                                            TurnControlDecision::PermissionResponse {
+                                                request_id: req_id.to_string(),
+                                                allow: false,
+                                                option_id: None,
+                                                remember: None,
+                                            },
+                                        ));
+                                        guard.push_system_notice(
+                                            &conversation_id,
+                                            Some(&turn_id),
+                                            SystemNoticeLevel::Warning,
+                                            &format!(
+                                                "已根据当前角色禁用工具策略自动拒绝权限请求：{summary}"
+                                            ),
+                                        );
+                                        changed = true;
+                                        should_notify_now = true;
+                                    } else {
+                                        let options = event
+                                            .get("options")
+                                            .and_then(Value::as_array)
+                                            .map(|arr| {
+                                                arr.iter()
+                                                    .filter_map(|o| {
+                                                        o.get("name")
+                                                            .or_else(|| o.get("option_id"))
+                                                            .and_then(Value::as_str)
+                                                            .map(str::to_string)
+                                                    })
+                                                    .collect()
+                                            })
+                                            .unwrap_or_default();
+                                        guard.push_pending_permission(
+                                            &conversation_id,
+                                            PendingPermission {
+                                                request_id: req_id.to_string(),
+                                                conversation_id: conversation_id.clone(),
+                                                turn_id: turn_id.clone(),
+                                                channel,
+                                                summary,
+                                                options,
+                                            },
+                                        );
+                                        changed = true;
+                                    }
                                 }
                             }
                             "permission_resolved" => {
@@ -2567,15 +2626,36 @@ impl HostModule for AgentModule {
                                 }));
                             };
 
-                            // 2) 若尚未绑定后端 session，或 profile / cwd / machine 发生变化，调用 agent.session_open
+                            // 2) 解析当前 Bot 的禁用工具策略与所需的后端访问级别（只读协调者强制 read_only）
+                            let disallowed = bot
+                                .as_ref()
+                                .map(bot_disallowed_tools)
+                                .unwrap_or_default();
+                            let desired_access = if requires_read_only_access(&disallowed) {
+                                "read_only"
+                            } else {
+                                "workspace"
+                            };
+                            {
+                                let mut guard = manager.lock().unwrap();
+                                guard.set_disallowed_tools(&conversation_id, disallowed.clone());
+                            }
+                            let current_access = manager
+                                .lock()
+                                .unwrap()
+                                .session_access(&conversation_id)
+                                .map(str::to_string);
+
+                            // 若尚未绑定后端 session，或 profile / cwd / machine / access 发生变化，调用 agent.session_open
                             let need_open = conv.backend_session_id.is_none()
                                 || conv.profile_id.as_deref() != Some(profile_id.as_str())
                                 || (target_cwd.is_some() && conv.cwd != target_cwd)
-                                || (target_machine.is_some() && conv.machine_id != target_machine);
+                                || (target_machine.is_some() && conv.machine_id != target_machine)
+                                || current_access.as_deref() != Some(desired_access);
                             let backend_session_id = if need_open {
                                 let mut open_params = json!({
                                     "profile_id": profile_id,
-                                    "access": "workspace",
+                                    "access": desired_access,
                                 });
                                 if let Some(ref m) = discovered_machine {
                                     open_params["machine"] = json!(m);
@@ -2622,6 +2702,7 @@ impl HostModule for AgentModule {
                                             Some(profile_id.clone()),
                                             target_cwd.clone(),
                                         );
+                                        guard.set_session_access(&conversation_id, desired_access);
                                         guard.sync_snapshot(&mut snapshots.lock().unwrap());
                                         conv = guard
                                             .get(&conversation_id)
@@ -2692,6 +2773,7 @@ impl HostModule for AgentModule {
                             let mut start_params = json!({
                                 "session_id": backend_session_id,
                                 "prompt": [{ "type": "text", "text": prompt_text }],
+                                "access": desired_access,
                                 "approval_mode": approval_mode,
                             });
                             if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
@@ -3047,6 +3129,51 @@ impl HostModule for AgentModule {
             );
         }
     }
+}
+
+fn bot_disallowed_tools(bot: &crate::bot::Bot) -> Vec<String> {
+    bot.metadata
+        .get("disallowedTools")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn requires_read_only_access(disallowed: &[String]) -> bool {
+    disallowed.iter().any(|t| matches!(t.as_str(), "write" | "edit"))
+}
+
+fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, title: &str) -> bool {
+    if disallowed.is_empty() {
+        return false;
+    }
+    let kind_norm = kind.map(|k| k.trim().to_ascii_lowercase());
+    let title_norm = title.trim().to_ascii_lowercase();
+    disallowed.iter().any(|rule| {
+        let single = [rule.as_str()];
+        let aliases: &[&str] = match rule.as_str() {
+            "write" => &["write", "write_to_file", "create_file", "save_file"],
+            "edit" => &["edit", "edit_file", "replace_file_content", "patch", "delete"],
+            _ => &single,
+        };
+        if let Some(ref k) = kind_norm {
+            if aliases.iter().any(|a| k == a || k.contains(a)) {
+                return true;
+            }
+        }
+        aliases.iter().any(|a| {
+            title_norm == *a
+                || title_norm.starts_with(&format!("{a} "))
+                || title_norm.starts_with(&format!("{a}:"))
+                || title_norm.contains(&format!("/{a}"))
+        })
+    })
 }
 
 #[cfg(test)]
@@ -4306,5 +4433,156 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(clear_res["conversation"]["active_bot_tag"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn readonly_bot_enforces_read_only_access_and_denies_write_permission() {
+        struct PolicyBridge {
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+            decisions: Arc<Mutex<Vec<TurnControlDecision>>>,
+        }
+        impl Bridge for PolicyBridge {
+            fn name(&self) -> &'static str {
+                "policy-bridge"
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                self.calls.lock().unwrap().push((m.clone(), params));
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "items": [{ "profile_id": "pi", "available": true, "auth_status": "ready" }]
+                        })),
+                        "agent.session_open" => Ok(json!({ "session_id": "sess-ro" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "turn-ro" })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                let decisions = Arc::clone(&self.decisions);
+                Box::pin(async move {
+                    let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    tokio::spawn(async move {
+                        while let Some(msg) = out_rx.recv().await {
+                            if let BridgeStreamOutgoing::TurnDecision(d) = msg {
+                                decisions.lock().unwrap().push(d);
+                            }
+                        }
+                    });
+                    let perm_ev = serde_json::to_vec(&json!({
+                        "seq": 1,
+                        "event": {
+                            "type": "permission_requested",
+                            "request_id": "req-edit-1",
+                            "kind": "edit",
+                            "title": "edit: src/main.rs"
+                        }
+                    }))
+                    .unwrap();
+                    let _ = in_tx.send(BridgeStreamFrame::Data(perm_ev));
+                    let done_ev = serde_json::to_vec(&json!({
+                        "seq": 2,
+                        "event": { "type": "turn_completed" }
+                    }))
+                    .unwrap();
+                    let _ = in_tx.send(BridgeStreamFrame::Data(done_ev));
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(9, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                let (tx, rx) = tokio::sync::broadcast::channel(4);
+                drop(tx);
+                rx
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async move { Ok(json!({})) })
+            }
+        }
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let bridge: Arc<dyn Bridge> = Arc::new(PolicyBridge {
+            calls: Arc::clone(&calls),
+            decisions: Arc::clone(&decisions),
+        });
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "conv-ewe", "botTag": "ewe", "text": "plan" }),
+            )
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let calls_guard = calls.lock().unwrap();
+        let open = calls_guard
+            .iter()
+            .find(|(m, _)| m == "agent.session_open")
+            .unwrap()
+            .1
+            .clone();
+        let start = calls_guard
+            .iter()
+            .find(|(m, _)| m == "agent.turn_start")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(open["access"], "read_only");
+        assert_eq!(start["access"], "read_only");
+
+        let decs = decisions.lock().unwrap();
+        assert!(matches!(
+            decs.first(),
+            Some(TurnControlDecision::PermissionResponse {
+                request_id,
+                allow: false,
+                ..
+            }) if request_id == "req-edit-1"
+        ));
+        let conv = manager.lock().unwrap().get("conv-ewe").unwrap();
+        assert!(conv.pending_permissions.is_empty());
+        assert!(conv.messages.iter().any(|m| {
+            m.role == MessageRole::System && m.content.contains("自动拒绝权限请求")
+        }));
     }
 }

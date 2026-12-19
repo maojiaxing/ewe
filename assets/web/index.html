@@ -205,10 +205,26 @@
       border-bottom: 1px solid #2e2e2b; background: #151515;
     }
     .dev-preview-panel iframe { width: 100%; flex: 1; border: 0; display: block; background: transparent; }
+    #trusted-approval-bar {
+      position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 110;
+      display: none; flex-direction: column; gap: 8px; max-width: min(680px, 92vw);
+      padding: 10px 14px; border-radius: 12px; background: #1e1e1c; color: #f0efec;
+      border: 1px solid #d97757; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
+      font-size: 12px; line-height: 1.45;
+    }
+    #trusted-approval-bar.open { display: flex; }
+    .trusted-approval-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    .trusted-approval-actions { display: flex; gap: 6px; flex-shrink: 0; }
+    .trusted-approval-actions button {
+      border: 1px solid #3a3a36; border-radius: 7px; padding: 4px 10px; font-size: 12px;
+      cursor: pointer; background: #2a2a27; color: #f0efec;
+    }
+    .trusted-approval-actions button.primary { background: #d97757; border-color: #d97757; color: #fff; font-weight: 600; }
   </style>
 </head>
 <body>
   <div id="app"></div>
+  <div id="trusted-approval-bar" data-testid="trusted-approval-bar" role="dialog" aria-label="Host Trusted Approval"></div>
   <div id="dev-preview-dock" aria-label="Isolated Mod Preview"></div>
   <div id="boot-overlay" role="status" aria-live="polite">
     <div class="boot-spinner" aria-hidden="true"></div>
@@ -1736,6 +1752,113 @@
     document.getElementById("frame-overlay").onclick = (e) => {
       if (e.target.id === "frame-overlay") runCommand("frame.close");
     };
+
+    (function initTrustedShellApprovalBar() {
+      const SHELL_NONCE = "__EWE_SHELL_NONCE__";
+      if (!SHELL_NONCE || SHELL_NONCE === "__EWE_" + "SHELL_NONCE__") return;
+      const bar = document.getElementById("trusted-approval-bar");
+      if (!bar) return;
+
+      async function shellFetch(path, body) {
+        const opts = {
+          method: body ? "POST" : "GET",
+          headers: { "X-Ewe-Shell-Nonce": SHELL_NONCE },
+          credentials: "same-origin",
+        };
+        if (body) {
+          opts.headers["Content-Type"] = "application/json";
+          opts.body = JSON.stringify(body);
+        }
+        const res = await fetch(path, opts);
+        if (!res.ok) return null;
+        return res.json();
+      }
+
+      function makeRow(text, buttons) {
+        const row = document.createElement("div");
+        row.className = "trusted-approval-row";
+        const span = document.createElement("span");
+        span.textContent = text;
+        const actions = document.createElement("div");
+        actions.className = "trusted-approval-actions";
+        for (const b of buttons) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          if (b.primary) btn.className = "primary";
+          if (b.testId) btn.setAttribute("data-testid", b.testId);
+          btn.textContent = b.label;
+          btn.onclick = async () => {
+            btn.disabled = true;
+            try { await b.onClick(); } finally { await poll(); }
+          };
+          actions.appendChild(btn);
+        }
+        row.appendChild(span);
+        row.appendChild(actions);
+        return row;
+      }
+
+      async function poll() {
+        try {
+          const data = await shellFetch("/__dev/shell/approvals");
+          if (!data) return;
+          bar.textContent = "";
+          let count = 0;
+
+          if (data.pendingPair) {
+            const p = data.pendingPair;
+            count++;
+            bar.appendChild(makeRow(
+              `DevTools 配对请求 (${p.code})：目标 ${p.viewId} / ${p.blockId}，范围 ${p.scope}`,
+              [
+                { label: "允许", primary: true, onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: true }) },
+                { label: "拒绝", onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: false }) },
+              ]
+            ));
+          }
+
+          if (data.pendingActivation) {
+            const a = data.pendingActivation;
+            count++;
+            const caps = JSON.stringify(a.declaredCaps || {});
+            const scope = a.runtimeDataScope || "";
+            bar.appendChild(makeRow(
+              `正式启用提案 (${a.code})：Mod ${a.modKey} → 布局 ${a.layoutName} · 权限 ${caps} · 数据范围：${scope}`,
+              [
+                { label: "确认启用", primary: true, onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: true }) },
+                { label: "拒绝", onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: false }) },
+              ]
+            ));
+          }
+
+          for (const proj of (data.untrustedProjects || [])) {
+            count++;
+            const items = [...(proj.botFiles || []), ...(proj.modDirs || []).map(m => `.ewe/mods/${m}`)].join(", ");
+            bar.appendChild(makeRow(
+              `未信任工作区扩展：${proj.root}（${items}）`,
+              [
+                {
+                  label: "信任并加载",
+                  primary: true,
+                  testId: "trust-approve-btn",
+                  onClick: () => shellFetch("/__dev/shell/trust", {
+                    action: "approve",
+                    root: proj.root,
+                    digest: proj.digest,
+                    capabilities: ["bots", "mods"],
+                  }),
+                },
+              ]
+            ));
+          }
+
+          bar.classList.toggle("open", count > 0);
+        } catch (_) {}
+      }
+
+      poll();
+      setInterval(poll, 2000);
+    })();
 
     connectWs();
   </script>

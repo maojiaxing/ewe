@@ -13,4 +13,6 @@ pub mod copy_store;
 pub mod host;
 pub mod project;
 pub mod snapshot;
+pub mod task;
 pub mod terminal;
+pub mod trust;

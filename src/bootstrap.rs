@@ -13,6 +13,7 @@ use ewe_core::{
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
     terminal::{TerminalManager, TerminalModule},
+    trust::ProjectTrustStore,
 };
 #[cfg(feature = "bridge-sheepcote")]
 use ewe_core::{
@@ -30,9 +31,12 @@ use ewe_shell::{
     paths::{EwePaths, seed_config_from_defaults},
 };
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::sync::broadcast;
 
 #[derive(Clone)]
@@ -42,6 +46,7 @@ pub struct AppContext {
     pub command_router: Arc<Mutex<CopyCommandRouter>>,
     pub projects: Arc<Mutex<ProjectStore>>,
     pub bots: Arc<Mutex<BotStore>>,
+    pub trust: Arc<Mutex<ProjectTrustStore>>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub active_agent_streams: ActiveStreamMap,
@@ -221,9 +226,12 @@ impl AppContext {
             );
         }
 
-        // 3. 初始化核心业务领域状态（Projects / Bots / Terminal / Agent）
+        // 3. 初始化核心业务领域状态（Projects / Bots / Trust / Terminal / Agent）
         let projects = Arc::new(Mutex::new(ProjectStore::new()));
         let bots = Arc::new(Mutex::new(BotStore::new()));
+        let trust = Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
+            state_dir.join("trusted_projects.json"),
+        )));
         {
             let mut bot_guard = bots.lock().unwrap();
             if let Err(err) = bot_guard.load_builtin_ewe() {
@@ -232,9 +240,27 @@ impl AppContext {
             if !dev_defaults {
                 bot_guard.load_dir(&config_dir.join("bots"), "user");
             }
-            // shortcut: 当前先默认加载本机当前工作目录的 `.agents/bots/*.md`，待 `.ewe/` 项目信任机制落地后接入信任闸门
+            // 工作区 `.agents/bots/*.md` 与 `.ewe/mods/*` 统一走项目信任闸门：
+            // 仅 `--dev-defaults`（明确信任当前仓库源码）或已在 `trusted_projects.json` 中批准且摘要未变时加载。
             if let Ok(cwd) = std::env::current_dir() {
-                bot_guard.load_dir(&cwd.join(".agents/bots"), "workspace");
+                if dev_defaults {
+                    bot_guard.load_dir(&cwd.join(".agents/bots"), "workspace");
+                } else if let Ok(scan) = ProjectTrustStore::scan_workspace(&cwd)
+                    && !scan.is_empty()
+                {
+                    let mut trust_guard = trust.lock().unwrap();
+                    if trust_guard.is_trusted(&scan, "bots") {
+                        bot_guard.load_dir(&scan.root.join(".agents/bots"), "workspace");
+                    } else {
+                        log::info!(
+                            "[trust] 检测到未信任的工作区项目扩展（root={}, bots={:?}, mods={:?}），已拦截加载，待用户在可信宿主界面确认",
+                            scan.root.display(),
+                            scan.bot_files,
+                            scan.mod_dirs
+                        );
+                        trust_guard.record_untrusted(scan);
+                    }
+                }
             }
         }
         let terminals = Arc::new(Mutex::new(TerminalManager::new()));
@@ -568,6 +594,7 @@ impl AppContext {
             command_router,
             projects,
             bots,
+            trust,
             terminals,
             agents,
             active_agent_streams,
@@ -610,6 +637,7 @@ impl AppContext {
             command_router: Arc::clone(&self.command_router),
             projects: Arc::clone(&self.projects),
             bots: Arc::clone(&self.bots),
+            trust: Arc::clone(&self.trust),
             terminals: Arc::clone(&self.terminals),
             agents: Arc::clone(&self.agents),
             connection: Arc::clone(&self.connection),
@@ -672,6 +700,7 @@ impl AppContext {
                 .ok();
         }
 
+        let reconciling = Arc::new(AtomicBool::new(false));
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
             let terminals = Arc::clone(&self.terminals);
@@ -681,6 +710,7 @@ impl AppContext {
             let connection = Arc::clone(&self.connection);
             let snapshots = Arc::clone(&self.snapshots);
             let state_tx = self.state_tx.clone();
+            let reconciling_flag = Arc::clone(&reconciling);
             let notify: Arc<dyn Fn() + Send + Sync> = {
                 let tx = state_tx.clone();
                 Arc::new(move || {
@@ -694,6 +724,7 @@ impl AppContext {
             tokio::spawn(async move {
                 while ready.changed().await.is_ok() {
                     let Some(sc) = sc.upgrade() else { break };
+                    reconciling_flag.store(true, Ordering::Release);
                     // 1) 更新连接状态快照
                     let snap = ConnectionSnapshot {
                         mode: sc.mode(),
@@ -757,6 +788,8 @@ impl AppContext {
 
                     // turn_attach 是单订阅者接管，只恢复本客户端已知的会话，不抢其他客户端的流。
                     let mut cursor = None::<String>;
+                    let mut seen_backend_sessions: HashSet<String> = HashSet::new();
+                    let mut session_list_complete = true;
                     loop {
                         let page = match sc
                             .rpc_call("agent.session_list", json!({"cursor": cursor}))
@@ -765,6 +798,7 @@ impl AppContext {
                             Ok(page) => page,
                             Err(err) => {
                                 log::warn!("[bridge] 无法核对 Agent 会话: {err}");
+                                session_list_complete = false;
                                 break;
                             }
                         };
@@ -775,6 +809,7 @@ impl AppContext {
                             let Some(sid) = item["session_id"].as_str() else {
                                 continue;
                             };
+                            seen_backend_sessions.insert(sid.to_owned());
                             let (conv_id, tid, after_seq) = {
                                 let manager = agents.lock().unwrap();
                                 let Some(id) = manager.find_by_backend_session_id(sid) else {
@@ -827,7 +862,7 @@ impl AppContext {
                                             SystemNoticeLevel::Warning,
                                             "无法恢复上次回合的输出，结果待核对。未自动重发请求。",
                                         );
-                                        manager.set_turn_state(&conv_id, AgentTurnState::Failed);
+                                        manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
                                         manager.sync_snapshot(&mut snapshots.lock().unwrap());
                                     }
                                 }
@@ -841,6 +876,39 @@ impl AppContext {
                         }
                         cursor = Some(next.to_owned());
                     }
+                    // 若 Worker 重启/崩溃导致原后端会话彻底消失，将本地仍停留在 Running/WaitingPermission 的会话标记为 Unknown（结果待核对）。
+                    if session_list_complete {
+                        let mut manager = agents.lock().unwrap();
+                        let orphaned: Vec<(String, Option<String>)> = manager
+                            .list()
+                            .into_iter()
+                            .filter(|c| {
+                                matches!(
+                                    c.turn_state,
+                                    Some(
+                                        AgentTurnState::Running | AgentTurnState::WaitingPermission
+                                    )
+                                ) && c.active_channel.is_none()
+                                    && c.backend_session_id
+                                        .as_deref()
+                                        .is_some_and(|sid| !seen_backend_sessions.contains(sid))
+                            })
+                            .map(|c| (c.id, c.active_turn_id))
+                            .collect();
+                        if !orphaned.is_empty() {
+                            for (conv_id, tid) in orphaned {
+                                manager.push_system_notice(
+                                    &conv_id,
+                                    tid.as_deref(),
+                                    SystemNoticeLevel::Warning,
+                                    "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合结果未知，请核对实际文件后再继续，未自动重发请求。",
+                                );
+                                manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
+                            }
+                            manager.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                    }
+                    reconciling_flag.store(false, Ordering::Release);
                     let _ = state_tx.send(());
                 }
             });
@@ -892,15 +960,22 @@ impl AppContext {
                         state,
                         delta,
                     } => {
+                        // 重连对账期间暂不消费无 seq 的状态广播，等待 turn_attach(after_seq) 权威补全。
+                        if reconciling.load(Ordering::Acquire) {
+                            continue;
+                        }
                         let mut mgr = agents.lock().unwrap();
                         let target_conv = mgr
                             .find_by_backend_session_id(&conversation_id)
                             .unwrap_or(conversation_id);
-                        // 有专属流时以带 seq 的流为准，避免状态广播先到而丢掉尾部输出。
-                        if mgr
-                            .get(&target_conv)
-                            .is_some_and(|c| c.active_channel.is_some())
-                        {
+                        // 有专属流时以带 seq 的流为准，避免状态广播先到而丢掉尾部输出；
+                        // 同时忽略过期旧 Turn 的迟到状态事件。
+                        if mgr.get(&target_conv).is_some_and(|c| {
+                            c.active_channel.is_some()
+                                || c.active_turn_id
+                                    .as_deref()
+                                    .is_some_and(|cur| cur != turn_id)
+                        }) {
                             continue;
                         }
                         if let Some(chunk) = delta {

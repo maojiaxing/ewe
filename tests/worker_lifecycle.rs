@@ -254,11 +254,15 @@ fn embedded_detached_worker_survives_ewe_restart_and_flags_version_drift() {
             .unwrap();
         assert_eq!(restored["session_id"].as_str(), Some(sid.as_str()));
 
-        // 3. 清理测试终端、Holder 与 detached Worker
+        // 3. 清理测试终端、Holder 与 detached Worker，并验证 user_stopped 意图阻止重启后擅自拉起
         let _ = sc2
             .rpc_call("terminal.kill", json!({ "terminal_id": tid }))
             .await;
         assert!(sc2.stop_embedded_worker().await.unwrap());
+        assert!(
+            sc2.is_embedded_user_stopped(),
+            "用户主动停止后应持久化 user_stopped 意图"
+        );
         let _ = ewe_bridges::sheepcote::stop_embedded_service(
             &runtime_dir,
             "holder",
@@ -266,6 +270,26 @@ fn embedded_detached_worker_survives_ewe_restart_and_flags_version_drift() {
         )
         .await;
         sc2.shutdown();
+
+        // 重开客户端时若仍处于 user_stopped 意图，不应自动重新拉起 Worker
+        let mut opts3 = LocalWorkerOptions::new(config_dir.clone(), ConnectionMode::Embedded);
+        opts3.embedded_runtime_dir = Some(runtime_dir.clone());
+        opts3.worker_exe = Some(exe.clone());
+        opts3.expected_version = "0.2.0-test".to_string();
+        let sc3 = Sheepcote::new_with_options(&state_dir, None, opts3).unwrap();
+        assert!(sc3.is_embedded_user_stopped());
+        sc3.start(None);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !runtime_dir.join("worker.json").exists(),
+            "user_stopped 状态下重启 ewe 不得擅自拉起 Worker"
+        );
+        // 用户显式确认更新/恢复后清除停机意图并按新版本拉起
+        let new_gen = sc3.update_embedded_worker().await.unwrap();
+        assert_ne!(new_gen, gen1);
+        assert!(!sc3.is_embedded_user_stopped());
+        assert!(sc3.stop_embedded_worker().await.unwrap());
+        sc3.shutdown();
     });
 
     assert!(

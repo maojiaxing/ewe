@@ -3,7 +3,7 @@
 use ewe_core::{
     agent::AgentManager, bot::BotStore, bridge::ConnectionSnapshot, copy_store::CopyCommandRouter,
     host::HostRegistry, project::ProjectStore, snapshot::LiveSnapshotStore,
-    terminal::TerminalManager,
+    terminal::TerminalManager, trust::ProjectTrustStore,
 };
 use ewe_shell::{engine::ShellEngine, paths::EwePaths};
 use serde_json::Value;
@@ -18,6 +18,7 @@ pub struct PlatformContext {
     pub command_router: Arc<Mutex<CopyCommandRouter>>,
     pub projects: Arc<Mutex<ProjectStore>>,
     pub bots: Arc<Mutex<BotStore>>,
+    pub trust: Arc<Mutex<ProjectTrustStore>>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub connection: Arc<Mutex<ConnectionSnapshot>>,

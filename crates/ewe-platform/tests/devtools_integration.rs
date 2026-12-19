@@ -77,6 +77,7 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
         command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
         projects: Arc::new(Mutex::new(ProjectStore::new())),
         bots: Arc::new(Mutex::new(BotStore::new())),
+        trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
         terminals: Arc::new(Mutex::new(TerminalManager::new())),
         agents: Arc::new(Mutex::new(AgentManager::new())),
         connection: Arc::new(Mutex::new(ConnectionSnapshot {

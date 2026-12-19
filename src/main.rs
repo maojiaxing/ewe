@@ -261,6 +261,13 @@ fn main() -> Result<()> {
         #[cfg(not(any(feature = "web", feature = "desktop")))]
         anyhow::bail!("当前构建未启用 DevTools 预览子进程支持");
     }
+    if args.first().is_some_and(|s| s == "_handoff") {
+        env_logger::Builder::from_env(
+            env_logger::Env::default().default_filter_or("info,tracing::span=warn"),
+        )
+        .init();
+        return ewe::handoff::run_handoff_cli(&args[1..]);
+    }
     if args.first().is_some_and(|s| s == "dev") {
         #[cfg(any(feature = "web", feature = "desktop"))]
         std::process::exit(dev::run(&args[1..]));
@@ -346,17 +353,26 @@ fn main() -> Result<()> {
     let web_token = arg_value(&args, "--web-token").or_else(|| std::env::var("EWE_WEB_TOKEN").ok());
     let cloud_url = arg_value(&args, "--cloud-url").or_else(|| arg_value(&args, "--hub-url"));
     let connection_mode = arg_value(&args, "--connection-mode");
+    let preflight_out = arg_value(&args, "--preflight").map(PathBuf::from);
+    let health_receipt = arg_value(&args, "--health-receipt").map(PathBuf::from);
     let devtools = plan.devtools;
 
     // 统一在入口创建唯一 Tokio Runtime 并进入上下文，消除同步初始化阶段缺少 Reactor 的 panic
     let rt = tokio::runtime::Runtime::new()?;
     let _rt_guard = rt.enter();
 
-    let _scratch = if plan.use_mock_scratch {
-        let dir = tempfile::Builder::new().prefix("ewe-mock-").tempdir()?;
+    let _scratch = if plan.use_mock_scratch || preflight_out.is_some() {
+        let dir = tempfile::Builder::new().prefix("ewe-scratch-").tempdir()?;
         plan.paths.data_dir = dir.path().join("data");
         plan.paths.state_dir = dir.path().join("state");
         Some(dir)
+    } else {
+        None
+    };
+
+    // 跨进程 data_dir 独占锁，防止热切换窗口内新旧 ewe 并发写入同一份 conversations.json
+    let _instance_lock = if preflight_out.is_none() {
+        Some(ewe::handoff::InstanceLock::try_acquire(&plan.paths.data_dir)?)
     } else {
         None
     };
@@ -367,7 +383,7 @@ fn main() -> Result<()> {
             plan.paths,
             cloud_url,
             connection_mode.as_deref(),
-            plan.mock,
+            plan.mock || preflight_out.is_some(),
         )?
     } else {
         AppContext::init_with_options(
@@ -375,9 +391,63 @@ fn main() -> Result<()> {
             plan.paths,
             cloud_url,
             connection_mode.as_deref(),
-            plan.mock,
+            plan.mock || preflight_out.is_some(),
         )?
     };
+
+    // P2 隔离预检：在独立临时 data/state 下验证宿主启动、布局与目标能力注册，写报告后立即退出
+    if let Some(report_path) = preflight_out {
+        let required: Vec<String> = args
+            .windows(2)
+            .filter(|w| w[0] == "--require-method")
+            .map(|w| w[1].clone())
+            .collect();
+        let methods = ctx.registry.method_names();
+        let missing: Vec<String> = required
+            .into_iter()
+            .filter(|req| !methods.iter().any(|m| m == req))
+            .collect();
+        let (layout_valid, layout_error) = {
+            let guard = ctx.shell.lock().unwrap();
+            (guard.last_error.is_none(), guard.last_error.clone())
+        };
+        let report = ewe::handoff::PreflightReport {
+            ok: layout_valid && missing.is_empty(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            modules: ctx
+                .registry
+                .module_names()
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            registered_host_methods: methods,
+            required_methods_missing: missing,
+            layout_valid,
+            layout_error,
+            generated_at: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0),
+        };
+        if let Some(parent) = report_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
+        ctx.shutdown();
+        anyhow::ensure!(report.ok, "候选版本预检失败，详情见 {}", report_path.display());
+        return Ok(());
+    }
+
+    if let Some(receipt) = health_receipt.as_deref() {
+        let generation = format!("pid-{}", std::process::id());
+        if let Err(err) =
+            ewe::handoff::write_health_receipt(receipt, env!("CARGO_PKG_VERSION"), &generation)
+        {
+            log::warn!("[handoff] 写入健康回执失败: {err}");
+        }
+    }
 
     match args.first().map(String::as_str) {
         Some("web") => {

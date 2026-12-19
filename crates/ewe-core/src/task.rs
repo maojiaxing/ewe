@@ -1,0 +1,378 @@
+//! P3：持久化任务检查点模型与中断后只读事实核对（独立于 `conversations.json`）。
+//!
+//! 职责边界：
+//! - 原子持久化到 `<state_dir>/tasks/<task_id>.json`
+//! - 区分 `Running / WaitingApproval / WaitingUpgrade / UnknownOutcome / Completed / Failed`
+//! - 发生 Worker 崩溃、机器重启或 Sheepcote 升级中断后，先对真实工作区文件、Git 状态与运行版本做只读核对，
+//!   无法证实副作用结果时停留在 `UnknownOutcome` 请求人工确认，绝不自动重试有副作用操作或批准旧审批。
+
+use anyhow::{Context, Result, ensure};
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskState {
+    Running,
+    WaitingApproval,
+    WaitingUpgrade,
+    UnknownOutcome,
+    Completed,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedStep {
+    pub name: String,
+    pub evidence_digest: String,
+    pub verified_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingSideEffect {
+    pub kind: String,
+    pub target: String,
+    pub idempotency_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_value: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TaskCheckpoint {
+    pub task_id: String,
+    pub conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_turn_id: Option<String>,
+    pub state: TaskState,
+    pub goal: String,
+    pub workspace_root: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_commit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_worker_version: Option<String>,
+    #[serde(default)]
+    pub verified_steps: Vec<VerifiedStep>,
+    #[serde(default)]
+    pub pending_side_effects: Vec<PendingSideEffect>,
+    #[serde(default)]
+    pub remaining_acceptance: Vec<String>,
+    pub updated_at: u64,
+}
+
+/// 宿主只读核对后得出的客观现实快照与恢复建议。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryAudit {
+    pub task_id: String,
+    pub workspace_exists: bool,
+    pub git_head: Option<String>,
+    pub git_dirty: Option<bool>,
+    pub observed_worker_version: Option<String>,
+    pub unresolved_side_effects: Vec<PendingSideEffect>,
+    pub requires_human_confirmation: bool,
+    pub suggested_state: TaskState,
+    pub summary: String,
+}
+
+impl RecoveryAudit {
+    /// 生成供新 Turn 显式接续的只读事实摘要（明确指出原 Turn 已中断，不伪装原回合恢复）。
+    pub fn format_resume_prompt(&self, cp: &TaskCheckpoint) -> String {
+        format!(
+            "[Task Recovery Checkpoint]\n\
+             The previous turn was interrupted; this is a new turn resuming task `{}`.\n\
+             - Goal: {}\n\
+             - Observed workspace exists: {}, git HEAD: {}, dirty: {:?}\n\
+             - Observed worker version: {}\n\
+             - Verified steps: {}\n\
+             - Remaining acceptance: {}\n\
+             - Audit summary: {}",
+            cp.task_id,
+            cp.goal,
+            self.workspace_exists,
+            self.git_head.as_deref().unwrap_or("unknown"),
+            self.git_dirty,
+            self.observed_worker_version.as_deref().unwrap_or("unknown"),
+            cp.verified_steps
+                .iter()
+                .map(|s| s.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", "),
+            cp.remaining_acceptance.join("; "),
+            self.summary,
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TaskCheckpointStore {
+    dir: PathBuf,
+}
+
+impl TaskCheckpointStore {
+    pub fn new(state_dir: &Path) -> Self {
+        Self {
+            dir: state_dir.join("tasks"),
+        }
+    }
+
+    fn path_for(&self, task_id: &str) -> Result<PathBuf> {
+        ensure!(
+            !task_id.is_empty()
+                && task_id.len() <= 96
+                && task_id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+            "非法的 task_id: {task_id}"
+        );
+        Ok(self.dir.join(format!("{task_id}.json")))
+    }
+
+    pub fn save(&self, checkpoint: &mut TaskCheckpoint) -> Result<PathBuf> {
+        let path = self.path_for(&checkpoint.task_id)?;
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("创建检查点目录失败: {}", self.dir.display()))?;
+        checkpoint.updated_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let bytes = serde_json::to_vec_pretty(checkpoint)?;
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&tmp, &bytes)?;
+        fs::rename(&tmp, &path)?;
+        Ok(path)
+    }
+
+    pub fn load(&self, task_id: &str) -> Result<Option<TaskCheckpoint>> {
+        let path = self.path_for(task_id)?;
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&path)?;
+        Ok(Some(serde_json::from_str(&raw)?))
+    }
+
+    pub fn list_incomplete(&self) -> Vec<TaskCheckpoint> {
+        let Ok(rd) = fs::read_dir(&self.dir) else {
+            return Vec::new();
+        };
+        let mut items = Vec::new();
+        for entry in rd.flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            if let Ok(raw) = fs::read_to_string(&p)
+                && let Ok(cp) = serde_json::from_str::<TaskCheckpoint>(&raw)
+                && !matches!(cp.state, TaskState::Completed | TaskState::Failed)
+            {
+                items.push(cp);
+            }
+        }
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        items
+    }
+}
+
+/// 在中断后只读核查真实工作区、Git 提交、产物与当前 Worker 版本，再决定是否可继续或须人工确认。
+pub fn audit_checkpoint_after_interruption(
+    cp: &TaskCheckpoint,
+    observed_worker_version: Option<&str>,
+) -> RecoveryAudit {
+    let target_dir = cp.worktree_path.as_deref().unwrap_or(&cp.workspace_root);
+    let workspace_exists = target_dir.is_dir();
+
+    let (git_head, git_dirty) = if workspace_exists {
+        let head = Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(target_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty());
+        let dirty = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(target_dir)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+        (head, dirty)
+    } else {
+        (None, None)
+    };
+
+    let mut unresolved = Vec::new();
+    for se in &cp.pending_side_effects {
+        let verified = match se.kind.as_str() {
+            "upgrade" => se
+                .expected_value
+                .as_deref()
+                .is_some_and(|want| observed_worker_version == Some(want)),
+            "artifact" => Path::new(&se.target).is_file(),
+            _ => false,
+        };
+        if !verified {
+            unresolved.push(se.clone());
+        }
+    }
+
+    let (suggested_state, requires_human_confirmation, summary) = if !workspace_exists {
+        (
+            TaskState::UnknownOutcome,
+            true,
+            format!("工作目录不存在（{}），需人工确认", target_dir.display()),
+        )
+    } else if cp.state == TaskState::WaitingUpgrade {
+        match (&cp.target_worker_version, observed_worker_version) {
+            (Some(want), Some(actual)) if want == actual && unresolved.is_empty() => (
+                TaskState::Running,
+                false,
+                format!("Sheepcote Worker 已核对升级至 {actual}，可开启新 Turn 继续验收"),
+            ),
+            (Some(want), actual) => (
+                TaskState::WaitingUpgrade,
+                true,
+                format!(
+                    "等待 Sheepcote 升级至 {want}（当前实测版本：{:?}），请先完成升级或回滚",
+                    actual
+                ),
+            ),
+            (None, _) => (
+                TaskState::UnknownOutcome,
+                true,
+                "缺少目标升级版本记录，需人工核对".to_string(),
+            ),
+        }
+    } else if !unresolved.is_empty() || cp.state == TaskState::WaitingApproval {
+        (
+            TaskState::UnknownOutcome,
+            true,
+            format!(
+                "存在 {} 项未证实副作用或待审批操作，已暂停自动续跑，请人工核对实际文件后再继续",
+                unresolved.len()
+            ),
+        )
+    } else {
+        (
+            TaskState::Running,
+            false,
+            "已核对工作区状态，无未决副作用，可从已验证步骤开启新 Turn 继续".to_string(),
+        )
+    };
+
+    RecoveryAudit {
+        task_id: cp.task_id.clone(),
+        workspace_exists,
+        git_head,
+        git_dirty,
+        observed_worker_version: observed_worker_version.map(str::to_string),
+        unresolved_side_effects: unresolved,
+        requires_human_confirmation,
+        suggested_state,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn checkpoint_store_persists_and_audits_upgrade_and_unknown_side_effects() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-task-cp-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let store = TaskCheckpointStore::new(&dir.join("state"));
+
+        // 1) 未证实的文件写操作必须暂停人工确认
+        let mut cp1 = TaskCheckpoint {
+            task_id: "task-write-interrupt".into(),
+            conversation_id: "session-1".into(),
+            last_turn_id: Some("turn-1".into()),
+            state: TaskState::Running,
+            goal: "更新配置".into(),
+            workspace_root: ws.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: None,
+            verified_steps: vec![VerifiedStep {
+                name: "build".into(),
+                evidence_digest: "abc".into(),
+                verified_at: 1,
+            }],
+            pending_side_effects: vec![PendingSideEffect {
+                kind: "file_write".into(),
+                target: "src/main.rs".into(),
+                idempotency_key: "op-1".into(),
+                expected_value: None,
+            }],
+            remaining_acceptance: vec!["cargo test".into()],
+            updated_at: 0,
+        };
+        store.save(&mut cp1).unwrap();
+        let loaded = store.load("task-write-interrupt").unwrap().unwrap();
+        let audit1 = audit_checkpoint_after_interruption(&loaded, Some("0.2.3"));
+        assert_eq!(audit1.suggested_state, TaskState::UnknownOutcome);
+        assert!(audit1.requires_human_confirmation);
+        assert_eq!(audit1.unresolved_side_effects.len(), 1);
+
+        // 2) Sheepcote 升级前保存 WaitingUpgrade，升级后核对实际版本放行续接
+        let mut cp2 = TaskCheckpoint {
+            task_id: "task-upgrade".into(),
+            conversation_id: "session-2".into(),
+            last_turn_id: Some("turn-9".into()),
+            state: TaskState::WaitingUpgrade,
+            goal: "升级 Sheepcote 后复测".into(),
+            workspace_root: ws.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: Some("0.3.0".into()),
+            verified_steps: vec![],
+            pending_side_effects: vec![PendingSideEffect {
+                kind: "upgrade".into(),
+                target: "sheepcote".into(),
+                idempotency_key: "upg-0.3.0".into(),
+                expected_value: Some("0.3.0".into()),
+            }],
+            remaining_acceptance: vec!["verify reconnect".into()],
+            updated_at: 0,
+        };
+        store.save(&mut cp2).unwrap();
+
+        let audit_before = audit_checkpoint_after_interruption(&cp2, Some("0.2.3"));
+        assert_eq!(audit_before.suggested_state, TaskState::WaitingUpgrade);
+        assert!(audit_before.requires_human_confirmation);
+
+        let audit_after = audit_checkpoint_after_interruption(&cp2, Some("0.3.0"));
+        assert_eq!(audit_after.suggested_state, TaskState::Running);
+        assert!(!audit_after.requires_human_confirmation);
+        assert!(
+            audit_after
+                .format_resume_prompt(&cp2)
+                .contains("new turn resuming task")
+        );
+
+        assert_eq!(store.list_incomplete().len(), 2);
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

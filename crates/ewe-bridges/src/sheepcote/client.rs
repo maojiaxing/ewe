@@ -235,6 +235,9 @@ impl Sheepcote {
             }
             ResolvedConnectionMode::EmbeddedLocal => {
                 let generation = if allow_start {
+                    if self.is_embedded_user_stopped() {
+                        bail!("用户已主动停止本机嵌入式 Worker（不自动拉起）");
+                    }
                     let sup = self.get_or_init_embedded_supervisor().await?;
                     let res = sup.ensure_on_demand("worker").await?;
                     if !res.ready {
@@ -911,18 +914,72 @@ impl Sheepcote {
         self.handshake.lock().unwrap().clone()
     }
 
+    fn worker_intent_path(&self) -> PathBuf {
+        self.sheepcote_dir.join("worker_intent.json")
+    }
+
+    /// 检查用户是否曾显式主动停止嵌入式 Worker（防止 ewe 重启后违背用户意图擅自拉起）。
+    pub fn is_embedded_user_stopped(&self) -> bool {
+        let Ok(raw) = std::fs::read_to_string(self.worker_intent_path()) else {
+            return false;
+        };
+        serde_json::from_str::<Value>(&raw)
+            .ok()
+            .and_then(|v| v["intent"].as_str().map(|s| s == "user_stopped"))
+            .unwrap_or(false)
+    }
+
+    fn write_worker_intent(&self, intent: &str) {
+        let path = self.worker_intent_path();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let payload = json!({ "intent": intent });
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, payload.to_string()).is_ok() {
+            let _ = std::fs::rename(&tmp, &path);
+        }
+    }
+
     /// 只关闭本客户端的会话，不改变 Supervisor 的运行意图。
-    /// 用户显式确认停止嵌入式 Worker（发送校验后的 OS 优雅退出信号，不杀 Holder 中的 PTY）。
+    /// 用户显式确认停止嵌入式 Worker（发送校验后的 OS 优雅退出信号，不杀 Holder 中的 PTY），
+    /// 并持久化 `user_stopped` 意图，避免重启 ewe 后自动拉起。
     pub async fn stop_embedded_worker(&self) -> Result<bool> {
         if self.connection_mode() != Some(ResolvedConnectionMode::EmbeddedLocal) {
             bail!("当前不是嵌入式 Worker 模式，请使用 sheepcote worker stop");
         }
+        self.write_worker_intent("user_stopped");
         super::daemon::stop_embedded_service(
             &self.embedded_runtime_dir,
             "worker",
             Duration::from_secs(5),
         )
         .await
+    }
+
+    /// 用户显式确认更新并重启嵌入式 Worker：清除停机意图、优雅停止旧版 Worker（保留兼容 Holder PTY），
+    /// 按当前 ewe 版本重新拉起并等待就绪。
+    pub async fn update_embedded_worker(self: &Arc<Self>) -> Result<String> {
+        if self.connection_mode() != Some(ResolvedConnectionMode::EmbeddedLocal) {
+            bail!("当前不是嵌入式 Worker 模式，请使用 sheepcote 管理入口更新");
+        }
+        self.write_worker_intent("running");
+        if let Some(sess) = self.local_session.lock().unwrap().take() {
+            sess.close();
+        }
+        let _ = super::daemon::stop_embedded_service(
+            &self.embedded_runtime_dir,
+            "worker",
+            Duration::from_secs(10),
+        )
+        .await?;
+        let sup = self.get_or_init_embedded_supervisor().await?;
+        let res = sup.ensure_on_demand("worker").await?;
+        if !res.ready {
+            bail!("更新后的嵌入式 Worker 尚未就绪");
+        }
+        self.worker_update_available.store(false, Ordering::Release);
+        Ok(res.generation)
     }
 
     pub fn shutdown(&self) {

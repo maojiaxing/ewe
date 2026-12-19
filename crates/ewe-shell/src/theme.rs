@@ -227,6 +227,9 @@ pub struct SettingsConfig {
     pub ui_font: String,
     #[serde(default = "default_true")]
     pub copy_on_select: bool,
+    /// 启动时默认激活的布局名称（若缺省或不存在则自动回退 `main`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_layout: Option<String>,
     /// 对应 herdr `settings.json` 中的 `layouts.<layout_name>.<option_key>`
     #[serde(default)]
     pub layouts: HashMap<String, HashMap<String, serde_json::Value>>,
@@ -243,6 +246,7 @@ impl Default for SettingsConfig {
             line_height: default_line_height(),
             ui_font: default_ui_font(),
             copy_on_select: true,
+            default_layout: None,
             layouts: HashMap::new(),
         }
     }

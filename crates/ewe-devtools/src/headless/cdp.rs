@@ -128,7 +128,7 @@ impl Viewport {
 
 /// 裁剪截图参数（受最大边长与像素预算约束）。
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct ScreenshotClip {
+pub struct ScreenshotClip {
     pub x: f64,
     pub y: f64,
     pub width: f64,
@@ -166,7 +166,7 @@ impl ScreenshotClip {
 
 /// 已解码并校验过 PNG 头部的裁剪截图。
 #[derive(Clone, Debug)]
-pub(crate) struct Screenshot {
+pub struct Screenshot {
     pub png: Vec<u8>,
     pub width: u32,
     pub height: u32,
@@ -185,7 +185,7 @@ pub struct BrowserDiagnostic {
 
 /// 经由只读 CDP `DOM` / `CSS` 域直接读取的独立浏览器节点观测（不执行任何页面 JS）。
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DomNodeObservation {
+pub struct DomNodeObservation {
     pub match_count: usize,
     pub text: Option<String>,
     pub visible: bool,
@@ -200,7 +200,7 @@ pub struct FetchPolicy {
 }
 
 impl FetchPolicy {
-    pub(crate) fn loopback(port: u16, allowed_path_prefixes: Vec<String>) -> Self {
+    pub fn loopback(port: u16, allowed_path_prefixes: Vec<String>) -> Self {
         Self {
             allowed_port: port,
             allowed_path_prefixes,
@@ -964,10 +964,7 @@ impl CdpPage {
     }
 
     /// 按受限 `clip` 截取 PNG 并校验字节与分辨率上限。
-    pub(crate) async fn capture_screenshot(
-        &self,
-        clip: ScreenshotClip,
-    ) -> Result<Screenshot, CdpError> {
+    pub async fn capture_screenshot(&self, clip: ScreenshotClip) -> Result<Screenshot, CdpError> {
         let clip = clip.validate()?;
         let res = self
             .send_checked(
@@ -1015,10 +1012,7 @@ impl CdpPage {
     }
 
     /// 仅通过只读 CDP `DOM` / `CSS` 域查询固定 `[data-testid="..."]` 节点的文本与真实可见性（绝不执行 JS）。
-    pub(crate) async fn query_test_id(
-        &self,
-        test_id: &str,
-    ) -> Result<DomNodeObservation, CdpError> {
+    pub async fn query_test_id(&self, test_id: &str) -> Result<DomNodeObservation, CdpError> {
         if test_id.is_empty()
             || test_id.len() > 128
             || !test_id

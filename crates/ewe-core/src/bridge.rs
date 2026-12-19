@@ -31,6 +31,8 @@ pub enum AgentTurnState {
     Completed,
     Cancelled,
     Failed,
+    /// Worker 崩溃或离线历史不可得导致终态不明，需人工核对实际文件/产物，绝不自动重发。
+    Unknown,
 }
 
 /// 用户对 Agent 权限请求或运行中 Turn 的控制决策
