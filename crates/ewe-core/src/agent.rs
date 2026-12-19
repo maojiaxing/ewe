@@ -286,7 +286,7 @@ impl DevSessionPromptContext {
             "[DevTools Session]\n\
              Authorized ewe DevTools session (credentials are bound via the MCP session handle; never read human CLI token files or write directly to production config).\n\
              - Target: instanceId={} viewId={} blockId={} scope={}\n\
-             - Skill (read on demand): {}\n\
+             - Primary skill (read on demand): {} (sibling skills in same skills/ dir: mod-authoring, ui-spec, ui-inspect)\n\
              - SDK declarations (read-only): {}",
             self.instance_id,
             self.view_id,
@@ -4046,7 +4046,7 @@ mod tests {
                 block_id: "right-sidebar".into(),
                 scope: "inspect,draft,preview".into(),
                 sdk_path: PathBuf::from("/tmp/ewe/ewe.d.ts"),
-                skill_path: PathBuf::from("/tmp/ewe/skills/ewe-mod-development/SKILL.md"),
+                skill_path: PathBuf::from("/tmp/ewe/skills/mod-evolution/SKILL.md"),
             },
         );
         registry
@@ -4079,7 +4079,8 @@ mod tests {
         assert!(turn_prompts[1].contains("instanceId=01ARZ3NDEKTSV4RRFFQ69G5FAV"));
         assert!(turn_prompts[1].contains("viewId=01ARZ3NDEKTSV4RRFFQ69G5FAW"));
         assert!(turn_prompts[1].contains("/tmp/ewe/ewe.d.ts"));
-        assert!(turn_prompts[1].contains("/tmp/ewe/skills/ewe-mod-development/SKILL.md"));
+        assert!(turn_prompts[1].contains("/tmp/ewe/skills/mod-evolution/SKILL.md"));
+        assert!(turn_prompts[1].contains("mod-authoring, ui-spec, ui-inspect"));
         assert!(turn_prompts[1].ends_with("build stats mod"));
         assert!(!turn_prompts[2].contains("[DevTools Session]"));
     }

@@ -548,9 +548,36 @@ pub fn last_build_error() -> Option<String> {
         .clone()
 }
 
+/// 解析 Web 运行时默认安装目录：优先使用当前可执行文件同级 `nsh/` 目录；
+/// 若无法解析可执行文件路径，则回退到 `cache_dir/nsh-web/`。
+pub fn default_web_runtime_dir(cache_dir: &Path) -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("nsh")))
+        .unwrap_or_else(|| cache_dir.join("nsh-web"))
+}
+
+/// 选取自动构建 Web 运行时的输出目录：优先写入可执行文件同级 `nsh/`（若目录可写）；
+/// 若安装目录只读（如系统受保护目录），再回退到 `cache_dir/nsh-web/`。
+fn writable_web_runtime_dir(cache_dir: &Path) -> PathBuf {
+    if let Some(install_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("nsh")))
+    {
+        if fs::create_dir_all(&install_dir).is_ok() {
+            let probe = install_dir.join(format!(".ewe-write-probe-{}", std::process::id()));
+            if fs::write(&probe, b"").is_ok() {
+                let _ = fs::remove_file(&probe);
+                return install_dir;
+            }
+        }
+    }
+    cache_dir.join("nsh-web")
+}
+
 /// 判断是否需要自动构建/升级 Web WASM 运行时：
-/// - 若已存在可用运行时且（在源码工作区内）`manifest.json` 版本与 `Cargo.lock` 一致，则返回 `false`；
-/// - 否则若当前可定位到源码工作区，在后台自动触发构建并同步到 `cache_dir/nsh-web/`，完成后通过 `ready_tx` 广播通知浏览器自动刷新。
+/// - 若已存在可用运行时且（在源码工作区内）`manifest.json` 版本与 `Cargo.lock` 一致，则返回 `true`；
+/// - 否则若当前可定位到源码工作区，在后台自动触发构建并优先同步到可执行文件同级 `nsh/`（安装目录不可写时回退到 `cache_dir/nsh-web/`），完成后通过 `ready_tx` 广播通知浏览器自动刷新。
 pub fn ensure_web_runtime_auto(
     search_dirs: &[PathBuf],
     cache_dir: &Path,
@@ -608,7 +635,7 @@ pub fn ensure_web_runtime_auto(
             .lock()
             .unwrap() = None;
 
-        let out_dir = cache_dir.join("nsh-web");
+        let out_dir = writable_web_runtime_dir(cache_dir);
         log::info!(
             "[web-runtime] 未检测到就绪的 Web WASM 运行时，已自动启动后台构建 -> {}",
             out_dir.display()
@@ -730,5 +757,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         assert!(a_file.is_file());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_web_runtime_dir_prefers_exe_sibling_nsh() {
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let fallback_cache = std::env::temp_dir().join("ewe-fallback-cache-unused");
+        assert_eq!(default_web_runtime_dir(&fallback_cache), exe_dir.join("nsh"));
     }
 }

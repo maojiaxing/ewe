@@ -980,7 +980,8 @@ impl Service {
                         "blockId": block,
                         "scenario": ewe_shell::draft::SCENARIO,
                         "draftBlock": "right-sidebar",
-                        "skill": "ewe-mod-development",
+                        "skill": drafts::PRIMARY_SKILL,
+                        "skills": drafts::skill_names(),
                         "fixtures": ["two-sessions", "three-sessions", "empty-sessions", "theme-light", "theme-dark"],
                         "sdk": sdk,
                         "registeredHostMethods": ctx.registry.method_names(),
@@ -1010,7 +1011,7 @@ impl Service {
                     vec!["capture"]
                 };
                 json!({"platform":"web","methods":([METHODS,drafts::METHODS,preview::METHODS,verify::METHODS,activation::METHODS].concat()),"granted":granted,"blockId":block,
-                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":"right-sidebar","skill":"ewe-mod-development",
+                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":"right-sidebar","skill":drafts::PRIMARY_SKILL,"skills":drafts::skill_names(),
                 "fixtures":["two-sessions","three-sessions","empty-sessions","theme-light","theme-dark"],
                 "sdk":sdk,"registeredHostMethods":ctx.registry.method_names(),"modules":ctx.registry.module_names(),
                 "unsupported":unsupported})
@@ -1029,25 +1030,31 @@ impl Service {
 
     fn ensure_host_skill_file(&self) -> Result<std::path::PathBuf> {
         let skills_root = drafts::files::private_root(&self.ctx.state_dir, "skills")?;
-        let skill_dir = skills_root.join("ewe-mod-development");
-        if !skill_dir.exists() {
-            drafts::files::mkdir(&skill_dir)?;
-        }
-        let skill_path = skill_dir.join("SKILL.md");
-        let needs_write = match std::fs::read(&skill_path) {
-            Ok(existing) => existing != drafts::SKILL,
-            Err(_) => true,
-        };
-        if needs_write {
-            if skill_path.exists() {
-                #[cfg(windows)]
-                let _ = ipc::win::remove_readonly_file(&skill_path);
-                #[cfg(unix)]
-                let _ = std::fs::remove_file(&skill_path);
+        let mut primary_path = None;
+        for (name, content) in drafts::SKILLS {
+            let skill_dir = skills_root.join(name);
+            if !skill_dir.exists() {
+                drafts::files::mkdir(&skill_dir)?;
             }
-            drafts::files::write_new(&skill_path, drafts::SKILL, false)?;
+            let skill_path = skill_dir.join("SKILL.md");
+            let needs_write = match std::fs::read(&skill_path) {
+                Ok(existing) => existing != *content,
+                Err(_) => true,
+            };
+            if needs_write {
+                if skill_path.exists() {
+                    #[cfg(windows)]
+                    let _ = ipc::win::remove_readonly_file(&skill_path);
+                    #[cfg(unix)]
+                    let _ = std::fs::remove_file(&skill_path);
+                }
+                drafts::files::write_new(&skill_path, content, false)?;
+            }
+            if *name == drafts::PRIMARY_SKILL {
+                primary_path = Some(std::path::absolute(&skill_path).unwrap_or(skill_path));
+            }
         }
-        Ok(std::path::absolute(&skill_path).unwrap_or(skill_path))
+        primary_path.ok_or_else(|| anyhow::anyhow!("primary skill missing"))
     }
 
     fn resolve_readable_sdk_path(&self) -> Result<std::path::PathBuf> {
@@ -2725,6 +2732,14 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
     assert!(handle.handle_path.is_file());
     assert!(handle.skill_path.is_file());
     assert!(handle.sdk_path.is_file());
+    let skills_root = handle
+        .skill_path
+        .parent()
+        .and_then(|p| p.parent())
+        .expect("skills root directory");
+    for name in drafts::skill_names() {
+        assert!(skills_root.join(name).join("SKILL.md").is_file());
+    }
 
     let parsed = ipc::read_agent_handle(&handle.handle_path).unwrap();
     let agent_tok = parsed["token"].as_str().unwrap().to_owned();

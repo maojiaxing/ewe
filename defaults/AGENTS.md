@@ -11,15 +11,20 @@
 | 设置、搜索、命令面板 | `frame/settings/`、`frame/search/`、`frame/palette/` 的 `index.tsx` |
 | 布局、主题、默认设置、快捷键 | `layouts/main.json`、`themes/`、`settings.json`、`keys.json` |
 
+## 按需读取 Skill
+
+| 任务 | Skill |
+|---|---|
+| 选路（默认工作台 vs 独立扩展）、目录与 `mod.json` 权限 | [mod-authoring](../.agents/skills/mod-authoring/SKILL.md) |
+| 编写或评审 NSH + `ewe` SDK 界面代码（TSX、主题、响应式、`testID`） | [ui-spec](../.agents/skills/ui-spec/SKILL.md) |
+| 用真实证据观测与核验界面（`inspect`、诊断、夹具、`verify`、截图） | [ui-inspect](../.agents/skills/ui-inspect/SKILL.md) |
+| 仅用户明确要求独立扩展时：隔离草稿 → 预览 → 提案启用与复核 | [mod-evolution](../.agents/skills/mod-evolution/SKILL.md) |
+
 ## 确认目标与验证界面
 
 - 随应用提供的默认文件不一定是正在使用的副本。不要覆盖用户定制，也不要直接修改启动时重建的 Frame 副本或自动生成的 SDK 声明。
-- 若已启用 DevTools，由用户在本机确认配对并提供检查结果。多实例或多页面时明确选择目标，不读取或传递配对凭据。以 `ewe dev inspect --block chatbox --json` 为例，`mod.path` 是目标组件目录，`paths.config`、`paths.mods`、`paths.frame`、`paths.sdk` 分别指向配置、面板、框架界面和类型声明。
-- `layout.authored` 和 `layout.effective` 分别表示声明布局、应用交互状态后的布局；`layout.rendered` 来自页面回执。编译失败时旧界面可能仍在显示，核对 `latestAttempt`、`builtRevision` 和 `instance.mountedRevision`。
-- 在实际页面重现用户操作。右栏默认隐藏，需展开后验证；修改 Frame 时打开对应弹层。挂载成功不等于行为正确。
-
-## 独立扩展（按需）
-- 仅在明确要求独立扩展时使用 [ewe-mod-development](skills/ewe-mod-development/SKILL.md)：由用户在本机另行授权 `inspect,draft`，按 `draft create → check → draft status` 准备右栏统计 Mod。只在获准的 `workDir` 编辑，未隔离的 Agent 只提供补丁。`checked` 不是预览或上线，不得自动写入正式配置。
+- 若已启用 DevTools，已授权 Agent 会话使用 MCP 会话句柄（`ewe_dev_*`），人类终端按本机配对提供检查结果；多实例或多页面明确选择目标，不读取或传递配对凭据。
+- 具体观测与验收纪律（五类事实、三层布局、隔离预览夹具与 `unverified` 汇报）见 [ui-inspect](../.agents/skills/ui-inspect/SKILL.md)；独立扩展只在获准的 `workDir` 编辑，不得自动写入正式配置，见 [mod-evolution](../.agents/skills/mod-evolution/SKILL.md)。
 
 ## 目录规范
 - `layouts/<name>.json`：声明窗口树结构（`row`、`column`、`stack`、`block`）。
@@ -41,6 +46,7 @@ Mod 和 Frame 从 `ewe/ui` 导入 `View`、`Image`、`Animated`、`createMotion`
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
 - `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。
 - `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `sidebar`）。
+- `layout.resize` `{ "id": "<node-id>", "px": <number> }`：调整指定布局节点的像素宽/高度并持久化到交互状态（Web 外壳面板分隔条拖拽自动调用）。
 - `stack.select` `{ "stackId": "<stack-id>", "blockId": "<child-id>" }`：切换 `stack` 节点当前显示的页签。
 - `theme.toggle` `{}`：切换宿主亮/暗色主题并透传到所有活跃 Mod。
 - `frame.open` / `frame.close` `{ "screen": "search" | "palette" | "settings" }`：打开或关闭跨布局框架界面。

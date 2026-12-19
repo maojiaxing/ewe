@@ -243,6 +243,16 @@
         return true;
       }
 
+      function isElementHitTestable(el) {
+        if (!el || !isElementVisible(el)) return false;
+        const rect = el.getBoundingClientRect();
+        const cx = rect.left + rect.width / 2;
+        const cy = rect.top + rect.height / 2;
+        if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return false;
+        const hit = document.elementFromPoint(cx, cy);
+        return Boolean(hit && (hit === el || el.contains(hit)));
+      }
+
       function describeElement(el) {
         const rect = el.getBoundingClientRect();
         const tag = el.tagName.toLowerCase();
@@ -258,12 +268,15 @@
         const role =
           el.getAttribute("role") ||
           (tag === "button" ? "button" : tag === "input" || tag === "textarea" ? "textbox" : null);
+        const visible = isElementVisible(el);
+        const obscured = visible && !isElementHitTestable(el);
         return {
           testId: el.getAttribute("data-testid") || null,
           tag,
           role,
           text,
-          visible: isElementVisible(el),
+          visible,
+          obscured,
           enabled: !el.disabled && el.getAttribute("aria-disabled") !== "true",
           rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
         };
@@ -362,12 +375,40 @@
             return;
           }
           if (action === "click") {
+            if (!isElementHitTestable(el)) {
+              reply(true, { status: "failed", reason: "obscured" });
+              return;
+            }
+            const rect = el.getBoundingClientRect();
+            const evInit = {
+              bubbles: true,
+              cancelable: true,
+              composed: true,
+              button: 0,
+              buttons: 1,
+              clientX: rect.left + rect.width / 2,
+              clientY: rect.top + rect.height / 2,
+            };
+            if (typeof PointerEvent === "function") {
+              el.dispatchEvent(new PointerEvent("pointermove", { ...evInit, buttons: 0 }));
+              el.dispatchEvent(new PointerEvent("pointerdown", evInit));
+            }
+            el.dispatchEvent(new MouseEvent("mousemove", { ...evInit, buttons: 0 }));
+            el.dispatchEvent(new MouseEvent("mousedown", evInit));
             if (typeof el.focus === "function") el.focus();
+            if (typeof PointerEvent === "function") {
+              el.dispatchEvent(new PointerEvent("pointerup", { ...evInit, buttons: 0 }));
+            }
+            el.dispatchEvent(new MouseEvent("mouseup", { ...evInit, buttons: 0 }));
             el.click();
             reply(true, { status: "ok" });
             return;
           }
           if (action === "input") {
+            if (!isElementHitTestable(el)) {
+              reply(true, { status: "failed", reason: "obscured" });
+              return;
+            }
             const target =
               el.tagName === "INPUT" || el.tagName === "TEXTAREA"
                 ? el

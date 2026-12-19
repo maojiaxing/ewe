@@ -93,17 +93,20 @@ function ChatboxMod() {
                   color={store.inspectorOpen() ? colors.foreground : colors.muted}
                 />
               </Button>
-              <Button
-                variant="icon"
-                onPress={() =>
-                  host.call("v1.command.run", {
-                    name: "layout.toggle",
-                    args: { id: "right-sidebar" },
-                  })
-                }
-              >
-                <Icon name="panelRight" size={16} color={colors.muted} />
-              </Button>
+              <If when={store.rightSidebarHidden()}>
+                <Button
+                  variant="icon"
+                  testID="chatbox-open-right-sidebar"
+                  onPress={() =>
+                    host.call("v1.command.run", {
+                      name: "layout.toggle",
+                      args: { id: "right-sidebar" },
+                    })
+                  }
+                >
+                  <Icon name="panelRight" size={16} color={colors.muted} />
+                </Button>
+              </If>
             </View>
           </If>
         </View>

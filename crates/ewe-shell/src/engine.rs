@@ -34,6 +34,7 @@ pub struct ShellStateSnapshot {
     pub active_frame_screen: Option<String>,
     pub focused_pane_id: Option<String>,
     pub sidebar_hidden: bool,
+    pub right_sidebar_hidden: bool,
     pub layout_options: HashMap<String, Value>,
     pub has_click_state: bool,
     pub last_error: Option<String>,
@@ -382,6 +383,10 @@ impl ShellEngine {
             .effective_layout()
             .find_node_hidden("sidebar")
             .unwrap_or(false);
+        let right_sidebar_hidden = self
+            .effective_layout()
+            .find_node_hidden("right-sidebar")
+            .unwrap_or(true);
         ShellStateSnapshot {
             active_layout: self.active_layout_name.clone(),
             theme_name: resolved.name,
@@ -392,6 +397,7 @@ impl ShellEngine {
             active_frame_screen: self.active_frame_screen.clone(),
             focused_pane_id: self.focused_pane_id.clone(),
             sidebar_hidden,
+            right_sidebar_hidden,
             layout_options: self.active_option_values(),
             has_click_state,
             last_error: self.last_error.clone(),
@@ -519,6 +525,9 @@ impl ShellEngine {
                 if !px.is_finite() {
                     bail!("args.px 必须为有限数字");
                 }
+                self.active_layout()
+                    .find_node_hidden(&id)
+                    .with_context(|| format!("未找到节点 id: {id}"))?;
                 let authored_size = self.active_layout().find_node_size_px(&id);
                 let layout_name = self.active_layout_name.clone();
                 let clicks = self.click_states.entry(layout_name.clone()).or_default();
@@ -749,7 +758,8 @@ mod tests {
         assert!(state_dir.join("layouts").join("main.json").is_file());
         assert!(!config_dir.join("layouts").join(".state").exists());
 
-        // 折叠侧边栏应反映到 snapshot.sidebar_hidden
+        // 折叠侧边栏应反映到 snapshot.sidebar_hidden / right_sidebar_hidden
+        assert!(engine.snapshot().right_sidebar_hidden);
         engine
             .dispatch_command(CommandInvocation {
                 name: "layout.toggle".into(),
@@ -757,9 +767,88 @@ mod tests {
             })
             .unwrap();
         assert!(engine.snapshot().sidebar_hidden);
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.toggle".into(),
+                args: json!({ "id": "right-sidebar" }),
+            })
+            .unwrap();
+        assert!(!engine.snapshot().right_sidebar_hidden);
 
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&state_dir);
         let _ = fs::remove_dir_all(&frame_dir);
+    }
+
+    #[test]
+    fn layout_resize_validates_clamps_and_persists_pane_sizes() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-shell-resize-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = base.join("config");
+        let state_dir = base.join("state");
+        let frame_dir = base.join("frame");
+        let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        crate::paths::seed_config_from_defaults(&defaults, &config_dir).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let mut engine =
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
+        assert_eq!(engine.effective_layout().find_node_size_px("sidebar"), Some(250.0));
+        assert_eq!(
+            engine.effective_layout().find_node_size_px("right-sidebar"),
+            Some(280.0)
+        );
+
+        // 合法调整 sidebar 与 right-sidebar，小于 80px 时应钳位到 80px
+        let r1 = engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.resize".into(),
+                args: json!({ "id": "sidebar", "px": 320.0 }),
+            })
+            .unwrap();
+        assert_eq!(r1["px"], json!(320.0));
+        let r2 = engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.resize".into(),
+                args: json!({ "id": "right-sidebar", "px": 40.0 }),
+            })
+            .unwrap();
+        assert_eq!(r2["px"], json!(80.0));
+
+        assert_eq!(engine.effective_layout().find_node_size_px("sidebar"), Some(320.0));
+        assert_eq!(
+            engine.effective_layout().find_node_size_px("right-sidebar"),
+            Some(80.0)
+        );
+
+        // 未知节点必须拒绝，不污染状态
+        assert!(
+            engine
+                .dispatch_command(CommandInvocation {
+                    name: "layout.resize".into(),
+                    args: json!({ "id": "non-existent", "px": 300.0 }),
+                })
+                .is_err()
+        );
+
+        // 重新加载后调整后的宽度应保持持久化
+        let snapshots2 = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let reloaded =
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots2).unwrap();
+        assert_eq!(
+            reloaded.effective_layout().find_node_size_px("sidebar"),
+            Some(320.0)
+        );
+        assert_eq!(
+            reloaded.effective_layout().find_node_size_px("right-sidebar"),
+            Some(80.0)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

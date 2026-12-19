@@ -761,15 +761,14 @@ async fn serve_dev_preview_cmd(
 
 /// 统一的官方 `nsh-platform-web` 运行时资产查找目录优先级：
 /// 1. `--web-dir/nsh/`（开发覆盖）
-/// 2. XDG `cache_dir/nsh-web/`（`ewe web build-runtime` / `upgrade-runtime` 默认输出）
-/// 3. 可执行文件同级 `nsh/` 与 macOS `.app/Contents/Resources/nsh/`（Release 伴随分发）
-/// 4. 当前工作目录 `./assets/web/nsh/`（本地源码构建目录）
+/// 2. 可执行文件同级 `nsh/` 与 macOS `.app/Contents/Resources/nsh/`（默认安装目录 / Release 伴随分发）
+/// 3. 当前工作目录 `./assets/web/nsh/`（本地源码构建目录）
+/// 4. XDG `cache_dir/nsh-web/`（安装目录只读时的兼容回退）
 pub(crate) fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = web_dir {
         dirs.push(d.join("nsh"));
     }
-    dirs.push(cache_dir.join("nsh-web"));
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             dirs.push(bin_dir.join("nsh"));
@@ -779,6 +778,7 @@ pub(crate) fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) 
         }
     }
     dirs.push(PathBuf::from("assets/web/nsh"));
+    dirs.push(cache_dir.join("nsh-web"));
     dirs
 }
 

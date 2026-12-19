@@ -72,7 +72,7 @@
 | `crates/ewe-devtools/` | 独立 DevTools crate：通过 `runtime_hooks.rs` 与 `ewe-platform` 解耦，包含 `inspect_socket.rs`（本机 IPC 与对端校验）、`service.rs`（授权与分派）、`headless/{cdp,artifacts}.rs`、`preview.rs`、`drafts/{files}.rs`、`verify.rs`、`activation.rs`。仅原生宿主编译，不带入 wasm32 |
 | `crates/ewe-platform/src/web/`、`assets/web/` | 定向窗口消息、隔离预览、NSH 适配、观测回执、可信外壳确认入口 |
 | `crates/ewe-platform/src/desktop/` | 构建回执、主线程槽位生命周期、尺寸、原生预览和捕获；不把 `Rc<AppView>` 传给 Tokio 线程 |
-| `defaults/AGENTS.md`、`defaults/skills/ewe-mod-development/SKILL.md` | 精简规则、开发入口和按需读取的操作手册；功能以运行时协商为准 |
+| `defaults/AGENTS.md`、`.agents/skills/{mod-authoring,ui-spec,ui-inspect,mod-evolution}/SKILL.md` | 精简路由与按需读取的分层操作手册（仓库开发自动发现，编译期内嵌随发行版分发）；功能以运行时协商为准 |
 
 不新建常驻进程、数据库、通用消息总线或单独 Crate。先实现 Web 的具体路径，第二个平台接入时再提取真正共用的适配接口。
 
@@ -340,7 +340,7 @@ macOS 为候选创建独立 `AppView`、受限 `HostChannel`、临时存储和�
 
 ## 10. Agent、Skill 与开发者界面
 
-- `AGENTS.md` 保留架构、权限约束、开发入口与 Skill 索引。首个内置 `ewe-mod-development` Skill 描述 `inspect → draft create → check → preview open → verify → 用户决定 → inspect`，最多自动修复两轮；授权不足、基线冲突或同一错误重复出现时提前停止。修复策略是 Skill 策略，授权和隔离是宿主强制规则。
+- `AGENTS.md` 保留架构、权限约束、开发入口与 Skill 路由表。内置 Skill 拆分为 `mod-authoring`（选路与清单约束）、`ui-spec`（NSH + `ewe` SDK 编写规范）、`ui-inspect`（观测与证据验收）与 `mod-evolution`（独立扩展 `inspect → draft create → check → preview open → verify → 用户决定 → inspect` 闭环，最多自动修复两轮；授权不足、基线冲突或同一错误重复出现时提前停止）。修复策略是 Skill 策略，授权和隔离是宿主强制规则。
 - 当前 [Agent 提示词装配](../../crates/ewe-core/src/agent.rs) 汇总 Project、Bot 和用户消息。只在已授权开发会话提供短索引、实际可读的 Skill 与 SDK 路径及目标信息；不假设 ACP 自动读取 `defaults/`。安装时提供与宿主版本匹配的只读资源，不能覆盖用户项目的 `AGENTS.md`。不支持原生 Skill 发现时由文件工具按需读取。
 - 后续 MCP 仅适配相同的操作、错误和授权；不复制构建或验证逻辑。DevTools Frame 可提供 Runtime、Mods、Layout、Console、Preview、Tests 等只读视图，授权与确认仍由可信宿主处理。DevTools UI 损坏不能妨碍本机 CLI 诊断。
 

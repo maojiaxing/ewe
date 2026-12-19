@@ -71,6 +71,7 @@ export function resolveProfileModels(
 
 export function createChatboxStore() {
   const sidebarHidden = signal(false);
+  const rightSidebarHidden = signal(true);
   const inspectorOpen = signal(true);
 
   const conversationId = signal<string>((host.params?.conversationId as string) || "session-1");
@@ -314,6 +315,9 @@ export function createChatboxStore() {
       if (typeof shellState?.sidebar_hidden === "boolean") {
         setIfChanged(sidebarHidden, shellState.sidebar_hidden);
       }
+      if (typeof shellState?.right_sidebar_hidden === "boolean") {
+        setIfChanged(rightSidebarHidden, shellState.right_sidebar_hidden);
+      }
     } catch {}
     try {
       const list = await host.call<ProjectItem[]>("v1.projects.list", {});
@@ -335,6 +339,9 @@ export function createChatboxStore() {
   host.on("v1.state.changed", (s: any) => {
     if (typeof s?.sidebar_hidden === "boolean") {
       setIfChanged(sidebarHidden, s.sidebar_hidden);
+    }
+    if (typeof s?.right_sidebar_hidden === "boolean") {
+      setIfChanged(rightSidebarHidden, s.right_sidebar_hidden);
     }
   });
 
@@ -582,6 +589,7 @@ export function createChatboxStore() {
 
   return {
     sidebarHidden,
+    rightSidebarHidden,
     inspectorOpen,
     conversationId,
     title,

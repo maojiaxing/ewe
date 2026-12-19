@@ -2,7 +2,7 @@
 //! - `ewe [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
 //!   启动桌面宿主，并可同时在进程内开启 Web 服务供外部访问
 //! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-dir ./assets/web]`
-//!   以纯 Web 服务模式运行（缺少或升级 Web WASM 运行时时自动在后台构建并缓存到 XDG `cache_dir/nsh-web/`）
+//!   以纯 Web 服务模式运行（缺少或升级 Web WASM 运行时时自动在后台构建并同步到可执行文件同级 `nsh/` 目录）
 //! - `ewe web --dev-defaults [--defaults-dir ./defaults]` 直接热加载受信任的仓库源码，使用临时状态与示例数据
 //! - `ewe web build-runtime [--out-dir <dir>] [--debug]`
 //!   CI 发布打包专用入口：显式输出 `nsh.wasm.gz` 与官方浏览器 JS 到指定目录（如 `--out-dir ./assets/web/nsh`）
@@ -160,7 +160,9 @@ fn main() -> Result<()> {
                 .context("未找到工作区根目录（需包含 crates/ewe-platform/Cargo.toml），请通过 --workspace 指定")?;
             let out_dir = arg_value(&args, "--out-dir")
                 .map(PathBuf::from)
-                .unwrap_or_else(|| EwePaths::resolve().cache_dir.join("nsh-web"));
+                .unwrap_or_else(|| {
+                    ewe::web::runtime_builder::default_web_runtime_dir(&EwePaths::resolve().cache_dir)
+                });
             let release = !args.iter().any(|a| a == "--debug");
             let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
                 &ewe::web::runtime_builder::WebRuntimeBuildOptions {

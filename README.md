@@ -95,7 +95,7 @@ ewe dev draft status --draft D --json
 ewe dev draft discard --draft D --json
 ```
 
-- 创建返回 `workDir`、只读 `sdk` 和 [Skill](defaults/skills/ewe-mod-development/SKILL.md) 路径。模板只允许 `mod.json` 和 `index.tsx`，不支持安装包或外部资源。检查使用现有 Web 运行时文件，不自动触发运行时下载。
+- 创建返回 `workDir`、只读 `sdk` 和 [Skill](.agents/skills/mod-evolution/SKILL.md) 路径（编译期内嵌进可执行文件，运行时同目录落盘 `mod-authoring`、`ui-spec`、`ui-inspect`）。模板只允许 `mod.json` 和 `index.tsx`，不支持安装包或外部资源。检查使用现有 Web 运行时文件，不自动触发运行时下载。
 - `checked` 仅表示已生成隔离的源码、派生布局、权限与真实 bundle 快照，**未做 TS 类型检查、未运行、未发布**。检查失败返回 `failed` 和诊断（退出码 1）；输入、基线或候选变化后 `status` 报 `stale`（退出码 4）。每次新检查会清除上一次候选，成功才生成新 `revision`。布局基线变化需要重新创建草稿。
 - M3 预览能力当前标记为 `unsupported`，夹具接口尚未实现：同页 sandbox iframe 不能提供候选代码所需的网络、导航及 CPU / 内存隔离。真实 NSH + Chromium 的 M2 回归不是预览验收证据；不要将候选复制到正式 Mod 目录运行。
 - 同一授权中，创建、检查和丢弃按 `--operation-id` 去重。超时先查询状态，不要直接重放。页面重连、过期、撤销、重新配对或宿主退出后，旧草稿不自动接管；磁盘文件保留在 `<state>/devtools/drafts/` 和 `<cache>/devtools/candidates/`。如需通过 CLI 清理，请在授权仍有效时丢弃。

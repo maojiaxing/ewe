@@ -20,6 +20,19 @@
     .nsh-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     .nsh-slot { position: relative; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
     .nsh-slot iframe { width: 100%; height: 100%; border: 0; display: block; flex: 1; background: transparent; }
+    .nsh-resizer { position: relative; flex: 0 0 6px; z-index: 20; touch-action: none; user-select: none; }
+    .nsh-resizer.row { width: 6px; margin: 0 -3px; cursor: col-resize; }
+    .nsh-resizer.col { height: 6px; margin: -3px 0; cursor: row-resize; }
+    .nsh-resizer::after {
+      content: ""; position: absolute; border-radius: 999px; opacity: 0;
+      background: var(--resizer-accent, #d97757); transition: opacity 0.12s ease;
+    }
+    .nsh-resizer.row::after { top: 0; bottom: 0; left: 2px; width: 2px; }
+    .nsh-resizer.col::after { left: 0; right: 0; top: 2px; height: 2px; }
+    .nsh-resizer:hover::after, .nsh-resizer.dragging::after { opacity: 0.85; }
+    body.is-resizing-row, body.is-resizing-row * { cursor: col-resize !important; user-select: none !important; }
+    body.is-resizing-col, body.is-resizing-col * { cursor: row-resize !important; user-select: none !important; }
+    body.is-resizing-row iframe, body.is-resizing-col iframe { pointer-events: none !important; }
     .pane-header {
       display: flex; align-items: center; justify-content: space-between; padding: 0 10px;
       font-size: 11px; user-select: none; cursor: pointer; flex-shrink: 0;
@@ -420,12 +433,29 @@
     let hostReconnecting = false;
     let initialBootDone = false;
 
+    function isBootOverlayActive() {
+      const overlay = document.getElementById("boot-overlay");
+      return Boolean(overlay && !overlay.classList.contains("hidden"));
+    }
+
+    function isElementInteractiveInShell(el) {
+      if (!el || !el.isConnected || document.hidden || isBootOverlayActive()) return false;
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const cx = rect.left + rect.width / 2;
+      const cy = rect.top + rect.height / 2;
+      if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return false;
+      const hit = document.elementFromPoint(cx, cy);
+      return Boolean(hit && (hit === el || el.contains(hit)));
+    }
+
     function reportSlot(entry, state = entry.state) {
       const { instanceId: blockId, modName: modKey, iframe, loadId, revision } = entry;
       if (!devViewId || blockId.startsWith("frame:") || ws?.readyState !== WebSocket.OPEN) return;
       const rect = iframe.getBoundingClientRect();
       const { width, height } = rect;
       const visible = state !== "parked" && iframe.isConnected && !document.hidden &&
+        !isBootOverlayActive() &&
         width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
         rect.left < innerWidth && rect.top < innerHeight &&
         (iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
@@ -482,34 +512,35 @@
       const overlay = document.getElementById("boot-overlay");
       const labelEl = document.getElementById("boot-label");
       if (!overlay) return;
+      const wasHidden = overlay.classList.contains("hidden");
 
       if (runtimeBuilding) {
         labelEl.textContent = "Building";
         overlay.classList.remove("veil", "hidden");
-        return;
-      }
-
-      if (hostReconnecting) {
+      } else if (hostReconnecting) {
         labelEl.textContent = "Reconnecting";
         overlay.classList.toggle("veil", initialBootDone);
         overlay.classList.remove("hidden");
-        return;
-      }
-
-      if (!initialBootDone) {
-        const primaryEntries = Array.from(iframePool.entries())
-          .filter(([id]) => !id.startsWith("frame:"))
-          .map(([, entry]) => entry);
-        if (primaryEntries.length > 0 && primaryEntries.every((e) => e.state !== "loading")) {
-          initialBootDone = true;
+      } else {
+        if (!initialBootDone) {
+          const primaryEntries = Array.from(iframePool.entries())
+            .filter(([id]) => !id.startsWith("frame:"))
+            .map(([, entry]) => entry);
+          if (primaryEntries.length > 0 && primaryEntries.every((e) => e.state !== "loading")) {
+            initialBootDone = true;
+          }
+        }
+        if (initialBootDone) {
+          overlay.classList.add("hidden");
+        } else {
+          labelEl.textContent = "Loading";
+          overlay.classList.remove("veil", "hidden");
         }
       }
 
-      if (initialBootDone) {
-        overlay.classList.add("hidden");
-      } else {
-        labelEl.textContent = "Loading";
-        overlay.classList.remove("veil", "hidden");
+      if (overlay.classList.contains("hidden") !== wasHidden) {
+        reportSlots();
+        for (const p of previewPool.values()) reportPreview(p);
       }
     }
 
@@ -652,6 +683,121 @@
       reportSlot(iframePool.get(instanceId));
     }
 
+    function findNodeById(node, id) {
+      if (!node) return null;
+      if (node.id === id) return node;
+      for (const ch of node.children || []) {
+        const hit = findNodeById(ch, id);
+        if (hit) return hit;
+      }
+      return null;
+    }
+
+    function createResizer(dir, prevNode, nextNode) {
+      const isRow = dir === "row";
+      const prop = isRow ? "width" : "height";
+      const minPane = isRow ? 160 : 120;
+      const minFlex = isRow ? 240 : 160;
+      const handle = document.createElement("div");
+      handle.className = `nsh-resizer ${isRow ? "row" : "col"}`;
+      handle.setAttribute("role", "separator");
+      handle.setAttribute("aria-orientation", isRow ? "vertical" : "horizontal");
+      handle.dataset.resizerPrev = prevNode.id;
+      handle.dataset.resizerNext = nextNode.id;
+      if (prevNode.hidden || nextNode.hidden) handle.style.display = "none";
+
+      const getTargets = () => {
+        const root = store.effectiveLayout?.root;
+        const pNode = findNodeById(root, prevNode.id) || prevNode;
+        const nNode = findNodeById(root, nextNode.id) || nextNode;
+        return {
+          prevFixed: readSizePx(pNode) != null,
+          nextFixed: readSizePx(nNode) != null,
+        };
+      };
+
+      handle.addEventListener("dblclick", () => {
+        const authoredRoot = store.authoredLayout?.root;
+        const { prevFixed, nextFixed } = getTargets();
+        if (prevFixed) {
+          const authoredPx = readSizePx(findNodeById(authoredRoot, prevNode.id));
+          if (authoredPx != null) runCommand("layout.resize", { id: prevNode.id, px: Math.round(authoredPx) });
+        }
+        if (nextFixed) {
+          const authoredPx = readSizePx(findNodeById(authoredRoot, nextNode.id));
+          if (authoredPx != null) runCommand("layout.resize", { id: nextNode.id, px: Math.round(authoredPx) });
+        }
+      });
+
+      handle.addEventListener("pointerdown", (ev) => {
+        if (ev.button !== 0) return;
+        const container = handle.parentElement;
+        if (!container) return;
+        const prevEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(prevNode.id)}"]`);
+        const nextEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(nextNode.id)}"]`);
+        if (!prevEl || !nextEl) return;
+
+        const { prevFixed, nextFixed } = getTargets();
+        if (!prevFixed && !nextFixed) return;
+
+        ev.preventDefault();
+        handle.setPointerCapture(ev.pointerId);
+        handle.classList.add("dragging");
+        const bodyClass = isRow ? "is-resizing-row" : "is-resizing-col";
+        document.body.classList.add(bodyClass);
+
+        const startCoord = isRow ? ev.clientX : ev.clientY;
+        const startPrev = isRow ? prevEl.getBoundingClientRect().width : prevEl.getBoundingClientRect().height;
+        const startNext = isRow ? nextEl.getBoundingClientRect().width : nextEl.getBoundingClientRect().height;
+        const prevMin = Math.min(minPane, startPrev);
+        const nextMin = Math.min(minPane, startNext);
+
+        let curPrev = startPrev;
+        let curNext = startNext;
+        let moved = false;
+
+        const onMove = (moveEv) => {
+          const delta = (isRow ? moveEv.clientX : moveEv.clientY) - startCoord;
+          if (Math.abs(delta) > 0.5) moved = true;
+          if (prevFixed && !nextFixed) {
+            const maxPrev = Math.max(prevMin, startPrev + startNext - minFlex);
+            curPrev = Math.max(prevMin, Math.min(maxPrev, startPrev + delta));
+            prevEl.style[prop] = `${Math.round(curPrev)}px`;
+          } else if (!prevFixed && nextFixed) {
+            const maxNext = Math.max(nextMin, startNext + startPrev - minFlex);
+            curNext = Math.max(nextMin, Math.min(maxNext, startNext - delta));
+            nextEl.style[prop] = `${Math.round(curNext)}px`;
+          } else {
+            const total = startPrev + startNext;
+            curPrev = Math.max(prevMin, Math.min(total - nextMin, startPrev + delta));
+            curNext = total - curPrev;
+            prevEl.style[prop] = `${Math.round(curPrev)}px`;
+            nextEl.style[prop] = `${Math.round(curNext)}px`;
+          }
+        };
+
+        const finish = (endEv) => {
+          handle.removeEventListener("pointermove", onMove);
+          handle.removeEventListener("pointerup", finish);
+          handle.removeEventListener("pointercancel", finish);
+          if (handle.hasPointerCapture(endEv.pointerId)) {
+            handle.releasePointerCapture(endEv.pointerId);
+          }
+          handle.classList.remove("dragging");
+          document.body.classList.remove(bodyClass);
+          if (!moved) return;
+          if (prevFixed) runCommand("layout.resize", { id: prevNode.id, px: Math.round(curPrev) });
+          if (nextFixed) runCommand("layout.resize", { id: nextNode.id, px: Math.round(curNext) });
+        };
+
+        handle.addEventListener("pointermove", onMove);
+        handle.addEventListener("pointerup", finish);
+        handle.addEventListener("pointercancel", finish);
+      });
+
+      return handle;
+    }
+
     function renderNode(node, parentDir, tokens, parentPaneFrame = null) {
       if (!node) return null;
       const pxSize = readSizePx(node);
@@ -668,9 +814,16 @@
         if (node.padding) div.style.padding = `${node.padding}px`;
         if (node.background) div.style.background = resolveColor(tokens, node.background);
         const childPf = node.pane || parentPaneFrame;
-        for (const ch of node.children || []) {
+        const children = node.children || [];
+        let prevChild = null;
+        for (const ch of children) {
           const childEl = renderNode(ch, node.type, tokens, childPf);
-          if (childEl) div.appendChild(childEl);
+          if (!childEl) continue;
+          if (prevChild && (readSizePx(prevChild) != null || readSizePx(ch) != null)) {
+            div.appendChild(createResizer(node.type, prevChild, ch));
+          }
+          div.appendChild(childEl);
+          prevChild = ch;
         }
         return div;
       }
@@ -752,8 +905,19 @@
         }
       }
       const nextDir = node.type === "row" ? "row" : "column";
-      for (const ch of node.children || []) {
-        syncLayoutNodesInPlace(container, ch, nextDir, tokens);
+      const children = node.children || [];
+      for (let i = 0; i < children.length; i++) {
+        syncLayoutNodesInPlace(container, children[i], nextDir, tokens);
+        if (i > 0 && el) {
+          const prev = children[i - 1];
+          const curr = children[i];
+          const resizer = el.querySelector(
+            `:scope > .nsh-resizer[data-resizer-prev="${CSS.escape(prev.id)}"][data-resizer-next="${CSS.escape(curr.id)}"]`
+          );
+          if (resizer) {
+            resizer.style.display = (prev.hidden || curr.hidden) ? "none" : "block";
+          }
+        }
       }
     }
 
@@ -762,6 +926,7 @@
       document.documentElement.style.background = tokens.background;
       document.body.style.background = tokens.background;
       document.body.style.color = tokens.foreground;
+      if (tokens.accent) document.documentElement.style.setProperty("--resizer-accent", tokens.accent);
       const box = document.getElementById("frame-box");
       if (box) box.style.border = `1px solid ${tokens.border}`;
       const bootOverlay = document.getElementById("boot-overlay");
@@ -893,6 +1058,7 @@
       const rect = entry.iframe.getBoundingClientRect();
       const { width, height } = rect;
       const visible = entry.state !== "closed" && entry.iframe.isConnected && !document.hidden &&
+        !isBootOverlayActive() &&
         width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
         rect.left < innerWidth && rect.top < innerHeight &&
         (entry.iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
@@ -1057,6 +1223,17 @@
         return;
       }
       reportPreview(entry);
+      if ((msg.action === "click" || msg.action === "input" || msg.action === "scroll") &&
+          !isElementInteractiveInShell(entry.iframe)) {
+        sendPreviewUiReply({
+          requestId: msg.requestId,
+          previewId: entry.previewId,
+          loadId: entry.loadId,
+          ok: true,
+          result: { status: "failed", reason: "obscured" },
+        });
+        return;
+      }
       entry.pendingUi.add(msg.requestId);
       entry.iframe.contentWindow.postMessage(
         {

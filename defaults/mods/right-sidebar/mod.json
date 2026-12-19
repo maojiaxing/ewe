@@ -6,7 +6,8 @@
   "entry": "index.tsx",
   "capabilities": {
     "host": [
-      "v1.theme.get"
+      "v1.theme.get",
+      "v1.command.run"
     ]
   }
 }

@@ -192,6 +192,10 @@ fn active_preview_for_ui(
     Ok(info)
 }
 
+fn is_retryable_interact_reason(reason: Option<&str>) -> bool {
+    matches!(reason, Some("obscured" | "not_visible" | "not_found"))
+}
+
 fn combine_query_result(info: &PreviewInfo, test_id: &str, raw: Value) -> Value {
     let count = raw["matchCount"].as_u64().unwrap_or(0);
     if count == 0 {
@@ -222,9 +226,15 @@ fn combine_query_result(info: &PreviewInfo, test_id: &str, raw: Value) -> Value 
     }
     let mut node = raw["node"].clone();
     let frame_visible = node["visible"].as_bool().unwrap_or(false);
+    let frame_obscured = node["obscured"].as_bool().unwrap_or(false);
+    let enabled = node["enabled"].as_bool().unwrap_or(false);
     let combined_visible = info.visible && frame_visible;
+    let combined_obscured = frame_obscured || (frame_visible && !info.visible);
+    let interactive = combined_visible && enabled && !combined_obscured;
     if let Some(obj) = node.as_object_mut() {
         obj.insert("visible".into(), json!(combined_visible));
+        obj.insert("obscured".into(), json!(combined_obscured));
+        obj.insert("interactive".into(), json!(interactive));
     }
     json!({
         "status": "ok",
@@ -461,7 +471,10 @@ impl Service {
                 .get("state")
                 .map_or(Some("visible"), Value::as_str)
                 .ok_or("invalid_params")?;
-            if !matches!(target_state, "visible" | "hidden" | "enabled" | "text") {
+            if !matches!(
+                target_state,
+                "visible" | "hidden" | "enabled" | "interactive" | "text"
+            ) {
                 return Err("invalid_params");
             }
             let expected_text = match p.get("expectedText") {
@@ -545,6 +558,10 @@ impl Service {
                             && res["node"]["visible"].as_bool() == Some(true)
                             && res["node"]["enabled"].as_bool() == Some(true)
                     }
+                    "interactive" => {
+                        res["status"] == "ok"
+                            && res["node"]["interactive"].as_bool() == Some(true)
+                    }
                     "text" => {
                         res["status"] == "ok"
                             && res["node"]["visible"].as_bool() == Some(true)
@@ -597,33 +614,81 @@ impl Service {
             };
             action_params["deltaY"] = json!(delta_y);
         }
-
-        let raw = self
-            .previews
-            .request_ui(
-                view,
-                preview_id,
-                info.load_id,
-                action,
-                action_params,
-                UI_RPC_TIMEOUT,
-            )
-            .await?;
-        let after = active_preview_for_ui(self, workspace, view, preview_id)?;
-        if after.load_id != info.load_id || after.revision != info.revision {
-            return Err("stale");
+        let interact_wait_ms = match p.get("timeoutMs") {
+            None => 2000u64,
+            Some(v) => v
+                .as_u64()
+                .filter(|&ms| (100..=10_000).contains(&ms))
+                .ok_or("invalid_params")?,
+        };
+        let deadline = Instant::now() + Duration::from_millis(interact_wait_ms);
+        loop {
+            let cur = active_preview_for_ui(self, workspace, view, preview_id)?;
+            if cur.load_id != info.load_id || cur.revision != info.revision {
+                return Err("stale");
+            }
+            if cur.state != "mounted" {
+                return Err("target_unavailable");
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if !cur.visible {
+                if remaining.is_zero() {
+                    return Ok(json!({
+                        "status": "failed",
+                        "reason": "obscured",
+                        "previewId": cur.preview_id,
+                        "revision": cur.revision,
+                        "loadId": cur.load_id,
+                        "action": action,
+                        "testId": test_id,
+                        "evidenceSource": "frame_dom",
+                    }));
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+                continue;
+            }
+            let raw = self
+                .previews
+                .request_ui(
+                    view,
+                    preview_id,
+                    info.load_id,
+                    action,
+                    action_params.clone(),
+                    remaining.max(POLL_INTERVAL).min(UI_RPC_TIMEOUT),
+                )
+                .await?;
+            let after = active_preview_for_ui(self, workspace, view, preview_id)?;
+            if after.load_id != info.load_id || after.revision != info.revision {
+                return Err("stale");
+            }
+            if raw["status"] == "ok" {
+                return Ok(json!({
+                    "status": "ok",
+                    "reason": Value::Null,
+                    "previewId": after.preview_id,
+                    "revision": after.revision,
+                    "loadId": after.load_id,
+                    "action": action,
+                    "testId": test_id,
+                    "evidenceSource": "frame_dom",
+                }));
+            }
+            let reason = raw.get("reason").and_then(Value::as_str);
+            if !is_retryable_interact_reason(reason) || Instant::now() >= deadline {
+                return Ok(json!({
+                    "status": "failed",
+                    "reason": raw.get("reason").cloned().unwrap_or(Value::Null),
+                    "previewId": after.preview_id,
+                    "revision": after.revision,
+                    "loadId": after.load_id,
+                    "action": action,
+                    "testId": test_id,
+                    "evidenceSource": "frame_dom",
+                }));
+            }
+            tokio::time::sleep(POLL_INTERVAL).await;
         }
-        let ok = raw["status"] == "ok";
-        Ok(json!({
-            "status": if ok { "ok" } else { "failed" },
-            "reason": raw.get("reason").cloned().unwrap_or(Value::Null),
-            "previewId": after.preview_id,
-            "revision": after.revision,
-            "loadId": after.load_id,
-            "action": action,
-            "testId": test_id,
-            "evidenceSource": "frame_dom",
-        }))
     }
 
     async fn ui_capture(
@@ -1782,10 +1847,38 @@ mod tests {
         let hidden_host = combine_query_result(
             &info,
             "session-count",
-            json!({"matchCount": 1, "node": {"testId":"session-count","text":"会话 2","visible":true,"enabled":true}}),
+            json!({"matchCount": 1, "node": {"testId":"session-count","text":"会话 2","visible":true,"obscured":false,"enabled":true}}),
         );
         assert_eq!(hidden_host["status"], "ok");
         assert_eq!(hidden_host["node"]["visible"], false);
+        assert_eq!(hidden_host["node"]["obscured"], true);
+        assert_eq!(hidden_host["node"]["interactive"], false);
+
+        let visible_info = PreviewInfo {
+            visible: true,
+            ..info.clone()
+        };
+        let obscured_in_frame = combine_query_result(
+            &visible_info,
+            "session-count",
+            json!({"matchCount": 1, "node": {"testId":"session-count","text":"会话 2","visible":true,"obscured":true,"enabled":true}}),
+        );
+        assert_eq!(obscured_in_frame["node"]["visible"], true);
+        assert_eq!(obscured_in_frame["node"]["obscured"], true);
+        assert_eq!(obscured_in_frame["node"]["interactive"], false);
+
+        let interactive_ok = combine_query_result(
+            &visible_info,
+            "session-count",
+            json!({"matchCount": 1, "node": {"testId":"session-count","text":"会话 2","visible":true,"obscured":false,"enabled":true}}),
+        );
+        assert_eq!(interactive_ok["node"]["interactive"], true);
+
+        assert!(is_retryable_interact_reason(Some("obscured")));
+        assert!(is_retryable_interact_reason(Some("not_visible")));
+        assert!(is_retryable_interact_reason(Some("not_found")));
+        assert!(!is_retryable_interact_reason(Some("disabled")));
+        assert!(!is_retryable_interact_reason(Some("duplicate_test_id")));
 
         let dup = combine_query_result(&info, "session-count", json!({"matchCount": 2}));
         assert_eq!(dup["status"], "failed");

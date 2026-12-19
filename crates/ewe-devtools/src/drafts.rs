@@ -22,8 +22,29 @@ use std::{
 };
 use ulid::Ulid;
 
-pub(crate) const SKILL: &[u8] =
-    include_bytes!("../../../defaults/skills/ewe-mod-development/SKILL.md");
+pub(crate) const PRIMARY_SKILL: &str = "mod-evolution";
+pub(crate) const SKILLS: &[(&str, &[u8])] = &[
+    (
+        "mod-evolution",
+        include_bytes!("../../../.agents/skills/mod-evolution/SKILL.md"),
+    ),
+    (
+        "mod-authoring",
+        include_bytes!("../../../.agents/skills/mod-authoring/SKILL.md"),
+    ),
+    (
+        "ui-spec",
+        include_bytes!("../../../.agents/skills/ui-spec/SKILL.md"),
+    ),
+    (
+        "ui-inspect",
+        include_bytes!("../../../.agents/skills/ui-inspect/SKILL.md"),
+    ),
+];
+
+pub(crate) fn skill_names() -> Vec<&'static str> {
+    SKILLS.iter().map(|(name, _)| *name).collect()
+}
 pub(super) const SLOT: &str = "right-sidebar";
 pub(super) const METHODS: &[&str] = &[
     "dev.draft.create",
@@ -404,10 +425,11 @@ impl Draft {
         let root = files::private_root(&base.state, "drafts")?;
         let tree = Tree::new(root.join(id))?;
         let work = tree.path.join("work").join(name);
-        let skill = tree.path.join("SKILL.md");
+        let skills_root = tree.path.join("skills");
+        let skill = skills_root.join(PRIMARY_SKILL).join("SKILL.md");
         let sdk_path = tree.path.join("ewe.d.ts");
         let meta = json!({"draftId":id,"viewId":view,"blockId":SLOT,"modKey":name,"workDir":work,
-            "baseDigest":base.digest,"scenario":draft::SCENARIO,"skill":skill,"sdk":sdk_path});
+            "baseDigest":base.digest,"scenario":draft::SCENARIO,"skill":skill,"skills":skill_names(),"sdk":sdk_path});
         let write = || -> Result<()> {
             files::mkdir(&tree.path.join("work"))?;
             files::mkdir(&work)?;
@@ -415,7 +437,12 @@ impl Draft {
                 write_new(&work.join(file), &data, true)?;
             }
             write_new(&sdk_path, sdk::ewe_type_declarations().as_bytes(), false)?;
-            write_new(&skill, SKILL, false)?;
+            files::mkdir(&skills_root)?;
+            for (skill_name, content) in SKILLS {
+                let dir = skills_root.join(skill_name);
+                files::mkdir(&dir)?;
+                write_new(&dir.join("SKILL.md"), content, false)?;
+            }
             write_new(
                 &tree.path.join("meta.json"),
                 &serde_json::to_vec(&meta)?,
