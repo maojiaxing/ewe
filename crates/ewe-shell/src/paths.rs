@@ -11,6 +11,8 @@
 //!   可随时清理重建的派生缓存（`packages/` 本地编译打包的 Mod 产物）。
 
 use anyhow::{Context, Result};
+use ewe_core::copy_store::write_atomic;
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -142,9 +144,10 @@ where
     env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
-/// 将只读的出厂默认配置目录（如 `./defaults`）中的基础配置种子复制到用户 XDG `config_dir`：
+/// 将只读的出厂默认配置目录（如 `./defaults`）中的基础配置同步到用户 XDG `config_dir`：
 /// - 绝不修改 `shipped_dir`；
-/// - 保留用户自定义的 `settings.json` / `keys.json` / `layouts/*.json` / `themes/*.json`；
+/// - 缺失文件自动补齐；已被用户修改的文件保持不动；
+/// - 未被用户修改（与 `.shipped-config.json` 中上次下发指纹一致）的官方配置自动静默升级为新版；
 /// - 若检测到旧版实验性 Demo 遗留配置（引用已移除的 `tabbar`/`statusbar`/`workspace`/`inspector`/`focus`），自动平滑升级为新版默认配置。
 pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Result<()> {
     fs::create_dir_all(config_dir)?;
@@ -153,39 +156,31 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
         return Ok(());
     }
 
-    let settings_src = shipped_dir.join("settings.json");
-    let settings_dst = config_dir.join("settings.json");
-    if settings_src.is_file() {
-        if !settings_dst.exists() || is_legacy_demo_settings(&settings_dst) {
-            if settings_dst.exists() {
-                log::info!("[config-migrate] 检测到旧版实验性 settings.json，已升级为新版默认配置");
-            }
-            fs::copy(&settings_src, &settings_dst).with_context(|| {
-                format!(
-                    "初始化默认配置文件失败: {} -> {}",
-                    settings_src.display(),
-                    settings_dst.display()
-                )
-            })?;
-        }
-    }
+    let manifest_path = config_dir.join(".shipped-config.json");
+    let prev_manifest: BTreeMap<String, String> = fs::read_to_string(&manifest_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    let mut next_manifest = BTreeMap::new();
 
-    let keys_src = shipped_dir.join("keys.json");
-    let keys_dst = config_dir.join("keys.json");
-    if keys_src.is_file() {
-        if !keys_dst.exists() || is_legacy_demo_keys(&keys_dst) {
-            if keys_dst.exists() {
-                log::info!("[config-migrate] 检测到旧版实验性 keys.json，已升级为新版快捷键配置");
-            }
-            fs::copy(&keys_src, &keys_dst).with_context(|| {
-                format!(
-                    "初始化默认配置文件失败: {} -> {}",
-                    keys_src.display(),
-                    keys_dst.display()
-                )
-            })?;
-        }
-    }
+    sync_config_file(
+        "settings.json",
+        &shipped_dir.join("settings.json"),
+        &config_dir.join("settings.json"),
+        &prev_manifest,
+        &mut next_manifest,
+        is_legacy_demo_settings,
+        "[config-migrate] 检测到旧版实验性 settings.json，已升级为新版默认配置",
+    )?;
+    sync_config_file(
+        "keys.json",
+        &shipped_dir.join("keys.json"),
+        &config_dir.join("keys.json"),
+        &prev_manifest,
+        &mut next_manifest,
+        is_legacy_demo_keys,
+        "[config-migrate] 检测到旧版实验性 keys.json，已升级为新版快捷键配置",
+    )?;
 
     for sub in ["layouts", "themes"] {
         let src_dir = shipped_dir.join(sub);
@@ -199,26 +194,92 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
             migrate_legacy_demo_layouts(&src_dir, &dst_dir)?;
         }
 
-        if has_json_files(&dst_dir)? {
-            continue;
-        }
         for entry in fs::read_dir(&src_dir)? {
             let path = entry?.path();
-            if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-                if let Some(name) = path.file_name() {
-                    let dst = dst_dir.join(name);
-                    if !dst.exists() {
-                        fs::copy(&path, &dst).with_context(|| {
-                            format!(
-                                "初始化默认目录失败: {} -> {}",
-                                path.display(),
-                                dst.display()
-                            )
-                        })?;
-                    }
-                }
+            if path.is_file()
+                && path.extension().and_then(|s| s.to_str()) == Some("json")
+                && let Some(name) = path.file_name().and_then(|s| s.to_str())
+            {
+                let key = format!("{sub}/{name}");
+                let dst = dst_dir.join(name);
+                sync_config_file(
+                    &key,
+                    &path,
+                    &dst,
+                    &prev_manifest,
+                    &mut next_manifest,
+                    |_| false,
+                    "",
+                )?;
             }
         }
+    }
+
+    if !next_manifest.is_empty() && next_manifest != prev_manifest {
+        let bytes = serde_json::to_vec_pretty(&next_manifest)?;
+        write_atomic(&manifest_path, &bytes)?;
+    }
+
+    Ok(())
+}
+
+fn fnv1a_hex(bytes: &[u8]) -> String {
+    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    let mut hash = OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(PRIME);
+    }
+    format!("{hash:016x}")
+}
+
+fn sync_config_file(
+    key: &str,
+    src: &Path,
+    dst: &Path,
+    prev_manifest: &BTreeMap<String, String>,
+    next_manifest: &mut BTreeMap<String, String>,
+    is_legacy: fn(&Path) -> bool,
+    legacy_msg: &str,
+) -> Result<()> {
+    if !src.is_file() {
+        return Ok(());
+    }
+    let src_bytes = fs::read(src)
+        .with_context(|| format!("读取默认配置文件失败: {}", src.display()))?;
+    let shipped_fp = fnv1a_hex(&src_bytes);
+
+    let should_write = if !dst.exists() {
+        true
+    } else if is_legacy(dst) {
+        if !legacy_msg.is_empty() {
+            log::info!("{legacy_msg}");
+        }
+        true
+    } else if let Some(prev_fp) = prev_manifest.get(key) {
+        let local_fp = fs::read(dst).map(|b| fnv1a_hex(&b)).ok();
+        local_fp.as_deref() == Some(prev_fp.as_str()) && *prev_fp != shipped_fp
+    } else {
+        false
+    };
+
+    if should_write {
+        fs::write(dst, &src_bytes).with_context(|| {
+            format!(
+                "同步默认配置文件失败: {} -> {}",
+                src.display(),
+                dst.display()
+            )
+        })?;
+        if dst.exists() && prev_manifest.contains_key(key) {
+            log::info!("[config-sync] 已静默升级官方默认配置 `{key}`");
+        }
+        next_manifest.insert(key.to_string(), shipped_fp);
+    } else if let Some(prev_fp) = prev_manifest.get(key) {
+        next_manifest.insert(key.to_string(), prev_fp.clone());
+    } else if fs::read(dst).is_ok_and(|b| fnv1a_hex(&b) == shipped_fp) {
+        next_manifest.insert(key.to_string(), shipped_fp);
     }
 
     Ok(())
@@ -310,19 +371,6 @@ fn is_legacy_demo_settings(path: &Path) -> bool {
         .is_some();
     let has_demo_density = layouts.get("main").and_then(|v| v.get("density")).is_some();
     has_demo_focus && has_demo_density
-}
-
-fn has_json_files(dir: &Path) -> Result<bool> {
-    if !dir.is_dir() {
-        return Ok(false);
-    }
-    for entry in fs::read_dir(dir)? {
-        let path = entry?.path();
-        if path.is_file() && path.extension().and_then(|s| s.to_str()) == Some("json") {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 #[cfg(test)]
@@ -498,6 +546,52 @@ mod tests {
                 .contains("\"chatbox\"")
         );
         assert!(!config.join("layouts/focus.json").exists());
+
+        let _ = fs::remove_dir_all(&shipped);
+        let _ = fs::remove_dir_all(&config);
+    }
+
+    #[test]
+    fn upgrades_unmodified_defaults_and_seeds_new_files_while_preserving_edits() {
+        let shipped = temp_dir("ewe-shipped-sync");
+        let config = temp_dir("ewe-config-sync");
+
+        fs::create_dir_all(shipped.join("layouts")).unwrap();
+        fs::create_dir_all(shipped.join("themes")).unwrap();
+        fs::write(shipped.join("settings.json"), r#"{"appearance":"light"}"#).unwrap();
+        fs::write(shipped.join("keys.json"), r#"{"global":{"a":["x",{}]}}"#).unwrap();
+        fs::write(shipped.join("layouts/main.json"), r#"{"name":"main","v":1}"#).unwrap();
+        fs::write(shipped.join("themes/light.json"), r#"{"v":1}"#).unwrap();
+
+        seed_config_from_defaults(&shipped, &config).unwrap();
+
+        // 用户修改 settings.json，保留 layouts/main.json 与 themes/light.json 未修改
+        fs::write(config.join("settings.json"), r#"{"appearance":"custom"}"#).unwrap();
+
+        // 仓库更新 defaults 并新增一个主题文件
+        fs::write(shipped.join("settings.json"), r#"{"appearance":"dark"}"#).unwrap();
+        fs::write(shipped.join("layouts/main.json"), r#"{"name":"main","v":2}"#).unwrap();
+        fs::write(shipped.join("themes/light.json"), r#"{"v":2}"#).unwrap();
+        fs::write(shipped.join("themes/night.json"), r#"{"v":1}"#).unwrap();
+
+        seed_config_from_defaults(&shipped, &config).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(config.join("settings.json")).unwrap(),
+            r#"{"appearance":"custom"}"#
+        );
+        assert_eq!(
+            fs::read_to_string(config.join("layouts/main.json")).unwrap(),
+            r#"{"name":"main","v":2}"#
+        );
+        assert_eq!(
+            fs::read_to_string(config.join("themes/light.json")).unwrap(),
+            r#"{"v":2}"#
+        );
+        assert_eq!(
+            fs::read_to_string(config.join("themes/night.json")).unwrap(),
+            r#"{"v":1}"#
+        );
 
         let _ = fs::remove_dir_all(&shipped);
         let _ = fs::remove_dir_all(&config);

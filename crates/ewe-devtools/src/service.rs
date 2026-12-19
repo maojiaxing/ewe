@@ -3,7 +3,7 @@
 use crate::{
     activation, drafts,
     headless::cdp,
-    inspect_socket as ipc, preview,
+    inspect_socket as ipc, preview, preview_worker,
     runtime_hooks::{DevContext, ModBuildHook, WebRuntimeHook},
     verify,
 };
@@ -135,6 +135,7 @@ pub(crate) struct Service {
     pub(crate) web_mods: Mutex<Option<Arc<dyn ModBuildHook>>>,
     pub(crate) web_runtime: Mutex<Option<Arc<dyn WebRuntimeHook>>>,
     pub(crate) web_addr: Mutex<Option<std::net::SocketAddr>>,
+    pub(crate) preview_worker: Mutex<Option<Arc<preview_worker::PreviewWorkerManager>>>,
     pub(crate) desktop_mods: Mutex<Option<Arc<dyn ModBuildHook>>>,
     pub(crate) control: Mutex<Control>,
 }
@@ -151,6 +152,7 @@ impl Drop for Server {
     fn drop(&mut self) {
         self.service.revoke_all_grants();
         self.previews.close_all();
+        self.service.shutdown_preview_worker();
         self.cdp.shutdown_sync();
         self.task.abort();
     }
@@ -182,6 +184,28 @@ impl SharedDevTools {
         if public.is_some() {
             *self.service.public.lock().unwrap() = public;
         }
+    }
+
+    /// 挂载按需启动的独立预览子进程管理器（`ewe _dev-preview`），使桌面宿主平时不开启任何 Web 端口。
+    pub fn attach_preview_worker(
+        &self,
+        web_runtime: Arc<dyn WebRuntimeHook>,
+        worker_exe: std::path::PathBuf,
+        public: Option<std::path::PathBuf>,
+    ) {
+        *self.service.web_runtime.lock().unwrap() = Some(web_runtime);
+        *self.service.preview_worker.lock().unwrap() =
+            Some(Arc::new(preview_worker::PreviewWorkerManager::new(worker_exe)));
+        if public.is_some() {
+            *self.service.public.lock().unwrap() = public;
+        }
+    }
+
+    /// 当前按需预览子进程是否处于运行态（用于诊断与测试验证“平时不启、用时才拉起”）。
+    pub fn preview_worker_port(&self) -> Option<u16> {
+        self.service
+            .preview_worker()
+            .and_then(|w| w.running_port())
     }
 
     /// C2：由受信任宿主为指定 Agent 会话签发独立短期授权句柄（与人类 CLI 凭据完全分离），
@@ -418,6 +442,7 @@ fn start_inner(
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(None),
         web_addr: Mutex::new(None),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     });
@@ -435,6 +460,7 @@ fn start_inner(
                             service.revoke_all_grants();
                             service.activations.clear_pending();
                             service.previews.close_all();
+                            service.shutdown_preview_worker();
                             let cdp = service.cdp.clone();
                             rt_handle.spawn(async move {
                                 cdp.shutdown().await;
@@ -574,7 +600,7 @@ impl Service {
                     } else {
                         self.host_platform
                     };
-                    let scopes = if self.ctx.dev_defaults || !has_web {
+                    let scopes = if self.ctx.dev_defaults || (!has_web && !self.has_web_preview()) {
                         vec!["inspect"]
                     } else {
                         vec!["inspect", "draft", "preview", "capture"]
@@ -675,6 +701,22 @@ impl Service {
         *self.web_addr.lock().unwrap()
     }
 
+    pub(crate) fn preview_worker(&self) -> Option<Arc<preview_worker::PreviewWorkerManager>> {
+        self.preview_worker.lock().unwrap().clone()
+    }
+
+    pub(crate) fn shutdown_preview_worker(&self) {
+        if let Some(worker) = self.preview_worker() {
+            worker.shutdown_sync();
+        }
+    }
+
+    pub(crate) fn shutdown_preview_worker_if_idle(&self) {
+        if !self.previews.has_active_previews() && self.previews.desktop_review_window().is_none() {
+            self.shutdown_preview_worker();
+        }
+    }
+
     pub(crate) fn web_runtime(&self) -> Option<Arc<dyn WebRuntimeHook>> {
         self.web_runtime.lock().unwrap().clone()
     }
@@ -693,8 +735,8 @@ impl Service {
             || self.web_addr.lock().unwrap().is_some()
     }
 
-    fn has_web_preview(&self) -> bool {
-        self.web_addr.lock().unwrap().is_some()
+    pub(crate) fn has_web_preview(&self) -> bool {
+        self.web_addr.lock().unwrap().is_some() || self.preview_worker.lock().unwrap().is_some()
     }
 
     fn has_desktop_mods(&self) -> bool {
@@ -1248,10 +1290,13 @@ impl Service {
         &self,
         preview_id: &str,
     ) -> Result<preview::DesktopReviewWindow> {
-        let addr = self
-            .web_addr()
-            .ok_or_else(|| anyhow::anyhow!("未启用本机 Web 预览服务"))?;
-        ensure!(addr.ip().is_loopback(), "预览审阅弹窗仅允许 loopback 地址");
+        ensure!(
+            self.has_web_preview(),
+            "未启用本机 Web 预览服务"
+        );
+        if let Some(addr) = self.web_addr() {
+            ensure!(addr.ip().is_loopback(), "预览审阅弹窗仅允许 loopback 地址");
+        }
         ensure!(
             self.is_web_runtime_ready(),
             "Web NSH 运行时仍在构建中（runtime_not_ready）"
@@ -1280,13 +1325,22 @@ impl Service {
             &info.theme_mode,
         )
         .map_err(|kind| anyhow::anyhow!("构造预览载荷失败（{kind}）"))?;
-        let handle = self
-            .previews
-            .issue_standalone_ticket(payload)
-            .map_err(|kind| anyhow::anyhow!("签发预览票据失败（{kind}）"))?;
+        let (port, handle) = if let Some(addr) = self.web_addr() {
+            let handle = self
+                .previews
+                .issue_standalone_ticket(payload)
+                .map_err(|kind| anyhow::anyhow!("签发预览票据失败（{kind}）"))?;
+            (addr.port(), handle)
+        } else if let Some(worker) = self.preview_worker() {
+            let public = self.public.lock().unwrap().clone();
+            worker
+                .issue_ticket_sync(&self.ctx.cache_dir, public.as_deref(), payload)
+                .map_err(|kind| anyhow::anyhow!("启动独立预览子进程失败（{kind}）"))?
+        } else {
+            anyhow::bail!("未启用本机 Web 预览服务");
+        };
         let url = format!(
-            "http://127.0.0.1:{}/__dev/preview.html?ticket={}",
-            addr.port(),
+            "http://127.0.0.1:{port}/__dev/preview.html?ticket={}",
             handle.ticket
         );
         let win = self.previews.open_desktop_review_window(
@@ -1301,11 +1355,16 @@ impl Service {
     }
 
     pub(crate) fn close_desktop_review_window(&self) -> bool {
-        let closed = self.previews.close_desktop_review_window();
-        if closed {
+        if let Some(ticket) = self.previews.take_closed_desktop_review_ticket() {
+            if let Some(worker) = self.preview_worker() {
+                worker.revoke_ticket(&ticket);
+            }
+            self.shutdown_preview_worker_if_idle();
             self.ctx.notify_state_changed();
+            true
+        } else {
+            false
         }
-        closed
     }
 }
 
@@ -1456,6 +1515,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(None),
         web_addr: Mutex::new(None),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     };
@@ -1764,6 +1824,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(Some(Arc::new(TestWebRuntime))),
         web_addr: Mutex::new(Some(http_addr)),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     });
@@ -2360,6 +2421,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(Some(Arc::new(TestWebRuntime))),
         web_addr: Mutex::new(Some(http_addr)),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     });
@@ -2544,6 +2606,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(Some(Arc::new(TestWebRuntime))),
         web_addr: Mutex::new(Some(http_addr)),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     });
@@ -2704,6 +2767,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(None),
         web_addr: Mutex::new(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 18080)))),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     };
@@ -2865,6 +2929,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
         web_mods: Mutex::new(None),
         web_runtime: Mutex::new(Some(Arc::new(TestWebRuntime))),
         web_addr: Mutex::new(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 19090)))),
+        preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
     };

@@ -5,7 +5,7 @@ description: 在用户明确授权的本机 ewe 宿主上执行独立 Mod 的自
 
 # 独立 Mod 自进化闭环
 
-仅用于用户明确要求的独立扩展。改进已有工作台功能请改读 [mod-authoring](../mod-authoring/SKILL.md) 并走 `--dev-defaults`。
+仅用于用户明确要求的独立扩展。改进已有工作台功能请改读 [mod-authoring](../mod-authoring/SKILL.md) 并走 `--dev-defaults`。非 Release 构建默认开启 `--dev-defaults`（会拒绝独立草稿与启用），在开发构建下运行或验证本闭环需显式传 `--no-dev-defaults --devtools`（配置默认隔离在 `target/ewe-dev/config`，如需测真实 XDG 目录再加 `--xdg`）。
 
 ## 1. 接入与授权边界
 
@@ -15,7 +15,7 @@ description: 在用户明确授权的本机 ewe 宿主上执行独立 Mod 的自
 
 ## 2. 标准闭环
 
-1. **检查能力与基线**：调用 `capabilities` 与 `inspect`（传目标 `blockId`），核对 `platform`、`previewMode`、`granted`、`unsupported`、`scenario` 和 `draftBlock`，确认目标是未定制的默认占位符（桌面宿主开启 `--devtools` 时可通过内置 loopback 无头预览走同一闭环）。发现冲突、授权不足或基线不符时立即停止。
+1. **检查能力与基线**：调用 `capabilities` 与 `inspect`（传目标 `blockId`），核对 `platform`、`previewMode`、`granted`、`unsupported`、`scenario` 和 `draftBlock`，确认目标是未定制的默认占位符（桌面宿主开启 `--devtools` 且未传 `--web-addr` 时，平时不启动 Web 服务，而是在预览/验收时按需拉起独立 `_dev-preview` 子进程走同一闭环）。发现冲突、授权不足或基线不符时立即停止。
 2. **创建草稿**：调用 `draft create --mod <NAME> --block <BLOCK>`（当前首批场景示例为 `session-stats` / `right-sidebar`，以 `capabilities` 返回值为准），获取 `draftId`、`workDir`、`sdk`、`skill` 和 `scenario`。仅编辑 `workDir/index.tsx`（先读 [ui-spec](../ui-spec/SKILL.md)），保留模板的 `mod.json` 权限与入口；不写 `defaults/`、用户正式目录或生成的声明。
 3. **检查与生成不可复用 `revision`**：调用 `check --draft <D>` 验证快照、声明、派生布局和真实打包；同一写操作重试必须复用相同 `--operation-id`。
    - 失败按 `diagnostics` 修复，**最多自动修复两轮；相同错误重复出现时停止**。

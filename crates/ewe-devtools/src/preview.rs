@@ -8,9 +8,10 @@
 use crate::{
     drafts,
     headless::{artifacts, cdp},
+    preview_worker::PreviewWorkerManager,
     service::{RpcResult, Service},
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -40,7 +41,7 @@ struct PendingUiRequest {
 }
 
 /// 绑定单个 `previewId` 的独立无头预览载荷（不携带生产 Token/Cookie/业务状态）。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct StandalonePreviewPayload {
     pub preview_id: String,
     pub mod_key: String,
@@ -310,12 +311,24 @@ impl PreviewHub {
         self.review_window.lock().unwrap().clone()
     }
 
+    pub(crate) fn has_active_previews(&self) -> bool {
+        self.previews
+            .lock()
+            .unwrap()
+            .values()
+            .any(|p| !p.closed)
+    }
+
     pub fn close_desktop_review_window(&self) -> bool {
+        self.take_closed_desktop_review_ticket().is_some()
+    }
+
+    pub(crate) fn take_closed_desktop_review_ticket(&self) -> Option<String> {
         if let Some(old) = self.review_window.lock().unwrap().take() {
             self.revoke_standalone_ticket(&old.ticket);
-            true
+            Some(old.ticket)
         } else {
-            false
+            None
         }
     }
 
@@ -1110,6 +1123,7 @@ impl Service {
             "preview.closed",
             Some(&revision),
         );
+        self.shutdown_preview_worker_if_idle();
         Ok(snap)
     }
 
@@ -1140,25 +1154,42 @@ impl Service {
         payload: StandalonePreviewPayload,
         viewport: cdp::Viewport,
     ) -> Result<HeadlessPreviewSession, HeadlessOpenError> {
-        let addr = self
-            .web_addr()
-            .ok_or(HeadlessOpenError::Rpc("target_unavailable"))?;
-        if !addr.ip().is_loopback() {
-            return Err(HeadlessOpenError::Rpc("denied"));
-        }
         if !self.is_web_runtime_ready() {
             return Err(HeadlessOpenError::RuntimeNotReady);
         }
-        let handle = self
-            .previews
-            .issue_standalone_ticket(payload)
-            .map_err(HeadlessOpenError::Rpc)?;
+        let (port, handle, worker) = if let Some(addr) = self.web_addr() {
+            if !addr.ip().is_loopback() {
+                return Err(HeadlessOpenError::Rpc("denied"));
+            }
+            let handle = self
+                .previews
+                .issue_standalone_ticket(payload)
+                .map_err(HeadlessOpenError::Rpc)?;
+            (addr.port(), handle, None)
+        } else if let Some(worker) = self.preview_worker() {
+            let public = self.public.lock().unwrap().clone();
+            let (port, handle) = worker
+                .issue_ticket(&self.ctx.cache_dir, public.as_deref(), payload)
+                .await
+                .map_err(HeadlessOpenError::Rpc)?;
+            (port, handle, Some(worker))
+        } else {
+            return Err(HeadlessOpenError::Rpc("target_unavailable"));
+        };
+
         let ticket = handle.ticket;
-        let policy = PreviewHub::standalone_fetch_policy(addr.port());
+        let revoke = |worker: &Option<Arc<PreviewWorkerManager>>, ticket: &str| {
+            if let Some(w) = worker {
+                w.revoke_ticket(ticket);
+            } else {
+                self.previews.revoke_standalone_ticket(ticket);
+            }
+        };
+        let policy = PreviewHub::standalone_fetch_policy(port);
         let page = match self.cdp.open_isolated_page(policy, viewport).await {
             Ok(page) => page,
             Err(err) => {
-                self.previews.revoke_standalone_ticket(&ticket);
+                revoke(&worker, &ticket);
                 return Err(match err {
                     cdp::CdpError::BrowserNotFound | cdp::CdpError::DebuggingDisabled(_) => {
                         HeadlessOpenError::Unsupported
@@ -1167,12 +1198,9 @@ impl Service {
                 });
             }
         };
-        let url = format!(
-            "http://127.0.0.1:{}/__dev/preview.html?ticket={ticket}",
-            addr.port()
-        );
+        let url = format!("http://127.0.0.1:{port}/__dev/preview.html?ticket={ticket}");
         if let Err(err) = page.navigate(&url).await {
-            self.previews.revoke_standalone_ticket(&ticket);
+            revoke(&worker, &ticket);
             let _ = page.close().await;
             return Err(HeadlessOpenError::Rpc(err.kind()));
         }
@@ -1193,13 +1221,14 @@ impl Service {
             }),
         };
         if let Err(err) = mount_res {
-            self.previews.revoke_standalone_ticket(&ticket);
+            revoke(&worker, &ticket);
             let _ = page.close().await;
             return Err(err);
         }
         Ok(HeadlessPreviewSession {
             page: Some(page),
             previews: self.previews.clone(),
+            worker,
             ticket,
             cmd_tx: Some(handle.cmd_tx),
             fixture_seq: 1,
@@ -1247,6 +1276,7 @@ impl HeadlessOpenError {
 pub(super) struct HeadlessPreviewSession {
     page: Option<cdp::CdpPage>,
     previews: Arc<PreviewHub>,
+    worker: Option<Arc<PreviewWorkerManager>>,
     ticket: String,
     cmd_tx: Option<mpsc::Sender<Value>>,
     fixture_seq: u64,
@@ -1278,7 +1308,11 @@ impl HeadlessPreviewSession {
 
     pub(super) async fn close(mut self) {
         self.cmd_tx.take();
-        self.previews.revoke_standalone_ticket(&self.ticket);
+        if let Some(worker) = &self.worker {
+            worker.revoke_ticket(&self.ticket);
+        } else {
+            self.previews.revoke_standalone_ticket(&self.ticket);
+        }
         if let Some(page) = self.page.take() {
             let _ = page.close().await;
         }
@@ -1288,7 +1322,11 @@ impl HeadlessPreviewSession {
 impl Drop for HeadlessPreviewSession {
     fn drop(&mut self) {
         self.cmd_tx.take();
-        self.previews.revoke_standalone_ticket(&self.ticket);
+        if let Some(worker) = &self.worker {
+            worker.revoke_ticket(&self.ticket);
+        } else {
+            self.previews.revoke_standalone_ticket(&self.ticket);
+        }
     }
 }
 

@@ -79,17 +79,45 @@ impl AppContext {
         cloud_url: Option<String>,
         connection_mode: Option<&str>,
     ) -> Result<Self> {
+        Self::init_with_options(shipped_dir, paths, cloud_url, connection_mode, false)
+    }
+
+    pub fn init_with_options(
+        shipped_dir: impl AsRef<Path>,
+        paths: EwePaths,
+        cloud_url: Option<String>,
+        connection_mode: Option<&str>,
+        mock: bool,
+    ) -> Result<Self> {
         Self::init_inner(
             shipped_dir.as_ref().to_path_buf(),
             paths,
             cloud_url,
             connection_mode,
             false,
+            mock,
         )
     }
 
-    #[cfg(feature = "web")]
+    /// 离线示例模式快捷入口：直接监听仓库 `defaults/`，使用临时目录与示例会话（不连接 Sheepcote）。
     pub fn init_defaults(shipped: &Path, scratch: &Path, cache_dir: PathBuf) -> Result<Self> {
+        let paths = EwePaths {
+            config_dir: shipped.to_path_buf(),
+            data_dir: scratch.join("data"),
+            state_dir: scratch.join("state"),
+            cache_dir,
+        };
+        Self::init_defaults_with_options(shipped, paths, None, None, true)
+    }
+
+    /// 源码开发模式入口：直接监听仓库 `defaults/`（配置只读），可按 `mock` 决定是否连接真实 Sheepcote Bridge。
+    pub fn init_defaults_with_options(
+        shipped: &Path,
+        mut paths: EwePaths,
+        cloud_url: Option<String>,
+        connection_mode: Option<&str>,
+        mock: bool,
+    ) -> Result<Self> {
         let root = shipped.canonicalize()?;
         anyhow::ensure!(
             root.join("layouts/main.json").is_file()
@@ -97,24 +125,12 @@ impl AppContext {
                 && root.join("frame").is_dir(),
             "请用 --defaults-dir 指定包含 layouts/main.json、mods/ 和 frame/ 的仓库 defaults 目录"
         );
-        // 避免 --cache-dir 或其父级链接把运行时产物写入源码树。
-        let runtime = std::path::absolute(&cache_dir)?.join("nsh-web");
-        let parent = runtime
-            .ancestors()
-            .find(|p| p.exists())
-            .ok_or_else(|| anyhow::anyhow!("缓存路径无效"))?;
-        anyhow::ensure!(
-            !parent.canonicalize()?.starts_with(&root)
-                && !scratch.canonicalize()?.starts_with(&root),
-            "缓存和临时目录不能位于 defaults 源码树中"
-        );
-        let paths = EwePaths {
-            config_dir: root.clone(),
-            data_dir: scratch.join("data"),
-            state_dir: scratch.join("state"),
-            cache_dir,
-        };
-        Self::init_inner(root, paths, None, None, true)
+        // 避免 data / state / cache 或其父级链接把运行时产物写入源码树。
+        ensure_outside_defaults_root(&root, &paths.data_dir, "数据目录")?;
+        ensure_outside_defaults_root(&root, &paths.state_dir, "状态目录")?;
+        ensure_outside_defaults_root(&root, &paths.cache_dir.join("nsh-web"), "缓存目录")?;
+        paths.config_dir = root.clone();
+        Self::init_inner(root, paths, cloud_url, connection_mode, true, mock)
     }
 
     fn init_inner(
@@ -123,6 +139,7 @@ impl AppContext {
         cloud_url: Option<String>,
         connection_mode: Option<&str>,
         dev_defaults: bool,
+        mock: bool,
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let config_dir = paths.config_dir.clone();
@@ -132,8 +149,13 @@ impl AppContext {
         let user_mods_dir = paths.mods_dir();
         let user_frame_dir = if dev_defaults {
             log::info!(
-                "[dev-defaults] 直接监听 {}，使用临时状态与示例会话",
-                shipped_dir.display()
+                "[dev-defaults] 直接监听 {}（配置只读，{}）",
+                shipped_dir.display(),
+                if mock {
+                    "离线示例模式，未连接 Sheepcote"
+                } else {
+                    "已接入真实 Sheepcote Bridge"
+                }
             );
             shipped_dir.join("frame")
         } else {
@@ -235,15 +257,21 @@ impl AppContext {
         let (bridge, sheepcote): (
             Option<Arc<dyn Bridge>>,
             Option<Arc<ewe_bridges::sheepcote::Sheepcote>>,
-        ) = if dev_defaults {
+        ) = if mock {
             (None, None)
         } else {
             let conn_mode = match connection_mode {
                 Some(raw) => ewe_bridges::sheepcote::parse_connection_mode(raw)?,
                 None => ewe_bridges::sheepcote::connection_mode_from_env()?,
             };
+            // dev-defaults 下配置目录指向仓库 defaults/（只读），避免嵌入式 Worker 配置路径触碰源码树
+            let worker_config_dir = if dev_defaults {
+                state_dir.join("worker-config")
+            } else {
+                config_dir.clone()
+            };
             let mut opts =
-                ewe_bridges::sheepcote::LocalWorkerOptions::new(config_dir.clone(), conn_mode);
+                ewe_bridges::sheepcote::LocalWorkerOptions::new(worker_config_dir, conn_mode);
             opts.expected_version = env!("CARGO_PKG_VERSION").to_string();
             let client = ewe_bridges::sheepcote::Sheepcote::new_with_options(
                 &state_dir,
@@ -934,4 +962,17 @@ impl AppContext {
             }
         });
     }
+}
+
+fn ensure_outside_defaults_root(root: &Path, path: &Path, label: &str) -> Result<()> {
+    let abs = std::path::absolute(path)?;
+    let existing = abs
+        .ancestors()
+        .find(|p| p.exists())
+        .ok_or_else(|| anyhow::anyhow!("{label} 路径无效"))?;
+    anyhow::ensure!(
+        !existing.canonicalize()?.starts_with(root),
+        "{label} 不能位于 defaults 源码树中"
+    );
+    Ok(())
 }

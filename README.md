@@ -41,11 +41,15 @@ cargo run -- --web-addr 127.0.0.1:8080
 cargo run --no-default-features --features web -- web --addr 0.0.0.0:8080
 ```
 
-## 开发默认界面（当前优先，Unix Web）
+## 开发默认界面（桌面与 Web）
 
-在受信任的 ewe 仓库根目录启动：
+在受信任的 ewe 仓库根目录运行非 Release（debug）构建时，默认自动开启 `--dev-defaults`（桌面与 Web 均支持）：
 
 ```bash
+# 桌面宿主（直接热加载 ./defaults，数据/状态写入 target/ewe-dev/，默认连接 Sheepcote）
+cargo run
+
+# 纯 Web 宿主（离线示例会话可追加 --mock）
 cargo run --no-default-features --features web -- web --dev-defaults --addr 127.0.0.1:8080
 # 打开页面后，在另一终端检查已有的聊天区域
 target/debug/ewe dev instances --json
@@ -54,9 +58,9 @@ target/debug/ewe dev pair --block chatbox --scope inspect --json
 target/debug/ewe dev inspect --block chatbox --json
 ```
 
-`--dev-defaults` 已开启 DevTools。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/mods/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。无需新建 Mod、派生布局或安装到个人配置。
+`--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/mods/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。
 
-此模式用示例会话、临时数据和交互状态，不连接 Sheepcote 或 Cloud；复用 Web 运行时缓存。宿主不向源码目录同步文件或保存设置，拒绝布局写入和独立草稿授权。源码编辑本身会保留并热加载，**只用于可信源码，不是执行陌生代码的沙箱**。普通启动仍使用用户 XDG 配置；单独指定 `--defaults-dir` 仍只是切换出厂种子。
+非 Release 构建默认把配置/数据/状态隔离在 `target/ewe-dev/`（复用 XDG `cache_dir` 以保留 `nsh-web` 运行时缓存），并保持 Sheepcote Bridge 可用；追加 `--mock` 可切换为离线临时目录与示例会话；追加 `--no-dev-defaults` 可测试用户配置同步或独立扩展草稿（追加 `--xdg` 使用真实 XDG 目录）。宿主不向 `defaults/` 源码目录同步文件或保存设置，拒绝布局写入和独立草稿授权。源码编辑本身会保留并热加载，**只用于可信源码，不是执行陌生代码的沙箱**。Release 构建仍默认使用用户 XDG 配置且关闭 DevTools。
 
 ## Web DevTools：本机只读检查（Unix）
 

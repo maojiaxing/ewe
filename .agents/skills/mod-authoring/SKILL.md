@@ -9,8 +9,8 @@ description: 在 ewe 中选路并编写 Mod、Frame 或布局改动（区分仓�
 
 | 场景 | 正确做法 | 禁止事项 |
 |---|---|---|
-| 改进默认工作台（聊天、会话列表、左右侧栏、设置、搜索、命令面板、布局、主题、快捷键） | 直接修改当前 Git 工作树的 `defaults/`，运行 `cargo run --no-default-features --features web -- web --dev-defaults` 观察热加载 | 不要执行 `draft create`、不要另建独立 Mod、不要覆盖用户 XDG 配置 |
-| 用户明确要求新增独立扩展 | 按 [mod-evolution](../mod-evolution/SKILL.md) 走隔离草稿闭环，只编辑宿主返回的 `workDir` | 不要改 `defaults/`、用户 `mods/`、`layouts/`、`frame/` 或自动生成的 `ewe.d.ts` |
+| 改进默认工作台（聊天、会话列表、左右侧栏、设置、搜索、命令面板、布局、主题、快捷键） | 直接修改当前 Git 工作树的 `defaults/`；非 Release 构建启动桌面（`cargo run`）或 Web（`cargo run --no-default-features --features web -- web`）默认已开启 `--dev-defaults`（数据/状态隔离在 `target/ewe-dev/`、默认接入真实 Sheepcote Bridge，离线示例会话追加 `--mock`）观察热加载 | 不要执行 `draft create`、不要另建独立 Mod、不要覆盖用户 XDG 配置 |
+| 用户明确要求新增独立扩展 | 按 [mod-evolution](../mod-evolution/SKILL.md) 走隔离草稿闭环（非 Release 构建需加 `--no-dev-defaults --devtools`，默认隔离在 `target/ewe-dev/config`，加 `--xdg` 回退真实 XDG），只编辑宿主返回的 `workDir` | 不要改 `defaults/`、用户 `mods/`、`layouts/`、`frame/` 或自动生成的 `ewe.d.ts` |
 
 ## 2. 仓库目录映射
 

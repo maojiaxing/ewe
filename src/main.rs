@@ -1,9 +1,10 @@
-//! ewe (/juː/) 跨端宿主统一入口（配置 / 数据 / 状态 / 缓存默认遵循 XDG Base Directory 规范）：
-//! - `ewe [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
-//!   启动桌面宿主，并可同时在进程内开启 Web 服务供外部访问
-//! - `ewe web [--addr 127.0.0.1:8080] [--web-token <tok>] [--defaults-dir ./defaults] [--config-dir <xdg>] [--data-dir <xdg>] [--state-dir <xdg>] [--cache-dir <xdg>] [--cloud-url wss://...] [--web-dir ./assets/web]`
-//!   以纯 Web 服务模式运行（缺少或升级 Web WASM 运行时时自动在后台构建并同步到可执行文件同级 `nsh/` 目录）
-//! - `ewe web --dev-defaults [--defaults-dir ./defaults]` 直接热加载受信任的仓库源码，使用临时状态与示例数据
+//! ewe (/juː/) 跨端宿主统一入口：
+//! - 非 Release（debug）构建在检测到仓库 `defaults/` 时默认开启 `--dev-defaults`（配置直读仓库源码，数据/状态隔离到 `target/ewe-dev/`，缓存复用 XDG `cache_dir` 保留 `nsh-web` 运行时，且保持 Sheepcote Bridge 开启）
+//! - Release 构建默认遵循 XDG Base Directory 规范，不开启 DevTools
+//! - `ewe [--dev-defaults | --no-dev-defaults] [--mock] [--xdg] [--devtools] [--defaults-dir ./defaults] [--config-dir <dir>] [--data-dir <dir>] [--state-dir <dir>] [--cache-dir <dir>] [--cloud-url wss://...] [--web-addr 127.0.0.1:8080] [--web-token <tok>] [--web-dir ./assets/web]`
+//!   启动桌面宿主，并可同时在进程内开启 Web 服务；桌面 DevTools 的无头预览/验证按需拉起独立 `_dev-preview` 子进程，平时不占 Web 端口
+//! - `ewe web [--addr 127.0.0.1:8080] [--dev-defaults | --no-dev-defaults] [--mock] [--xdg] [--devtools] ...`
+//!   以纯 Web 服务模式运行
 //! - `ewe web build-runtime [--out-dir <dir>] [--debug]`
 //!   CI 发布打包专用入口：显式输出 `nsh.wasm.gz` 与官方浏览器 JS 到指定目录（如 `--out-dir ./assets/web/nsh`）
 
@@ -14,13 +15,177 @@ use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
 use ewe_shell::paths::EwePaths;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+fn is_valid_defaults_tree(dir: &Path) -> bool {
+    dir.join("layouts/main.json").is_file()
+        && dir.join("mods").is_dir()
+        && dir.join("frame").is_dir()
+}
+
+fn detect_target_dev_root(
+    current_exe: Option<&Path>,
+    env_target_dir: Option<&Path>,
+    shipped_dir: &Path,
+) -> Option<PathBuf> {
+    if let Some(dir) = env_target_dir.filter(|p| !p.as_os_str().is_empty()) {
+        return Some(dir.join("ewe-dev"));
+    }
+    if let Some(exe) = current_exe {
+        for ancestor in exe.ancestors().skip(1).take(4) {
+            if ancestor.file_name().and_then(|s| s.to_str()) == Some("target") {
+                return Some(ancestor.join("ewe-dev"));
+            }
+        }
+    }
+    if let Ok(canonical) = shipped_dir.canonicalize()
+        && let Some(workspace) = canonical.parent()
+        && workspace.join("Cargo.toml").is_file()
+    {
+        return Some(workspace.join("target").join("ewe-dev"));
+    }
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct LaunchPlan {
+    shipped_dir: PathBuf,
+    paths: EwePaths,
+    dev_defaults: bool,
+    devtools: bool,
+    devtools_suppressed_non_loopback: bool,
+    mock: bool,
+    use_mock_scratch: bool,
+}
+
+fn resolve_launch_plan(
+    args: &[String],
+    is_debug: bool,
+    current_exe: Option<&Path>,
+    env_target_dir: Option<&Path>,
+    xdg: EwePaths,
+) -> Result<LaunchPlan> {
+    let is_build_runtime = args.first().is_some_and(|s| s == "web")
+        && args.get(1).is_some_and(|s| s == "build-runtime");
+    let explicit_dev_defaults = args.iter().any(|a| a == "--dev-defaults");
+    let no_dev_defaults = args.iter().any(|a| a == "--no-dev-defaults");
+    let explicit_devtools = args.iter().any(|a| a == "--devtools");
+    let use_xdg = args.iter().any(|a| a == "--xdg");
+    let mock = args.iter().any(|a| a == "--mock");
+
+    anyhow::ensure!(
+        !(explicit_dev_defaults && no_dev_defaults),
+        "--dev-defaults 与 --no-dev-defaults 不能同时指定"
+    );
+
+    let shipped_dir = arg_value(args, "--defaults-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("./defaults"));
+    let cli_config_dir = arg_value(args, "--config-dir").map(PathBuf::from);
+    let cli_data_dir = arg_value(args, "--data-dir").map(PathBuf::from);
+    let cli_state_dir = arg_value(args, "--state-dir").map(PathBuf::from);
+    let cli_cache_dir = arg_value(args, "--cache-dir").map(PathBuf::from);
+    let has_cloud = arg_value(args, "--cloud-url").is_some() || arg_value(args, "--hub-url").is_some();
+
+    if explicit_dev_defaults {
+        anyhow::ensure!(
+            !is_build_runtime,
+            "--dev-defaults 不能与 web build-runtime 同时使用"
+        );
+        anyhow::ensure!(
+            cli_config_dir.is_none(),
+            "--dev-defaults 直接使用 --defaults-dir 作为只读配置目录，不能同时指定 --config-dir"
+        );
+    }
+    if mock {
+        anyhow::ensure!(!has_cloud, "--mock 离线示例模式不接受 --cloud-url/--hub-url");
+    }
+
+    let dev_defaults = if is_build_runtime {
+        false
+    } else if explicit_dev_defaults {
+        true
+    } else if no_dev_defaults || use_xdg || cli_config_dir.is_some() {
+        false
+    } else {
+        is_debug && is_valid_defaults_tree(&shipped_dir)
+    };
+
+    let want_devtools = if is_build_runtime {
+        if explicit_devtools {
+            anyhow::bail!("DevTools 仅支持 ewe --devtools 或 ewe web --devtools");
+        }
+        false
+    } else {
+        dev_defaults || explicit_devtools
+    };
+
+    let mut devtools = want_devtools;
+    let mut devtools_suppressed_non_loopback = false;
+    if devtools {
+        anyhow::ensure!(
+            cfg!(any(feature = "web", feature = "desktop")),
+            "DevTools 仅支持 ewe --devtools 或 ewe web --devtools"
+        );
+        if let Some(raw) = arg_value(args, "--addr").or_else(|| arg_value(args, "--web-addr")) {
+            let parsed = raw.parse::<SocketAddr>()?;
+            if !parsed.ip().is_loopback() {
+                if explicit_devtools {
+                    anyhow::bail!("DevTools 仅支持 loopback 地址");
+                }
+                devtools = false;
+                devtools_suppressed_non_loopback = true;
+            }
+        }
+    }
+
+    // 非 Release 构建默认把配置/数据/状态隔离到 `<target>/ewe-dev/`，cache 复用 XDG 以保留 nsh-web 编译缓存
+    let mut paths = if is_debug && !use_xdg {
+        if let Some(dev_root) = detect_target_dev_root(current_exe, env_target_dir, &shipped_dir) {
+            EwePaths {
+                config_dir: dev_root.join("config"),
+                data_dir: dev_root.join("data"),
+                state_dir: dev_root.join("state"),
+                cache_dir: xdg.cache_dir,
+            }
+        } else {
+            xdg
+        }
+    } else {
+        xdg
+    };
+
+    if let Some(dir) = cli_config_dir {
+        paths.config_dir = dir;
+    }
+    if let Some(dir) = cli_data_dir.clone() {
+        paths.data_dir = dir;
+    }
+    if let Some(dir) = cli_state_dir.clone() {
+        paths.state_dir = dir;
+    }
+    if let Some(dir) = cli_cache_dir {
+        paths.cache_dir = dir;
+    }
+
+    let use_mock_scratch = mock && cli_data_dir.is_none() && cli_state_dir.is_none();
+
+    Ok(LaunchPlan {
+        shipped_dir,
+        paths,
+        dev_defaults,
+        devtools,
+        devtools_suppressed_non_loopback,
+        mock,
+        use_mock_scratch,
+    })
 }
 
 async fn wait_shutdown_signal() {
@@ -87,6 +252,15 @@ fn main() -> Result<()> {
         #[cfg(not(feature = "bridge-sheepcote"))]
         anyhow::bail!("当前构建未启用 `bridge-sheepcote` feature");
     }
+    if args.first().is_some_and(|s| s == "_dev-preview") {
+        #[cfg(any(feature = "web", feature = "desktop"))]
+        {
+            let rt = tokio::runtime::Runtime::new()?;
+            return rt.block_on(ewe_devtools::preview_worker::run_worker_cli(&args[1..]));
+        }
+        #[cfg(not(any(feature = "web", feature = "desktop")))]
+        anyhow::bail!("当前构建未启用 DevTools 预览子进程支持");
+    }
     if args.first().is_some_and(|s| s == "dev") {
         #[cfg(any(feature = "web", feature = "desktop"))]
         std::process::exit(dev::run(&args[1..]));
@@ -96,36 +270,16 @@ fn main() -> Result<()> {
             std::process::exit(2);
         }
     }
-    let dev_defaults = args.iter().any(|a| a == "--dev-defaults");
-    let devtools = dev_defaults || args.iter().any(|a| a == "--devtools");
-    if dev_defaults {
-        anyhow::ensure!(
-            args.first().is_some_and(|s| s == "web")
-                && !args.get(1).is_some_and(|s| s == "build-runtime"),
-            "--dev-defaults 仅支持 ewe web --dev-defaults"
-        );
-        anyhow::ensure!(
-            !args.iter().any(|a| matches!(
-                a.as_str(),
-                "--config-dir" | "--data-dir" | "--state-dir" | "--cloud-url" | "--hub-url"
-            )),
-            "--dev-defaults 仅使用仓库源码、临时状态与示例数据，不接受个人配置或 Cloud 参数"
-        );
-    }
-    if devtools {
-        let is_build_runtime = args.first().is_some_and(|s| s == "web")
-            && args.get(1).is_some_and(|s| s == "build-runtime");
-        anyhow::ensure!(
-            cfg!(any(feature = "web", feature = "desktop")) && !is_build_runtime,
-            "DevTools 仅支持 ewe --devtools 或 ewe web --devtools"
-        );
-        if let Some(raw) = arg_value(&args, "--addr").or_else(|| arg_value(&args, "--web-addr")) {
-            anyhow::ensure!(
-                raw.parse::<SocketAddr>()?.ip().is_loopback(),
-                "DevTools 仅支持 loopback 地址"
-            );
-        }
-    }
+
+    let current_exe = std::env::current_exe().ok();
+    let env_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+    let mut plan = resolve_launch_plan(
+        &args,
+        cfg!(debug_assertions),
+        current_exe.as_deref(),
+        env_target_dir.as_deref(),
+        EwePaths::resolve(),
+    )?;
 
     if args
         .first()
@@ -146,6 +300,9 @@ fn main() -> Result<()> {
         env_logger::Env::default().default_filter_or("info,rolldown=warn,tracing::span=warn"),
     );
     log_builder.init();
+    if plan.devtools_suppressed_non_loopback {
+        log::warn!("监听非 loopback 地址，已自动关闭默认开启的 DevTools");
+    }
 
     // CI 发布打包专用子命令：显式构建官方 Web WASM 运行时到指定目录
     if args.first().map(String::as_str) == Some("web")
@@ -185,54 +342,42 @@ fn main() -> Result<()> {
         }
     }
 
-    let shipped_dir = arg_value(&args, "--defaults-dir")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("./defaults"));
-
-    let mut paths = EwePaths::resolve();
-    if let Some(dir) = arg_value(&args, "--config-dir") {
-        paths.config_dir = PathBuf::from(dir);
-    }
-    if let Some(dir) = arg_value(&args, "--data-dir") {
-        paths.data_dir = PathBuf::from(dir);
-    }
-    if let Some(dir) = arg_value(&args, "--state-dir") {
-        paths.state_dir = PathBuf::from(dir);
-    }
-    if let Some(dir) = arg_value(&args, "--cache-dir") {
-        paths.cache_dir = PathBuf::from(dir);
-    }
-
     let web_dir = arg_value(&args, "--web-dir").map(PathBuf::from);
     let web_token = arg_value(&args, "--web-token").or_else(|| std::env::var("EWE_WEB_TOKEN").ok());
     let cloud_url = arg_value(&args, "--cloud-url").or_else(|| arg_value(&args, "--hub-url"));
     let connection_mode = arg_value(&args, "--connection-mode");
+    let devtools = plan.devtools;
 
     // 统一在入口创建唯一 Tokio Runtime 并进入上下文，消除同步初始化阶段缺少 Reactor 的 panic
     let rt = tokio::runtime::Runtime::new()?;
     let _rt_guard = rt.enter();
 
-    #[cfg(feature = "web")]
-    let _scratch;
-    #[cfg(feature = "web")]
-    let ctx = if dev_defaults {
-        _scratch = tempfile::Builder::new().prefix("ewe-defaults-").tempdir()?;
-        AppContext::init_defaults(&shipped_dir, _scratch.path(), paths.cache_dir)?
+    let _scratch = if plan.use_mock_scratch {
+        let dir = tempfile::Builder::new().prefix("ewe-mock-").tempdir()?;
+        plan.paths.data_dir = dir.path().join("data");
+        plan.paths.state_dir = dir.path().join("state");
+        Some(dir)
     } else {
-        AppContext::init_with_connection_mode(
-            &shipped_dir,
-            paths,
+        None
+    };
+
+    let ctx = if plan.dev_defaults {
+        AppContext::init_defaults_with_options(
+            &plan.shipped_dir,
+            plan.paths,
             cloud_url,
             connection_mode.as_deref(),
+            plan.mock,
+        )?
+    } else {
+        AppContext::init_with_options(
+            &plan.shipped_dir,
+            plan.paths,
+            cloud_url,
+            connection_mode.as_deref(),
+            plan.mock,
         )?
     };
-    #[cfg(not(feature = "web"))]
-    let ctx = AppContext::init_with_connection_mode(
-        &shipped_dir,
-        paths,
-        cloud_url,
-        connection_mode.as_deref(),
-    )?;
 
     match args.first().map(String::as_str) {
         Some("web") => {
@@ -297,7 +442,7 @@ fn main() -> Result<()> {
                     rt.block_on(async move {
                         ctx.spawn_bridge_projector();
                         let res = tokio::select! {
-                            res = ewe::web::serve(addr, pctx, web_dir, web_token) => res,
+                            res = ewe::web::serve_with_devtools(addr, pctx, web_dir, web_token, devtools) => res,
                             _ = wait_shutdown_signal() => Ok(()),
                         };
                         ctx.shutdown();
@@ -310,5 +455,119 @@ fn main() -> Result<()> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_xdg() -> EwePaths {
+        EwePaths {
+            config_dir: PathBuf::from("/home/u/.config/ewe"),
+            data_dir: PathBuf::from("/home/u/.local/share/ewe"),
+            state_dir: PathBuf::from("/home/u/.local/state/ewe"),
+            cache_dir: PathBuf::from("/home/u/.cache/ewe"),
+        }
+    }
+
+    fn make_defaults_tree(root: &Path) -> PathBuf {
+        let d = root.join("defaults");
+        std::fs::create_dir_all(d.join("layouts")).unwrap();
+        std::fs::create_dir_all(d.join("mods")).unwrap();
+        std::fs::create_dir_all(d.join("frame")).unwrap();
+        std::fs::write(d.join("layouts/main.json"), "{}").unwrap();
+        d
+    }
+
+    #[test]
+    fn debug_build_defaults_to_dev_defaults_and_target_dir_preserving_xdg_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = make_defaults_tree(tmp.path());
+        let exe = tmp.path().join("target/debug/ewe");
+        let args = vec!["--defaults-dir".into(), defaults.display().to_string()];
+
+        let plan = resolve_launch_plan(&args, true, Some(&exe), None, sample_xdg()).unwrap();
+        assert!(plan.dev_defaults);
+        assert!(plan.devtools);
+        assert!(!plan.mock);
+        assert_eq!(plan.paths.data_dir, tmp.path().join("target/ewe-dev/data"));
+        assert_eq!(plan.paths.state_dir, tmp.path().join("target/ewe-dev/state"));
+        assert_eq!(plan.paths.cache_dir, PathBuf::from("/home/u/.cache/ewe"));
+    }
+
+    #[test]
+    fn debug_no_dev_defaults_isolates_config_in_target_and_xdg_switches_to_user_dirs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = make_defaults_tree(tmp.path());
+        let exe = tmp.path().join("target/debug/ewe");
+
+        let args = vec![
+            "--no-dev-defaults".into(),
+            "--defaults-dir".into(),
+            defaults.display().to_string(),
+        ];
+        let plan = resolve_launch_plan(&args, true, Some(&exe), None, sample_xdg()).unwrap();
+        assert!(!plan.dev_defaults);
+        assert!(!plan.devtools);
+        assert_eq!(
+            plan.paths.config_dir,
+            tmp.path().join("target/ewe-dev/config")
+        );
+
+        let args_xdg = vec![
+            "--no-dev-defaults".into(),
+            "--xdg".into(),
+            "--devtools".into(),
+            "--defaults-dir".into(),
+            defaults.display().to_string(),
+        ];
+        let plan_xdg =
+            resolve_launch_plan(&args_xdg, true, Some(&exe), None, sample_xdg()).unwrap();
+        assert!(!plan_xdg.dev_defaults);
+        assert!(plan_xdg.devtools);
+        assert_eq!(plan_xdg.paths, sample_xdg());
+    }
+
+    #[test]
+    fn release_build_stays_on_xdg_with_devtools_disabled_by_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = make_defaults_tree(tmp.path());
+        let exe = tmp.path().join("target/release/ewe");
+        let args = vec!["--defaults-dir".into(), defaults.display().to_string()];
+
+        let plan = resolve_launch_plan(&args, false, Some(&exe), None, sample_xdg()).unwrap();
+        assert!(!plan.dev_defaults);
+        assert!(!plan.devtools);
+        assert_eq!(plan.paths, sample_xdg());
+    }
+
+    #[test]
+    fn debug_auto_devtools_suppressed_on_non_loopback_while_explicit_devtools_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let defaults = make_defaults_tree(tmp.path());
+        let exe = tmp.path().join("target/debug/ewe");
+
+        let auto_args = vec![
+            "web".into(),
+            "--addr".into(),
+            "0.0.0.0:8080".into(),
+            "--defaults-dir".into(),
+            defaults.display().to_string(),
+        ];
+        let plan = resolve_launch_plan(&auto_args, true, Some(&exe), None, sample_xdg()).unwrap();
+        assert!(plan.dev_defaults);
+        assert!(!plan.devtools);
+        assert!(plan.devtools_suppressed_non_loopback);
+
+        let explicit_args = vec![
+            "web".into(),
+            "--devtools".into(),
+            "--addr".into(),
+            "0.0.0.0:8080".into(),
+            "--defaults-dir".into(),
+            defaults.display().to_string(),
+        ];
+        assert!(resolve_launch_plan(&explicit_args, true, Some(&exe), None, sample_xdg()).is_err());
     }
 }

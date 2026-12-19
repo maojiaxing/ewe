@@ -80,7 +80,8 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
         built_count
     );
 
-    // 1.5 若开启 --devtools 且未显式指定 --web-addr，按 B1 自动绑定 127.0.0.1:0（带随机内部鉴权）挂载到共享 SharedDevTools
+    // 1.5 若显式指定 --web-addr 则在桌面进程内挂载共享 Web 服务；
+    // 否则若开启 --devtools，只挂载按需预览子进程（`ewe _dev-preview`），平时不启动 Web 服务、不占端口。
     #[cfg(feature = "web")]
     let bound_web = if let Some(addr) = opts.web_addr {
         Some(rt.block_on(crate::web::bind_with_shared_devtools(
@@ -91,19 +92,20 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
             shared_devtools.clone(),
             false,
         ))?)
-    } else if let Some(shared) = shared_devtools.clone() {
-        let internal_token = crate::web::generate_internal_web_token()?;
-        Some(rt.block_on(crate::web::bind_with_shared_devtools(
-            SocketAddr::from(([127, 0, 0, 1], 0)),
-            ctx.clone(),
-            opts.web_dir.clone(),
-            Some(internal_token),
-            Some(shared),
-            true,
-        ))?)
     } else {
         None
     };
+
+    if opts.web_addr.is_none()
+        && let Some(shared) = &shared_devtools
+        && let Ok(exe) = std::env::current_exe()
+    {
+        shared.attach_preview_worker(
+            Arc::new(ewe_devtools::preview_worker::DiskWebRuntimeProbe),
+            exe,
+            opts.web_dir.clone(),
+        );
+    }
 
     // 2. macOS 端启动原生 AppKit 窗口与主事件循环，同时支持后台挂载内置 Web 服务
     #[cfg(target_os = "macos")]
@@ -177,7 +179,7 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
         return res;
     }
 
-    // 4. 其他平台（如 Linux）：若配置了 --web-addr 或 --devtools 内置 loopback 预览服务则托管运行，否则提示当前尚未接入该平台原生窗口
+    // 4. 其他平台（如 Linux）：若配置了 --web-addr 或开启 --devtools 则托管运行，否则提示当前尚未接入该平台原生窗口
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
         #[cfg(feature = "web")]
@@ -201,6 +203,26 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
             return res;
         }
 
+        if let Some(shared) = shared_devtools {
+            let view_obs = obs.map(|o| {
+                let view_id = ulid::Ulid::new().to_string();
+                o.lock().unwrap().connect_with_platform(&view_id, "desktop");
+                (o, view_id)
+            });
+            log::info!(
+                "桌面 DevTools 已就绪（按需预览子进程模式，当前未启动 Web 服务；按 Ctrl+C 退出）"
+            );
+            drop(_enter);
+            rt.block_on(async move {
+                let _keep_devtools = shared;
+                wait_desktop_shutdown_signal().await;
+            });
+            if let Some((o, view_id)) = view_obs {
+                o.lock().unwrap().disconnect(&view_id);
+            }
+            return Ok(());
+        }
+
         #[cfg(not(feature = "web"))]
         if opts.web_addr.is_some() {
             log::warn!("当前构建未启用 `web` feature，已忽略 --web-addr");
@@ -213,7 +235,7 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
     }
 }
 
-#[cfg(all(not(any(target_os = "macos", target_os = "windows")), feature = "web"))]
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 async fn wait_desktop_shutdown_signal() {
     #[cfg(unix)]
     {

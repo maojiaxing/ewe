@@ -18,7 +18,9 @@ if (defaultsMode) fs.cpSync('defaults', source, { recursive: true });
 const src = `${source}/mods/${slot}/index.tsx`;
 fs.mkdirSync(`${root}/.cache/ewe`, { recursive: true });
 fs.symlinkSync(runtime, `${root}/.cache/ewe/nsh-web`);
-const mode = defaultsMode ? `--dev-defaults --defaults-dir ${source}` : '--devtools';
+const mode = defaultsMode
+  ? `--dev-defaults --mock --defaults-dir ${source}`
+  : '--no-dev-defaults --xdg --devtools';
 const server = spawn('script', ['-qec', `exec target/debug/ewe web ${mode} --addr 127.0.0.1:0`, '/dev/null'], { env });
 let log = '';
 server.stdout.on('data', data => { log += data; });

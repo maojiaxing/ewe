@@ -28,8 +28,8 @@ skills:
 收到用户需求后，先查阅仓库 `AGENTS.md` 与 `defaults/AGENTS.md`，将需求归类到唯一主路径：
 
 1. **轻量配置与设置**（布局 `defaults/layouts/`、主题 `defaults/themes/`、默认设置 `defaults/settings.json`、快捷键 `defaults/keys.json`）：核对实际生效位置后，直接派发有明确边界的通用子 Agent 修改并验证。
-2. **默认工作台与宿主核心**（`defaults/mods/`、`defaults/frame/`、`crates/ewe-*`、`assets/web/`）：优先直接改进当前 Git 工作树中的已有实现，走 `ewe web --dev-defaults` 热加载与最小 `cargo test`，**不执行 `draft create`、不另建独立 Mod**。
-3. **独立扩展 Mod**（仅当用户明确要求新增独立扩展时）：严格遵循 `.agents/skills/mod-evolution/SKILL.md`，走 `ewe_dev_*` 隔离草稿 → 检查 → 隔离预览与固定验收 → 提交待用户终端确认的启用提案 → 启用后复核闭环。
+2. **默认工作台与宿主核心**（`defaults/mods/`、`defaults/frame/`、`crates/ewe-*`、`assets/web/`）：优先直接改进当前 Git 工作树中的已有实现；非 Release 构建启动桌面（`cargo run`）或 Web（`cargo run --no-default-features --features web -- web`）默认已开启 `--dev-defaults`（热加载仓库 `defaults/`、数据/状态隔离在 `target/ewe-dev/`、保持 Sheepcote Bridge 可用，离线示例会话追加 `--mock`），配合最小 `cargo test`，**不执行 `draft create`、不另建独立 Mod**。
+3. **独立扩展 Mod**（仅当用户明确要求新增独立扩展时）：严格遵循 `.agents/skills/mod-evolution/SKILL.md`（若在非 Release 构建下验证，需显式 `--no-dev-defaults --devtools` 进入用户配置模式），走 `ewe_dev_*` 隔离草稿 → 检查 → 隔离预览与固定验收 → 提交待用户终端确认的启用提案 → 启用后复核闭环。
 
 ## 3. 评估先行协议
 

@@ -847,7 +847,7 @@ impl Service {
         };
 
         // 优先走独立无头 CDP 浏览器验证（evidenceSource = "browser"）；无可用浏览器时明确降级为 frame_dom。
-        if self.cdp.browser_path().is_some() && self.web_addr().is_some() {
+        if self.cdp.browser_path().is_some() && self.has_web_preview() {
             let (viewport, clip) = if initial_info.visible
                 && initial_info.width >= 1.0
                 && initial_info.height >= 1.0

@@ -3,7 +3,6 @@
 use serde_json::Value;
 use std::process::Command;
 
-#[cfg(feature = "web")]
 #[tokio::test]
 async fn defaults_are_live_sources_not_an_install_target() {
     use ewe::bootstrap::AppContext;
@@ -32,6 +31,163 @@ async fn defaults_are_live_sources_not_an_install_target() {
         .unwrap();
     assert!(!root.join("settings.json").exists());
     assert_eq!(std::fs::read_to_string(layout).unwrap(), original);
+}
+
+#[cfg(feature = "bridge-sheepcote")]
+#[tokio::test]
+async fn dev_defaults_without_mock_enables_bridge_while_keeping_defaults_read_only() {
+    use ewe::bootstrap::AppContext;
+    use ewe_shell::paths::EwePaths;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("defaults");
+    for dir in ["mods", "frame/settings", "layouts"] {
+        std::fs::create_dir_all(root.join(dir)).unwrap();
+    }
+    let original = include_str!("../defaults/layouts/main.json");
+    std::fs::write(root.join("layouts/main.json"), original).unwrap();
+
+    let paths = EwePaths {
+        config_dir: tmp.path().join("ignored-config"),
+        data_dir: tmp.path().join("data"),
+        state_dir: tmp.path().join("state"),
+        cache_dir: tmp.path().join("cache"),
+    };
+    let ctx = AppContext::init_defaults_with_options(&root, paths, None, None, false).unwrap();
+    assert!(ctx.bridge.is_some());
+    assert_eq!(ctx.config_dir, root.canonicalize().unwrap());
+    assert!(ctx.shell.lock().unwrap().read_only_config);
+    assert!(!root.join("mods/installed.json").exists());
+    assert!(!root.join("ewe.d.ts").exists());
+    ctx.shutdown();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn on_demand_preview_worker_subprocess_lifecycle() {
+    use ewe_devtools::preview::StandalonePreviewPayload;
+    use ewe_devtools::preview_worker::{OFFICIAL_BROWSER_JS_FILES, PreviewWorkerManager};
+    use serde_json::json;
+    use std::path::PathBuf;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cache_dir = tmp.path().join("cache");
+    let nsh_dir = cache_dir.join("nsh-web");
+    std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
+    std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
+    std::fs::write(nsh_dir.join("nsh.js"), "export async function createPlayer(){}").unwrap();
+    for f in OFFICIAL_BROWSER_JS_FILES {
+        std::fs::write(nsh_dir.join("browser").join(f), "").unwrap();
+    }
+
+    let mgr = PreviewWorkerManager::new(PathBuf::from(env!("CARGO_BIN_EXE_ewe")));
+    // 1. 按需启动：未签发票据前不拉起任何子进程或端口
+    assert!(mgr.running_port().is_none());
+
+    let payload = StandalonePreviewPayload {
+        preview_id: "p-worker-1".into(),
+        mod_key: "session-stats".into(),
+        mod_id: "mod.local.session-stats".into(),
+        revision: "rev-1".into(),
+        load_id: 1,
+        declared_caps: json!({"host": ["v1.agent.active.get"]}),
+        js_code: "console.log('preview-ok');".into(),
+        fixture_name: "two-sessions".into(),
+        agent: json!({"sessions": []}),
+        theme: json!({"is_dark": true, "tokens": {}}),
+    };
+
+    // 2. 首次签发票据时按需拉起 `_dev-preview` 子进程
+    let (port, handle) = mgr.issue_ticket(&cache_dir, None, payload).await.unwrap();
+    assert!(port > 0);
+    assert_eq!(mgr.running_port(), Some(port));
+
+    async fn http_req(port: u16, raw: &str) -> String {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        sock.write_all(raw.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        sock.read_to_string(&mut out).await.unwrap();
+        out
+    }
+
+    // 3. 生产 API 不存在于独立预览子进程中（返回 404）
+    let api_resp = http_req(
+        port,
+        &format!("GET /api/state HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(api_resp.starts_with("HTTP/1.1 404"), "{api_resp}");
+
+    // 4. 一次性消费 HTML 与 bundle 票据
+    let ticket = &handle.ticket;
+    let html1 = http_req(
+        port,
+        &format!(
+            "GET /__dev/preview.html?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(html1.starts_with("HTTP/1.1 200"), "{html1}");
+    assert!(html1.contains("p-worker-1"));
+    let html2 = http_req(
+        port,
+        &format!(
+            "GET /__dev/preview.html?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(html2.starts_with("HTTP/1.1 401"), "{html2}");
+
+    let bundle = http_req(
+        port,
+        &format!(
+            "GET /__dev/preview.bundle.js?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(bundle.starts_with("HTTP/1.1 200"), "{bundle}");
+    assert!(bundle.contains("preview-ok"));
+
+    // 5. 挂载终态通过子进程 stdout 回传至父进程 receipt_rx
+    let body = r#"{"state":"mounted"}"#;
+    let state_resp = http_req(
+        port,
+        &format!(
+            "POST /__dev/preview.state?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        ),
+    )
+    .await;
+    assert!(state_resp.starts_with("HTTP/1.1 204"), "{state_resp}");
+    let receipt = tokio::time::timeout(std::time::Duration::from_secs(5), handle.receipt_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.state, "mounted");
+
+    // 6. 夹具命令通过父进程 stdin 转发至子进程 /__dev/preview.cmd
+    handle
+        .cmd_tx
+        .send(json!({"type": "fixture", "name": "three-sessions"}))
+        .await
+        .unwrap();
+    let cmd_resp = http_req(
+        port,
+        &format!(
+            "GET /__dev/preview.cmd?ticket={ticket} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(cmd_resp.starts_with("HTTP/1.1 200"), "{cmd_resp}");
+    assert!(cmd_resp.contains("three-sessions"));
+
+    // 7. 回收后子进程退出、端口释放
+    mgr.shutdown_sync();
+    assert!(mgr.running_port().is_none());
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err());
 }
 
 #[test]

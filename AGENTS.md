@@ -13,15 +13,19 @@
 
 ## 默认界面源码开发模式（仅仓库开发）
 
-从受信任的 ewe 工作树根目录启动 Unix Web 宿主：
+从受信任的 ewe 工作树根目录启动桌面或 Web 宿主（非 Release 构建在检测到仓库 `defaults/` 时默认开启 `--dev-defaults`、DevTools 与 Sheepcote Bridge，数据/状态隔离到 `target/ewe-dev/`，缓存复用 XDG `cache_dir`）：
 
 ```bash
+# 桌面宿主（默认已开启 --dev-defaults 与按需 _dev-preview 子进程）
+cargo run
+# 纯 Web 宿主（离线示例会话请追加 --mock）
 cargo run --no-default-features --features web -- web --dev-defaults
 ```
 
-- `--dev-defaults` 直接监听当前工作树的 `defaults/`，已开启 DevTools。它使用临时状态和示例会话，不连接真实 Worker。普通启动或仅指定 `--defaults-dir` 不等于源码开发模式。
+- `--dev-defaults` 同时支持桌面端与 Web 端，直接只读监听当前工作树的 `defaults/`，并默认开启 DevTools 与真实 Sheepcote Bridge（不再污染个人 `~/.config/ewe`）。如需离线示例会话与临时状态，追加 `--mock`；如需测试用户配置同步或独立扩展草稿，追加 `--no-dev-defaults`（默认仍隔离在 `target/ewe-dev/config`，加 `--xdg` 回退真实 XDG 目录）。
+- 桌面端开启 DevTools 且未指定 `--web-addr` 时，不会在启动时开启常驻 Web 服务，而是按需拉起独立 `_dev-preview` 子进程承载无头预览/验证并在空闲时回收。
 - 通过[本机配对流程](README.md#开发默认界面当前优先unix-web)检查时，确认 `instances` 的 `mode=defaults`、`inspect` 的 `mod.source=defaults` 和 `mod.path` 指向目标工作树。不要读取配对凭据或替用户批准操作。
-- 修改默认组件后可运行 `cargo test -p ewe-platform --features web compiles_all_shipped_mods_and_frames_for_web`。具备 Playwright、Chromium 和 NSH 运行时的 Linux 环境可用 `EWE_TEST_NSH=/path/to/nsh-web node tests/devtools-web.cjs --defaults` 检查热加载。示例数据不能证明真实 Agent 链路可用。
+- 修改默认组件后可运行 `cargo test -p ewe-platform --features web compiles_all_shipped_mods_and_frames_for_web`。具备 Playwright、Chromium 和 NSH 运行时的 Linux 环境可用 `EWE_TEST_NSH=/path/to/nsh-web node tests/devtools-web.cjs --defaults` 检查热加载。`--mock` 示例数据不能证明真实 Agent 链路可用。
 
 ## 开发与验收
 

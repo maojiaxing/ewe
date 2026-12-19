@@ -23,11 +23,12 @@ Web DevTools 模式下新版编译失败时旧帧可能仍在显示；必须同�
 - **人类本机终端**：使用 `ewe dev [--instance ID] [--view ID] <命令> --json`。
 - 动手查状态前先查 `capabilities`，核对 `platform`、`previewMode`、`granted` 与 `unsupported`。多实例或多页面时必须显式传入 `instanceId` / `viewId`，不得猜测目标。
 
-## 3. 运行中页面核验（默认工作台 `--dev-defaults` / 已启动 Web 宿主）
+## 3. 运行中页面核验（默认工作台 `--dev-defaults` / 桌面与 Web 宿主）
 
 1. **前置确认**：
-   - 先用 `instances` 和 `inspect` 核对目标宿主与加载来源（仓库源码模式确认 `mode=defaults`、`mod.source=defaults` 且 `mod.path` 指向目标工作树；Release/用户模式确认实际 `mod.path` 与已获准槽位）。不擅自重编译或替换用户正在运行的宿主进程。
-   - 若接口或页面提示 Web 运行时未就绪（`runtime_not_ready` / `503`），先确认宿主自带或缓存的 `nsh-web` 运行时状态，不要死等页面挂载。
+   - 先用 `instances` 和 `inspect` 核对目标宿主与加载来源（非 Release 构建在仓库根目录默认以 `--dev-defaults` 启动桌面与 Web，确认 `mode=defaults`、`mod.source=defaults` 且 `mod.path` 指向目标工作树，数据/状态隔离在 `target/ewe-dev/`；Release 或 `--no-dev-defaults` 用户模式确认实际 `mod.path` 与已获准槽位）。不擅自重编译或替换用户正在运行的宿主进程。
+   - 桌面宿主开启 DevTools 且未传 `--web-addr` 时不会常驻 Web 服务，无头预览/截图/验收由宿主按需拉起独立 `_dev-preview` 子进程并在空闲时自动回收。
+   - 若接口或页面提示 Web 运行时未就绪（`runtime_not_ready` / `503`），先确认宿主自带或 XDG 缓存的 `nsh-web` 运行时状态，不要死等页面挂载。
 2. **结构与诊断核对**：
    - 用 `layout tree` 核对 `authored`（声明）、`effective`（交互后）与 `rendered`（页面回执）三层布局，用 `diagnostics` 与 `events` 确认无编译/挂载/运行错误。
 3. **无头 Chromium CDP 实渲染与交互验证**：
@@ -35,7 +36,7 @@ Web DevTools 模式下新版编译失败时旧帧可能仍在显示；必须同�
      1. 开启 `Page.enable`、`Runtime.enable` 与 `Target.setAutoAttach({ autoAttach: true, waitForDebuggerOnStart: false, flatten: true })`。
      2. Web 面板运行在 `sandbox="allow-scripts"` 的隔离 `iframe` 中，在已附加的子会话中按 `location.href` 匹配 `mod=<name>`。
      3. 确认目标可见可交互后触发点击/拖拽并按状态轮询结果，再用 `Page.captureScreenshot` 截屏并肉眼检查布局、裁切、溢出与亮/暗主题，同时确认 `Runtime.exceptionThrown` 与 `console.error` 为空。
-   - 在实际页面重现用户操作：右栏默认隐藏需先展开；修改 Frame（`search` / `palette` / `settings`）需打开对应弹层。注意 `--dev-defaults` 使用示例数据，不能证明真实 Worker/Agent 链路可用。
+   - 在实际页面重现用户操作：右栏默认隐藏需先展开；修改 Frame（`search` / `palette` / `settings`）需打开对应弹层。注意追加 `--mock` 时的示例数据不能证明真实 Worker/Agent 链路可用；验证真实 Agent 链路请使用默认接入 Sheepcote Bridge 的 `--dev-defaults`（不加 `--mock`）。
 
 ## 4. 隔离预览核验（独立扩展）
 
@@ -50,4 +51,4 @@ Web DevTools 模式下新版编译失败时旧帧可能仍在显示；必须同�
 
 - 核对清单：初始态、数据变化态、空态、亮/暗主题、`diagnostics` 无新增错误。
 - 明确标注证据来源：`evidenceSource=browser`（独立无头 CDP 浏览器）或 `frame_dom` 降级。
-- 凡未覆盖或受环境限制无法验证的项（如无可用 Chromium 导致无截图、仅 Web 预览未做 macOS/Windows 真机复核、示例数据未走真实 Worker），必须在结论中明确列为 `unverified` 并给出原因。
+- 凡未覆盖或受环境限制无法验证的项（如无可用 Chromium 导致无截图、仅 Web 预览未做 macOS/Windows 真机复核、`--mock` 示例数据未走真实 Worker），必须在结论中明确列为 `unverified` 并给出原因。

@@ -12,7 +12,7 @@ path = "src/main.rs"
 [features]
 default = ["desktop", "web", "bridge-sheepcote"]
 desktop = ["bridge-sheepcote", "ewe-platform/desktop", "dep:ewe-devtools"]
-web = ["bridge-sheepcote", "ewe-platform/web", "dep:ewe-devtools", "dep:tempfile"]
+web = ["bridge-sheepcote", "ewe-platform/web", "dep:ewe-devtools"]
 embed-web-wasm = ["ewe-platform/embed-web-wasm"]
 bridge-sheepcote = ["dep:ewe-bridges", "ewe-bridges/sheepcote"]
 
@@ -30,7 +30,7 @@ tokio.workspace = true
 log.workspace = true
 env_logger.workspace = true
 tracing.workspace = true
-tempfile = { version = "3.27", optional = true }
+tempfile = "3.27"
 
 [workspace]
 resolver = "3"
