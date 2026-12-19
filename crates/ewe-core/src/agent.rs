@@ -844,6 +844,7 @@ impl AgentManager {
         title: Option<String>,
         permission_mode: Option<String>,
         project_id: Option<Option<String>>,
+        bot_tag: Option<Option<String>>,
         model: Option<Option<String>>,
         effort: Option<Option<String>>,
         branch: Option<String>,
@@ -866,6 +867,16 @@ impl AgentManager {
         }
         if let Some(pid) = project_id {
             conv.project_id = pid;
+        }
+        if let Some(tag) = bot_tag {
+            conv.active_bot_tag = tag.and_then(|s| {
+                let normalized = s.trim().trim_start_matches('@').to_string();
+                if normalized.is_empty() {
+                    None
+                } else {
+                    Some(normalized)
+                }
+            });
         }
         if let Some(m) = model {
             conv.model = m;
@@ -2255,6 +2266,12 @@ impl HostModule for AgentModule {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
+                        let bot_tag = payload.get("botTag").map(|v| {
+                            v.as_str()
+                                .map(|s| s.trim().trim_start_matches('@'))
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
                         let model = payload.get("model").map(|v| {
                             v.as_str()
                                 .map(str::trim)
@@ -2297,6 +2314,7 @@ impl HostModule for AgentModule {
                                 title,
                                 permission_mode,
                                 project_id,
+                                bot_tag,
                                 model,
                                 effort,
                                 branch,
@@ -4196,6 +4214,7 @@ mod tests {
                 None,
                 Some("manual".into()),
                 None,
+                None,
                 Some(Some("model-a".into())),
                 None,
                 None,
@@ -4207,6 +4226,7 @@ mod tests {
                 "conv-b",
                 None,
                 Some("auto".into()),
+                None,
                 None,
                 Some(Some("model-b".into())),
                 None,
@@ -4252,5 +4272,39 @@ mod tests {
             .clone();
         assert_eq!(start["approval_mode"], "hybrid");
         assert_eq!(start["model"], "model-a");
+    }
+
+    #[tokio::test]
+    async fn agent_update_sets_and_clears_active_bot_tag() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::clone(&snapshots),
+            None,
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        let set_res = registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": "conv-bot", "botTag": "@ewe" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(set_res["conversation"]["active_bot_tag"], "ewe");
+
+        let clear_res = registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": "conv-bot", "botTag": null }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_res["conversation"]["active_bot_tag"], Value::Null);
     }
 }

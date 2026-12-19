@@ -195,6 +195,7 @@ declare module "ewe" {
     title?: string;
     permissionMode?: string;
     projectId?: string | null;
+    botTag?: string | null;
     model?: string | null;
     effort?: string | null;
     branch?: string;
@@ -658,6 +659,7 @@ declare module "ewe/agent" {
     title?: string;
     permissionMode?: string;
     projectId?: string | null;
+    botTag?: string | null;
     model?: string | null;
     effort?: string | null;
     branch?: string;

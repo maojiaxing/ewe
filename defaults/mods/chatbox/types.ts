@@ -77,6 +77,16 @@ export type ProjectItem = {
   workspace_path?: string | null;
 };
 
+export type BotItem = {
+  id: string;
+  tag: string;
+  name: string;
+  description?: string;
+  model?: string | null;
+  tools?: string[];
+  metadata?: Record<string, unknown> | null;
+};
+
 export function summarizeToolSteps(steps: ToolStep[]): string {
   const order: string[] = [];
   const counts: Record<string, number> = {};

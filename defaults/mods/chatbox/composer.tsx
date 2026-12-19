@@ -34,6 +34,32 @@ export function Composer(props: ComposerProps) {
     }),
   ];
 
+  const botOptions = () => [
+    { value: "", title: "No bot" },
+    ...s.bots().map((b) => ({
+      value: b.tag,
+      title:
+        b.name && b.name.toLowerCase() !== b.tag.toLowerCase()
+          ? `@${b.tag} · ${b.name}`
+          : `@${b.tag}`,
+    })),
+  ];
+
+  const mentionCandidates = () => {
+    const match = s.draft().match(/^@([a-zA-Z0-9_-]*)$/);
+    if (!match) return [];
+    const query = match[1].toLowerCase();
+    return s.bots().filter(
+      (b) =>
+        b.tag.toLowerCase().includes(query) ||
+        b.name.toLowerCase().includes(query),
+    );
+  };
+
+  const applyBotMention = (tag: string) => {
+    s.draft.set(`@${tag} `);
+  };
+
   const folderOptions = () => [
     { value: "", title: "Choose folder" },
     ...s.projects().map((p) => ({
@@ -159,6 +185,47 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
+      <If when={mentionCandidates().length > 0}>
+        <View
+          testID="chatbox-bot-mention-list"
+          class="flex-col w-full rounded-xl border p-1.5 gap-1"
+          style={{
+            backgroundColor: colors.popover,
+            borderColor: colors.border,
+          }}
+        >
+          <Each of={mentionCandidates()} key={(b) => b.id}>
+            {(bot) => (
+              <Button
+                variant="ghost"
+                testID={`chatbox-bot-mention-${bot().tag}`}
+                class="w-full px-2.5 py-1.5 rounded-lg flex-row items-center justify-between gap-2"
+                onPress={() => applyBotMention(bot().tag)}
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <Text class="text-xs font-medium" style={{ color: colors.accent }}>
+                    {`@${bot().tag}`}
+                  </Text>
+                  <If when={Boolean(bot().name) && bot().name.toLowerCase() !== bot().tag.toLowerCase()}>
+                    <Text class="text-xs" style={{ color: colors.foreground }}>
+                      {bot().name}
+                    </Text>
+                  </If>
+                </View>
+                <If when={Boolean(bot().description)}>
+                  <Text
+                    class="text-xs flex-1"
+                    style={{ color: colors.muted, numberOfLines: 1, textAlign: "right" }}
+                  >
+                    {bot().description || ""}
+                  </Text>
+                </If>
+              </Button>
+            )}
+          </Each>
+        </View>
+      </If>
+
       {props.docked ? (
         <View
           class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
@@ -171,6 +238,7 @@ export function Composer(props: ComposerProps) {
             <Icon name="plus" size={16} color={colors.muted} />
           </Button>
           <Input
+            testID="chatbox-composer-input"
             multiline
             autoFocus
             submitBehavior="submit"
@@ -178,7 +246,7 @@ export function Composer(props: ComposerProps) {
             placeholder={
               s.isRunning()
                 ? "Enter to steer · Ctrl+Enter to queue"
-                : "Type / for commands"
+                : "Type @ for bots · / for commands"
             }
             onChangeText={(t: string) => s.draft.set(t)}
             onSubmit={s.submitMessage}
@@ -245,6 +313,7 @@ export function Composer(props: ComposerProps) {
           }}
         >
           <Input
+            testID="chatbox-composer-input"
             multiline
             autoFocus
             submitBehavior="submit"
@@ -289,8 +358,8 @@ export function Composer(props: ComposerProps) {
         </View>
       )}
 
-      <View class="flex-row items-center justify-between px-1 pt-0.5 gap-2">
-        <View class="flex-row items-center gap-2">
+      <View class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1">
+        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
           <View class="flex-row items-center gap-1">
             <Icon name="monitor" size={14} color={colors.muted} />
             <Select
@@ -309,6 +378,22 @@ export function Composer(props: ComposerProps) {
               onChange={s.selectProfile}
             />
           </View>
+          <If when={s.bots().length > 0}>
+            <View testID="chatbox-bot-select-wrap" class="flex-row items-center gap-1">
+              <Icon
+                name="plugins"
+                size={14}
+                color={s.selectedBotTag() ? colors.accent : colors.muted}
+              />
+              <Select
+                testID="chatbox-bot-select"
+                items={botOptions()}
+                value={s.selectedBotTag() ?? ""}
+                placeholder="@bot"
+                onChange={s.selectBot}
+              />
+            </View>
+          </If>
           <View class="flex-row items-center gap-1">
             <Icon name="folder" size={14} color={colors.muted} />
             <Select

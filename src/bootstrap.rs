@@ -202,6 +202,19 @@ impl AppContext {
         // 3. 初始化核心业务领域状态（Projects / Bots / Terminal / Agent）
         let projects = Arc::new(Mutex::new(ProjectStore::new()));
         let bots = Arc::new(Mutex::new(BotStore::new()));
+        {
+            let mut bot_guard = bots.lock().unwrap();
+            if let Err(err) = bot_guard.load_builtin_ewe() {
+                log::warn!("[bots] 加载内置 @ewe 定义失败: {err}");
+            }
+            if !dev_defaults {
+                bot_guard.load_dir(&config_dir.join("bots"), "user");
+            }
+            // shortcut: 当前先默认加载本机当前工作目录的 `.agents/bots/*.md`，待 `.ewe/` 项目信任机制落地后接入信任闸门
+            if let Ok(cwd) = std::env::current_dir() {
+                bot_guard.load_dir(&cwd.join(".agents/bots"), "workspace");
+            }
+        }
         let terminals = Arc::new(Mutex::new(TerminalManager::new()));
         let agents = Arc::new(Mutex::new(AgentManager::load_or_new(
             data_dir.join("conversations.json"),
@@ -292,6 +305,7 @@ impl AppContext {
             agent_guard.sync_snapshot(&mut snap_guard);
         } else {
             let mut snap_guard = snapshots.lock().unwrap();
+            bots.lock().unwrap().sync_snapshot(&mut snap_guard);
             agents.lock().unwrap().sync_snapshot(&mut snap_guard);
         }
 

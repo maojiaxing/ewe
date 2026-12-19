@@ -38,7 +38,7 @@ export function MessageRow(props: MessageRowProps) {
         }}
       >
         <View
-          class="px-4 py-2.5 rounded-2xl border"
+          class="px-4 py-2.5 rounded-2xl border flex-col gap-1"
           style={{
             maxWidth: 560,
             backgroundColor: withAlpha(colors.raised, isDark() ? 0.85 : 0.9),
@@ -48,6 +48,13 @@ export function MessageRow(props: MessageRowProps) {
               : "0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
           }}
         >
+          <If when={Boolean(props.msg().bot_tag)}>
+            <View testID="message-bot-tag" class="flex-row items-center">
+              <Text class="text-xs font-medium" style={{ color: colors.accent }}>
+                {`@${props.msg().bot_tag}`}
+              </Text>
+            </View>
+          </If>
           <Text
             class="text-sm"
             style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
@@ -239,6 +246,21 @@ export function MessageRow(props: MessageRowProps) {
 
   return (
     <View class="w-full flex-col gap-2.5">
+      <If when={Boolean(props.msg().bot_tag)}>
+        <View testID="assistant-bot-tag" class="flex-row items-center">
+          <View
+            class="px-2 py-0.5 rounded-md border"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+            }}
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.accent }}>
+              {`@${props.msg().bot_tag}`}
+            </Text>
+          </View>
+        </View>
+      </If>
       <If when={hasThinking() || hasSteps()}>
         <View class="w-full flex-col items-start gap-0">
           <Button

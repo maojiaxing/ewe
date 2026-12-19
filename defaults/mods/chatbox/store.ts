@@ -4,6 +4,7 @@ import type {
   AgentEffortOption,
   AgentModelOption,
   AgentProfileItem,
+  BotItem,
   ChatMessage,
   Conversation,
   DirEntry,
@@ -35,6 +36,7 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
       a.content !== b.content ||
       (a.thinking ?? null) !== (b.thinking ?? null) ||
       (a.thinking_duration_ms ?? null) !== (b.thinking_duration_ms ?? null) ||
+      (a.bot_tag ?? null) !== (b.bot_tag ?? null) ||
       (a.turn_id ?? null) !== (b.turn_id ?? null)
     ) {
       return false;
@@ -93,6 +95,7 @@ export function createChatboxStore() {
   const showWaitingIndicator = signal<boolean>(false);
 
   const projects = signal<ProjectItem[]>([]);
+  const bots = signal<BotItem[]>([]);
   const machines = signal<MachineItem[]>([
     { machine_id: "local", name: "This computer", online: true, is_local: true },
   ]);
@@ -104,6 +107,7 @@ export function createChatboxStore() {
   const selectedProfileId = signal<string | null>(null);
   const selectedCwd = signal<string | null>(null);
   const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
+  const selectedBotTag = signal<string | null>(null);
   const selectedModel = signal<string | null>(null);
   const selectedEffort = signal<string | null>(null);
 
@@ -238,6 +242,9 @@ export function createChatboxStore() {
     }
 
     if (conv.project_id !== undefined) setIfChanged(selectedProjectId, conv.project_id || null);
+    if (conv.active_bot_tag !== undefined) {
+      setIfChanged(selectedBotTag, conv.active_bot_tag || null);
+    }
     if (conv.machine_id !== undefined) {
       setIfChanged(
         selectedMachineId,
@@ -323,6 +330,10 @@ export function createChatboxStore() {
       const list = await host.call<ProjectItem[]>("v1.projects.list", {});
       if (Array.isArray(list)) projects.set(list);
     } catch {}
+    try {
+      const list = await host.call<BotItem[]>("v1.bots.list", {});
+      if (Array.isArray(list)) bots.set(list);
+    } catch {}
     await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
   };
 
@@ -335,6 +346,9 @@ export function createChatboxStore() {
   });
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
+  });
+  host.on("v1.bots.changed", (list: any) => {
+    if (Array.isArray(list)) bots.set(list);
   });
   host.on("v1.state.changed", (s: any) => {
     if (typeof s?.sidebar_hidden === "boolean") {
@@ -385,6 +399,17 @@ export function createChatboxStore() {
         conversationId: conversationId(),
         profileId: next,
         ...(shouldClearModel ? { model: null } : {}),
+      })
+      .catch(() => {});
+  };
+
+  const selectBot = async (val: string | null) => {
+    const next = val ? val.trim().replace(/^@/, "") || null : null;
+    setIfChanged(selectedBotTag, next);
+    await agent
+      .update({
+        conversationId: conversationId(),
+        botTag: next,
       })
       .catch(() => {});
   };
@@ -463,7 +488,7 @@ export function createChatboxStore() {
       return;
     }
     const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
-    const botTag = tagMatch ? tagMatch[1] : undefined;
+    const botTag = tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
     const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
     if (!text.trim()) return;
 
@@ -609,6 +634,7 @@ export function createChatboxStore() {
     hasMessages,
     showWaitingIndicator,
     projects,
+    bots,
     machines,
     agentProfiles,
     localDirs,
@@ -616,6 +642,7 @@ export function createChatboxStore() {
     selectedProfileId,
     selectedCwd,
     selectedProjectId,
+    selectedBotTag,
     selectedModel,
     selectedEffort,
     draft,
@@ -628,6 +655,7 @@ export function createChatboxStore() {
     togglePermissionMode,
     selectMachine,
     selectProfile,
+    selectBot,
     selectFolder,
     selectModelOrEffort,
     submitMessage,
