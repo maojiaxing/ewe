@@ -1,0 +1,184 @@
+# ewe 自进化总设计（RSI Design）
+
+**当前基线**：`ewe@6a3f988` · Sheepcote `b22dfba`（`ConnectionMode::Auto`：`managed_external` / `embedded_local`）· NSH `0.9.0`。  
+**核心目标**：参考 [HazAT/ultimate](https://github.com/HazAT/ultimate) 及其实践总结（[Ultimate](https://danielgriesser.com/posts/ultimate/)），让用户在对话中提出需求，Agent 修改正在使用的工作台或宿主核心、在隔离环境中验证真实行为，再回到原会话报告结果。  
+**设计底线**：优先让 Agent 可靠交付用户指定功能；**保留显式信任边界、隔离验证与人工确认**，不默认授予无人值守的自动合并、自动推送、自动升级或原地覆盖用户配置权限。
+
+> 关联文档：
+> - 本机协议与 DevTools 契约：[DevTools 实现方案（`devtools_design.md`）](devtools_design.md)
+> - Sheepcote 进程与集成边界：[Sheepcote 集成说明（`sheepcote_integration_design.md`）](sheepcote_integration_design.md)
+
+---
+
+## 1. 总体架构与安全边界
+
+**让修改 ewe 的 Agent 在 ewe 进程之外执行。** 更新 Mod 不重启宿主；更新 ewe Core 不重启 Sheepcote Worker；只有更新 Sheepcote 自身才需要排空 Worker。三条路径分层解耦、分别验收。
+
+```text
+用户 ──→ ewe Desktop / Web（ShellEngine、Mods、布局、受信任审批栏、DevTools）
+              │
+              │ 业务连接：Local IPC / EmbeddedSupervisor，断线后凭 after_seq 重连对账
+              ▼
+       Sheepcote Worker（独立常驻进程）──→ ACP Agent / MCP（受控会话句柄）/ 命令 / 文件
+              │
+              └──────────→ Holder ──→ 交互式 PTY
+
+进程外切换器（ewe _handoff）──→ 隔离预检（--preflight）→ 锁交接（ewe.lock）→ 健康回执 / 失败回退
+本机受信任管理入口 ───────────→ Sheepcote Supervisor ──→ 监管 Worker / Holder 生命周期
+```
+
+### 四条不可突破的红线
+
+1. **协调与执行分离**：仓库内置硬只读协调者 `@ewe`（`.agents/bots/ewe.md`，强制 `disallowedTools: [write, edit]`，启动与 `turn_attach` 恢复时由宿主重建拦截），只负责评估、选路、派发子 Agent 与验收，不亲自改代码。
+2. **管理与业务分离**：普通 Mod、Web 业务连接和未授权 Agent 不得触发进程生命周期控制、正式启用、项目信任批准或核心切换；审批仅在受信任宿主终端或外壳审批栏（`#trusted-approval-bar`）完成。
+3. **五类事实严格区分**：**源码变更 → 构建成功 → 实例挂载 → 有效可见 → 行为正确**，不得把编译通过或文件保存汇报为已上线；无法验证项必须显式列为 `unverified`。
+4. **数据与配置隔离**：开发构建默认 `--dev-defaults` 隔离在 `target/ewe-dev/`，不污染 `~/.config/ewe`；项目级 `.agents/bots/*.md` 与 `.ewe/mods/*` 必须经 `ProjectTrustStore`（BLAKE3 清单摘要）显式授权后才加载。
+
+---
+
+## 2. 故障与恢复边界
+
+| 场景 | 可以依赖的条件 | ewe 的权威处理策略 |
+|---|---|---|
+| ewe 关闭、崩溃或换版 | Worker 存活时原 Turn 可继续，或已在离线期间结束 | 重连后按 `(session_id, turn_id, after_seq)` 发起 `turn_attach` 补全与对账，重连期暂缓无 `seq` 广播；重建只读 Bot 拦截 |
+| Supervisor 重启或崩溃 | 健康 Worker / Holder 不随之退出 | 保留正常业务连接，不重复拉起节点 |
+| Worker 计划更新 | 先排空传输与任务；兼容 Holder 保留 PTY | 上报 `worker_update_available` 由用户确认；升级前先落盘 P3 检查点并结束当前 Turn |
+| Worker 异常退出 | 服务可重新拉起；存活 Holder PTY 可重附 | 区分服务恢复与任务恢复；通过 `RecoveryAudit` 对工作区与 Git 做只读核对，结果不明停在 `UnknownOutcome` |
+| Holder 崩溃或机器重启 | 不保证原 PTY 与原 Turn 存活 | 报告丢失资源；从 `TaskCheckpoint` 已验证步骤以新 Turn 接续，绝不重放有副作用操作或自动批准旧审批 |
+
+---
+
+## 3. 分层架构与当前实现（P0–P3）
+
+### P0：独立后台与可靠重接
+- **已实现**：
+  - Sheepcote `b22dfba` 接入，移除旧 `--internal-worker` / `--internal-holder`；支持 `ConnectionMode::Auto`（外部受管 `managed_external` 与按需 detached `embedded_local`；`ewe` 退出不停止 Worker/Holder，重开 `adopt` 原进程）。
+  - `AgentManager` 按会话与 Turn 持久化 `after_seq`，`src/bootstrap.rs` 在启动与断线重连时统一调用 `agent.turn_attach(after_seq)` 续接流，重连对账期间暂缓无 `seq` 广播，并重建 `@ewe` 只读拦截策略。
+  - 暴露 `worker_update_available` 到 `ConnectionSnapshot` 与 `chatbox` 状态。
+- **待补齐**：真实进程端到端回归（覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与缺口提示、Worker 崩溃与用户主动停止边界）及上游权威终态查询对齐。
+
+### P1：默认工作台热迭代、独立 Mod 闭环与项目信任
+
+#### 3.1 主线：默认工作台热迭代
+在受信任的 Git 工作区直接改进仓库 `defaults/`（`mods/`、`frame/`、`layouts/`、`themes/`、`keys.json`），不走新建独立 Mod 或 `draft create`：
+- 非 Release 构建检测到仓库 `defaults/` 时默认开启 `--dev-defaults`（数据/状态隔离在 `target/ewe-dev/`、保持 Sheepcote Bridge 可用，离线示例会话追加 `--mock`）。
+- 验收看真实页面渲染、交互回归和可审阅的源码 diff。
+
+#### 3.2 次线：独立 Mod 自进化闭环（自省 → 隔离草稿 → 预览验证 → 受信任启用）
+仅用于用户明确要求的独立扩展（`ewe_dev_*` MCP 受控会话句柄或本机配对 CLI `ewe dev … --json`），**默认关闭、按目标实例与槽位短期授权、无面向 Agent 的自动批准命令**：
+
+```text
+自省 inspect → 隔离草稿 draft → 校验快照 check (BLAKE3 revision) → 隔离预览 preview → 宿主验证 verify → 受信任人工确认 activate → 正式实例复核
+                                 └──────────── 失败：返回对应版本诊断，最多自动修复 2 轮 ────────────┘
+```
+
+- **自省（读取正在执行的真实版本）**：由宿主汇总配置、构建与端侧回执（区分 `sourceRevision`、`builtRevision`、`mountedRevision` 与 `load_id`），无回执时标 `unknown`；默认不暴露聊天正文、环境变量、令牌或全屏截图。
+- **草稿与不可变快照**：草稿位于活动监听目录之外；`check` 将允许文件复制为宿主持有的只读快照，拒绝路径越界、符号链接、原生代码和越权声明；从当前布局派生新布局并校验，基于同一快照串行构建，产出绑定快照+布局+SDK 的不可变 `revision`。
+- **隔离预览与统一无头验证**：统一走独立无头预览路由（`/__dev/preview.html` + 一次性 Ticket）与 Rust 轻量 CDP 客户端（`Fetch.enable` 断网封锁，仅放行本机运行时与目标 bundle，绝不向候选广播生产会话）；桌面按需拉起独立 `_dev-preview` 子进程，平时不占 Web 端口。
+- **五层宿主证据（不信任 Mod 自报成功）**：
+
+| 层级 | 要回答的问题 | 宿主证据 |
+|---|---|---|
+| 构建 | 新代码能否加载？ | manifest、权限、布局校验与实际 bundle/签包结果 |
+| 挂载 | 目标窗口跑的是不是本次版本？ | 对应 `load_id` 回执、匹配 `revision`、无关联运行时错误 |
+| 可见 | 面板是否真正显示在目标槽位？ | 槽位未隐藏、绘制区域非零、非停放实例 |
+| 行为 | 数据变化后渲染是否正确？ | 宿主推送固定夹具（如 `2 → 3 → 0` 会话 + 亮暗主题），读取渲染/浏览器断言或裁剪图 `artifactId` |
+| 正式生效 | 启用并重开后能否继续使用？ | 正式窗口版本/可见回执、原活动会话未变、重开可用 |
+
+- **不覆盖落盘与自动回退**：仅新增独立命名 Mod 与派生布局；启用前受 `ConfigLock` 文件锁与 `activation.json` 预写日志保护，若基线变化返回 `base_changed`；桌面走 `DesktopModRegistry::rebuild_one()` 签出 `.nshpkg` 并复核原生挂载，失败自动切回原布局并保留诊断。
+
+#### 3.3 项目级扩展与信任门控
+- 已落地 `ProjectTrustStore`（`crates/ewe-core/src/trust.rs`）：扫描工作区 `.agents/bots/*.md` 与 `.ewe/mods/*`（跳过符号链接、提取声明的 `capabilities.host`）并计算确定性 BLAKE3 摘要；未批准或摘要变更时登记为待确认项，经受信任审批栏批准后才加载。
+
+#### 3.4 P1 当前状态与缺口
+- **已实现**：`--dev-defaults`、DevTools M1–M6、Phase A（Rust CDP、`/__dev/preview.html` 断网隔离、`dev.ui.capture`、`evidenceSource=browser`）、Phase B1–B2（按需 `_dev-preview` 与桌面签包复核）、Phase C1–C2（Windows Named Pipe / 重解析点 / 独占锁原语、MCP 独立会话句柄注入）、Phase D1（桌面内嵌 WebView 预览选项）、`ProjectTrustStore` 与 Web 审批栏、`@ewe` 与 4 份演进 Skill。
+- **待补齐**：macOS / Windows 真机原生槽位与 IPC 实测、桌面端受信任审批栏对齐、CDP 故障/僵尸回收与 `--dev-defaults` 端到端浏览器回归。
+
+### P2：原会话内切换 ewe Core
+- **已实现**：`src/handoff.rs` 与 `src/main.rs` 已提供核心原语：
+  - `InstanceLock`（`<data_dir>/ewe.lock` 跨进程独占锁，防止新旧实例双写 `conversations.json`）；
+  - `--preflight` 隔离预检（在临时目录校验宿主初始化、布局、Mod 加载与必需宿主方法注册，产出 `PreflightReport`）；
+  - `DATA_SCHEMA_VERSION` 校验（阻止不兼容迁移后盲目回退旧版覆盖新数据）；
+  - 独立进程外切换器 `ewe _handoff`（等待旧实例刷盘释锁以退出码 `42` 退出 → 启动新版等待健康回执 → 失败自动回退旧版并在重启后向活动会话报告原因）。
+- **待补齐**：打通“独立 worktree 构建 → `--preflight` → 用户确认触发 `ewe _handoff` → 重连原 Worker 验证新增能力 → 失败回退”的端到端验收闭环；换版成功重连后在会话流插入 `Reloaded (vX → vY)` 分割线。
+
+### P3：任务检查点与中断恢复
+- **已实现**：`crates/ewe-core/src/task.rs` 已提供独立于 `conversations.json` 的原子持久化检查点（`<state_dir>/tasks/<task_id>.json`）：
+  - 6 态状态机：`Running / WaitingApproval / WaitingUpgrade / UnknownOutcome / Completed / Failed`；
+  - 记录 `VerifiedStep`、`PendingSideEffect`（含幂等键与期望值）、`remaining_acceptance`、工作区与目标提交/Worker 版本；
+  - `RecoveryAudit` 对真实工作区、Git HEAD/脏状态与运行版本做只读核对，无法证实副作用时停留 `UnknownOutcome` 请求人工确认；已注册 `TaskModule` 宿主方法。
+- **待补齐**：前端 `UnknownOutcome` 人工确认与恢复操作 UI、Sheepcote 升级前后的“落盘 → 结束 Turn → 升级 → 核对版本续接”全链路联调及中断恢复测试。
+
+---
+
+## 4. P4 工作台与高阶自进化演进（参考 Ultimate）
+
+在 P0–P3 底座与安全闭环稳固后，吸收 [Ultimate](https://danielgriesser.com/posts/ultimate/) 在日常高频自迭代中的关键体验设计，重点提升“人机交互效率、多任务并行与跨会话持续积累”。
+
+### 4.1 独立可切换的自进化工作台布局（`main` ↔ `studio`）
+
+复用 `ShellEngine` 原生多布局（`defaults/layouts/*.json`）、独立交互状态（`state_dir/layouts/<name>.json`）与 `layout.switch` 命令，新增专用布局 `studio.json`，与日常聊天布局 `main.json` 随时往返切换：
+
+- **V1（纯 `defaults/` 交付，零新增宿主接口）**：
+  - 三栏结构：左栏 `sidebar`（后续可加按运行态 / Bot / Worktree 筛选），中栏 `chatbox`，右栏默认展开（`hidden: false`）并用 `stack` 承载运行/构建诊断、预览状态与任务检查点（复用 `v1.devtools.panel.get` 等只读数据）。
+  - 在 `defaults/frame/palette/`、`defaults/keys.json` 及 `sidebar` 提供清晰的 `main ↔ studio` 切换入口。
+- **V2（按真实痛点补齐的工程前提）**：
+  - **切换保草稿**：Web 端切换不同结构布局会重建非 `frame:` iframe（`assets/web/index.html`）；后台 Turn 与历史不丢，但需为 composer 未发送草稿和滚动位置增加轻量持久化。
+  - **同屏双对话 / Side Chat**：扩展 `chatbox` 支持读取 `block.content.props` 绑定指定会话或 `@ewe` 旁路视图，解除单一全局 `active_conversation_id` 限制。
+  - **单键往返与布局记忆**：按需为 `ShellEngine` 补极小的 `layout.toggle_between` 或持久化上次激活布局。
+
+### 4.2 轻量项目级 Memory（无向量库、可溯源、可裁剪）
+
+参考 Ultimate `extensions/lineage/memory.ts` 的克制设计，避免引入重型向量数据库，直接在项目/工作区维度提供受限条数的结构化长期记忆：
+
+- **数据模型**：单项目上限 **150 条**，原子写入受管 JSON（如 `<state_dir>/memory/<project_id>.json`），每条包含：
+  - `slug`（kebab-case 唯一键，≤48 字符）
+  - `kind`：`decision` | `fact` | `lesson` | `archive`
+  - `line`：单行摘要（≤120 字符）
+  - `body`：详细正文（≤2000 字符；`archive` ≤10000 字符）
+  - `source`（可选）：原始会话/消息定位引用，便于溯源核验
+  - `updated`：更新时间戳
+- **两级加载与原子维护**：平时仅向模型注入单行索引 `slug [kind] — line (YYYY-MM-DD)` 节省 Token，按需再展开 `body`；通过整批校验的 `add / update / delete` 原子写入，并鼓励在定期审计或旁路会话中合并/删除过期条目。
+
+### 4.3 高阶协作与减熵原语
+
+- **结构化决策卡片**：将 `.agents/bots/ewe.md` 的评估先行协议（编号选项 + 推荐项）在 `chatbox` 渲染为可点选卡片，减少人工确认的打字摩擦。
+- **`worktree + _dev-preview` 并行预览**：`@ewe` 派发 worktree 子任务后，除测试与 CDP 截图外返回临时可交互 Web 预览地址，支持用户在合入前直接点选验证。
+- **工具失败轻量留痕与定期减熵**：记录 `ewe_dev_*` / MCP 工具失败码、重试轮次与耗时，供 `@ewe` 定期审计，反向精简易错 SDK、冗余界面与模糊规则。
+- **Side Chat 与被动 Note**：支持从主会话带热上下文派生临时旁路对话（结束可选“汇总回注”或“丢弃”）；提供不唤醒对方 Turn 的轻量上下文提示（Note），在多分支并行时低噪音同步主干变更。
+- **多模型分层与受控落地角色**：按角色路由模型（强模型协调规划、性价比模型实现、独立模型审查、轻量模型生成标题/摘要）；固定受控落地流程负责跑齐测试、解冲突与生成待审变更单，最终合入仍由用户确认。
+
+### 4.4 明确不照搬的部分
+
+- 不引入无人值守自动合并、自动推送、自动升级或无确认原地替换。
+- 在 P0–P3 端到端回归与实机验证收口前，不建设多机 Tailscale 互发现或重型时间线可视化。
+
+---
+
+## 5. 按当前进度的可执行任务清单
+
+### 已完成主干基线
+- [x] **P0 底座**：Sheepcote `b22dfba` 独立常驻进程接入、`ConnectionMode::Auto`、`after_seq` 持久化与 `turn_attach(after_seq)` 重连对账、`@ewe` 只读拦截恢复、`worker_update_available` 状态透传。
+- [x] **P1 底座**：`--dev-defaults` 源码热加载、DevTools M1–M6、Phase A（Rust CDP 无头预览断网隔离与 `dev.ui.capture` 裁剪截图）、Phase B1–B2（按需 `_dev-preview` 与桌面签包复核）、Phase C1–C2（Windows IPC/锁原语与 MCP 独立会话句柄）、Phase D1（桌面内嵌 WebView 预览）、`ProjectTrustStore` 与 `.ewe/mods/` 信任加载、Web 受信任审批栏、`@ewe` Bot 与 4 份演进 Skill。
+- [x] **P2 原语**：`InstanceLock`、`--preflight` 隔离预检、`DATA_SCHEMA_VERSION` 迁移保护、健康回执与 `ewe _handoff` 进程外切换/失败回退机制。
+- [x] **P3 原语**：`TaskCheckpointStore` 独立原子持久化、6 态状态机、`RecoveryAudit` 只读工作区与 Git 核对、`TaskModule` 宿主接口。
+
+### 近期优先（收口 P0–P3 闭环与质量门槛）
+- [ ] **T1（P0 回归）**：在 `tests/worker_lifecycle.rs` 补齐真实进程回归，覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与回放缺口提示、Worker 崩溃与用户主动停止边界。
+- [ ] **T2（P1 跨端与回归）**：在真实 macOS / Windows 环境实测原生槽位、Named Pipe、`frame/devtools` 与原生启用回退；补齐桌面端受信任审批栏（对齐 Web `#trusted-approval-bar`）；补齐 CDP 断网拦截、僵尸浏览器回收与 `--dev-defaults` 端到端浏览器回归。
+- [ ] **T3（P2 端到端切换）**：跑通一次“独立 worktree 新增宿主能力 + SDK + Mod → `--preflight` → 人工确认 `ewe _handoff` → 重连原 Worker 验证新能力 & 失败回退”实测；换版重连后在会话流插入 `Reloaded (vX → vY)` 系统标记。
+- [ ] **T4（P3 恢复闭环）**：在前端展示 `TaskCheckpoint` / `UnknownOutcome` 人工确认与续接入口；完成“Sheepcote 升级前落盘检查点 → 结束当前 Turn → 管理入口升级 → 核对版本续接”联调与中断回归测试。
+
+### 下一阶段（P4 工作台与高阶自进化体验）
+- [ ] **T5（工作台布局 V1）**：新增 `defaults/layouts/studio.json`（默认展开右栏 + `stack` 承载 DevTools 观测/预览/任务状态），并在 `palette` / `keys.json` / `sidebar` 提供 `main ↔ studio` 切换入口。
+- [ ] **T6（确认效率与切换体验）**：为 `chatbox` 增加结构化决策卡片渲染（对接 `@ewe` 评估协议）与切布局草稿保留；打通 `worktree + _dev-preview` 临时预览链接回报。
+- [ ] **T7（轻量自省与记忆）**：记录 `ewe_dev_*` / MCP 工具调用失败摘要供 `@ewe` 定期减熵；实现项目级结构化 Memory（≤150 条、`slug/kind/line/body/source`、两级索引与原子 CRUD）。
+- [ ] **T8（并行协作原语）**：按需扩展 `chatbox` 多实例 `props` 绑定以支持 Side Chat（汇总回注 / 丢弃），并在会话/调度层引入不唤醒 Turn 的被动 Note 与多模型分层路由。
+
+---
+
+## 6. 待上游（Sheepcote）确认
+
+1. Turn 在 ewe 离线期间结束后，权威终态查询、剩余事件补取与回放缺口标识的稳定协议契约；历史不可得时 ewe 必须显式展示不完整状态。
+2. Supervisor 本地管理客户端区分“用户主动停机 / 维护排空 / 异常掉线”的标准状态码，以及首次安装/旧数据迁移归属。
+3. P3 持久化任务日志长期是否上移至上游组件持有，以及多端同时在线时如何避免重复接管同一恢复任务。

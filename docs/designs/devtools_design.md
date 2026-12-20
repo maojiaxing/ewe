@@ -1,6 +1,6 @@
 # ewe DevTools 实现方案
 
-**状态：M1–M5（只读检查、右栏草稿与检查、隔离预览与固定夹具、UI 查询/受限交互与 `session-count-reactivity` 验收、受信任启用/脱敏投影/发布日志与回退恢复）已接入 Unix Web；M6 已接入桌面端统一 `SharedDevTools`、`DesktopModRegistry` 构建观测、`desktop/bridge` 调用观测、macOS/Windows 原生槽位实现、`ewe dev mcp` stdio 适配器及内置只读面板 `frame/devtools`。桌面与 Web 后续统一采用「Web 预览 + Rust 直连 CDP 无头浏览器验证 + 桌面原生签包与挂载复核」路线（Release 二进制不开启 `nsh-platform-*/dev`，宿主不引入 Playwright/Node 运行时）；当前剩余项见[§11.4 当前任务清单](#114-当前任务清单)。** 代码基线 `ewe@aeffb4b`、NSH 0.9.0。实际命令见 [README](../../README.md#web-devtools本机只读检查unix)，下文其余接口和限额为目标契约。本文细化[自进化总计划](self_evolution_design.md)中的 [P1：Mod 自进化](mod_self_evolution_design.md)，以本文为 DevTools 接口和验收依据。
+**状态：M1–M5（只读检查、右栏草稿与检查、隔离预览与固定夹具、UI 查询/受限交互与 `session-count-reactivity` 验收、受信任启用/脱敏投影/发布日志与回退恢复）已接入 Unix Web；M6 已接入桌面端统一 `SharedDevTools`、`DesktopModRegistry` 构建观测、`desktop/bridge` 调用观测、macOS/Windows 原生槽位实现、`ewe dev mcp` stdio 适配器及内置只读面板 `frame/devtools`。桌面与 Web 后续统一采用「Web 预览 + Rust 直连 CDP 无头浏览器验证 + 桌面原生签包与挂载复核」路线（Release 二进制不开启 `nsh-platform-*/dev`，宿主不引入 Playwright/Node 运行时）；当前剩余项见[§11.4 当前任务清单](#114-当前任务清单)。** 代码基线 `ewe@aeffb4b`、NSH 0.9.0。实际命令见 [README](../../README.md#web-devtools本机只读检查unix)，下文其余接口和限额为目标契约。本文细化[自进化总设计](rsi_design.md)中的 [P1：独立 Mod 闭环与项目信任](rsi_design.md#p1默认工作台热迭代独立-mod-闭环与项目信任)，以本文为 DevTools 接口和验收依据。
 
 ### 当前优先：仓库默认功能
 

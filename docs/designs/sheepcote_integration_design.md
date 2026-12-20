@@ -4,7 +4,7 @@
 
 ## 当前实现：Supervisor + Embedded Detached Worker（Sheepcote `e8af789`）
 
-**下方第 1–7 节为历史设计，不再作为启动、安装或配置说明。** 参考[上游 Supervisor 设计](https://github.com/maojiaxing/sheepcote/blob/e8af7898f9f4c1cb22f90f27532886a840577266/crates/sheepcote-supervisor/README.md)与 [ewe 自进化计划 P0](self_evolution_design.md#p0独立后台与可靠重接)。
+**下方第 1–7 节为历史设计，不再作为启动、安装或配置说明。** 参考[上游 Supervisor 设计](https://github.com/maojiaxing/sheepcote/blob/e8af7898f9f4c1cb22f90f27532886a840577266/crates/sheepcote-supervisor/README.md)与 [ewe 自进化总设计 P0](rsi_design.md#p0独立后台与可靠重接)。
 
 - 连接模式解析：支持 `--connection-mode auto|managed|embedded`（环境变量 `EWE_CONNECTION_MODE`，默认 `auto`），不区分 Desktop/Web 特殊路径；`--dev-defaults` 不连本地 Worker。
   - `managed_external`（Mode A）：检测到外部 `StandardPaths` 实例或显式 `managed` 时，沿用 `SupervisorClient.service_status(Worker)`；首次发现管理端点不存在且非系统托管、无旧数据时才允许执行用户级 `sheepcote supervisor start`。
