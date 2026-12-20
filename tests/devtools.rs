@@ -428,6 +428,11 @@ async fn mcp_live_ipc_auth_forwarding_and_error_mapping() {
     const HUMAN_SECRET: &str = "1111111111111111111111111111111111111111111111111111111111111111";
     const SECRET: &str = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
 
+    // macOS 的临时目录（/var/folders/...）常超过 Unix socket 路径长度上限（SUN_LEN≈104），
+    // 测试用短路径 /tmp；生产 `runtime_dir` 已有同样回退。
+    #[cfg(unix)]
+    let xdg = std::path::PathBuf::from(format!("/tmp/ewe-test-mcp-live-{}", std::process::id()));
+    #[cfg(not(unix))]
     let xdg = std::env::temp_dir().join(format!("ewe-test-mcp-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&xdg);
     std::fs::create_dir(&xdg).unwrap();

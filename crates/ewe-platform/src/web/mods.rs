@@ -65,6 +65,10 @@ pub struct ModReloadEvent {
 pub struct WebModRegistry {
     user_mods_dir: PathBuf,
     user_frame_dir: PathBuf,
+    /// 监听根目录的规范化路径。macOS FSEvents 事件路径经过 `/var → /private/var` 等符号链接
+    /// 规范化，与原始传入路径前缀不一致，匹配事件时必须使用规范形式。
+    canonical_mods_dir: Option<PathBuf>,
+    canonical_frame_dir: Option<PathBuf>,
     /// 受信任项目的 `.ewe/mods` 叠加根目录（只读、优先级低于 `user_mods_dir`，绝不覆盖同名用户 Mod）。
     extra_mod_roots: Mutex<Vec<PathBuf>>,
     cache_dir: PathBuf,
@@ -88,6 +92,8 @@ impl WebModRegistry {
     ) -> Arc<Self> {
         let (reload_tx, _) = broadcast::channel(64);
         let reg = Arc::new(Self {
+            canonical_mods_dir: canonical_existing_dir(&user_mods_dir),
+            canonical_frame_dir: canonical_existing_dir(&user_frame_dir),
             user_mods_dir,
             user_frame_dir,
             extra_mod_roots: Mutex::new(Vec::new()),
@@ -437,16 +443,37 @@ impl WebModRegistry {
     }
 
     fn key_from_path(&self, path: &Path) -> Option<String> {
-        if let Ok(rel) = path.strip_prefix(&self.user_mods_dir) {
-            let first = rel.components().next()?.as_os_str().to_string_lossy();
-            if !first.is_empty() && !first.starts_with('.') {
-                return Some(first.into_owned());
-            }
-        }
-        if let Ok(rel) = path.strip_prefix(&self.user_frame_dir) {
-            let first = rel.components().next()?.as_os_str().to_string_lossy();
-            if !first.is_empty() && !first.starts_with('.') {
-                return Some(format!("frame/{first}"));
+        // FSEvents（macOS）会把事件路径规范化（如 `/var → /private/var`），
+        // 因此同时尝试原始与规范化前缀，两者任意匹配即可。
+        let canonical = if path.exists() {
+            path.canonicalize().ok()
+        } else {
+            None
+        };
+        for candidate in [Some(path), canonical.as_deref()] {
+            let Some(candidate) = candidate else {
+                continue;
+            };
+            for (root, canonical_root, prefix) in [
+                (&self.user_mods_dir, self.canonical_mods_dir.as_deref(), ""),
+                (
+                    &self.user_frame_dir,
+                    self.canonical_frame_dir.as_deref(),
+                    "frame/",
+                ),
+            ] {
+                for base in [Some(root.as_path()), canonical_root] {
+                    let Some(base) = base else {
+                        continue;
+                    };
+                    if let Ok(rel) = candidate.strip_prefix(base) {
+                        let first = rel.components().next()?;
+                        let first = first.as_os_str().to_string_lossy();
+                        if !first.is_empty() && !first.starts_with('.') {
+                            return Some(format!("{prefix}{first}"));
+                        }
+                    }
+                }
             }
         }
         None
@@ -568,5 +595,15 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&cache);
+    }
+}
+
+/// 若目录存在则返回规范化后的绝对路径，否则返回 `None`。
+/// 仅用于事件路径与监听根目录的前缀比对（macOS FSEvents 会规范化符号链接前缀）。
+fn canonical_existing_dir(path: &Path) -> Option<PathBuf> {
+    if path.is_dir() {
+        path.canonicalize().ok()
+    } else {
+        None
     }
 }

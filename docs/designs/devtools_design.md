@@ -427,7 +427,7 @@ cargo check -p ewe --no-default-features --features desktop
 **Phase B：桌面端统一闭环与原生复核**
 - [x] **B1. 桌面内置 loopback 预览服务**：`ewe --devtools` 未显式指定 `--web-addr` 时可按需自动绑定 `127.0.0.1:0`（带随机内部鉴权）挂载到共享 `SharedDevTools`，让桌面宿主也能直接跑 Web 草稿检查与无头预览验收。
 - [x] **B2. 桌面正式启用与原生复核（`activation.rs`）**：扩展启用事务支持桌面目标——发布新 Mod 后触发 `DesktopModRegistry::rebuild_one()` 签出 `.nshpkg`，切换派生布局后复核桌面 `viewId` 的挂载/可见/无错误回执，失败按同一事务日志回退。
-- [ ] **B3. 实机验证 macOS 与 Windows 原生槽位**：在真实 macOS / Windows 环境验证 `slot_macos.rs`、`slot_windows.rs`、`frame/devtools` 弹层渲染与原生启用回退流程。
+- [ ] **B3. 实机验证 macOS 与 Windows 原生槽位**：**macOS 已验证**：`slot_macos.rs` 原生槽位挂载确认与可见性/几何、`frame/devtools` 原生弹层挂载、本机 Unix socket IPC 配对及原生启用复核与回退；期间修复原生槽位几何/可见性刷新、首帧 `host.call` 登记顺序与 FSEvents 路径规范化热重载问题。**剩余待实机**：真实 Windows 环境验证 `slot_windows.rs`、Named Pipe 与原生启用回退流程。
 
 **Phase C：跨平台传输与安全边界收口**
 - [x] **C1. Windows 本机 IPC 与文件安全原语**：在 `crates/ewe-devtools/src/inspect_socket.rs` 实现仅当前用户 SID DACL 且拒绝远程连接的 Named Pipe；在 `drafts/files.rs` 与 `activation.rs` 补齐 Win32 重解析点拒绝（`FILE_FLAG_OPEN_REPARSE_POINT`）和独占锁（`LockFileEx`），解除 `#[cfg(unix)]` 门控。

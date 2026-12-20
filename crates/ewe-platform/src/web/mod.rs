@@ -2993,6 +2993,8 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    // 该用例复用桌面+Web 同进程的 `bind_with_shared_devtools`，仅在 desktop 特性下编译。
+    #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn dev_defaults_end_to_end_browser_hot_reload_and_read_only_config_via_cdp() {
         use ewe_core::{

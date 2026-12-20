@@ -16,11 +16,12 @@ use nsh_engine::{HostChannel, verify_package};
 use nsh_package::TrustStore;
 use nsh_platform_macos::{
     App, AppOptions, AppView, AssetBase, ComponentContext, Components, Limits, NativeComponent,
-    objc2::{MainThreadMarker, MainThreadOnly, rc::Retained},
+    objc2::{DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained},
     objc2_app_kit::{NSAutoresizingMaskOptions, NSView},
-    objc2_foundation::{NSPoint, NSRect, NSSize},
+    objc2_foundation::{NSObjectProtocol, NSPoint, NSRect, NSSize},
 };
 use serde_json::Value;
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -128,6 +129,23 @@ impl MacSlotRuntime {
         }
     }
 
+    /// 读取当前观测里该槽位已确认的状态，避免几何回执把 `Mounted` 降级回 `Loading`。
+    fn observed_slot_state(&self, block_id: &str, mod_key: &str, load_id: u64) -> State {
+        let Some((obs, view_id)) = &self.obs else {
+            return State::Loading;
+        };
+        let info = obs.lock().unwrap().inspect(view_id, block_id, mod_key);
+        let inst = &info["instance"];
+        if inst["loadId"].as_u64() != Some(load_id) {
+            return State::Loading;
+        }
+        match inst["state"].as_str() {
+            Some("mounted") => State::Mounted,
+            Some("runtime_error") => State::RuntimeError,
+            _ => State::Loading,
+        }
+    }
+
     /// 退出宿主时停止所有保活中的子 Mod 引擎。
     pub fn stop_all(&self) {
         self.pool.for_each(|inst| {
@@ -153,9 +171,92 @@ fn make_container_view(mtm: MainThreadMarker) -> Retained<NSView> {
     view
 }
 
+/// 单个槽位当前上报依据（`set_prop` 与容器几何回调共享）。
+#[derive(Default)]
+struct SlotGeometryState {
+    runtime: Option<Rc<MacSlotRuntime>>,
+    instance_id: Option<String>,
+    mod_name: Option<String>,
+    load_id: u64,
+    revision: Option<String>,
+}
+
+impl SlotGeometryState {
+    /// 用容器当前真实 bounds 与窗口/隐藏状态刷新观测回执。
+    /// 原生挂载第一次回调发生在布局前（baseline 0×0、未入窗口），只有后续
+    /// `viewDidMoveToWindow` / `setFrameSize:` 才能拿到真实几何与可见性。
+    fn refresh(&self, container: &NSView) {
+        let (Some(runtime), Some(instance_id), Some(mod_name)) =
+            (&self.runtime, &self.instance_id, &self.mod_name)
+        else {
+            return;
+        };
+        if self.load_id == 0 {
+            return;
+        }
+        let bounds = container.bounds();
+        let visible = container.window().is_some() && !container.isHiddenOrHasHiddenAncestor();
+        let state = runtime.observed_slot_state(instance_id, mod_name, self.load_id);
+        runtime.report_slot(
+            instance_id,
+            mod_name,
+            self.load_id,
+            self.revision.clone(),
+            state,
+            visible,
+            bounds.size.width,
+            bounds.size.height,
+        );
+    }
+}
+
+define_class!(
+    /// 带几何/窗口回调的槽位容器视图。
+    /// 仅覆写 AppKit 通知方法，不改变 NSH 自身的布局与事件处理。
+    #[unsafe(super(NSView))]
+    #[thread_kind = MainThreadOnly]
+    #[ivars = Rc<RefCell<SlotGeometryState>>]
+    #[name = "EweModSlotContainerView"]
+    struct SlotContainerView;
+
+    unsafe impl NSObjectProtocol for SlotContainerView {}
+
+    impl SlotContainerView {
+        #[unsafe(method(viewDidMoveToWindow))]
+        fn view_did_move_to_window(&self) {
+            // SAFETY: NSView 自身的窗口变更通知，仅在主线程调用。
+            unsafe { let _: () = msg_send![super(self), viewDidMoveToWindow]; }
+            self.ivars().borrow().refresh(self);
+        }
+
+        #[unsafe(method(setFrameSize:))]
+        fn set_frame_size(&self, size: NSSize) {
+            // SAFETY: NSView 自身的尺寸设置，仅在主线程调用。
+            unsafe { let _: () = msg_send![super(self), setFrameSize: size]; }
+            self.ivars().borrow().refresh(self);
+        }
+    }
+);
+
+fn make_slot_container_view(
+    mtm: MainThreadMarker,
+    state: Rc<RefCell<SlotGeometryState>>,
+) -> Retained<SlotContainerView> {
+    let frame = NSRect::new(NSPoint::new(0.0, 0.0), NSSize::new(1.0, 1.0));
+    let this = mtm.alloc::<SlotContainerView>().set_ivars(state);
+    // SAFETY: NSView 的 designated initializer。
+    let view: Retained<SlotContainerView> = unsafe { msg_send![super(this), initWithFrame: frame] };
+    view.setAutoresizingMask(
+        NSAutoresizingMaskOptions::ViewWidthSizable | NSAutoresizingMaskOptions::ViewHeightSizable,
+    );
+    view.setWantsLayer(true);
+    view
+}
+
 struct MacModSlot {
     mtm: MainThreadMarker,
     runtime: Rc<MacSlotRuntime>,
+    geometry: Rc<RefCell<SlotGeometryState>>,
     container: Retained<NSView>,
     instance_id: Option<String>,
     mod_name: Option<String>,
@@ -169,10 +270,17 @@ struct MacModSlot {
 
 impl MacModSlot {
     fn new(mtm: MainThreadMarker, runtime: Rc<MacSlotRuntime>) -> Self {
+        let geometry = Rc::new(RefCell::new(SlotGeometryState {
+            runtime: Some(Rc::clone(&runtime)),
+            ..SlotGeometryState::default()
+        }));
+        let slot_view = make_slot_container_view(mtm, Rc::clone(&geometry));
+        let container: Retained<NSView> = slot_view.into_super();
         Self {
             mtm,
             runtime,
-            container: make_container_view(mtm),
+            geometry,
+            container,
             instance_id: None,
             mod_name: None,
             mod_build: 0,
@@ -184,11 +292,8 @@ impl MacModSlot {
         }
     }
 
-    fn container_geometry(&self) -> (bool, f64, f64) {
-        let bounds = self.container.bounds();
-        let visible =
-            self.container.window().is_some() && !self.container.isHiddenOrHasHiddenAncestor();
-        (visible, bounds.size.width, bounds.size.height)
+    fn refresh_geometry(&self) {
+        self.geometry.borrow().refresh(&self.container);
     }
 
     fn ensure_mounted(&mut self) {
@@ -221,6 +326,8 @@ impl MacModSlot {
         let mtm = self.mtm;
         let runtime = Rc::clone(&self.runtime);
         let bounds = self.container.bounds();
+        let container_visible =
+            self.container.window().is_some() && !self.container.isHiddenOrHasHiddenAncestor();
         let props = self.props.clone();
 
         let spawn_candidate = |copy_id, storage| -> anyhow::Result<MacModView> {
@@ -274,6 +381,18 @@ impl MacModSlot {
             };
 
             let app_view = AppView::new(mtm, child_opts);
+            // 先登记 Loading 槽位再触发引擎加载：部分 Mod（如 sidebar）在首帧渲染即发起 host.call，
+            // 若真实调用早于槽位登记，`SlotObserver` 会因找不到 Loading 槽位而无法确认挂载。
+            runtime.report_slot(
+                &instance_id,
+                &mod_name,
+                load_id,
+                entry.revision.clone(),
+                State::Loading,
+                container_visible,
+                bounds.size.width,
+                bounds.size.height,
+            );
             app_view.load(App::Js(loaded.bundle));
             bridge::push_full_state_for_mod(&channel, &runtime.ctx, Some(&approved));
 
@@ -370,18 +489,17 @@ impl MacModSlot {
         self.mounted_key = Some(target_key);
         self.mounted_load_id = inst.view.load_id;
         self.mounted_revision = inst.view.revision.clone();
-        let (visible, width, height) = self.container_geometry();
+        {
+            let mut geometry = self.geometry.borrow_mut();
+            geometry.runtime = Some(Rc::clone(&self.runtime));
+            geometry.instance_id = Some(instance_id.clone());
+            geometry.mod_name = Some(mod_name.clone());
+            geometry.load_id = inst.view.load_id;
+            geometry.revision = inst.view.revision.clone();
+        }
         // `AppView::load` 仅表示已请求加载；后续由 `SlotObserver` 在观察到子 Mod 真实调用后确认 `Mounted`。
-        self.runtime.report_slot(
-            &instance_id,
-            &mod_name,
-            inst.view.load_id,
-            inst.view.revision.clone(),
-            State::Loading,
-            visible,
-            width,
-            height,
-        );
+        // 此时容器可能尚未进入窗口/完成布局，后续由 `SlotContainerView` 回调以真实几何刷新。
+        self.refresh_geometry();
     }
 }
 
@@ -436,6 +554,8 @@ impl Drop for MacModSlot {
                 0.0,
             );
         }
+        // 卸载后容器可能仍被 AppKit 回调，清空身份避免对已 Parked 槽位继续上报。
+        *self.geometry.borrow_mut() = SlotGeometryState::default();
     }
 }
 

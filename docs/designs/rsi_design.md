@@ -165,7 +165,7 @@
 
 ### 近期优先（收口 P0–P3 闭环与质量门槛）
 - [x] **T1（P0 回归）**：在 `tests/worker_lifecycle.rs` 补齐真实进程回归，覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与回放缺口提示、Worker 崩溃与用户主动停止边界。
-- [ ] **T2（P1 跨端与回归）**：已完成桌面端受信任审批栏（对齐 Web `#trusted-approval-bar`）、真实 Chromium 的 CDP 超时/强杀僵尸回收与恢复回归，以及 `--dev-defaults` 端到端浏览器热加载回归；**剩余待真机实测**：在真实 macOS / Windows 环境实测原生槽位、Named Pipe、`frame/devtools` 与原生启用回退。
+- [ ] **T2（P1 跨端与回归）**：已完成桌面端受信任审批栏（对齐 Web `#trusted-approval-bar`）、真实 Chromium 的 CDP 超时/强杀僵尸回收与恢复回归，以及 `--dev-defaults` 端到端浏览器热加载回归；**macOS 真机已实测**：原生槽位（`sidebar`/`conversation`/`frame:devtools` 挂载确认、可见性与几何）、Unix socket 本机 DevTools 配对与只读检查、原生启用→复核→手动 `rollback` 与校验失败自动回退，期间修复了 FSEvents 路径规范化导致的热重载失效、原生槽位几何/可见性不随布局刷新、首帧 `host.call` 早于槽位登记导致挂载未确认，以及 macOS 测试路径/特性门控问题；**剩余待真机**：在真实 Windows 环境实测 `slot_windows.rs`、Named Pipe 与原生启用回退。
 - [x] **T3（P2 端到端切换）**：已在 `src/handoff.rs` / `src/main.rs` 补齐 `--old-version` / `--reloaded-from` 与换版成功后的 `Reloaded (vX → vY)` 会话系统标记，并在 `tests/handoff_e2e.rs` 跑通 `--preflight` 隔离预检 → `ewe _handoff` 锁交接切换 → 复用原 detached Worker 与 `Reloaded` 标记 → 候选崩溃自动回退并报告原因的真实进程闭环。
 - [x] **T4（P3 恢复闭环）**：已在 `host_events::TASKS_CHANGED`（Web / Desktop 壳层）与 `defaults/mods/conversation/` 打通 `TaskCheckpoint` / `UnknownOutcome` / `WaitingUpgrade` 人工确认与新 Turn 续接入口，在 `src/bootstrap.rs` 增加活跃 Turn 期间拒绝热更 Worker 的门控，并在 `tests/worker_lifecycle.rs` 跑通“落盘检查点 → 结束当前 Turn → 管理入口升级 → 核对版本续接”与中断 `UnknownOutcome` 真实进程回归。
 

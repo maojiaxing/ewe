@@ -37,13 +37,20 @@ impl SlotObserver {
     fn record_call(&self, method: &str, outcome: HostCallOutcome, started: Instant) {
         let elapsed_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
         let mut obs = self.obs.lock().unwrap();
-        let _ = obs.confirm_mounted(
+        if obs.confirm_mounted(
             &self.view_id,
             &self.block_id,
             &self.mod_key,
             self.load_id,
             self.revision.as_deref(),
-        );
+        ) {
+            log::info!(
+                "[desktop-slot] 已确认原生槽位挂载 `{}` (block={}, loadId={})",
+                self.mod_key,
+                self.block_id,
+                self.load_id
+            );
+        }
         let _ = obs.host_call(
             &self.view_id,
             &self.block_id,
