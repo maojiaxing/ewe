@@ -711,26 +711,26 @@ function MemoryMod() {
                     >
                       <Button
                         variant="ghost"
-                        class="flex-col items-start gap-1 p-0"
+                        class="w-full flex-col items-stretch gap-1 p-0"
                         onPress={() =>
                           expandedSlug.set(isOpen() ? null : item().slug)
                         }
                       >
                         <View class="flex-row items-center justify-between gap-2 w-full">
                           <Text
-                            class="text-xs font-medium"
+                            class="text-xs font-medium flex-1"
                             style={{ color: theme().foreground }}
                           >
                             {item().slug}
                           </Text>
                           <Text
-                            class="text-xs"
+                            class="text-xs shrink-0"
                             style={{ color: kindColor(item().kind) }}
                           >
                             {`[${item().kind}] ${formatDate(item().updated)}`}
                           </Text>
                         </View>
-                        <Text class="text-xs" style={{ color: theme().muted }}>
+                        <Text class="text-xs w-full" style={{ color: theme().muted }}>
                           {item().line}
                         </Text>
                       </Button>
@@ -925,4 +925,4 @@ function MemoryMod() {
   );
 }
 
-mount(<MemoryMod />);
+mount(MemoryMod);
