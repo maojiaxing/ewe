@@ -103,7 +103,23 @@ impl AppContext {
             connection_mode,
             false,
             mock,
+            #[cfg(feature = "bridge-sheepcote")]
+            None,
         )
+    }
+
+    /// 供集成测试在隔离的 `runtime_dir` 与自定义 `worker.toml` 上启动真实 `AppContext`。
+    #[cfg(feature = "bridge-sheepcote")]
+    pub fn init_with_local_worker(
+        shipped: &Path,
+        mut paths: EwePaths,
+        worker_options: ewe_bridges::sheepcote::LocalWorkerOptions,
+    ) -> Result<Self> {
+        let root = shipped.canonicalize()?;
+        ensure_outside_defaults_root(&root, &paths.data_dir, "数据目录")?;
+        ensure_outside_defaults_root(&root, &paths.state_dir, "状态目录")?;
+        paths.config_dir = root.clone();
+        Self::init_inner(root, paths, None, None, true, false, Some(worker_options))
     }
 
     /// 离线示例模式快捷入口：直接监听仓库 `defaults/`，使用临时目录与示例会话（不连接 Sheepcote）。
@@ -137,7 +153,16 @@ impl AppContext {
         ensure_outside_defaults_root(&root, &paths.state_dir, "状态目录")?;
         ensure_outside_defaults_root(&root, &paths.cache_dir.join("nsh-web"), "缓存目录")?;
         paths.config_dir = root.clone();
-        Self::init_inner(root, paths, cloud_url, connection_mode, true, mock)
+        Self::init_inner(
+            root,
+            paths,
+            cloud_url,
+            connection_mode,
+            true,
+            mock,
+            #[cfg(feature = "bridge-sheepcote")]
+            None,
+        )
     }
 
     fn init_inner(
@@ -147,6 +172,9 @@ impl AppContext {
         connection_mode: Option<&str>,
         dev_defaults: bool,
         mock: bool,
+        #[cfg(feature = "bridge-sheepcote")] worker_options: Option<
+            ewe_bridges::sheepcote::LocalWorkerOptions,
+        >,
     ) -> Result<Self> {
         paths.ensure_dirs()?;
         let config_dir = paths.config_dir.clone();
@@ -294,19 +322,27 @@ impl AppContext {
         ) = if mock {
             (None, None)
         } else {
-            let conn_mode = match connection_mode {
-                Some(raw) => ewe_bridges::sheepcote::parse_connection_mode(raw)?,
-                None => ewe_bridges::sheepcote::connection_mode_from_env()?,
+            let opts = match worker_options {
+                Some(opts) => opts,
+                None => {
+                    let conn_mode = match connection_mode {
+                        Some(raw) => ewe_bridges::sheepcote::parse_connection_mode(raw)?,
+                        None => ewe_bridges::sheepcote::connection_mode_from_env()?,
+                    };
+                    // dev-defaults 下配置目录指向仓库 defaults/（只读），避免嵌入式 Worker 配置路径触碰源码树
+                    let worker_config_dir = if dev_defaults {
+                        state_dir.join("worker-config")
+                    } else {
+                        config_dir.clone()
+                    };
+                    let mut opts = ewe_bridges::sheepcote::LocalWorkerOptions::new(
+                        worker_config_dir,
+                        conn_mode,
+                    );
+                    opts.expected_version = env!("CARGO_PKG_VERSION").to_string();
+                    opts
+                }
             };
-            // dev-defaults 下配置目录指向仓库 defaults/（只读），避免嵌入式 Worker 配置路径触碰源码树
-            let worker_config_dir = if dev_defaults {
-                state_dir.join("worker-config")
-            } else {
-                config_dir.clone()
-            };
-            let mut opts =
-                ewe_bridges::sheepcote::LocalWorkerOptions::new(worker_config_dir, conn_mode);
-            opts.expected_version = env!("CARGO_PKG_VERSION").to_string();
             let client = ewe_bridges::sheepcote::Sheepcote::new_with_options(
                 &state_dir,
                 cloud_url.clone(),
@@ -600,6 +636,40 @@ impl AppContext {
             ));
         }
 
+        // 升级嵌入式 Worker 前确保无活跃 Turn，防止热更打断运行中的会话
+        #[cfg(feature = "bridge-sheepcote")]
+        if let Some(sc) = &sheepcote {
+            let client = Arc::clone(sc);
+            let agents_guard = Arc::clone(&agents);
+            let active_streams_guard = Arc::clone(&active_agent_streams);
+            registry.register_method(
+                host_methods::CONNECTION_WORKER_UPDATE,
+                Arc::new(move |_| {
+                    let client = Arc::clone(&client);
+                    let agents_guard = Arc::clone(&agents_guard);
+                    let active_streams_guard = Arc::clone(&active_streams_guard);
+                    Box::pin(async move {
+                        let has_active_stream = !active_streams_guard.lock().unwrap().is_empty();
+                        let has_active_turn = agents_guard.lock().unwrap().list().iter().any(|c| {
+                            matches!(
+                                c.turn_state,
+                                Some(
+                                    AgentTurnState::Running | AgentTurnState::WaitingPermission
+                                )
+                            )
+                        });
+                        if has_active_stream || has_active_turn {
+                            anyhow::bail!(
+                                "存在活跃中的 Agent 回合，请先保存任务检查点并结束当前 Turn 后再更新 Worker"
+                            );
+                        }
+                        let generation = client.update_embedded_worker().await?;
+                        Ok(json!({ "ok": true, "generation": generation }))
+                    })
+                }),
+            );
+        }
+
         log::info!(
             "[host-registry] 已注册模块: {:?}（共 {} 个 v1.* 方法）",
             registry.module_names(),
@@ -640,12 +710,14 @@ impl AppContext {
         let _ = self.state_tx.send(());
     }
 
-    /// ewe 只关闭客户端连接，后台服务由 Sheepcote Supervisor 管理。
+    /// ewe 只关闭客户端连接并刷盘会话状态，后台服务由 Sheepcote Supervisor 管理。
     pub fn shutdown(&self) {
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
             sc.shutdown();
         }
+        // 流消费任务每 500ms 才异步检查点落盘一次，退出前同步落盘以保留最新 projected_seq。
+        self.agents.lock().unwrap().save_to_disk();
     }
 
     /// 导出供 `ewe-platform`（macOS / Windows / Web 宿主）使用的平台上下文

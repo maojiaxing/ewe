@@ -197,13 +197,24 @@ pub struct DomNodeObservation {
 pub struct FetchPolicy {
     allowed_port: u16,
     allowed_path_prefixes: Vec<String>,
+    allow_business_routes: bool,
 }
 
 impl FetchPolicy {
+    /// 放行当前端口上的所有本机路径（含 `/api/*` 与 `/ws`，仅用于真实 Web 工作台浏览器回归测试，绝不用于候选预览）。
+    pub fn loopback_full_app_for_test(port: u16) -> Self {
+        Self {
+            allowed_port: port,
+            allowed_path_prefixes: vec!["/".into()],
+            allow_business_routes: true,
+        }
+    }
+
     pub fn loopback(port: u16, allowed_path_prefixes: Vec<String>) -> Self {
         Self {
             allowed_port: port,
             allowed_path_prefixes,
+            allow_business_routes: false,
         }
     }
 
@@ -226,7 +237,11 @@ impl FetchPolicy {
         if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
             return false;
         }
-        if path == "/api" || path.starts_with("/api/") || path == "/ws" || path.starts_with("/ws/")
+        if !self.allow_business_routes
+            && (path == "/api"
+                || path.starts_with("/api/")
+                || path == "/ws"
+                || path.starts_with("/ws/"))
         {
             return false;
         }
@@ -2207,5 +2222,131 @@ mod tests {
         page.close().await.unwrap();
         mgr.shutdown().await;
         http_task.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn real_headless_browser_reclaims_timed_out_and_killed_zombies_and_recovers() {
+        let Some(binary) = detect_browser() else {
+            return;
+        };
+
+        // 1) 挂起 HTTP 服务：不回包以触发 navigate 超时并验证进程组回收
+        let hang_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_port = hang_listener.local_addr().unwrap().port();
+        let hang_task = tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = hang_listener.accept().await {
+                held.push(sock);
+            }
+        });
+
+        // 2) 正常 HTTP 服务：用于验证超时/崩溃回收后 CdpManager 仍能恢复拉起新浏览器
+        let ok_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ok_port = ok_listener.local_addr().unwrap().port();
+        let ok_task = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = ok_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let body = "<!doctype html><html><body><div data-testid='recovered' style='width:120px;height:40px'>RECOVERED</div></body></html>";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let timeouts = CdpTimeouts {
+            navigate: Duration::from_millis(450),
+            ..CdpTimeouts::default()
+        };
+        let mgr = Arc::new(CdpManager::new(Some(binary), timeouts));
+        let vp = Viewport {
+            width: 320,
+            height: 200,
+            device_scale_factor: 1.0,
+        };
+
+        let page1 = mgr
+            .open_isolated_page(FetchPolicy::loopback(hang_port, vec!["/__dev/".into()]), vp)
+            .await
+            .unwrap();
+        let (pid1, dir1) = {
+            let g = mgr.active_guard.lock().unwrap().clone().unwrap();
+            let g = g.lock().unwrap();
+            (g.pid.expect("chromium pid"), g.user_data_dir.clone())
+        };
+        let err = page1
+            .navigate(&format!("http://127.0.0.1:{hang_port}/__dev/hang"))
+            .await
+            .unwrap_err();
+        assert_eq!(err, CdpError::Timeout("navigate"));
+
+        // 超时后浏览器已被 reset_browser 回收且临时 profile 目录已删除
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Some(pid) = rustix::process::Pid::from_raw(pid1 as i32) {
+            assert!(
+                rustix::process::test_kill_process(pid).is_err(),
+                "timed-out Chromium pid {pid1} should be reaped, not left alive/zombie"
+            );
+        }
+        assert!(!dir1.exists(), "profile dir {} should be removed", dir1.display());
+
+        // 3) 恢复拉起新浏览器，再强杀模拟 Chromium 崩溃，验证下次调用再次干净回收并恢复
+        let page2 = mgr
+            .open_isolated_page(FetchPolicy::loopback(ok_port, vec!["/__dev/".into()]), vp)
+            .await
+            .unwrap();
+        let (pid2, dir2) = {
+            let g = mgr.active_guard.lock().unwrap().clone().unwrap();
+            let g = g.lock().unwrap();
+            (g.pid.expect("second chromium pid"), g.user_data_dir.clone())
+        };
+        assert_ne!(pid1, pid2);
+        drop(page2);
+        if let Some(pid) = rustix::process::Pid::from_raw(pid2 as i32) {
+            let _ = rustix::process::kill_process(pid, rustix::process::Signal::KILL);
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+
+        let page3 = mgr
+            .open_isolated_page(FetchPolicy::loopback(ok_port, vec!["/__dev/".into()]), vp)
+            .await
+            .unwrap();
+        let (pid3, dir3) = {
+            let g = mgr.active_guard.lock().unwrap().clone().unwrap();
+            let g = g.lock().unwrap();
+            (g.pid.expect("third chromium pid"), g.user_data_dir.clone())
+        };
+        assert_ne!(pid2, pid3);
+        assert!(!dir2.exists(), "crashed Chromium profile dir should be cleaned");
+
+        page3
+            .navigate(&format!("http://127.0.0.1:{ok_port}/__dev/ok"))
+            .await
+            .unwrap();
+        let obs = page3.query_test_id("recovered").await.unwrap();
+        assert_eq!(obs.match_count, 1);
+        assert_eq!(obs.text.as_deref(), Some("RECOVERED"));
+        assert!(obs.visible);
+
+        page3.close().await.unwrap();
+        mgr.shutdown().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        if let Some(pid) = rustix::process::Pid::from_raw(pid3 as i32) {
+            assert!(
+                rustix::process::test_kill_process(pid).is_err(),
+                "final Chromium pid {pid3} should be reaped after shutdown"
+            );
+        }
+        assert!(!dir3.exists(), "final profile dir should be cleaned");
+
+        hang_task.abort();
+        ok_task.abort();
     }
 }

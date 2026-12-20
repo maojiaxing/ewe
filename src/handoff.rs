@@ -137,6 +137,7 @@ pub fn save_last_good_binary(state_dir: &Path, old_bin: &Path, version: &str) ->
 pub struct HandoffConfig {
     pub old_bin: PathBuf,
     pub new_bin: PathBuf,
+    pub old_version: Option<String>,
     pub data_dir: PathBuf,
     pub state_dir: PathBuf,
     pub health_file: PathBuf,
@@ -187,14 +188,21 @@ pub fn execute_handoff(cfg: &HandoffConfig) -> Result<HandoffOutcome> {
     }
 
     let old_max_schema = read_data_schema_version(&cfg.data_dir).max(DATA_SCHEMA_VERSION);
-    let _ = save_last_good_binary(&cfg.state_dir, &cfg.old_bin, env!("CARGO_PKG_VERSION"));
+    let old_version = cfg
+        .old_version
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(env!("CARGO_PKG_VERSION"));
+    let _ = save_last_good_binary(&cfg.state_dir, &cfg.old_bin, old_version);
     let _ = fs::remove_file(&cfg.health_file);
 
-    // 2. 启动候选新版二进制（透传健康回执路径）
+    // 2. 启动候选新版二进制（透传健康回执路径与旧版本号，供切换成功后在会话流插入 Reloaded 标记）
     let mut child = Command::new(&cfg.new_bin)
         .args(&cfg.passthrough_args)
         .arg("--health-receipt")
         .arg(&cfg.health_file)
+        .arg("--reloaded-from")
+        .arg(old_version)
         .spawn()
         .with_context(|| format!("启动候选 ewe 二进制失败: {}", cfg.new_bin.display()))?;
     let new_pid = child.id();
@@ -279,9 +287,15 @@ pub fn run_handoff_cli(args: &[String]) -> Result<()> {
         .map(|idx| args[idx + 1..].to_vec())
         .unwrap_or_default();
 
+    let old_version = args
+        .iter()
+        .position(|a| a == "--old-version")
+        .and_then(|i| args.get(i + 1))
+        .cloned();
     let cfg = HandoffConfig {
         old_bin: PathBuf::from(req("--old")?),
         new_bin: PathBuf::from(req("--new")?),
+        old_version,
         data_dir: PathBuf::from(req("--data-dir")?),
         state_dir: PathBuf::from(req("--state-dir")?),
         health_file: PathBuf::from(req("--health-file")?),
@@ -384,6 +398,7 @@ mod tests {
         let out1 = execute_handoff(&HandoffConfig {
             old_bin: old_bin.clone(),
             new_bin: good_new,
+            old_version: Some("0.1.0-old".into()),
             data_dir: data_dir.clone(),
             state_dir: state_dir.clone(),
             health_file: health1,
@@ -398,6 +413,7 @@ mod tests {
         let out2 = execute_handoff(&HandoffConfig {
             old_bin,
             new_bin: bad_new,
+            old_version: Some("0.1.0-old".into()),
             data_dir,
             state_dir,
             health_file: health2,
@@ -435,6 +451,7 @@ mod tests {
         let out3 = execute_handoff(&HandoffConfig {
             old_bin: dir.join("old_bin.sh"),
             new_bin: bad_migrate,
+            old_version: None,
             data_dir: data3,
             state_dir: state3.clone(),
             health_file: dir3.join("health3.json"),

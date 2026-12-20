@@ -269,6 +269,14 @@ pub fn audit_checkpoint_after_interruption(
                 false,
                 format!("Sheepcote Worker 已核对升级至 {actual}，可开启新 Turn 继续验收"),
             ),
+            (Some(want), Some(actual)) if want == actual => (
+                TaskState::UnknownOutcome,
+                true,
+                format!(
+                    "Sheepcote Worker 已升级至 {actual}，但仍有 {} 项未证实副作用，请人工核对后再继续",
+                    unresolved.len()
+                ),
+            ),
             (Some(want), actual) => (
                 TaskState::WaitingUpgrade,
                 true,
@@ -283,14 +291,23 @@ pub fn audit_checkpoint_after_interruption(
                 "缺少目标升级版本记录，需人工核对".to_string(),
             ),
         }
-    } else if !unresolved.is_empty() || cp.state == TaskState::WaitingApproval {
+    } else if !unresolved.is_empty()
+        || matches!(
+            cp.state,
+            TaskState::WaitingApproval | TaskState::UnknownOutcome
+        )
+    {
         (
             TaskState::UnknownOutcome,
             true,
-            format!(
-                "存在 {} 项未证实副作用或待审批操作，已暂停自动续跑，请人工核对实际文件后再继续",
-                unresolved.len()
-            ),
+            if !unresolved.is_empty() {
+                format!(
+                    "存在 {} 项未证实副作用或待审批操作，已暂停自动续跑，请人工核对实际文件后再继续",
+                    unresolved.len()
+                )
+            } else {
+                "上次中断后任务结果待确认，已暂停自动续跑，请人工核对实际文件后再继续".to_string()
+            },
         )
     } else {
         (
@@ -621,6 +638,59 @@ mod tests {
         let audit_bad = audit_checkpoint_after_interruption(&cp3, None);
         assert_eq!(audit_bad.suggested_state, TaskState::UnknownOutcome);
         assert!(audit_bad.requires_human_confirmation);
+
+        // 4) 显式 UnknownOutcome 即使没有结构化 pending_side_effects 也必须保留人工确认门控
+        let cp4 = TaskCheckpoint {
+            task_id: "task-explicit-unknown".into(),
+            conversation_id: "session-4".into(),
+            last_turn_id: Some("turn-4".into()),
+            state: TaskState::UnknownOutcome,
+            goal: "核对中断前改动".into(),
+            workspace_root: ws.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: None,
+            verified_steps: vec![],
+            pending_side_effects: vec![],
+            remaining_acceptance: vec![],
+            updated_at: 0,
+        };
+        let audit_explicit_unknown = audit_checkpoint_after_interruption(&cp4, Some("0.3.0"));
+        assert_eq!(
+            audit_explicit_unknown.suggested_state,
+            TaskState::UnknownOutcome
+        );
+        assert!(audit_explicit_unknown.requires_human_confirmation);
+
+        // 5) WaitingUpgrade 版本已升级但仍有未证实副作用时应转入 UnknownOutcome
+        let cp5 = TaskCheckpoint {
+            task_id: "task-upgrade-with-unresolved".into(),
+            conversation_id: "session-5".into(),
+            last_turn_id: None,
+            state: TaskState::WaitingUpgrade,
+            goal: "升级并核对产物".into(),
+            workspace_root: ws.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: Some("0.3.0".into()),
+            verified_steps: vec![],
+            pending_side_effects: vec![PendingSideEffect {
+                kind: "file_write".into(),
+                target: "missing.txt".into(),
+                idempotency_key: "op-missing".into(),
+                expected_value: Some("blake3:00".into()),
+            }],
+            remaining_acceptance: vec![],
+            updated_at: 0,
+        };
+        let audit_upg_unresolved = audit_checkpoint_after_interruption(&cp5, Some("0.3.0"));
+        assert_eq!(
+            audit_upg_unresolved.suggested_state,
+            TaskState::UnknownOutcome
+        );
+        assert!(audit_upg_unresolved.requires_human_confirmation);
 
         let _ = fs::remove_dir_all(&dir);
     }

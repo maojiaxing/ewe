@@ -87,6 +87,59 @@ export type BotItem = {
   metadata?: Record<string, unknown> | null;
 };
 
+export type TaskCheckpointState =
+  | "running"
+  | "waiting_approval"
+  | "waiting_upgrade"
+  | "unknown_outcome"
+  | "completed"
+  | "failed";
+
+export type PendingSideEffect = {
+  kind: string;
+  target: string;
+  idempotencyKey: string;
+  expectedValue?: string | null;
+};
+
+export type VerifiedStep = {
+  name: string;
+  evidenceDigest: string;
+  verifiedAt: number;
+};
+
+export type TaskCheckpoint = {
+  taskId: string;
+  conversationId: string;
+  lastTurnId?: string | null;
+  state: TaskCheckpointState;
+  goal: string;
+  workspaceRoot: string;
+  worktreePath?: string | null;
+  targetWorkerVersion?: string | null;
+  verifiedSteps: VerifiedStep[];
+  pendingSideEffects: PendingSideEffect[];
+  remainingAcceptance: string[];
+  updatedAt: number;
+};
+
+export type RecoveryAudit = {
+  taskId: string;
+  workspaceExists: boolean;
+  gitHead?: string | null;
+  gitDirty?: boolean | null;
+  observedWorkerVersion?: string | null;
+  unresolvedSideEffects: PendingSideEffect[];
+  requiresHumanConfirmation: boolean;
+  suggestedState: TaskCheckpointState;
+  summary: string;
+};
+
+export type TaskCheckpointEntry = {
+  checkpoint: TaskCheckpoint;
+  audit: RecoveryAudit;
+};
+
 export function summarizeToolSteps(steps: ToolStep[]): string {
   const order: string[] = [];
   const counts: Record<string, number> = {};

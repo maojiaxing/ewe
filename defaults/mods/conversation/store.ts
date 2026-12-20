@@ -12,6 +12,7 @@ import type {
   PendingPermission,
   ProjectItem,
   QueuedMessage,
+  TaskCheckpointEntry,
 } from "./types";
 
 function setIfChanged<T>(sig: { (): T; set(v: T): void }, next: T): boolean {
@@ -95,6 +96,9 @@ export function createConversationStore() {
   const showWaitingIndicator = signal<boolean>(false);
   const workerUpdateAvailable = signal<boolean>(false);
   const workerUpdating = signal<boolean>(false);
+  const workerUpdateError = signal<string | null>(null);
+  const taskCheckpoints = signal<TaskCheckpointEntry[]>([]);
+  const resumingTaskId = signal<string | null>(null);
 
   const projects = signal<ProjectItem[]>([]);
   const bots = signal<BotItem[]>([]);
@@ -165,6 +169,8 @@ export function createConversationStore() {
 
   const isRunning = () => sending() || turnState() === "running";
   const queuedMessages = () => queuedByConv()[conversationId()] ?? [];
+  const activeTaskCheckpoints = () =>
+    taskCheckpoints().filter((it) => it.checkpoint.conversationId === conversationId());
   const availableModels = () => {
     const live = sessionAvailableModels();
     return live.length > 0 ? live : resolveProfileModels(agentProfiles(), selectedProfileId());
@@ -340,6 +346,12 @@ export function createConversationStore() {
       const conn = await host.call<any>("v1.connection.get", {});
       setIfChanged(workerUpdateAvailable, Boolean(conn?.worker_update_available));
     } catch {}
+    try {
+      const tasks = await host.call<any>("v1.task.checkpoint.list", {});
+      if (Array.isArray(tasks?.items) && !sameJson(taskCheckpoints(), tasks.items)) {
+        taskCheckpoints.set(tasks.items);
+      }
+    } catch {}
     await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
   };
 
@@ -358,6 +370,11 @@ export function createConversationStore() {
   });
   host.on("v1.bots.changed", (list: any) => {
     if (Array.isArray(list)) bots.set(list);
+  });
+  host.on("v1.tasks.changed", (payload: any) => {
+    if (Array.isArray(payload?.items) && !sameJson(taskCheckpoints(), payload.items)) {
+      taskCheckpoints.set(payload.items);
+    }
   });
   host.on("v1.state.changed", (s: any) => {
     if (typeof s?.sidebar_hidden === "boolean") {
@@ -624,12 +641,38 @@ export function createConversationStore() {
   const updateWorker = async () => {
     if (workerUpdating()) return;
     workerUpdating.set(true);
+    workerUpdateError.set(null);
     try {
       await host.call("v1.connection.worker.update", {});
       setIfChanged(workerUpdateAvailable, false);
+    } catch (err: any) {
+      workerUpdateError.set(String(err?.message || err || "Worker update failed"));
     } finally {
       workerUpdating.set(false);
     }
+  };
+
+  const resumeTaskCheckpoint = async (taskId: string) => {
+    if (resumingTaskId() || isRunning()) return;
+    resumingTaskId.set(taskId);
+    try {
+      const res = await host.call<any>("v1.task.checkpoint.audit", { taskId });
+      const prompt = typeof res?.resumePrompt === "string" ? res.resumePrompt.trim() : "";
+      if (!prompt || res?.audit?.suggestedState === "waiting_upgrade") {
+        await refresh();
+        return;
+      }
+      await host.call("v1.task.checkpoint.dismiss", { taskId });
+      taskCheckpoints.update((list) => list.filter((it) => it.checkpoint.taskId !== taskId));
+      await dispatchText(prompt, "send");
+    } finally {
+      resumingTaskId.set(null);
+    }
+  };
+
+  const dismissTaskCheckpoint = async (taskId: string) => {
+    await host.call("v1.task.checkpoint.dismiss", { taskId }).catch(() => {});
+    taskCheckpoints.update((list) => list.filter((it) => it.checkpoint.taskId !== taskId));
   };
 
   return {
@@ -655,7 +698,13 @@ export function createConversationStore() {
     showWaitingIndicator,
     workerUpdateAvailable,
     workerUpdating,
+    workerUpdateError,
     updateWorker,
+    taskCheckpoints,
+    activeTaskCheckpoints,
+    resumingTaskId,
+    resumeTaskCheckpoint,
+    dismissTaskCheckpoint,
     projects,
     bots,
     machines,

@@ -89,6 +89,7 @@ pub mod host_events {
     pub const CONNECTION_CHANGED: &str = "v1.connection.changed";
     pub const PROJECTS_CHANGED: &str = "v1.projects.changed";
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
+    pub const TASKS_CHANGED: &str = "v1.tasks.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
     /// Mod 源码热重载完成通知（Web / Desktop 壳层据此局部重载对应槽位）
@@ -244,6 +245,7 @@ pub fn authorize_snapshot_topic(
         topics::AGENTS => Some(host_methods::AGENT_ACTIVE_GET),
         topics::AGENT_PROFILES => Some(host_methods::AGENT_PROFILES_LIST),
         topics::CONNECTION => Some(host_methods::CONNECTION_GET),
+        topics::TASKS => Some(host_methods::TASK_CHECKPOINT_LIST),
         _ => Some(host_methods::STATE_GET),
     };
     if let Some(method) = required

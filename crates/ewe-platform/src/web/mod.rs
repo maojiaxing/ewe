@@ -1626,6 +1626,12 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
     let terminals = json!(ctx.terminals.lock().unwrap().list());
     let connection = json!(ctx.connection.lock().unwrap().clone());
     let agent_profiles = ctx.agent_profiles.lock().unwrap().clone();
+    let tasks = ctx
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(ewe_core::snapshot::topics::TASKS)
+        .unwrap_or_else(|| json!({ "items": [] }));
     let events = [
         (
             host_events::LAYOUT_CHANGED,
@@ -1641,6 +1647,7 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         (host_events::TERMINALS_CHANGED, terminals),
         (host_events::CONNECTION_CHANGED, connection),
         (host_events::AGENT_PROFILES_CHANGED, agent_profiles),
+        (host_events::TASKS_CHANGED, tasks),
     ];
     for (name, payload) in events {
         let frame = json!({
@@ -2527,8 +2534,22 @@ mod tests {
             ))
             .await
             .unwrap();
-            tokio::time::sleep(Duration::from_millis(250)).await;
-            let diags = page.diagnostics();
+            let mut diags = Vec::new();
+            for _ in 0..80 {
+                diags = page.diagnostics();
+                let has_api = diags
+                    .iter()
+                    .any(|d| d.source == "fetch" && d.message.contains("/api/state"));
+                let has_ext = diags.iter().any(|d| {
+                    d.message.contains("example.invalid")
+                        && (d.source == "fetch"
+                            || (d.source == "log" && d.message.contains("Content Security Policy")))
+                });
+                if has_api && has_ext {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
             assert!(
                 diags
                     .iter()
@@ -2899,7 +2920,10 @@ mod tests {
 
         let mgr = Arc::new(ewe_devtools::headless::cdp::CdpManager::new(
             Some(binary),
-            ewe_devtools::headless::cdp::CdpTimeouts::default(),
+            ewe_devtools::headless::cdp::CdpTimeouts {
+                screenshot: Duration::from_secs(15),
+                ..ewe_devtools::headless::cdp::CdpTimeouts::default()
+            },
         ));
         let policy = ewe_devtools::headless::cdp::FetchPolicy::loopback(
             addr.port(),
@@ -2962,6 +2986,259 @@ mod tests {
             .await
             .unwrap();
         assert!(shot.width >= 900 && shot.height >= 120 && !shot.png.is_empty());
+
+        page.close().await.unwrap();
+        mgr.shutdown().await;
+        server_task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn dev_defaults_end_to_end_browser_hot_reload_and_read_only_config_via_cdp() {
+        use ewe_core::{
+            agent::AgentManager,
+            bot::BotStore,
+            bridge::{BridgeMode, ConnectionSnapshot},
+            copy_store::CopyCommandRouter,
+            host::HostRegistry,
+            project::ProjectStore,
+            snapshot::LiveSnapshotStore,
+            terminal::TerminalManager,
+            trust::ProjectTrustStore,
+        };
+        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
+
+        let _cdp_guard = cdp_test_serial_lock().lock().await;
+        let Some(binary) = ewe_devtools::headless::cdp::detect_browser() else {
+            return;
+        };
+
+        fn copy_dir_rec(src: &Path, dst: &Path) {
+            fs::create_dir_all(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                let from = entry.path();
+                let to = dst.join(entry.file_name());
+                if from.is_dir() {
+                    copy_dir_rec(&from, &to);
+                } else {
+                    fs::copy(&from, &to).unwrap();
+                }
+            }
+        }
+
+        let root = std::env::temp_dir().join(format!("ewe-cdp-defaults-{}", ulid::Ulid::new()));
+        let source = root.join("defaults");
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        let web_dir = root.join("web");
+        let repo_defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        copy_dir_rec(&repo_defaults, &source);
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        // 构造极简模拟 /nsh/ 运行时，让真实 Chromium 中的 mod-frame.html 完成下载与挂载回执
+        let nsh_dir = web_dir.join("nsh");
+        fs::create_dir_all(nsh_dir.join("browser")).unwrap();
+        fs::write(nsh_dir.join("nsh.wasm"), b"\0asm").unwrap();
+        fs::write(
+            nsh_dir.join("nsh.js"),
+            "export async function createPlayer(root){ return { hostEvent(){}, async runModule(blobUrl){ const code = await (await fetch(blobUrl)).text(); const m = code.match(/DEFAULTS_HOT_[A-Z0-9_]+/); root.innerHTML = `<div data-testid=\"hot-marker\">${m ? m[0] : 'MOUNTED'}</div>`; } }; }",
+        )
+        .unwrap();
+        for f in runtime_builder::OFFICIAL_BROWSER_JS_FILES {
+            fs::write(nsh_dir.join("browser").join(f), "").unwrap();
+        }
+
+        let orig_settings = fs::read(source.join("settings.json")).unwrap();
+        let paths = EwePaths {
+            config_dir: source.clone(),
+            data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(&source, &state_dir, &source.join("frame"), snapshots.clone())
+                .unwrap(),
+        ));
+        shell.lock().unwrap().read_only_config = true;
+        let (state_tx, _) = tokio::sync::broadcast::channel(32);
+        let ctx = PlatformContext {
+            shell: shell.clone(),
+            snapshots,
+            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
+            projects: Arc::new(Mutex::new(ProjectStore::new())),
+            bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
+                state_dir.join("trusted_projects.json"),
+            ))),
+            terminals: Arc::new(Mutex::new(TerminalManager::new())),
+            agents: Arc::new(Mutex::new(AgentManager::new())),
+            connection: Arc::new(Mutex::new(ConnectionSnapshot {
+                mode: BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: "standalone".into(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!({ "items": [] }))),
+            registry: Arc::new(HostRegistry::new()),
+            paths,
+            dev_defaults: true,
+            config_dir: source.clone(),
+            data_dir,
+            state_dir,
+            cache_dir,
+            user_mods_dir: source.join("mods"),
+            user_frame_dir: source.join("frame"),
+            state_tx,
+        };
+
+        let shared = ewe_devtools::start_shared(ctx.dev_context(), "web", Some(web_dir.clone()))
+            .unwrap();
+        let (listener, addr, app) = bind_with_shared_devtools(
+            SocketAddr::from(([127, 0, 0, 1], 0)),
+            ctx.clone(),
+            Some(web_dir),
+            None,
+            Some(shared.clone()),
+            false,
+        )
+        .await
+        .unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. 验证 --dev-defaults 只读配置拒绝 POST /api/layout
+        {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let body = r#"{"raw":"{}"}"#;
+            let req = format!(
+                "POST /api/layout HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let mut s = tokio::net::TcpStream::connect(addr).await.unwrap();
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut resp = String::new();
+            s.read_to_string(&mut resp).await.unwrap();
+            assert!(
+                resp.starts_with("HTTP/1.1 400"),
+                "read_only_config 应拒绝 /api/layout 写入，实际响应: {resp}"
+            );
+        }
+
+        // 2. 通过真实无头 Chromium 打开 Web 应用并等待 right-sidebar 挂载回执
+        let mgr = Arc::new(ewe_devtools::headless::cdp::CdpManager::new(
+            Some(binary),
+            ewe_devtools::headless::cdp::CdpTimeouts::default(),
+        ));
+        let policy = ewe_devtools::headless::cdp::FetchPolicy::loopback_full_app_for_test(addr.port());
+        let page = mgr
+            .open_isolated_page(
+                policy,
+                ewe_devtools::headless::cdp::Viewport {
+                    width: 1120,
+                    height: 680,
+                    device_scale_factor: 1.0,
+                },
+            )
+            .await
+            .unwrap();
+        page.navigate(&format!("http://127.0.0.1:{}/", addr.port()))
+            .await
+            .unwrap();
+
+        let wait_mounted = |expected_visible: Option<bool>, prev_rev: Option<String>| {
+            let obs = shared.obs.clone();
+            async move {
+                for _ in 0..100 {
+                    let found = {
+                        let g = obs.lock().unwrap();
+                        g.views().into_iter().find_map(|vid| {
+                            let info = g.inspect(&vid, "right-sidebar", "right-sidebar");
+                            let built_rev = info["builtRevision"].as_str()?;
+                            let inst = &info["instance"];
+                            let mounted_ok = inst["state"].as_str() == Some("mounted")
+                                && !built_rev.is_empty()
+                                && inst["mountedRevision"].as_str() == Some(built_rev);
+                            let vis = inst["visible"].as_bool()?;
+                            let vis_ok = expected_visible.is_none_or(|v| vis == v);
+                            let rev_ok = prev_rev.as_deref().is_none_or(|old| built_rev != old);
+                            (mounted_ok && vis_ok && rev_ok)
+                                .then(|| (vid, built_rev.to_string(), vis))
+                        })
+                    };
+                    if let Some(hit) = found {
+                        return hit;
+                    }
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                }
+                panic!("等待 --dev-defaults 浏览器挂载 right-sidebar 超时");
+            }
+        };
+
+        let (view_id, rev1, vis1) = wait_mounted(Some(false), None).await;
+        assert!(!vis1, "main.json 默认隐藏 right-sidebar");
+
+        // 3. 热更新布局取消隐藏 + 修改 defaults/mods/right-sidebar/index.tsx 验证浏览器端版本热切换
+        let layout_path = source.join("layouts/main.json");
+        let mut authored: Value =
+            serde_json::from_str(&fs::read_to_string(&layout_path).unwrap()).unwrap();
+        authored["root"]["children"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|n| n["id"] == "right-sidebar")
+            .unwrap()["hidden"] = json!(false);
+        fs::write(&layout_path, serde_json::to_string_pretty(&authored).unwrap()).unwrap();
+        assert!(shell.lock().unwrap().reload_config_path(&layout_path));
+        ctx.notify_state_changed();
+        let (_, _, vis2) = wait_mounted(Some(true), None).await;
+        assert!(vis2, "布局热重载后 right-sidebar 应变为可见");
+
+        let mod_src = source.join("mods/right-sidebar/index.tsx");
+        fs::write(
+            &mod_src,
+            "import { mount, Text } from 'nsh';\nmount(() => <Text>DEFAULTS_HOT_V2</Text>);\n",
+        )
+        .unwrap();
+        let (_, rev2, _) = wait_mounted(Some(true), Some(rev1.clone())).await;
+        assert_ne!(rev2, rev1, "源码变更后应热重编并挂载新 builtRevision");
+
+        // 4. 写入语法错误：验证保留上一正常版本且记录失败编译尝试，且不污染 defaults 源码树
+        fs::write(&mod_src, "const broken = <View").unwrap();
+        let mut saw_failed = false;
+        for _ in 0..80 {
+            let info = shared
+                .obs
+                .lock()
+                .unwrap()
+                .inspect(&view_id, "right-sidebar", "right-sidebar");
+            if info["latestAttempt"]["status"].as_str() == Some("failed") {
+                assert_eq!(
+                    info["builtRevision"].as_str(),
+                    Some(rev2.as_str()),
+                    "编译失败时不得覆盖上一可用 builtRevision"
+                );
+                assert_eq!(
+                    info["instance"]["mountedRevision"].as_str(),
+                    Some(rev2.as_str()),
+                    "编译失败时浏览器应继续保留上一可用实例"
+                );
+                saw_failed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(saw_failed, "应观测到失败的编译尝试并保留上一正常帧");
+        assert_eq!(fs::read(source.join("settings.json")).unwrap(), orig_settings);
+        assert!(!source.join("mods/installed.json").exists());
 
         page.close().await.unwrap();
         mgr.shutdown().await;

@@ -17,6 +17,7 @@ use nsh_core::element::{Root, desktop as nsh_desktop};
 use nsh_core::prelude::*;
 use serde_json::json;
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use tokio::runtime::Handle;
 
@@ -67,6 +68,308 @@ pub fn build_host_root(
 }
 
 struct HostShellComponent;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingPairItem {
+    code: String,
+    view_id: String,
+    block_id: String,
+    scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingActivationItem {
+    code: String,
+    mod_key: String,
+    layout_name: String,
+    declared_caps: String,
+    runtime_data_scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UntrustedProjectItem {
+    root: PathBuf,
+    digest: String,
+    summary_items: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveAgentGrantItem {
+    session_id: String,
+    block_id: String,
+    scope: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct TrustedApprovalSnapshot {
+    pending_pair: Option<PendingPairItem>,
+    pending_activation: Option<PendingActivationItem>,
+    untrusted_projects: Vec<UntrustedProjectItem>,
+    active_agent_grant: Option<ActiveAgentGrantItem>,
+}
+
+impl TrustedApprovalSnapshot {
+    fn is_empty(&self) -> bool {
+        self.pending_pair.is_none()
+            && self.pending_activation.is_none()
+            && self.untrusted_projects.is_empty()
+            && self.active_agent_grant.is_none()
+    }
+}
+
+fn capture_trusted_approvals(
+    ctx: &PlatformContext,
+    devtools: Option<&ewe_devtools::SharedDevTools>,
+) -> TrustedApprovalSnapshot {
+    let mut snap = TrustedApprovalSnapshot::default();
+    if let Some(dev) = devtools {
+        let payload = dev.pending_approvals_for_host_shell();
+        if let Some(p) = payload.get("pendingPair").filter(|v| v.is_object())
+            && let Some(code) = p["code"].as_str()
+        {
+            snap.pending_pair = Some(PendingPairItem {
+                code: code.to_string(),
+                view_id: p["viewId"].as_str().unwrap_or_default().to_string(),
+                block_id: p["blockId"].as_str().unwrap_or_default().to_string(),
+                scope: p["scope"].as_str().unwrap_or_default().to_string(),
+            });
+        }
+        if let Some(a) = payload.get("pendingActivation").filter(|v| v.is_object())
+            && let Some(code) = a["code"].as_str()
+        {
+            snap.pending_activation = Some(PendingActivationItem {
+                code: code.to_string(),
+                mod_key: a["modKey"].as_str().unwrap_or_default().to_string(),
+                layout_name: a["layoutName"].as_str().unwrap_or_default().to_string(),
+                declared_caps: serde_json::to_string(&a["declaredCaps"])
+                    .unwrap_or_else(|_| "{}".to_string()),
+                runtime_data_scope: a["runtimeDataScope"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string(),
+            });
+        }
+        let agents = ctx.agents.lock().unwrap();
+        let active_id = agents.active_conversation_id().to_string();
+        if let Some(grant) = agents.dev_session_context(&active_id) {
+            snap.active_agent_grant = Some(ActiveAgentGrantItem {
+                session_id: active_id,
+                block_id: grant.block_id.clone(),
+                scope: grant.scope.clone(),
+            });
+        }
+    }
+
+    for proj in ctx.trust.lock().unwrap().pending_untrusted() {
+        let mut items = proj.bot_files.clone();
+        for m in &proj.mod_dirs {
+            let caps = proj
+                .mod_capabilities
+                .get(m)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            if caps.is_empty() {
+                items.push(format!(".ewe/mods/{m}"));
+            } else {
+                items.push(format!(".ewe/mods/{m} [{}]", caps.join(", ")));
+            }
+        }
+        snap.untrusted_projects.push(UntrustedProjectItem {
+            root: proj.root,
+            digest: proj.digest,
+            summary_items: items.join(", "),
+        });
+    }
+    snap
+}
+
+fn approve_untrusted_project(
+    ctx: &PlatformContext,
+    mods: &Arc<DesktopModRegistry>,
+    rt: &Handle,
+    root: &Path,
+    digest: &str,
+) {
+    let caps = vec!["bots".to_string(), "mods".to_string()];
+    let rec = match ctx.trust.lock().unwrap().approve(root, digest, caps) {
+        Ok(rec) => rec,
+        Err(err) => {
+            log::warn!("[desktop-trust] 批准工作区信任失败: {err}");
+            return;
+        }
+    };
+    {
+        let mut bots = ctx.bots.lock().unwrap();
+        bots.load_dir(&rec.root.join(".agents/bots"), "workspace");
+        bots.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+        ctx.agents.lock().unwrap().sync_bot_policies(&bots);
+    }
+    let mods_dir = rec.root.join(".ewe/mods");
+    if mods_dir.is_dir() {
+        mods.add_extra_mod_root(mods_dir);
+        let mods_bg = Arc::clone(mods);
+        let ctx_bg = ctx.clone();
+        rt.spawn(async move {
+            if let Err(err) = mods_bg.build_all().await {
+                log::warn!("[desktop-trust] 构建已信任项目 Mod 失败: {err}");
+            }
+            ctx_bg.notify_state_changed();
+        });
+    }
+    ctx.notify_state_changed();
+}
+
+fn approval_button(label: &str, primary: bool, on_press: impl Fn() + 'static) -> AnyElement {
+    let base = view()
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(7.0))
+        .border_1()
+        .on_press(on_press);
+    let styled = if primary {
+        base.bg(rgb(0xd97757)).border_color(rgb(0xd97757)).child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(rgb(0xffffff)),
+        )
+    } else {
+        base.bg(rgb(0x2a2a27)).border_color(rgb(0x3a3a36)).child(
+            text(label.to_string())
+                .text_size(px(12.0))
+                .text_color(rgb(0xf0efec)),
+        )
+    };
+    styled.into_element()
+}
+
+fn approval_row(summary: String, actions: Vec<AnyElement>) -> AnyElement {
+    let mut btn_row = view().flex_row().items_center().gap(px(6.0));
+    for btn in actions {
+        btn_row = btn_row.child(btn);
+    }
+    view()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            text(summary)
+                .text_size(px(12.0))
+                .text_color(rgb(0xf0efec)),
+        )
+        .child(btn_row)
+        .into_element()
+}
+
+fn render_trusted_approval_bar(
+    snap: &TrustedApprovalSnapshot,
+    state: &Arc<HostShellState>,
+) -> AnyElement {
+    if snap.is_empty() {
+        return view().into_element();
+    }
+
+    let mut card = view()
+        .flex_col()
+        .gap(px(8.0))
+        .px(px(14.0))
+        .py(px(10.0))
+        .rounded(px(12.0))
+        .bg(rgb(0x1e1e1c))
+        .border_1()
+        .border_color(rgb(0xd97757));
+
+    if let (Some(p), Some(dev)) = (&snap.pending_pair, state.devtools.as_ref()) {
+        let dev_allow = Arc::clone(dev);
+        let code_allow = p.code.clone();
+        let dev_deny = Arc::clone(dev);
+        let code_deny = p.code.clone();
+        card = card.child(approval_row(
+            format!(
+                "DevTools 配对请求 ({})：目标 {} / {}，范围 {}",
+                p.code, p.view_id, p.block_id, p.scope
+            ),
+            vec![
+                approval_button("允许", true, move || {
+                    dev_allow.decide_pair_from_host(&code_allow, true);
+                }),
+                approval_button("拒绝", false, move || {
+                    dev_deny.decide_pair_from_host(&code_deny, false);
+                }),
+            ],
+        ));
+    }
+
+    if let (Some(a), Some(dev)) = (&snap.pending_activation, state.devtools.as_ref()) {
+        let dev_allow = Arc::clone(dev);
+        let code_allow = a.code.clone();
+        let rt_allow = state.tokio_handle.clone();
+        let dev_deny = Arc::clone(dev);
+        let code_deny = a.code.clone();
+        card = card.child(approval_row(
+            format!(
+                "正式启用提案 ({})：Mod {} → 布局 {} · 权限 {} · 数据范围：{}",
+                a.code, a.mod_key, a.layout_name, a.declared_caps, a.runtime_data_scope
+            ),
+            vec![
+                approval_button("确认启用", true, move || {
+                    let dev = Arc::clone(&dev_allow);
+                    let code = code_allow.clone();
+                    rt_allow.spawn(async move {
+                        if let Err(err) = dev.confirm_activation_from_host(&code).await {
+                            log::warn!("[desktop-approval] 正式启用确认失败: {err}");
+                        }
+                    });
+                }),
+                approval_button("拒绝", false, move || {
+                    dev_deny.reject_activation_from_host(&code_deny);
+                }),
+            ],
+        ));
+    }
+
+    for proj in &snap.untrusted_projects {
+        let ctx = state.ctx.clone();
+        let mods = Arc::clone(&state.mods);
+        let rt = state.tokio_handle.clone();
+        let root = proj.root.clone();
+        let digest = proj.digest.clone();
+        card = card.child(approval_row(
+            format!(
+                "未信任工作区扩展：{}（{}）",
+                proj.root.display(),
+                proj.summary_items
+            ),
+            vec![approval_button("信任并加载", true, move || {
+                approve_untrusted_project(&ctx, &mods, &rt, &root, &digest);
+            })],
+        ));
+    }
+
+    if let (Some(g), Some(dev)) = (&snap.active_agent_grant, state.devtools.as_ref()) {
+        let dev_revoke = Arc::clone(dev);
+        let session_id = g.session_id.clone();
+        card = card.child(approval_row(
+            format!(
+                "当前会话 {} 已授权 DevTools MCP（槽位 {} · 范围 {}）",
+                g.session_id, g.block_id, g.scope
+            ),
+            vec![approval_button("撤销会话授权", false, move || {
+                dev_revoke.revoke_agent_session_from_host(&session_id);
+            })],
+        ));
+    }
+
+    view()
+        .absolute()
+        .top(px(12.0))
+        .left(px(0.0))
+        .right(px(0.0))
+        .z_index(110)
+        .items_center()
+        .child(card)
+        .into_element()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LayoutSignature {
@@ -205,6 +508,10 @@ impl Component for HostShellComponent {
         }
 
         let version = signal(0u64);
+        let initial_approvals =
+            capture_trusted_approvals(&state.ctx, state.devtools.as_deref());
+        let approvals_sig = signal(initial_approvals.clone());
+        let last_approvals = RefCell::new(initial_approvals);
         let title_sig = signal(initial_title);
         let open = signal(true);
         let last_sig = RefCell::new(initial_sig);
@@ -262,6 +569,12 @@ impl Component for HostShellComponent {
                     *prev = next_sig;
                     version.set(version.get_untracked().wrapping_add(1));
                 }
+                let next_approvals = capture_trusted_approvals(&ctx, devtools.as_deref());
+                let mut prev_approvals = last_approvals.borrow_mut();
+                if *prev_approvals != next_approvals {
+                    *prev_approvals = next_approvals.clone();
+                    approvals_sig.set(next_approvals);
+                }
                 if let Some(dev) = &devtools {
                     let next_review = dev
                         .desktop_review_window()
@@ -288,6 +601,7 @@ impl Component for HostShellComponent {
 
         let shell = Arc::clone(&state.ctx.shell);
         let mods = Arc::clone(&state.mods);
+        let approval_state = Arc::clone(&state);
         let main_window = nsh_desktop::window()
             .id("main")
             .title(title_sig)
@@ -300,19 +614,27 @@ impl Component for HostShellComponent {
             .content(move || {
                 let shell = Arc::clone(&shell);
                 let mods = Arc::clone(&mods);
-                view().size_full().child(dynamic(move || {
-                    let _ = version.get();
-                    let (doc, theme, focused, frame) = {
-                        let guard = shell.lock().unwrap();
-                        (
-                            guard.effective_layout(),
-                            guard.resolve_theme(),
-                            guard.focused_pane_id.clone(),
-                            guard.active_frame_screen.clone(),
-                        )
-                    };
-                    render_layout(&doc, &theme, focused.as_deref(), frame.as_deref(), &mods)
-                }))
+                let approval_state = Arc::clone(&approval_state);
+                view()
+                    .relative()
+                    .size_full()
+                    .child(dynamic(move || {
+                        let _ = version.get();
+                        let (doc, theme, focused, frame) = {
+                            let guard = shell.lock().unwrap();
+                            (
+                                guard.effective_layout(),
+                                guard.resolve_theme(),
+                                guard.focused_pane_id.clone(),
+                                guard.active_frame_screen.clone(),
+                            )
+                        };
+                        render_layout(&doc, &theme, focused.as_deref(), frame.as_deref(), &mods)
+                    }))
+                    .child(dynamic(move || {
+                        let snap = approvals_sig.get();
+                        render_trusted_approval_bar(&snap, &approval_state)
+                    }))
             });
 
         let Some(devtools_for_popup) = state.devtools.clone() else {
@@ -738,7 +1060,103 @@ fn render_floating(
 
 #[cfg(test)]
 mod tests {
-    use super::is_valid_loopback_preview_url;
+    use super::{
+        approve_untrusted_project, capture_trusted_approvals, is_valid_loopback_preview_url,
+    };
+    use crate::context::PlatformContext;
+    use crate::desktop::mod_registry::DesktopModRegistry;
+    use ewe_core::{
+        agent::{AgentManager, DevSessionPromptContext},
+        bot::BotStore,
+        bridge::{BridgeMode, ConnectionSnapshot},
+        copy_store::CopyCommandRouter,
+        host::HostRegistry,
+        project::ProjectStore,
+        snapshot::LiveSnapshotStore,
+        terminal::TerminalManager,
+        trust::ProjectTrustStore,
+    };
+    use ewe_shell::{engine::ShellEngine, mods::signer::LocalSigner, paths::EwePaths};
+    use serde_json::json;
+    use std::fs;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::broadcast;
+
+    fn test_platform_ctx(root: &std::path::Path) -> (PlatformContext, Arc<DesktopModRegistry>) {
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        let paths = EwePaths {
+            config_dir: config_dir.clone(),
+            data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(
+                &config_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots.clone(),
+            )
+            .unwrap(),
+        ));
+        let (state_tx, _) = broadcast::channel(16);
+        let ctx = PlatformContext {
+            shell,
+            snapshots,
+            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
+            projects: Arc::new(Mutex::new(ProjectStore::new())),
+            bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
+                state_dir.join("trusted_projects.json"),
+            ))),
+            terminals: Arc::new(Mutex::new(TerminalManager::new())),
+            agents: Arc::new(Mutex::new(AgentManager::new())),
+            connection: Arc::new(Mutex::new(ConnectionSnapshot {
+                mode: BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: "standalone".into(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!({"items": []}))),
+            registry: Arc::new(HostRegistry::new()),
+            paths: paths.clone(),
+            dev_defaults: false,
+            config_dir,
+            data_dir,
+            state_dir,
+            cache_dir,
+            user_mods_dir: defaults_dir.join("mods"),
+            user_frame_dir: defaults_dir.join("frame"),
+            state_tx,
+        };
+        let signer = Arc::new(LocalSigner::load_or_init(&paths.signer_keys_dir()).unwrap());
+        let mods = DesktopModRegistry::with_observations(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            paths.packages_cache_dir(),
+            signer,
+            None,
+        );
+        (ctx, mods)
+    }
 
     #[test]
     fn preview_popup_url_allows_only_loopback_ticket_route() {
@@ -761,5 +1179,86 @@ mod tests {
         assert!(!is_valid_loopback_preview_url(&format!(
             "http://127.0.0.1:0/__dev/preview.html?ticket={ticket}"
         )));
+    }
+
+    #[tokio::test]
+    async fn trusted_approval_bar_approves_untrusted_workspace_and_tracks_agent_grant() {
+        let root = std::env::temp_dir().join(format!("ewe-desktop-trust-{}", ulid::Ulid::new()));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(workspace.join(".agents/bots")).unwrap();
+        fs::create_dir_all(workspace.join(".ewe/mods/sample-ext")).unwrap();
+        fs::write(
+            workspace.join(".agents/bots/helper.md"),
+            "---\nname: Helper\ntag: helper\n---\nWorkspace helper",
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".ewe/mods/sample-ext/mod.json"),
+            r#"{"id":"sample-ext","name":"Sample","capabilities":{"host":["v1.agent.active.get"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            workspace.join(".ewe/mods/sample-ext/index.tsx"),
+            "import { mount, Text } from 'nsh'; mount(() => <Text>ok</Text>);",
+        )
+        .unwrap();
+
+        let (ctx, mods) = test_platform_ctx(&root);
+        let scan = ProjectTrustStore::scan_workspace(&workspace).unwrap();
+        let digest = scan.digest.clone();
+        ctx.trust.lock().unwrap().record_untrusted(scan);
+
+        // 1. 未启用 devtools 时也必须展示未信任工作区扩展，且可一键批准加载 Bot 与 .ewe/mods
+        let snap = capture_trusted_approvals(&ctx, None);
+        assert_eq!(snap.untrusted_projects.len(), 1);
+        assert!(
+            snap.untrusted_projects[0]
+                .summary_items
+                .contains(".agents/bots/helper.md")
+        );
+        assert!(
+            snap.untrusted_projects[0]
+                .summary_items
+                .contains(".ewe/mods/sample-ext [v1.agent.active.get]")
+        );
+        assert!(snap.active_agent_grant.is_none());
+
+        let rt = tokio::runtime::Handle::current();
+        approve_untrusted_project(&ctx, &mods, &rt, &workspace, &digest);
+        assert!(capture_trusted_approvals(&ctx, None).is_empty());
+        assert!(ctx.bots.lock().unwrap().resolve_tag("helper").is_some());
+        assert!(
+            ctx.trust
+                .lock()
+                .unwrap()
+                .trusted_mod_roots()
+                .iter()
+                .any(|p| p.ends_with(".ewe/mods"))
+        );
+
+        // 2. 启用 DevTools 时同步展示当前会话的 MCP 授权（支持撤销）
+        let shared = ewe_devtools::start_shared(ctx.dev_context(), "desktop", None).unwrap();
+        let active_id = ctx.agents.lock().unwrap().active_conversation_id().to_string();
+        ctx.agents.lock().unwrap().set_dev_session_context(
+            &active_id,
+            DevSessionPromptContext {
+                instance_id: "inst-1".into(),
+                view_id: "view-1".into(),
+                block_id: "right-sidebar".into(),
+                scope: "inspect,draft".into(),
+                sdk_path: root.join("ewe.d.ts"),
+                skill_path: root.join("SKILL.md"),
+                handle_path: None,
+            },
+        );
+        let snap_dev = capture_trusted_approvals(&ctx, Some(&shared));
+        let grant = snap_dev
+            .active_agent_grant
+            .expect("should surface active agent grant in desktop approval bar");
+        assert_eq!(grant.session_id, active_id);
+        assert_eq!(grant.block_id, "right-sidebar");
+        assert_eq!(grant.scope, "inspect,draft");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

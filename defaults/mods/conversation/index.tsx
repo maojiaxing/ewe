@@ -115,18 +115,25 @@ function ConversationMod() {
       <If when={store.workerUpdateAvailable()}>
         <View
           testID="conversation-worker-update-banner"
-          class="flex-row items-center justify-between px-4 py-2 border-b"
+          class="flex-col gap-1 px-4 py-2 border-b"
           style={{ backgroundColor: colors.surface, borderColor: colors.border }}
         >
-          <Text class="text-xs" style={{ color: colors.foreground }}>
-            后台本地 Worker 版本与当前 ewe 不一致，可在无活跃任务时安全更新。
-          </Text>
-          <Button
-            variant="accent"
-            label={store.workerUpdating() ? "Updating…" : "Update Worker"}
-            disabled={store.workerUpdating()}
-            onPress={() => store.updateWorker()}
-          />
+          <View class="flex-row items-center justify-between gap-2">
+            <Text class="text-xs" style={{ color: colors.foreground }}>
+              后台本地 Worker 版本与当前 ewe 不一致，可在无活跃任务时安全更新。
+            </Text>
+            <Button
+              variant="accent"
+              label={store.workerUpdating() ? "Updating…" : "Update Worker"}
+              disabled={store.workerUpdating() || store.isRunning()}
+              onPress={() => store.updateWorker()}
+            />
+          </View>
+          <If when={Boolean(store.workerUpdateError())}>
+            <Text class="text-xs" style={{ color: colors.blocked }}>
+              {store.workerUpdateError() || ""}
+            </Text>
+          </If>
         </View>
       </If>
 
@@ -139,6 +146,90 @@ function ConversationMod() {
           <Text class="text-xs" style={{ color: colors.foreground }}>
             上次回合因后台中断状态未明（未自动重发），请核对工作区文件后再决定继续。
           </Text>
+        </View>
+      </If>
+
+      <If when={store.activeTaskCheckpoints().length > 0}>
+        <View testID="conversation-task-checkpoint-banner" class="flex-col">
+          <Each of={store.activeTaskCheckpoints()} key={(it) => it.checkpoint.taskId}>
+            {(entry) => {
+              const cp = () => entry().checkpoint;
+              const audit = () => entry().audit;
+              const isWaitingUpgrade = () => audit().suggestedState === "waiting_upgrade";
+              const needsConfirm = () => audit().requiresHumanConfirmation;
+              const accentColor = () =>
+                isWaitingUpgrade()
+                  ? colors.working
+                  : needsConfirm()
+                    ? colors.blocked
+                    : colors.done;
+              const badgeText = () =>
+                isWaitingUpgrade()
+                  ? "等待 Worker 升级"
+                  : needsConfirm()
+                    ? "待人工确认"
+                    : "可续接任务";
+              const unresolvedSummary = () =>
+                audit()
+                  .unresolvedSideEffects.map((se) => `${se.kind}: ${se.target}`)
+                  .join(" · ");
+              const busy = () => store.resumingTaskId() === cp().taskId || store.isRunning();
+
+              return (
+                <View
+                  testID={`task-checkpoint-${cp().taskId}`}
+                  class="flex-col gap-1.5 px-4 py-2.5 border-b"
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderColor: accentColor(),
+                  }}
+                >
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-2 flex-1">
+                      <Text class="text-xs font-semibold" style={{ color: accentColor() }}>
+                        {`[${badgeText()}]`}
+                      </Text>
+                      <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                        {cp().goal}
+                      </Text>
+                    </View>
+                    <View class="flex-row items-center gap-1.5">
+                      <If when={!isWaitingUpgrade()}>
+                        <Button
+                          testID={`task-checkpoint-resume-${cp().taskId}`}
+                          variant="accent"
+                          label={
+                            store.resumingTaskId() === cp().taskId
+                              ? "Resuming…"
+                              : needsConfirm()
+                                ? "已核对，新 Turn 续接"
+                                : "开启新 Turn 续接"
+                          }
+                          disabled={busy()}
+                          onPress={() => store.resumeTaskCheckpoint(cp().taskId)}
+                        />
+                      </If>
+                      <Button
+                        testID={`task-checkpoint-dismiss-${cp().taskId}`}
+                        variant="ghost"
+                        label="忽略"
+                        disabled={store.resumingTaskId() === cp().taskId}
+                        onPress={() => store.dismissTaskCheckpoint(cp().taskId)}
+                      />
+                    </View>
+                  </View>
+                  <Text class="text-xs" style={{ color: colors.muted }}>
+                    {audit().summary}
+                  </Text>
+                  <If when={audit().unresolvedSideEffects.length > 0}>
+                    <Text class="text-xs" style={{ color: colors.blocked }}>
+                      {`未证实副作用：${unresolvedSummary()}`}
+                    </Text>
+                  </If>
+                </View>
+              );
+            }}
+          </Each>
         </View>
       </If>
 

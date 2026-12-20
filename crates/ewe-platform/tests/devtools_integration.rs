@@ -128,7 +128,7 @@ export async function createPlayer(root) {
     let cache_dir = ctx.cache_dir.clone();
 
     let token = generate_internal_web_token().unwrap();
-    assert!(token.starts_with("ewe_dev_") && token.len() == 72);
+    assert!(token.starts_with("ewe_") && token.len() == 68);
 
     let shared = ewe_devtools::start_shared(ctx.dev_context(), "macos", None).unwrap();
     shared

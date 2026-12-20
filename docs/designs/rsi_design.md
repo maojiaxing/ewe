@@ -107,7 +107,7 @@
   - 6 态状态机：`Running / WaitingApproval / WaitingUpgrade / UnknownOutcome / Completed / Failed`；
   - 记录 `VerifiedStep`、`PendingSideEffect`（含幂等键与期望值）、`remaining_acceptance`、工作区与目标提交/Worker 版本；
   - `RecoveryAudit` 对真实工作区、Git HEAD/脏状态与运行版本做只读核对，无法证实副作用时停留 `UnknownOutcome` 请求人工确认；已注册 `TaskModule` 宿主方法。
-- **待补齐**：前端 `UnknownOutcome` 人工确认与恢复操作 UI、Sheepcote 升级前后的“落盘 → 结束 Turn → 升级 → 核对版本续接”全链路联调及中断恢复测试。
+- **已补齐**：前端 `conversation` 已支持 `v1.tasks.changed` 实时推送与 `TaskCheckpoint` / `UnknownOutcome` / `WaitingUpgrade` 人工确认与新 Turn 续接 UI；升级入口在存在活跃 Turn 时拒绝热更；`tests/worker_lifecycle.rs` 已覆盖“落盘检查点 → 拒绝活跃 Turn 升级 → 结束 Turn → 升级并核对版本 → 新 Turn 续接”与“中断 `UnknownOutcome` 暂停人工确认”真实进程回归。
 
 ---
 
@@ -164,10 +164,10 @@
 - [x] **P3 原语**：`TaskCheckpointStore` 独立原子持久化、6 态状态机、`RecoveryAudit` 只读工作区与 Git 核对、`TaskModule` 宿主接口。
 
 ### 近期优先（收口 P0–P3 闭环与质量门槛）
-- [ ] **T1（P0 回归）**：在 `tests/worker_lifecycle.rs` 补齐真实进程回归，覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与回放缺口提示、Worker 崩溃与用户主动停止边界。
-- [ ] **T2（P1 跨端与回归）**：在真实 macOS / Windows 环境实测原生槽位、Named Pipe、`frame/devtools` 与原生启用回退；补齐桌面端受信任审批栏（对齐 Web `#trusted-approval-bar`）；补齐 CDP 断网拦截、僵尸浏览器回收与 `--dev-defaults` 端到端浏览器回归。
-- [ ] **T3（P2 端到端切换）**：跑通一次“独立 worktree 新增宿主能力 + SDK + Mod → `--preflight` → 人工确认 `ewe _handoff` → 重连原 Worker 验证新能力 & 失败回退”实测；换版重连后在会话流插入 `Reloaded (vX → vY)` 系统标记。
-- [ ] **T4（P3 恢复闭环）**：在前端展示 `TaskCheckpoint` / `UnknownOutcome` 人工确认与续接入口；完成“Sheepcote 升级前落盘检查点 → 结束当前 Turn → 管理入口升级 → 核对版本续接”联调与中断回归测试。
+- [x] **T1（P0 回归）**：在 `tests/worker_lifecycle.rs` 补齐真实进程回归，覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与回放缺口提示、Worker 崩溃与用户主动停止边界。
+- [ ] **T2（P1 跨端与回归）**：已完成桌面端受信任审批栏（对齐 Web `#trusted-approval-bar`）、真实 Chromium 的 CDP 超时/强杀僵尸回收与恢复回归，以及 `--dev-defaults` 端到端浏览器热加载回归；**剩余待真机实测**：在真实 macOS / Windows 环境实测原生槽位、Named Pipe、`frame/devtools` 与原生启用回退。
+- [x] **T3（P2 端到端切换）**：已在 `src/handoff.rs` / `src/main.rs` 补齐 `--old-version` / `--reloaded-from` 与换版成功后的 `Reloaded (vX → vY)` 会话系统标记，并在 `tests/handoff_e2e.rs` 跑通 `--preflight` 隔离预检 → `ewe _handoff` 锁交接切换 → 复用原 detached Worker 与 `Reloaded` 标记 → 候选崩溃自动回退并报告原因的真实进程闭环。
+- [x] **T4（P3 恢复闭环）**：已在 `host_events::TASKS_CHANGED`（Web / Desktop 壳层）与 `defaults/mods/conversation/` 打通 `TaskCheckpoint` / `UnknownOutcome` / `WaitingUpgrade` 人工确认与新 Turn 续接入口，在 `src/bootstrap.rs` 增加活跃 Turn 期间拒绝热更 Worker 的门控，并在 `tests/worker_lifecycle.rs` 跑通“落盘检查点 → 结束当前 Turn → 管理入口升级 → 核对版本续接”与中断 `UnknownOutcome` 真实进程回归。
 
 ### 下一阶段（P4 工作台与高阶自进化体验）
 - [ ] **T5（工作台布局 V1）**：新增 `defaults/layouts/studio.json`（默认展开右栏 + `stack` 承载 DevTools 观测/预览/任务状态），并在 `palette` / `keys.json` / `sidebar` 提供 `main ↔ studio` 切换入口。

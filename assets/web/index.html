@@ -348,6 +348,7 @@
         "v1.agent.profiles.changed": "v1.agent.profiles.list",
         "v1.connection.changed": "v1.connection.get",
         "v1.terminals.changed": "v1.terminal.list",
+        "v1.tasks.changed": "v1.task.checkpoint.list",
       }[name];
       if (!requiredMethod) return { deliver: true, payload };
       return { deliver: isMethodAllowed(requiredMethod, allowed), payload };
@@ -630,6 +631,7 @@
       if (store.agentProfiles) sendFilteredEvent(entry, "v1.agent.profiles.changed", store.agentProfiles);
       if (store.connection) sendFilteredEvent(entry, "v1.connection.changed", store.connection);
       if (store.terminals) sendFilteredEvent(entry, "v1.terminals.changed", store.terminals);
+      if (store.tasks) sendFilteredEvent(entry, "v1.tasks.changed", store.tasks);
     }
 
     function broadcastEvent(name, payload) {
@@ -1397,6 +1399,9 @@
         } else if (msg.name === "v1.terminals.changed") {
           store.terminals = msg.payload;
           broadcastEvent("v1.terminals.changed", store.terminals);
+        } else if (msg.name === "v1.tasks.changed") {
+          store.tasks = msg.payload;
+          broadcastEvent("v1.tasks.changed", store.tasks);
         } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
           const reloadedKey = msg.payload.key;
           modBundleCache.delete(reloadedKey);
@@ -1789,6 +1794,7 @@
           btn.textContent = b.label;
           btn.onclick = async () => {
             btn.disabled = true;
+            lastSig = "";
             try { await b.onClick(); } finally { await poll(); }
           };
           actions.appendChild(btn);
@@ -1798,10 +1804,20 @@
         return row;
       }
 
+      let lastSig = "";
+
       async function poll() {
         try {
           const data = await shellFetch("/__dev/shell/approvals");
           if (!data) return;
+          const sig = JSON.stringify([
+            data.pendingPair || null,
+            data.pendingActivation || null,
+            data.untrustedProjects || [],
+            data.activeAgentGrant || null,
+          ]);
+          if (sig === lastSig) return;
+          lastSig = sig;
           bar.textContent = "";
           let count = 0;
 

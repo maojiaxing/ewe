@@ -361,6 +361,7 @@ fn main() -> Result<()> {
     let connection_mode = arg_value(&args, "--connection-mode");
     let preflight_out = arg_value(&args, "--preflight").map(PathBuf::from);
     let health_receipt = arg_value(&args, "--health-receipt").map(PathBuf::from);
+    let reloaded_from = arg_value(&args, "--reloaded-from");
     let recovered_reason_path = arg_value(&args, "--recovered-from-handoff").map(PathBuf::from);
     let devtools = plan.devtools;
 
@@ -473,6 +474,26 @@ fn main() -> Result<()> {
             ewe_core::agent::SystemNoticeLevel::Warning,
             &format!("候选新版 ewe 启动失败，已自动回退到旧版本：{reason}"),
         );
+        agents.save_to_disk();
+        agents.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+    } else if let Some(prev_ver) = reloaded_from.filter(|v| !v.trim().is_empty()) {
+        // 换版切换成功后，在当前活动会话插入 `Reloaded (vX → vY)` 系统分割标记
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let label = format!(
+            "Reloaded (v{} → v{})",
+            prev_ver.trim().trim_start_matches('v'),
+            cur_ver.trim_start_matches('v')
+        );
+        log::info!("[handoff] {label}");
+        let mut agents = ctx.agents.lock().unwrap();
+        let active_id = agents.active_conversation_id().to_string();
+        agents.push_system_notice(
+            &active_id,
+            None,
+            ewe_core::agent::SystemNoticeLevel::Info,
+            &label,
+        );
+        agents.save_to_disk();
         agents.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
     }
 
@@ -515,7 +536,7 @@ fn main() -> Result<()> {
                 });
                 drop(_rt_guard);
                 let pctx = ctx.platform_context();
-                rt.block_on(async move {
+                let res = rt.block_on(async move {
                     ctx.spawn_bridge_projector();
                     let res = tokio::select! {
                         res = ewe::web::serve_with_devtools_and_ready(addr, pctx, web_dir, web_token, devtools, on_ready) => res,
@@ -523,7 +544,10 @@ fn main() -> Result<()> {
                     };
                     ctx.shutdown();
                     res
-                })
+                });
+                // 避免后台 spawn_blocking（如 DevTools stdin 读取线程）阻塞优雅退出与锁释放
+                rt.shutdown_timeout(std::time::Duration::from_millis(200));
+                res
             }
             #[cfg(not(feature = "web"))]
             {

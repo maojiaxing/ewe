@@ -62,6 +62,11 @@ impl LiveSnapshotStore {
         self.values.get(topic).cloned().unwrap_or(Value::Null)
     }
 
+    /// 只读获取某主题当前快照（不登记 `LiveReads`，供宿主推送状态时使用）。
+    pub fn get(&self, topic: &str) -> Option<Value> {
+        self.values.get(topic).cloned()
+    }
+
     /// 获取某主题当前版本号（仅用于观测/调试）。
     pub fn revision(&self, topic: &str) -> u64 {
         self.revisions.get(topic).copied().unwrap_or(0)
