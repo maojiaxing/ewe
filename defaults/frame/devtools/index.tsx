@@ -79,7 +79,10 @@ function DevToolsFrame() {
   const colors = theme();
   const params = (host.params ?? {}) as Record<string, unknown>;
   const embedded = Boolean(params.embedded);
+  const isSurface = Boolean(params.surface);
   const stackId = typeof params.stackId === "string" ? params.stackId : null;
+  const surfaceStackId =
+    typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
   const activeTab = signal<TabId>("Runtime");
   const snapshot = signal<PanelSnapshot | null>(null);
   const errorText = signal<string | null>(null);
@@ -406,10 +409,14 @@ function DevToolsFrame() {
 
   return (
     <View
-      testID="devtools-frame"
+      testID={isSurface ? "system-surface" : "devtools-frame"}
       class={embedded ? "flex-1 flex-col border-l" : "flex-1 flex-col"}
       style={{
-        backgroundColor: embedded ? colors.chrome : colors.popover,
+        backgroundColor: isSurface
+          ? colors.background
+          : embedded
+            ? colors.chrome
+            : colors.popover,
         borderColor: colors.border,
       }}
     >
@@ -451,20 +458,28 @@ function DevToolsFrame() {
       {/* Header */}
       <View
         class={
-          embedded
-            ? "flex-row items-center justify-between px-3 py-2 border-b gap-2"
-            : "flex-row items-center justify-between px-4 py-3 border-b gap-2"
+          isSurface
+            ? "h-10 flex-row items-center justify-between px-4 border-b gap-2"
+            : embedded
+              ? "flex-row items-center justify-between px-3 py-2 border-b gap-2"
+              : "flex-row items-center justify-between px-4 py-3 border-b gap-2"
         }
         style={{ borderColor: colors.border }}
       >
         <View class="flex-row items-center gap-2">
           {!embedded ? (
-            <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
-              DevTools
-            </Text>
+            <View class="flex-row items-center gap-2">
+              {isSurface ? <Icon name="layers" size={14} color={colors.muted} /> : null}
+              <Text
+                class={isSurface ? "font-mono text-xs font-semibold" : "text-sm font-medium"}
+                style={{ color: colors.foreground }}
+              >
+                {isSurface ? "System" : "DevTools"}
+              </Text>
+            </View>
           ) : null}
           <Text
-            class="text-xs px-2 py-0.5 rounded"
+            class="font-mono text-xs px-2 py-0.5 rounded"
             style={{
               backgroundColor: colors.surface,
               color: snapshot()?.enabled ? colors.done : colors.dim,
@@ -473,13 +488,29 @@ function DevToolsFrame() {
             {snapshot()?.enabled ? "Read-only · Live" : "Read-only · Offline"}
           </Text>
         </View>
-        <View class="flex-row items-center gap-1">
-          <Button variant="ghost" class="px-2.5 py-1 rounded-md" onPress={refresh}>
-            <Text class="text-xs" style={{ color: colors.muted }}>
+        <View class="flex-row items-center gap-1.5">
+          <Button variant="ghost" class="h-7 px-2 rounded-md" onPress={refresh}>
+            <Text class="font-mono text-xs" style={{ color: colors.muted }}>
               {loading() ? "Refreshing..." : "Refresh"}
             </Text>
           </Button>
-          {!embedded ? (
+          {isSurface ? (
+            <Button
+              variant="ghost"
+              testID="system-back-agent"
+              class="h-7 px-2 rounded-md"
+              onPress={() =>
+                host.call("v1.command.run", {
+                  name: "stack.select",
+                  args: { stackId: surfaceStackId, blockId: "surface-agent" },
+                })
+              }
+            >
+              <Text class="font-mono text-xs" style={{ color: colors.dim }}>
+                Agent ↗
+              </Text>
+            </Button>
+          ) : !embedded ? (
             <Button variant="icon" onPress={close}>
               <Icon name="close" size={16} color={colors.muted} />
             </Button>
@@ -490,7 +521,7 @@ function DevToolsFrame() {
       {/* Tabs */}
       <View class="border-b" style={{ borderColor: colors.border }}>
         <Scroll horizontal>
-          <View class="flex-row items-center px-2.5 py-1.5 gap-1">
+          <View class="flex-row items-center px-3 py-1.5 gap-1">
             {TABS.map((tab) => {
               const selected = activeTab() === tab;
               return (
@@ -499,12 +530,12 @@ function DevToolsFrame() {
                   testID={`devtools-tab-${tab.toLowerCase()}`}
                   class="px-2.5 py-1 rounded-md"
                   style={{
-                    backgroundColor: selected ? colors.selected : "transparent",
+                    backgroundColor: selected ? colors.raised : "transparent",
                   }}
                   onPress={() => activeTab.set(tab)}
                 >
                   <Text
-                    class="text-xs"
+                    class="font-mono text-xs"
                     style={{ color: selected ? colors.foreground : colors.muted }}
                   >
                     {tab}
@@ -518,11 +549,19 @@ function DevToolsFrame() {
 
       {/* Body */}
       <Scroll class="flex-1">
-        <View class={embedded ? "p-3" : "p-4"}>{renderContent()}</View>
+        {isSurface ? (
+          <View class="w-full flex-col items-center px-6 py-5">
+            <View class="w-full" style={{ maxWidth: 1040 }}>
+              {renderContent()}
+            </View>
+          </View>
+        ) : (
+          <View class={embedded ? "p-3" : "p-4"}>{renderContent()}</View>
+        )}
       </Scroll>
 
       {/* Footer */}
-      {!embedded ? (
+      {!embedded && !isSurface ? (
         <View
           class="flex-row items-center justify-between px-4 py-2 border-t"
           style={{ borderColor: colors.border }}

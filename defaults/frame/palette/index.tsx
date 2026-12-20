@@ -4,8 +4,9 @@ import { Button, Icon, Input, View } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", hint: "Agent", action: "agent.new" as const },
-  { label: "Search", hint: "⌘K", name: "frame.open", args: { screen: "search" } },
-  { label: "Toggle Navigator", hint: "⌘B", name: "layout.toggle", args: { id: "navigator" } },
+  { label: "Search Conversations", hint: "⌘⇧F", name: "frame.open", args: { screen: "search" } },
+  { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
+  { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
   {
     label: "Toggle Main / Studio Layout",
     hint: "⌘⇧L",
@@ -14,9 +15,13 @@ const COMMANDS = [
   },
   { label: "Switch to Studio Layout", hint: "Layout", name: "layout.switch", args: { name: "studio" } },
   { label: "Switch to Main Layout", hint: "Layout", name: "layout.switch", args: { name: "main" } },
-  { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
+  { label: "Studio: Agent Surface", hint: "Surface", name: "stack.select", args: { stackId: "studio-surface", blockId: "surface-agent" } },
+  { label: "Studio: Tasks Surface", hint: "Surface", name: "stack.select", args: { stackId: "studio-surface", blockId: "surface-tasks" } },
+  { label: "Studio: System Surface", hint: "Surface", name: "stack.select", args: { stackId: "studio-surface", blockId: "surface-system" } },
+  { label: "Studio: Review Surface", hint: "Surface", name: "stack.select", args: { stackId: "studio-surface", blockId: "surface-review" } },
+  { label: "Toggle Navigator", hint: "⌘B", name: "layout.toggle", args: { id: "navigator" } },
+  { label: "Toggle Right Panel", hint: "Panel", name: "layout.toggle", args: { id: "toolbox" } },
   { label: "Open DevTools", hint: "Inspect", name: "frame.open", args: { screen: "devtools" } },
-  { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
   { label: "Reset Layout State", hint: "Layout", name: "layout.state.reset", args: {} },
 ];
 
@@ -48,6 +53,7 @@ function CommandPaletteFrame() {
         style={{ borderColor: colors.border }}
       >
         <Input
+          autoFocus
           value={query()}
           placeholder="Type a command..."
           onChangeText={(t: string) => query.set(t)}

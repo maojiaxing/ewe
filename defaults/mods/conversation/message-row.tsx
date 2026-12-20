@@ -24,6 +24,7 @@ export interface MessageRowProps {
   activeTurnId: () => string | null;
   isLatestActiveSegment?: () => boolean;
   turnElapsedMs?: () => number;
+  studio?: boolean;
   onConfirmDecision?: (text: string) => void;
   onFillDecisionDraft?: (text: string) => void;
 }
@@ -252,6 +253,255 @@ export function MessageRow(props: MessageRowProps) {
   });
 
   const parsedContent = () => parseAssistantContent(props.msg().content || "");
+  const isStudio = () => Boolean(props.studio);
+  const isFinalAnswerCard = () =>
+    isStudio() &&
+    !isActiveProcess() &&
+    hasSteps() &&
+    Boolean(parsedContent().markdown.trim());
+
+  const renderStudioToolCards = () => (
+    <View class="w-full flex-col gap-2">
+      <If when={hasThinking()}>
+        <View
+          class="w-full rounded-lg border flex-col overflow-hidden"
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          }}
+        >
+          <Button
+            variant="ghost"
+            class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
+            onPress={() => thinkingOverride.set(!thinkingOpen())}
+          >
+            <View class="flex-row items-center gap-1.5">
+              <If when={isActiveProcess() && !hasSteps()}>
+                <Spinner size={12} color={colors.working} />
+              </If>
+              <Text class="font-mono" style={{ fontSize: 11.5, color: colors.dim }}>
+                {thinkingCardHeading()}
+              </Text>
+            </View>
+            <Icon
+              name={thinkingOpen() ? "chevronDown" : "chevronRight"}
+              size={12}
+              color={colors.dim}
+            />
+          </Button>
+          <If when={thinkingOpen()}>
+            <View
+              class="w-full px-3 py-2 border-t"
+              style={{ borderColor: colors.border }}
+            >
+              <TextView
+                markdown={props.msg().thinking || ""}
+                selectable
+                styles={thinkingMarkdownStyles()}
+              />
+            </View>
+          </If>
+        </View>
+      </If>
+
+      <Each of={props.msg().steps || []} key="index">
+        {(step, idx) => {
+          const outText = () => {
+            const st = step();
+            return [st.output, st.detail]
+              .filter((v): v is string => Boolean(v && v.trim()))
+              .join("\n");
+          };
+          const inputText = () => getToolStepInputText(step());
+          const hasPanel = () => Boolean(step().command?.trim() || outText());
+          const status = () => (step().status || "done").toLowerCase();
+          const isRunningStep = () => status() === "running";
+          const isFailed = () =>
+            status() === "failed" || status() === "error" || status() === "blocked";
+          const stepExpanded = () => {
+            if (!hasPanel()) return false;
+            const manual = expandedSteps()[idx()];
+            return manual !== undefined ? manual : isRunningStep();
+          };
+          const isCmd = () => (step().kind || "command").toLowerCase() === "command";
+          const primaryLine = () => {
+            if (isCmd() && step().command?.trim()) {
+              return step().command!.trim().split("\n")[0];
+            }
+            const title = getToolStepTitle(step());
+            const target = step().target;
+            if (target && !title.includes(target)) return `${title} ${target}`;
+            return title;
+          };
+          const durationMs = () => (step() as any).duration_ms as number | undefined;
+          const rightMeta = () => {
+            const parts: string[] = [];
+            if (step().target && isCmd()) parts.push(step().target!);
+            if (step().meta) parts.push(step().meta!);
+            if (typeof durationMs() === "number" && durationMs()! > 0) {
+              const ms = durationMs()!;
+              parts.push(ms >= 1000 ? `${(ms / 1000).toFixed(1)}s` : `${ms}ms`);
+            }
+            return parts.join(" ");
+          };
+          const substeps = () => {
+            const raw = (step() as any).substeps;
+            return Array.isArray(raw) ? raw : [];
+          };
+
+          return (
+            <View
+              testID={`studio-tool-card-${idx()}`}
+              class="w-full rounded-lg border flex-col overflow-hidden"
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: isFailed() ? colors.blocked : colors.border,
+              }}
+            >
+              <Button
+                variant="ghost"
+                class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
+                onPress={() => {
+                  if (hasPanel() || substeps().length > 0) {
+                    toggleStep(idx(), stepExpanded());
+                  }
+                }}
+              >
+                <View class="flex-1 flex-row items-center gap-2" style={{ minWidth: 0 }}>
+                  <If
+                    when={isRunningStep()}
+                    else={
+                      <Icon
+                        name={isFailed() ? "xCircle" : "check"}
+                        size={12}
+                        color={isFailed() ? colors.blocked : colors.done}
+                      />
+                    }
+                  >
+                    <Spinner size={12} color={colors.working} />
+                  </If>
+                  <If when={isCmd()}>
+                    <Text class="font-mono" style={{ fontSize: 12, color: colors.dim }}>
+                      $
+                    </Text>
+                  </If>
+                  <Text
+                    class="flex-1 font-mono"
+                    style={{
+                      fontSize: 12,
+                      color: isFailed() ? colors.blocked : colors.foreground,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {primaryLine()}
+                  </Text>
+                </View>
+
+                <View class="flex-row items-center gap-1.5">
+                  <If when={Boolean(rightMeta())}>
+                    <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
+                      {rightMeta()}
+                    </Text>
+                  </If>
+                  <If when={hasPanel() || substeps().length > 0}>
+                    <Icon
+                      name={stepExpanded() ? "chevronDown" : "chevronRight"}
+                      size={12}
+                      color={colors.dim}
+                    />
+                  </If>
+                </View>
+              </Button>
+
+              <If when={substeps().length > 0}>
+                <View
+                  class="w-full px-3 py-1.5 border-t flex-col gap-1"
+                  style={{ borderColor: colors.border }}
+                >
+                  <Each of={substeps()} key="index">
+                    {(sub) => {
+                      const subStatus = () => String(sub().status || "done").toLowerCase();
+                      return (
+                        <View class="w-full flex-row items-center justify-between gap-2">
+                          <View class="flex-1 flex-row items-center gap-1.5" style={{ minWidth: 0 }}>
+                            <Icon
+                              name={
+                                subStatus() === "running"
+                                  ? "spark"
+                                  : subStatus() === "failed"
+                                    ? "xCircle"
+                                    : "check"
+                              }
+                              size={11}
+                              color={
+                                subStatus() === "running"
+                                  ? colors.working
+                                  : subStatus() === "failed"
+                                    ? colors.blocked
+                                    : colors.done
+                              }
+                            />
+                            <Text
+                              class="flex-1 font-mono"
+                              style={{ fontSize: 11, color: colors.muted, numberOfLines: 1 }}
+                            >
+                              {String(sub().label || "")}
+                            </Text>
+                          </View>
+                          <If when={Boolean(sub().duration || sub().timestamp)}>
+                            <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                              {[sub().duration, sub().timestamp].filter(Boolean).join("  ")}
+                            </Text>
+                          </If>
+                        </View>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </If>
+
+              <If when={stepExpanded() && (Boolean(outText()) || (!isCmd() && Boolean(inputText())))}>
+                <View
+                  class="w-full px-3 py-2 border-t flex-col gap-1.5"
+                  style={{
+                    borderColor: colors.border,
+                    backgroundColor: colors.background,
+                  }}
+                >
+                  <If when={!isCmd() && Boolean(inputText())}>
+                    <Text
+                      class="font-mono"
+                      style={{
+                        color: colors.dim,
+                        fontSize: 11.5,
+                        lineHeight: 17,
+                        userSelect: "text",
+                      }}
+                    >
+                      {inputText()}
+                    </Text>
+                  </If>
+                  <If when={Boolean(outText())}>
+                    <Text
+                      class="font-mono"
+                      style={{
+                        color: colors.muted,
+                        fontSize: 12,
+                        lineHeight: 18,
+                        userSelect: "text",
+                      }}
+                    >
+                      {outText()}
+                    </Text>
+                  </If>
+                </View>
+              </If>
+            </View>
+          );
+        }}
+      </Each>
+    </View>
+  );
 
   return (
     <View class="w-full flex-col gap-2.5">
@@ -271,250 +521,284 @@ export function MessageRow(props: MessageRowProps) {
         </View>
       </If>
       <If when={hasThinking() || hasSteps()}>
-        <View class="w-full flex-col items-start gap-0">
-          <Button
-            variant="ghost"
-            class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
-            onPress={() => processOverride.set(!processOpen())}
-          >
-            <If when={isActiveProcess()}>
-              <Spinner size={14} color={colors.accent} />
-            </If>
-            <Text
-              class="text-sm"
-              style={{ color: isActiveProcess() ? colors.accent : colors.muted }}
-            >
-              {processHeading()}
-            </Text>
-            <If when={Boolean(liveElapsedText())}>
-              <Text class="text-xs" style={{ color: colors.accent }}>
-                · {liveElapsedText()}
-              </Text>
-            </If>
-            <Icon
-              name={processOpen() ? "chevronDown" : "chevronRight"}
-              size={14}
-              color={colors.dim}
-            />
-          </Button>
-
-          <If when={processOpen()}>
-            <View class="w-full flex-col gap-0" tone="background">
-              <If when={hasThinking()}>
-                <View
-                  class="w-full flex-col border-b"
-                  style={{ borderColor: colors.border }}
+        <If
+          when={isStudio()}
+          else={
+            <View class="w-full flex-col items-start gap-0">
+              <Button
+                variant="ghost"
+                class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
+                onPress={() => processOverride.set(!processOpen())}
+              >
+                <If when={isActiveProcess()}>
+                  <Spinner size={14} color={colors.accent} />
+                </If>
+                <Text
+                  class="text-sm"
+                  style={{ color: isActiveProcess() ? colors.accent : colors.muted }}
                 >
-                  <Button
-                    variant="ghost"
-                    class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
-                    onPress={() => thinkingOverride.set(!thinkingOpen())}
-                  >
-                    <Text
-                      style={{
-                        fontSize: 13.5,
-                        lineHeight: 20,
-                        color: colors.accent,
-                      }}
-                    >
-                      {thinkingCardHeading()}
-                    </Text>
-                    <Icon
-                      name={thinkingOpen() ? "chevronDown" : "chevronRight"}
-                      size={13}
-                      color={colors.dim}
-                    />
-                  </Button>
-                  <If when={thinkingOpen()}>
+                  {processHeading()}
+                </Text>
+                <If when={Boolean(liveElapsedText())}>
+                  <Text class="text-xs" style={{ color: colors.accent }}>
+                    · {liveElapsedText()}
+                  </Text>
+                </If>
+                <Icon
+                  name={processOpen() ? "chevronDown" : "chevronRight"}
+                  size={14}
+                  color={colors.dim}
+                />
+              </Button>
+
+              <If when={processOpen()}>
+                <View class="w-full flex-col gap-0" tone="background">
+                  <If when={hasThinking()}>
                     <View
-                      class="w-full px-3 py-2.5 border-t"
+                      class="w-full flex-col border-b"
                       style={{ borderColor: colors.border }}
                     >
-                      <TextView
-                        markdown={props.msg().thinking || ""}
-                        selectable
-                        styles={thinkingMarkdownStyles()}
-                      />
+                      <Button
+                        variant="ghost"
+                        class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                        onPress={() => thinkingOverride.set(!thinkingOpen())}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 13.5,
+                            lineHeight: 20,
+                            color: colors.accent,
+                          }}
+                        >
+                          {thinkingCardHeading()}
+                        </Text>
+                        <Icon
+                          name={thinkingOpen() ? "chevronDown" : "chevronRight"}
+                          size={13}
+                          color={colors.dim}
+                        />
+                      </Button>
+                      <If when={thinkingOpen()}>
+                        <View
+                          class="w-full px-3 py-2.5 border-t"
+                          style={{ borderColor: colors.border }}
+                        >
+                          <TextView
+                            markdown={props.msg().thinking || ""}
+                            selectable
+                            styles={thinkingMarkdownStyles()}
+                          />
+                        </View>
+                      </If>
                     </View>
+                  </If>
+
+                  <If when={hasSteps()}>
+                    <Each of={props.msg().steps || []} key="index">
+                      {(step, idx) => {
+                        const outText = () => {
+                          const st = step();
+                          return [st.output, st.detail]
+                            .filter((v): v is string => Boolean(v && v.trim()))
+                            .join("\n");
+                        };
+                        const inputText = () => getToolStepInputText(step());
+                        const hasPanel = () => Boolean(step().command?.trim() || outText());
+                        const status = () => (step().status || "done").toLowerCase();
+                        const isRunningStep = () => status() === "running";
+                        const stepExpanded = () => {
+                          if (!hasPanel()) return false;
+                          const manual = expandedSteps()[idx()];
+                          return manual !== undefined ? manual : isRunningStep();
+                        };
+                        const statusColor = () =>
+                          status() === "failed" || status() === "error"
+                            ? colors.blocked
+                            : colors.dim;
+                        const stepTitle = () => getToolStepTitle(step());
+
+                        return (
+                          <View
+                            class="w-full flex-col border-b"
+                            style={{
+                              borderColor:
+                                status() === "failed" || status() === "error"
+                                  ? colors.blocked
+                                  : colors.border,
+                            }}
+                          >
+                            <Button
+                              variant="ghost"
+                              class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                              onPress={() => {
+                                if (hasPanel()) toggleStep(idx(), stepExpanded());
+                              }}
+                            >
+                              <View
+                                class="flex-1 flex-row items-center gap-1.5 flex-wrap"
+                                style={{ minWidth: 0 }}
+                              >
+                                <Text
+                                  style={{
+                                    fontSize: 13.5,
+                                    lineHeight: 20,
+                                    color: colors.accent,
+                                  }}
+                                >
+                                  {stepTitle()}
+                                </Text>
+                                <If
+                                  when={Boolean(
+                                    step().target &&
+                                      !stepTitle().includes(step().target!),
+                                  )}
+                                >
+                                  <Text
+                                    style={{
+                                      fontSize: 13.5,
+                                      lineHeight: 20,
+                                      color: colors.accent,
+                                    }}
+                                  >
+                                    {step().target}
+                                  </Text>
+                                </If>
+                                <If when={status() === "failed" || status() === "error"}>
+                                  <Text
+                                    class="text-xs font-medium"
+                                    style={{ color: statusColor() }}
+                                  >
+                                    Failed
+                                  </Text>
+                                </If>
+                                <If when={status() === "blocked"}>
+                                  <Text
+                                    class="text-xs font-medium"
+                                    style={{ color: statusColor() }}
+                                  >
+                                    Blocked
+                                  </Text>
+                                </If>
+                              </View>
+                              <View class="flex-row items-center gap-1.5">
+                                <If when={Boolean(step().meta)}>
+                                  <Text class="text-xs" style={{ color: colors.dim }}>
+                                    {step().meta}
+                                  </Text>
+                                </If>
+                                <If when={hasPanel()}>
+                                  <Icon
+                                    name={stepExpanded() ? "chevronDown" : "chevronRight"}
+                                    size={13}
+                                    color={colors.dim}
+                                  />
+                                </If>
+                              </View>
+                            </Button>
+
+                            <If when={stepExpanded()}>
+                              <View class="w-full flex-col">
+                                <If when={Boolean(inputText())}>
+                                  <View
+                                    class="w-full px-3 py-2 flex-col gap-1 border-t"
+                                    style={{ borderColor: colors.border }}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: colors.dim,
+                                        fontSize: 10.5,
+                                        fontWeight: "600",
+                                        letterSpacing: 0.5,
+                                      }}
+                                    >
+                                      IN
+                                    </Text>
+                                    <Text
+                                      class="font-mono"
+                                      style={{
+                                        color: colors.foreground,
+                                        fontSize: 12.5,
+                                        lineHeight: 19,
+                                        userSelect: "text",
+                                      }}
+                                    >
+                                      {inputText()}
+                                    </Text>
+                                  </View>
+                                </If>
+                                <If when={Boolean(outText())}>
+                                  <View
+                                    class="w-full px-3 py-2 flex-col gap-1 border-t"
+                                    style={{ borderColor: colors.border }}
+                                  >
+                                    <Text
+                                      style={{
+                                        color: colors.dim,
+                                        fontSize: 10.5,
+                                        fontWeight: "600",
+                                        letterSpacing: 0.5,
+                                      }}
+                                    >
+                                      OUT
+                                    </Text>
+                                    <Text
+                                      class="font-mono"
+                                      style={{
+                                        color: colors.muted,
+                                        fontSize: 12.5,
+                                        lineHeight: 19,
+                                        userSelect: "text",
+                                      }}
+                                    >
+                                      {outText()}
+                                    </Text>
+                                  </View>
+                                </If>
+                              </View>
+                            </If>
+                          </View>
+                        );
+                      }}
+                    </Each>
                   </If>
                 </View>
               </If>
-
-              <If when={hasSteps()}>
-                <Each of={props.msg().steps || []} key="index">
-                  {(step, idx) => {
-                    const outText = () => {
-                      const st = step();
-                      return [st.output, st.detail]
-                        .filter((v): v is string => Boolean(v && v.trim()))
-                        .join("\n");
-                    };
-                    const inputText = () => getToolStepInputText(step());
-                    const hasPanel = () => Boolean(step().command?.trim() || outText());
-                    const status = () => (step().status || "done").toLowerCase();
-                    const isRunningStep = () => status() === "running";
-                    const stepExpanded = () => {
-                      if (!hasPanel()) return false;
-                      const manual = expandedSteps()[idx()];
-                      return manual !== undefined ? manual : isRunningStep();
-                    };
-                    const statusColor = () =>
-                      status() === "failed" || status() === "error"
-                        ? colors.blocked
-                        : colors.dim;
-                    const stepTitle = () => getToolStepTitle(step());
-
-                    return (
-                      <View
-                        class="w-full flex-col border-b"
-                        style={{
-                          borderColor:
-                            status() === "failed" || status() === "error"
-                              ? colors.blocked
-                              : colors.border,
-                        }}
-                      >
-                        <Button
-                          variant="ghost"
-                          class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
-                          onPress={() => {
-                            if (hasPanel()) toggleStep(idx(), stepExpanded());
-                          }}
-                        >
-                          <View
-                            class="flex-1 flex-row items-center gap-1.5 flex-wrap"
-                            style={{ minWidth: 0 }}
-                          >
-                            <Text
-                              style={{
-                                fontSize: 13.5,
-                                lineHeight: 20,
-                                color: colors.accent,
-                              }}
-                            >
-                              {stepTitle()}
-                            </Text>
-                            <If
-                              when={Boolean(
-                                step().target &&
-                                  !stepTitle().includes(step().target!),
-                              )}
-                            >
-                              <Text
-                                style={{
-                                  fontSize: 13.5,
-                                  lineHeight: 20,
-                                  color: colors.accent,
-                                }}
-                              >
-                                {step().target}
-                              </Text>
-                            </If>
-                            <If when={status() === "failed" || status() === "error"}>
-                              <Text
-                                class="text-xs font-medium"
-                                style={{ color: statusColor() }}
-                              >
-                                Failed
-                              </Text>
-                            </If>
-                            <If when={status() === "blocked"}>
-                              <Text
-                                class="text-xs font-medium"
-                                style={{ color: statusColor() }}
-                              >
-                                Blocked
-                              </Text>
-                            </If>
-                          </View>
-                          <View class="flex-row items-center gap-1.5">
-                            <If when={Boolean(step().meta)}>
-                              <Text class="text-xs" style={{ color: colors.dim }}>
-                                {step().meta}
-                              </Text>
-                            </If>
-                            <If when={hasPanel()}>
-                              <Icon
-                                name={stepExpanded() ? "chevronDown" : "chevronRight"}
-                                size={13}
-                                color={colors.dim}
-                              />
-                            </If>
-                          </View>
-                        </Button>
-
-                        <If when={stepExpanded()}>
-                          <View class="w-full flex-col">
-                            <If when={Boolean(inputText())}>
-                              <View
-                                class="w-full px-3 py-2 flex-col gap-1 border-t"
-                                style={{ borderColor: colors.border }}
-                              >
-                                <Text
-                                  style={{
-                                    color: colors.dim,
-                                    fontSize: 10.5,
-                                    fontWeight: "600",
-                                    letterSpacing: 0.5,
-                                  }}
-                                >
-                                  IN
-                                </Text>
-                                <Text
-                                  class="font-mono"
-                                  style={{
-                                    color: colors.foreground,
-                                    fontSize: 12.5,
-                                    lineHeight: 19,
-                                    userSelect: "text",
-                                  }}
-                                >
-                                  {inputText()}
-                                </Text>
-                              </View>
-                            </If>
-                            <If when={Boolean(outText())}>
-                              <View
-                                class="w-full px-3 py-2 flex-col gap-1 border-t"
-                                style={{ borderColor: colors.border }}
-                              >
-                                <Text
-                                  style={{
-                                    color: colors.dim,
-                                    fontSize: 10.5,
-                                    fontWeight: "600",
-                                    letterSpacing: 0.5,
-                                  }}
-                                >
-                                  OUT
-                                </Text>
-                                <Text
-                                  class="font-mono"
-                                  style={{
-                                    color: colors.muted,
-                                    fontSize: 12.5,
-                                    lineHeight: 19,
-                                    userSelect: "text",
-                                  }}
-                                >
-                                  {outText()}
-                                </Text>
-                              </View>
-                            </If>
-                          </View>
-                        </If>
-                      </View>
-                    );
-                  }}
-                </Each>
-              </If>
             </View>
-          </If>
-        </View>
+          }
+        >
+          {renderStudioToolCards()}
+        </If>
       </If>
 
       <If when={Boolean(parsedContent().markdown)}>
-        <TextView markdown={parsedContent().markdown} selectable styles={markdownStyles()} />
+        <If
+          when={isFinalAnswerCard()}
+          else={
+            <TextView markdown={parsedContent().markdown} selectable styles={markdownStyles()} />
+          }
+        >
+          <View
+            testID="studio-final-answer-card"
+            class="w-full rounded-xl border p-3.5 flex-col gap-2"
+            style={{
+              borderColor: withAlpha(colors.done, 0.45),
+              backgroundColor: withAlpha(colors.done, themeMeta().is_dark ? 0.05 : 0.04),
+            }}
+          >
+            <View class="flex-row items-center gap-1.5">
+              <Icon name="check" size={12} color={colors.done} />
+              <Text class="font-mono" style={{ fontSize: 11.5, color: colors.done }}>
+                Final answer
+              </Text>
+              <If when={Boolean(props.msg().bot_tag)}>
+                <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
+                  {`· from @${props.msg().bot_tag}`}
+                </Text>
+              </If>
+            </View>
+            <TextView markdown={parsedContent().markdown} selectable styles={markdownStyles()} />
+          </View>
+        </If>
       </If>
 
       <If when={parsedContent().decisions.length > 0}>

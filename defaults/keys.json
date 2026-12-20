@@ -3,13 +3,19 @@
     "mod+k": [
       "frame.open",
       {
-        "screen": "search"
+        "screen": "palette"
       }
     ],
     "mod+shift+p": [
       "frame.open",
       {
         "screen": "palette"
+      }
+    ],
+    "mod+shift+f": [
+      "frame.open",
+      {
+        "screen": "search"
       }
     ],
     "mod+,": [

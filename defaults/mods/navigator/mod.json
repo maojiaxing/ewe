@@ -15,7 +15,11 @@
       "v1.agent.update",
       "v1.agent.delete",
       "v1.projects.list",
-      "v1.projects.upsert"
+      "v1.projects.upsert",
+      "v1.memory.get",
+      "v1.memory.candidate.get",
+      "v1.task.checkpoint.list",
+      "v1.bots.list"
     ]
   }
 }

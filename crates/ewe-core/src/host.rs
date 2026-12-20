@@ -51,6 +51,7 @@ pub mod host_methods {
     pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
     pub const AGENT_PROFILES_LIST: &str = "v1.agent.profiles.list";
+    pub const ACTIVITY_LIST: &str = "v1.activity.list";
 
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
     pub const TERMINAL_RUN: &str = "v1.terminal.run";
@@ -100,6 +101,7 @@ pub mod host_events {
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
     pub const TASKS_CHANGED: &str = "v1.tasks.changed";
     pub const MEMORY_CHANGED: &str = "v1.memory.changed";
+    pub const ACTIVITY_CHANGED: &str = "v1.activity.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
     /// Mod 源码热重载完成通知（Web / Desktop 壳层据此局部重载对应槽位）

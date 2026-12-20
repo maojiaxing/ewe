@@ -92,7 +92,18 @@ impl SystemNoticeLevel {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolSubstep {
+    pub label: String,
+    #[serde(default = "default_step_status")]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolStep {
     /// 可选工具调用 ID（用于流式更新同一工具步骤的状态/输出）
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -119,6 +130,28 @@ pub struct ToolStep {
     /// 状态："done" | "running" | "failed" | "blocked"
     #[serde(default = "default_step_status")]
     pub status: String,
+    /// 开始时间戳（Unix ms）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<u64>,
+    /// 执行耗时（毫秒）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// 可选多步骤时间线明细
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub substeps: Vec<ToolSubstep>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActivityRecord {
+    pub id: String,
+    /// "branches" | "landed" | "problems"
+    pub kind: String,
+    pub tag: String,
+    pub summary: String,
+    pub timestamp_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
 }
 
 fn default_step_kind() -> String {
@@ -212,9 +245,27 @@ pub struct Conversation {
     #[serde(default)]
     pub context_tokens: u64,
     #[serde(default)]
+    pub input_tokens: u64,
+    #[serde(default)]
+    pub output_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tokens_per_sec: Option<f32>,
+    #[serde(default)]
     pub diff_added: u64,
     #[serde(default)]
     pub diff_removed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role_label: Option<String>,
+    #[serde(default)]
+    pub concluded: bool,
     #[serde(default)]
     pub turn_state: Option<AgentTurnState>,
     #[serde(default)]
@@ -254,8 +305,17 @@ impl Conversation {
             permission_mode: default_permission_mode(),
             branch: Some("main".to_string()),
             context_tokens: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            context_window: None,
+            tokens_per_sec: None,
             diff_added: 0,
             diff_removed: 0,
+            parent_conversation_id: None,
+            role_label: None,
+            concluded: false,
             turn_state: None,
             active_turn_id: None,
             projected_seq: 0,
@@ -598,9 +658,13 @@ impl AgentManager {
         conv.updated_at = next_update_seq();
     }
 
-    pub fn upsert_tool_step(&mut self, conversation_id: &str, turn_id: &str, step: ToolStep) {
+    pub fn upsert_tool_step(&mut self, conversation_id: &str, turn_id: &str, mut step: ToolStep) {
+        let now = next_update_seq();
         let conv = self.get_or_create(conversation_id);
-        conv.updated_at = next_update_seq();
+        conv.updated_at = now;
+        if step.started_at.is_none() && step.status.eq_ignore_ascii_case("running") {
+            step.started_at = Some(now);
+        }
         // 1. 若带有 step.id，优先在当前 turn 已有的助手分段中就地更新（避免因已分段而重复插入）
         if let Some(ref sid) = step.id {
             for msg in conv.messages.iter_mut().rev() {
@@ -613,6 +677,18 @@ impl AgentManager {
                         .iter_mut()
                         .find(|s| s.id.as_deref() == Some(sid.as_str()))
                     {
+                        if step.started_at.is_none() {
+                            step.started_at = existing.started_at;
+                        }
+                        if step.duration_ms.is_none() && !step.status.eq_ignore_ascii_case("running")
+                        {
+                            if let Some(started) = step.started_at {
+                                step.duration_ms = Some(now.saturating_sub(started));
+                            }
+                        }
+                        if step.substeps.is_empty() && !existing.substeps.is_empty() {
+                            step.substeps = existing.substeps.clone();
+                        }
                         *existing = step;
                         return;
                     }
@@ -1027,6 +1103,138 @@ impl AgentManager {
         cloned
     }
 
+    pub fn update_studio_fields(
+        &mut self,
+        conversation_id: &str,
+        parent_conversation_id: Option<Option<String>>,
+        role_label: Option<Option<String>>,
+        concluded: Option<bool>,
+    ) -> Conversation {
+        let conv = self.get_or_create(conversation_id);
+        if let Some(pid) = parent_conversation_id {
+            conv.parent_conversation_id = pid;
+        }
+        if let Some(role) = role_label {
+            conv.role_label = role;
+        }
+        if let Some(done) = concluded {
+            conv.concluded = done;
+        }
+        conv.updated_at = next_update_seq();
+        let cloned = conv.clone();
+        self.save_to_disk();
+        cloned
+    }
+
+    pub fn list_activity(
+        &self,
+        project_names: &HashMap<String, String>,
+        filter: Option<&str>,
+        since_ms: Option<u64>,
+        limit: usize,
+    ) -> Vec<ActivityRecord> {
+        let mut items = Vec::new();
+        for conv in self.conversations.values() {
+            let ts = conv.updated_at;
+            if let Some(since) = since_ms {
+                if ts > 0 && ts < since {
+                    continue;
+                }
+            }
+            let tag = conv
+                .project_id
+                .as_deref()
+                .and_then(|pid| project_names.get(pid).cloned())
+                .or_else(|| conv.active_bot_tag.as_ref().map(|b| format!("@{b}")))
+                .or_else(|| {
+                    conv.branch
+                        .as_deref()
+                        .filter(|b| !matches!(*b, "" | "main" | "master"))
+                        .map(str::to_string)
+                })
+                .or_else(|| {
+                    conv.cwd.as_deref().and_then(|c| {
+                        Path::new(c)
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .map(str::to_string)
+                    })
+                })
+                .unwrap_or_else(|| "Session".to_string());
+
+            let has_diff = conv.diff_added > 0 || conv.diff_removed > 0;
+            let is_problem = matches!(
+                conv.turn_state,
+                Some(AgentTurnState::Failed | AgentTurnState::WaitingPermission | AgentTurnState::Unknown)
+            ) || !conv.pending_permissions.is_empty();
+
+            let (kind, summary) = if is_problem {
+                let detail = if !conv.pending_permissions.is_empty()
+                    || conv.turn_state == Some(AgentTurnState::WaitingPermission)
+                {
+                    "waiting approval"
+                } else if conv.turn_state == Some(AgentTurnState::Unknown) {
+                    "unknown outcome"
+                } else {
+                    "failed"
+                };
+                (
+                    "problems",
+                    format!(
+                        "#{} {} · {}",
+                        conv.id,
+                        detail,
+                        if conv.title.is_empty() { "Untitled" } else { conv.title.as_str() }
+                    ),
+                )
+            } else if conv.turn_state == Some(AgentTurnState::Completed) && has_diff {
+                (
+                    "landed",
+                    format!(
+                        "#{} +{} -{} · {}",
+                        conv.id,
+                        conv.diff_added,
+                        conv.diff_removed,
+                        if conv.title.is_empty() { "Untitled" } else { conv.title.as_str() }
+                    ),
+                )
+            } else {
+                let suffix = conv
+                    .parent_conversation_id
+                    .as_deref()
+                    .map(|p| format!(" from #{p}"))
+                    .unwrap_or_default();
+                (
+                    "branches",
+                    format!(
+                        "#{}{} {}",
+                        conv.id,
+                        suffix,
+                        if conv.title.is_empty() { "Untitled" } else { conv.title.as_str() }
+                    ),
+                )
+            };
+
+            if let Some(f) = filter {
+                if f != "all" && f != kind {
+                    continue;
+                }
+            }
+
+            items.push(ActivityRecord {
+                id: format!("act-{kind}-{}", conv.id),
+                kind: kind.to_string(),
+                tag,
+                summary,
+                timestamp_ms: ts,
+                conversation_id: Some(conv.id.clone()),
+            });
+        }
+        items.sort_by(|a, b| b.timestamp_ms.cmp(&a.timestamp_ms));
+        items.truncate(limit.clamp(1, 500));
+        items
+    }
+
     pub fn set_turn_state(&mut self, conversation_id: &str, state: AgentTurnState) {
         let conv = self.get_or_create(conversation_id);
         conv.updated_at = next_update_seq();
@@ -1170,6 +1378,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(git_log_output.into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1181,6 +1390,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("commit 9cd46f5cf\nMerge: cf516c29c 5479bbce3\n\n .gitignore | 5 +++++\n 1 file changed, 5 insertions(+)".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1192,6 +1402,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("9cd46f5cf HEAD@{2026-11-27 09:07:49 +0800}: merge feat_fskb-3220_20261217: Merge made by the 'ort' strategy.".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1203,6 +1414,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("873f7af7c".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1214,6 +1426,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("CONFLICT (content): Merge conflict in .gitignore\nAuto-merging CONTEXT.md\nAuto-merging TaskTypeEnum.java".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1225,6 +1438,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(".idea/\n*.iml\ntarget/\n.claude/".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1236,6 +1450,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("+ # Local parity verification artifacts are not repository deliverables.\n+ /.scratch/fskb-3192-implementation/parity/\n+ /.scratch/**/*.sql\n+ /.scratch/**/*.tsv".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1247,6 +1462,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("+\n+ # Local Git worktrees\n+ /.worktrees/".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1258,6 +1474,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("6b7e3889d chore: ignore local parity scratch files".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1269,6 +1486,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("bd43d0953 认领 SQL 回归和导出并忽略本地工作树".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1280,6 +1498,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(".claude/\n# Local parity verification artifacts are not repository deliverables.\n/.scratch/fskb-3192-implementation/parity/\n/.scratch/**/*.sql\n/.scratch/**/*.tsv\n\n# Local Git worktrees\n/.worktrees/".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1291,6 +1510,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(" CONTEXT.md        | 14 ++++++++++++++\n TaskTypeEnum.java |  6 ++++++".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
         ];
 
@@ -1333,6 +1553,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: None,
                 detail: String::new(),
                 status: "blocked".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1344,6 +1565,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("Error: Failed to fetch URL (HTTP 404 Not Found)".into()),
                 detail: String::new(),
                 status: "failed".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1355,6 +1577,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("docs/agents/migration.md\ndocs/agents/parity-checklist.md".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1366,6 +1589,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("No matching files found.".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1377,6 +1601,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(".claude/settings.json".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1388,6 +1613,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("public final class FactTableDef {\n    private final String tableName;\n    private final List<MetricColumn> metrics;\n}".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1399,6 +1625,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("public interface FactTable {\n    FactTableDef definition();\n}".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1410,6 +1637,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("// Actual receipts recovery entity model (lines 1-144)".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1421,6 +1649,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("Loaded API migration reference skill.".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1432,6 +1661,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("Verified local configuration schema.".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1443,6 +1673,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("0 results returned.".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1454,6 +1685,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some(".claude/settings.json:4:  \"env\": {\n.claude/settings.json:5:    \"CLAUDE_CODE_ENABLE_CODE_MODE\": \"1\"\n.claude/settings.json:6:  }".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
             ToolStep {
                 id: None,
@@ -1465,6 +1697,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 output: Some("2.1.0 (Claude Code)\nUsage: claude [options] [command]".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
         ];
 
@@ -1539,8 +1772,17 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             permission_mode: "manual".into(),
             branch: Some("test".into()),
             context_tokens: tokens,
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            context_window: None,
+            tokens_per_sec: None,
             diff_added: 11_543,
             diff_removed: 408,
+            parent_conversation_id: None,
+            role_label: None,
+            concluded: false,
             turn_state: Some(AgentTurnState::Completed),
             active_turn_id: Some("turn-demo-2".into()),
             projected_seq: 0,
@@ -1953,6 +2195,7 @@ pub fn spawn_turn_stream_consumer(
                                         output,
                                         detail: String::new(),
                                         status,
+                                        ..Default::default()
                                     },
                                 );
                                 changed = true;
@@ -2451,10 +2694,23 @@ impl HostModule for AgentModule {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
+                        let parent_conversation_id = payload.get("parentConversationId").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        let role_label = payload.get("roleLabel").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        let concluded = payload.get("concluded").and_then(|v| v.as_bool());
 
                         let (conv, state) = {
                             let mut guard = manager.lock().unwrap();
-                            let conv = guard.update_metadata(
+                            let mut conv = guard.update_metadata(
                                 &conversation_id,
                                 title,
                                 permission_mode,
@@ -2467,6 +2723,17 @@ impl HostModule for AgentModule {
                                 profile_id,
                                 cwd,
                             );
+                            if parent_conversation_id.is_some()
+                                || role_label.is_some()
+                                || concluded.is_some()
+                            {
+                                conv = guard.update_studio_fields(
+                                    &conversation_id,
+                                    parent_conversation_id,
+                                    role_label,
+                                    concluded,
+                                );
+                            }
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             (conv, guard.active_state_json())
                         };
@@ -2480,7 +2747,44 @@ impl HostModule for AgentModule {
             );
         }
 
-        // 4. v1.agent.delete
+        // 4. v1.activity.list（跨会话活动时间流只读投影）
+        {
+            let manager = Arc::clone(&self.manager);
+            let projects = Arc::clone(&self.projects);
+            reg.register_method(
+                host_methods::ACTIVITY_LIST,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let projects = Arc::clone(&projects);
+                    Box::pin(async move {
+                        let filter = payload.get("filter").and_then(|v| v.as_str());
+                        let since_ms = payload
+                            .get("sinceMs")
+                            .or_else(|| payload.get("since_ms"))
+                            .and_then(|v| v.as_u64());
+                        let limit = payload
+                            .get("limit")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n as usize)
+                            .unwrap_or(100);
+                        let proj_map: HashMap<String, String> = projects
+                            .lock()
+                            .unwrap()
+                            .list()
+                            .into_iter()
+                            .map(|p| (p.id, p.name))
+                            .collect();
+                        let items = manager
+                            .lock()
+                            .unwrap()
+                            .list_activity(&proj_map, filter, since_ms, limit);
+                        Ok(json!({ "items": items }))
+                    })
+                }),
+            );
+        }
+
+        // 5. v1.agent.delete
         {
             let manager = Arc::clone(&self.manager);
             let snapshots = Arc::clone(&self.snapshots);
@@ -3075,6 +3379,7 @@ impl HostModule for AgentModule {
                                     )),
                                     detail: String::new(),
                                     status: "done".to_string(),
+                                    ..Default::default()
                                 },
                                 ToolStep {
                                     id: None,
@@ -3087,6 +3392,7 @@ impl HostModule for AgentModule {
                                     detail: "Loaded local shell theme and agent settings"
                                         .to_string(),
                                     status: "done".to_string(),
+                                    ..Default::default()
                                 },
                             ];
                             let mut guard = manager.lock().unwrap();
@@ -3474,6 +3780,7 @@ mod tests {
                 output: None,
                 detail: String::new(),
                 status: "running".into(),
+                ..Default::default()
             },
         );
         mgr.upsert_tool_step(
@@ -3489,6 +3796,7 @@ mod tests {
                 output: Some("abc123".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
         );
         mgr.append_assistant_delta("c1", &turn_id, "I will inspect commit abc123 next.");
@@ -3507,6 +3815,7 @@ mod tests {
                 output: Some("diff...".into()),
                 detail: String::new(),
                 status: "done".into(),
+                ..Default::default()
             },
         );
         mgr.append_assistant_delta("c1", &turn_id, "Root cause found.");
@@ -4987,5 +5296,108 @@ mod tests {
 
         assert_eq!(captured[3].matches("[ewe Studio Memory Index").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn activity_list_and_studio_fields_and_step_duration() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            None,
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        // 1. Update Studio tree/concluded fields via v1.agent.update
+        let upd = registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({
+                    "conversationId": "child-1",
+                    "title": "Subagent Review",
+                    "parentConversationId": "session-1",
+                    "roleLabel": "reviewer",
+                    "concluded": true
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upd["conversation"]["parent_conversation_id"], "session-1");
+        assert_eq!(upd["conversation"]["role_label"], "reviewer");
+        assert_eq!(upd["conversation"]["concluded"], true);
+
+        // 2. Auto duration_ms when step transitions from running -> done
+        {
+            let mut guard = manager.lock().unwrap();
+            let turn = "turn-1".to_string();
+            guard.upsert_tool_step(
+                "session-1",
+                &turn,
+                ToolStep {
+                    id: Some("step-1".into()),
+                    kind: "command".into(),
+                    label: "Run check".into(),
+                    command: Some("cargo check".into()),
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            );
+            guard.upsert_tool_step(
+                "session-1",
+                &turn,
+                ToolStep {
+                    id: Some("step-1".into()),
+                    kind: "command".into(),
+                    label: "Run check".into(),
+                    command: Some("cargo check".into()),
+                    output: Some("ok".into()),
+                    status: "done".into(),
+                    ..Default::default()
+                },
+            );
+            let conv = guard.get_or_create("session-1");
+            let st = conv
+                .messages
+                .iter()
+                .flat_map(|m| m.steps.iter())
+                .find(|s| s.id.as_deref() == Some("step-1"))
+                .unwrap();
+            assert!(st.started_at.is_some());
+            assert!(st.duration_ms.is_some());
+            conv.turn_state = Some(AgentTurnState::Completed);
+            conv.diff_added = 42;
+            conv.diff_removed = 8;
+        }
+
+        // 3. v1.activity.list returns categorized items & respects filter
+        let all = registry
+            .call(host_methods::ACTIVITY_LIST, json!({ "limit": 50 }))
+            .await
+            .unwrap();
+        let items = all["items"].as_array().unwrap();
+        assert!(items.iter().any(|i| i["kind"] == "landed" && i["conversationId"] == "session-1"));
+        assert!(items.iter().any(|i| i["kind"] == "branches" && i["conversationId"] == "child-1"));
+
+        let only_landed = registry
+            .call(
+                host_methods::ACTIVITY_LIST,
+                json!({ "filter": "landed", "limit": 50 }),
+            )
+            .await
+            .unwrap();
+        assert!(
+            only_landed["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["kind"] == "landed")
+        );
     }
 }

@@ -2,10 +2,16 @@ import { host, mount, Scroll, signal, Text } from "nsh";
 import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
 import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 import { SessionRail, type NavigatorProjectItem } from "./session-rail";
+import { StudioSidebar } from "./studio-sidebar";
 
 type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
 
 function NavigatorMod() {
+  const params = (host.params ?? {}) as Record<string, unknown>;
+  if (params.variant === "studio") {
+    return <StudioSidebar />;
+  }
+
   const colors = theme();
   const mode = signal<"chat" | "code">("chat");
   const activeNav = signal<NavSection>("chat");
@@ -328,9 +334,9 @@ function NavigatorMod() {
         >
           <View
             class="w-5 h-5 rounded-full items-center justify-center"
-            style={{ backgroundColor: "#2e8b7d" }}
+            style={{ backgroundColor: colors.ansi6 }}
           >
-            <Text class="text-xs font-semibold" style={{ color: "#ffffff" }}>
+            <Text class="text-xs font-semibold" style={{ color: colors.accent_foreground }}>
               E
             </Text>
           </View>

@@ -85,6 +85,12 @@ export function createConversationStore() {
   const activeTurnId = signal<string | null>(null);
   const turnElapsedMs = signal<number>(0);
   const contextTokens = signal<number>(0);
+  const inputTokens = signal<number>(0);
+  const outputTokens = signal<number>(0);
+  const cacheReadTokens = signal<number>(0);
+  const cacheWriteTokens = signal<number>(0);
+  const contextWindow = signal<number>(200_000);
+  const roleLabel = signal<string | null>(null);
   const diffAdded = signal<number>(0);
   const diffRemoved = signal<number>(0);
   const sessionAvailableModels = signal<AgentModelOption[]>([]);
@@ -318,6 +324,17 @@ export function createConversationStore() {
     setIfChanged(turnState, nextTurnState);
     setIfChanged(activeTurnId, nextActiveTurnId);
     setIfChanged(contextTokens, conv.context_tokens ?? 0);
+    setIfChanged(inputTokens, conv.input_tokens ?? 0);
+    setIfChanged(outputTokens, conv.output_tokens ?? 0);
+    setIfChanged(cacheReadTokens, conv.cache_read_tokens ?? 0);
+    setIfChanged(cacheWriteTokens, conv.cache_write_tokens ?? 0);
+    setIfChanged(
+      contextWindow,
+      typeof conv.context_window === "number" && conv.context_window > 0
+        ? conv.context_window
+        : 200_000,
+    );
+    setIfChanged(roleLabel, conv.role_label ?? null);
     setIfChanged(diffAdded, conv.diff_added ?? 0);
     setIfChanged(diffRemoved, conv.diff_removed ?? 0);
 
@@ -789,6 +806,12 @@ export function createConversationStore() {
     activeTurnId,
     turnElapsedMs,
     contextTokens,
+    inputTokens,
+    outputTokens,
+    cacheReadTokens,
+    cacheWriteTokens,
+    contextWindow,
+    roleLabel,
     diffAdded,
     diffRemoved,
     availableModels,

@@ -9,6 +9,13 @@ export type AgentTurnState =
   | "cancelled"
   | "failed";
 
+export interface ToolSubstep {
+  label: string;
+  status?: string;
+  duration?: string | null;
+  timestamp?: string | null;
+}
+
 export interface ToolStep {
   id?: string | null;
   kind?: string;
@@ -19,6 +26,9 @@ export interface ToolStep {
   output?: string | null;
   detail?: string;
   status?: string;
+  started_at?: number | null;
+  duration_ms?: number | null;
+  substeps?: ToolSubstep[];
 }
 
 export interface ChatMessage {
@@ -67,8 +77,17 @@ export interface Conversation {
   permission_mode?: string;
   branch?: string | null;
   context_tokens?: number;
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  context_window?: number | null;
+  tokens_per_sec?: number | null;
   diff_added?: number;
   diff_removed?: number;
+  parent_conversation_id?: string | null;
+  role_label?: string | null;
+  concluded?: boolean;
   turn_state?: AgentTurnState | null;
   active_turn_id?: string | null;
   active_channel?: number | null;
@@ -136,6 +155,9 @@ export interface AgentUpdateParams {
   machineId?: string | null;
   profileId?: string | null;
   cwd?: string | null;
+  parentConversationId?: string | null;
+  roleLabel?: string | null;
+  concluded?: boolean;
 }
 
 export interface AgentUpdateResult {

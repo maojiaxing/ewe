@@ -49,7 +49,19 @@ export type IconName =
   | "info"
   | "alertTriangle"
   | "alertCircle"
-  | "spark";
+  | "spark"
+  | "brain"
+  | "activity"
+  | "squarePen"
+  | "layers"
+  | "checkCircle"
+  | "xCircle"
+  | "pause"
+  | "cloud"
+  | "externalLink"
+  | "sliders"
+  | "cpu"
+  | "terminal";
 
 export interface IconProps {
   name: IconName;

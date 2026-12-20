@@ -8,98 +8,194 @@
       "default": false,
       "set": {
         "navigator": {
-          "size": { "px": 200 }
+          "size": { "px": 224 }
         }
       }
     }
   },
   "root": {
-    "type": "row",
-    "id": "root-row",
+    "type": "column",
+    "id": "studio-root",
     "background": "background",
+    "resizable": false,
     "children": [
       {
         "type": "block",
-        "id": "navigator",
-        "size": { "px": 250 },
+        "id": "studio-topbar",
+        "size": { "px": 38 },
         "hidden": false,
         "background": "chrome",
         "content": {
-          "mod": "navigator",
-          "props": {}
-        }
-      },
-      {
-        "type": "block",
-        "id": "conversation",
-        "flex": 1,
-        "background": "background",
-        "content": {
-          "mod": "conversation",
-          "props": {}
+          "mod": "studio-topbar",
+          "props": {
+            "surfaceStackId": "studio-surface"
+          }
         }
       },
       {
         "type": "stack",
-        "id": "toolbox",
-        "size": { "px": 380 },
-        "hidden": false,
-        "background": "chrome",
-        "active": "studio-devtools",
+        "id": "studio-surface",
+        "flex": 1,
+        "background": "background",
+        "active": "surface-agent",
         "children": [
           {
-            "type": "block",
-            "id": "studio-devtools",
+            "type": "row",
+            "id": "surface-agent",
             "flex": 1,
-            "background": "chrome",
-            "content": {
-              "mod": "frame/devtools",
-              "props": {
-                "embedded": true,
-                "stackId": "toolbox"
+            "resizable": true,
+            "background": "background",
+            "children": [
+              {
+                "type": "block",
+                "id": "navigator",
+                "size": { "px": 280 },
+                "hidden": false,
+                "background": "chrome",
+                "content": {
+                  "mod": "navigator",
+                  "props": {
+                    "variant": "studio",
+                    "surfaceStackId": "studio-surface",
+                    "rightStackId": "toolbox"
+                  }
+                }
+              },
+              {
+                "type": "block",
+                "id": "conversation",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "mod": "conversation",
+                  "props": {
+                    "variant": "studio",
+                    "rightStackId": "toolbox"
+                  }
+                }
+              },
+              {
+                "type": "stack",
+                "id": "toolbox",
+                "size": { "px": 360 },
+                "hidden": false,
+                "background": "chrome",
+                "active": "studio-activity",
+                "children": [
+                  {
+                    "type": "block",
+                    "id": "studio-activity",
+                    "flex": 1,
+                    "background": "chrome",
+                    "content": {
+                      "mod": "activity",
+                      "props": {
+                        "embedded": true,
+                        "stackId": "toolbox",
+                        "surfaceStackId": "studio-surface"
+                      }
+                    }
+                  },
+                  {
+                    "type": "block",
+                    "id": "studio-memory",
+                    "flex": 1,
+                    "background": "chrome",
+                    "content": {
+                      "mod": "memory",
+                      "props": {
+                        "embedded": true,
+                        "stackId": "toolbox",
+                        "surfaceStackId": "studio-surface"
+                      }
+                    }
+                  },
+                  {
+                    "type": "block",
+                    "id": "studio-toolbox",
+                    "flex": 1,
+                    "background": "chrome",
+                    "content": {
+                      "mod": "toolbox",
+                      "props": {
+                        "embedded": true,
+                        "stackId": "toolbox",
+                        "surfaceStackId": "studio-surface"
+                      }
+                    }
+                  },
+                  {
+                    "type": "block",
+                    "id": "studio-context",
+                    "flex": 1,
+                    "background": "chrome",
+                    "content": {
+                      "mod": "context",
+                      "props": {
+                        "embedded": true,
+                        "stackId": "toolbox",
+                        "surfaceStackId": "studio-surface"
+                      }
+                    }
+                  }
+                ]
               }
-            }
+            ]
           },
           {
             "type": "block",
-            "id": "studio-tasks",
+            "id": "surface-tasks",
             "flex": 1,
-            "background": "chrome",
+            "background": "background",
             "content": {
               "mod": "tasks",
               "props": {
-                "embedded": true,
-                "stackId": "toolbox"
+                "embedded": false,
+                "surfaceStackId": "studio-surface"
               }
             }
           },
           {
             "type": "block",
-            "id": "studio-memory",
+            "id": "surface-system",
             "flex": 1,
-            "background": "chrome",
+            "background": "background",
             "content": {
-              "mod": "memory",
+              "mod": "frame/devtools",
               "props": {
-                "embedded": true,
-                "stackId": "toolbox"
+                "embedded": false,
+                "surface": true,
+                "surfaceStackId": "studio-surface"
               }
             }
           },
           {
             "type": "block",
-            "id": "studio-toolbox",
+            "id": "surface-review",
             "flex": 1,
-            "background": "chrome",
+            "background": "background",
             "content": {
-              "mod": "toolbox",
+              "mod": "review",
               "props": {
-                "embedded": true,
-                "stackId": "toolbox"
+                "surfaceStackId": "studio-surface",
+                "rightStackId": "toolbox"
               }
             }
           }
         ]
+      },
+      {
+        "type": "block",
+        "id": "studio-statusbar",
+        "size": { "px": 28 },
+        "hidden": false,
+        "background": "chrome",
+        "content": {
+          "mod": "studio-statusbar",
+          "props": {
+            "surfaceStackId": "studio-surface"
+          }
+        }
       }
     ]
   }

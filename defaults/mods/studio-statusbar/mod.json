@@ -1,0 +1,16 @@
+{
+  "id": "mod.local.studio-statusbar",
+  "name": "Studio StatusLine",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.state.get",
+      "v1.theme.get",
+      "v1.agent.active.get",
+      "v1.agent.cancel",
+      "v1.connection.get"
+    ]
+  }
+}

@@ -498,6 +498,12 @@ impl LayoutDocument {
     pub fn find_stack_active(&self, stack_id: &str) -> Option<String> {
         find_stack_recursive(&self.root, stack_id)
     }
+
+    pub fn collect_active_stacks(&self) -> HashMap<String, String> {
+        let mut out = HashMap::new();
+        collect_stacks_recursive(&self.root, &mut out);
+        out
+    }
 }
 
 fn validate_node(node: &LayoutNode, seen: &mut HashSet<String>) -> Result<()> {
@@ -802,6 +808,28 @@ fn find_stack_recursive(node: &LayoutNode, stack_id: &str) -> Option<String> {
     }
 }
 
+fn collect_stacks_recursive(node: &LayoutNode, out: &mut HashMap<String, String>) {
+    match node {
+        LayoutNode::Stack {
+            id,
+            active,
+            children,
+            ..
+        } => {
+            out.insert(id.clone(), active.clone());
+            for c in children {
+                collect_stacks_recursive(c, out);
+            }
+        }
+        LayoutNode::Row { children, .. } | LayoutNode::Column { children, .. } => {
+            for c in children {
+                collect_stacks_recursive(c, out);
+            }
+        }
+        LayoutNode::Block { .. } => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -837,10 +865,17 @@ mod tests {
         assert_eq!(doc.name, "studio");
         doc.validate().unwrap();
         assert_eq!(doc.find_node_hidden("toolbox"), Some(false));
-        assert_eq!(doc.find_node_size_px("toolbox"), Some(380.0));
+        assert_eq!(doc.find_node_size_px("toolbox"), Some(360.0));
+        assert_eq!(doc.find_node_size_px("navigator"), Some(280.0));
+        assert_eq!(doc.find_node_size_px("studio-topbar"), Some(38.0));
+        assert_eq!(doc.find_node_size_px("studio-statusbar"), Some(28.0));
+        assert_eq!(
+            doc.find_stack_active("studio-surface").as_deref(),
+            Some("surface-agent")
+        );
         assert_eq!(
             doc.find_stack_active("toolbox").as_deref(),
-            Some("studio-devtools")
+            Some("studio-activity")
         );
     }
 }

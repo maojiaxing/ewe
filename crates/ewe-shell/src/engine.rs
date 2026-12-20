@@ -35,6 +35,8 @@ pub struct ShellStateSnapshot {
     pub focused_pane_id: Option<String>,
     pub navigator_hidden: bool,
     pub toolbox_hidden: bool,
+    #[serde(default)]
+    pub active_stacks: HashMap<String, String>,
     pub layout_options: HashMap<String, Value>,
     pub has_click_state: bool,
     pub last_error: Option<String>,
@@ -381,14 +383,10 @@ impl ShellEngine {
             .get(&self.active_layout_name)
             .map(|c| !c.is_empty())
             .unwrap_or(false);
-        let navigator_hidden = self
-            .effective_layout()
-            .find_node_hidden("navigator")
-            .unwrap_or(false);
-        let toolbox_hidden = self
-            .effective_layout()
-            .find_node_hidden("toolbox")
-            .unwrap_or(true);
+        let effective = self.effective_layout();
+        let navigator_hidden = effective.find_node_hidden("navigator").unwrap_or(false);
+        let toolbox_hidden = effective.find_node_hidden("toolbox").unwrap_or(true);
+        let active_stacks = effective.collect_active_stacks();
         ShellStateSnapshot {
             active_layout: self.active_layout_name.clone(),
             theme_name: resolved.name,
@@ -400,6 +398,7 @@ impl ShellEngine {
             focused_pane_id: self.focused_pane_id.clone(),
             navigator_hidden,
             toolbox_hidden,
+            active_stacks,
             layout_options: self.active_option_values(),
             has_click_state,
             last_error: self.last_error.clone(),
@@ -911,20 +910,38 @@ mod tests {
         assert_eq!(engine.snapshot().active_layout, "studio");
         assert!(!engine.snapshot().toolbox_hidden);
         assert_eq!(
+            engine.effective_layout().find_stack_active("studio-surface").as_deref(),
+            Some("surface-agent")
+        );
+        assert_eq!(
             engine.effective_layout().find_stack_active("toolbox").as_deref(),
-            Some("studio-devtools")
+            Some("studio-activity")
+        );
+        assert_eq!(
+            engine.snapshot().active_stacks.get("studio-surface").map(String::as_str),
+            Some("surface-agent")
         );
 
-        // 在 studio 中切换右栏 stack 页签，交互状态应独立持久化
+        // 在 studio 中切换右栏 stack 页签与顶部 Surface，交互状态应独立持久化并反映在 snapshot.active_stacks
         engine
             .dispatch_command(CommandInvocation {
                 name: "stack.select".into(),
-                args: json!({ "stackId": "toolbox", "blockId": "studio-tasks" }),
+                args: json!({ "stackId": "toolbox", "blockId": "studio-memory" }),
             })
             .unwrap();
         assert_eq!(
             engine.effective_layout().find_stack_active("toolbox").as_deref(),
-            Some("studio-tasks")
+            Some("studio-memory")
+        );
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "stack.select".into(),
+                args: json!({ "stackId": "studio-surface", "blockId": "surface-system" }),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.snapshot().active_stacks.get("studio-surface").map(String::as_str),
+            Some("surface-system")
         );
 
         // 再次往返：studio -> main，main 的 toolbox 仍保持隐藏

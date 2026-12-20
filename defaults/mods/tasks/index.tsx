@@ -67,12 +67,24 @@ function TasksMod() {
   const params = (host.params ?? {}) as Record<string, unknown>;
   const embedded = Boolean(params.embedded);
   const stackId = typeof params.stackId === "string" ? params.stackId : null;
+  const surfaceStackId =
+    typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
 
   const entries = signal<TaskCheckpointEntry[]>([]);
+  const selectedTaskId = signal<string | null>(null);
   const activeConversationId = signal<string>("");
   const loading = signal(false);
   const busyTaskId = signal<string | null>(null);
   const errorText = signal<string | null>(null);
+
+  const openSession = async (conversationId: string) => {
+    if (!conversationId) return;
+    await agent.setActive({ conversationId });
+    void host.call("v1.command.run", {
+      name: "stack.select",
+      args: { stackId: surfaceStackId, blockId: "surface-agent" },
+    });
+  };
 
   const selectStackTab = (blockId: string) => {
     if (!stackId) return;
@@ -188,6 +200,322 @@ function TasksMod() {
     if (state === "failed") return { label: "Failed", color: colors.blocked };
     return { label: "Ready to Resume", color: colors.done };
   };
+
+  const selectedEntry = (): TaskCheckpointEntry | null => {
+    const list = entries();
+    if (list.length === 0) return null;
+    const id = selectedTaskId();
+    return list.find((it) => it.checkpoint.taskId === id) ?? list[0];
+  };
+
+  if (!embedded) {
+    return (
+      <View
+        testID="tasks-surface"
+        class="flex-1 flex-col"
+        style={{ backgroundColor: colors.background }}
+      >
+        <View
+          class="h-10 flex-row items-center justify-between px-4 border-b"
+          style={{
+            backgroundColor: colors.background,
+            borderColor: colors.border,
+          }}
+        >
+          <View class="flex-row items-center gap-2">
+            <Icon name="scheduled" size={14} color={colors.muted} />
+            <Text class="font-mono text-xs font-semibold" style={{ color: colors.foreground }}>
+              Tasks & Checkpoints
+            </Text>
+            <View class="px-1.5 py-0.5 rounded-md" style={{ backgroundColor: colors.raised }}>
+              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>
+                {`${entries().length} active`}
+              </Text>
+            </View>
+          </View>
+          <View class="flex-row items-center gap-1.5">
+            <Button
+              variant="ghost"
+              testID="tasks-refresh"
+              class="h-7 px-2 rounded-md"
+              onPress={refresh}
+            >
+              <Text class="font-mono text-xs" style={{ color: colors.muted }}>
+                {loading() ? "Refreshing..." : "Refresh"}
+              </Text>
+            </Button>
+            <Button
+              variant="ghost"
+              testID="tasks-back-agent"
+              class="h-7 px-2 rounded-md"
+              onPress={() =>
+                host.call("v1.command.run", {
+                  name: "stack.select",
+                  args: { stackId: surfaceStackId, blockId: "surface-agent" },
+                })
+              }
+            >
+              <Text class="font-mono text-xs" style={{ color: colors.dim }}>
+                Agent ↗
+              </Text>
+            </Button>
+          </View>
+        </View>
+
+        <If when={errorText() !== null}>
+          <View
+            class="px-4 py-2 border-b"
+            style={{ backgroundColor: colors.surface, borderColor: colors.blocked }}
+          >
+            <Text class="text-xs" style={{ color: colors.blocked }}>
+              {errorText() ?? ""}
+            </Text>
+          </View>
+        </If>
+
+        <If
+          when={entries().length > 0}
+          else={
+            <View
+              testID="tasks-empty"
+              class="flex-1 flex-col items-center justify-center px-6 gap-2"
+            >
+              <Icon name="checkCircle" size={22} color={colors.done} />
+              <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                No active task checkpoints
+              </Text>
+              <Text class="text-xs text-center" style={{ color: colors.dim, maxWidth: 420 }}>
+                Interrupted or upgrade-paused tasks across all sessions appear here with workspace Git audit and recovery controls.
+              </Text>
+            </View>
+          }
+        >
+          <View class="flex-1 flex-row">
+            <View
+              class="flex-col border-r"
+              style={{
+                width: 340,
+                backgroundColor: colors.chrome,
+                borderColor: colors.border,
+              }}
+            >
+              <Scroll class="flex-1">
+                <View class="flex-col p-2.5 gap-1.5">
+                  <Each of={entries()} key={(item) => item.checkpoint.taskId}>
+                    {(item) => {
+                      const cp = () => item().checkpoint;
+                      const audit = () => item().audit;
+                      const badge = () => statusBadge(audit(), cp().state);
+                      const isSel = () =>
+                        selectedEntry()?.checkpoint.taskId === cp().taskId;
+                      return (
+                        <Button
+                          variant="ghost"
+                          testID={`tasks-card-${cp().taskId}`}
+                          class="w-full p-2.5 rounded-lg border flex-col items-stretch gap-1"
+                          style={{
+                            backgroundColor: isSel() ? colors.raised : colors.surface,
+                            borderColor: isSel() ? colors.accent : colors.border,
+                          }}
+                          onPress={() => selectedTaskId.set(cp().taskId)}
+                        >
+                          <View class="w-full flex-row items-center justify-between gap-2">
+                            <Text
+                              class="font-mono text-xs font-semibold"
+                              style={{ color: badge().color }}
+                            >
+                              {badge().label}
+                            </Text>
+                            <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                              {cp().conversationId}
+                            </Text>
+                          </View>
+                          <Text
+                            class="text-xs font-medium"
+                            style={{ color: colors.foreground, numberOfLines: 2 }}
+                          >
+                            {cp().goal}
+                          </Text>
+                          <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                            {`Verified ${cp().verifiedSteps.length} · Remaining ${cp().remainingAcceptance.length}`}
+                          </Text>
+                        </Button>
+                      );
+                    }}
+                  </Each>
+                </View>
+              </Scroll>
+            </View>
+
+            <Scroll class="flex-1">
+              <If when={selectedEntry() !== null}>
+                <View class="w-full flex-col items-center p-6">
+                  <View class="w-full flex-col gap-4" style={{ maxWidth: 760 }}>
+                    {(() => {
+                      const sel = selectedEntry()!;
+                      const cp = sel.checkpoint;
+                      const audit = sel.audit;
+                      const badge = statusBadge(audit, cp.state);
+                      const isWaitingUpgrade = audit.suggestedState === "waiting_upgrade";
+                      const isBusy = busyTaskId() === cp.taskId;
+                      const head = audit.gitHead ? audit.gitHead.slice(0, 8) : "—";
+                      const dirty =
+                        audit.gitDirty === true
+                          ? "dirty"
+                          : audit.gitDirty === false
+                            ? "clean"
+                            : "unknown";
+                      return (
+                        <View class="flex-col gap-4">
+                          <View class="flex-row items-start justify-between gap-3">
+                            <View class="flex-1 flex-col gap-1">
+                              <View class="flex-row items-center gap-2">
+                                <Text
+                                  class="font-mono text-xs font-semibold"
+                                  style={{ color: badge.color }}
+                                >
+                                  {badge.label}
+                                </Text>
+                                <Text class="font-mono text-xs" style={{ color: colors.dim }}>
+                                  {`HEAD ${head} · ${dirty}`}
+                                </Text>
+                              </View>
+                              <Text class="text-base font-medium" style={{ color: colors.foreground }}>
+                                {cp.goal}
+                              </Text>
+                            </View>
+                            <Button
+                              variant="ghost"
+                              class="px-2 py-1 rounded-md"
+                              onPress={() => openSession(cp.conversationId)}
+                            >
+                              <Text class="font-mono text-xs" style={{ color: colors.dim }}>
+                                Open session ↗
+                              </Text>
+                            </Button>
+                          </View>
+
+                          <View
+                            class="rounded-xl border p-3.5 flex-col gap-2"
+                            style={{
+                              backgroundColor: colors.surface,
+                              borderColor: colors.border,
+                            }}
+                          >
+                            <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                              RECOVERY AUDIT
+                            </Text>
+                            <Text class="text-xs" style={{ color: colors.foreground }}>
+                              {audit.summary}
+                            </Text>
+                            <Text class="font-mono text-xs" style={{ color: colors.dim }}>
+                              {`Workspace: ${cp.workspaceRoot}`}
+                            </Text>
+                          </View>
+
+                          <If when={audit.unresolvedSideEffects.length > 0}>
+                            <View
+                              class="rounded-xl border p-3.5 flex-col gap-1.5"
+                              style={{
+                                backgroundColor: colors.surface,
+                                borderColor: colors.blocked,
+                              }}
+                            >
+                              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.blocked }}>
+                                UNRESOLVED SIDE EFFECTS
+                              </Text>
+                              <Each of={audit.unresolvedSideEffects} key={(s) => s.idempotencyKey}>
+                                {(se) => (
+                                  <Text class="font-mono text-xs" style={{ color: colors.foreground }}>
+                                    {`• ${se().kind}: ${se().target}`}
+                                  </Text>
+                                )}
+                              </Each>
+                            </View>
+                          </If>
+
+                          <If when={cp.verifiedSteps.length > 0}>
+                            <View
+                              class="rounded-xl border p-3.5 flex-col gap-1.5"
+                              style={{
+                                backgroundColor: colors.surface,
+                                borderColor: colors.border,
+                              }}
+                            >
+                              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                                {`VERIFIED STEPS (${cp.verifiedSteps.length})`}
+                              </Text>
+                              <Each of={cp.verifiedSteps} key={(s) => s.name}>
+                                {(st) => (
+                                  <View class="flex-row items-center gap-2">
+                                    <Icon name="check" size={12} color={colors.done} />
+                                    <Text class="font-mono text-xs" style={{ color: colors.muted }}>
+                                      {st().name}
+                                    </Text>
+                                  </View>
+                                )}
+                              </Each>
+                            </View>
+                          </If>
+
+                          <If when={cp.remainingAcceptance.length > 0}>
+                            <View
+                              class="rounded-xl border p-3.5 flex-col gap-1.5"
+                              style={{
+                                backgroundColor: colors.surface,
+                                borderColor: colors.border,
+                              }}
+                            >
+                              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                                {`REMAINING ACCEPTANCE (${cp.remainingAcceptance.length})`}
+                              </Text>
+                              <Each of={cp.remainingAcceptance} key={(s) => s}>
+                                {(acc) => (
+                                  <Text class="text-xs" style={{ color: colors.muted }}>
+                                    {`• ${acc()}`}
+                                  </Text>
+                                )}
+                              </Each>
+                            </View>
+                          </If>
+
+                          <View class="flex-row items-center gap-2">
+                            <If when={!isWaitingUpgrade}>
+                              <Button
+                                variant="accent"
+                                testID={`tasks-resume-${cp.taskId}`}
+                                label={isBusy ? "Working..." : "Resume in new turn"}
+                                disabled={busyTaskId() !== null}
+                                onPress={() => resumeTask(sel)}
+                              />
+                            </If>
+                            <Button
+                              variant="raised"
+                              testID={`tasks-audit-${cp.taskId}`}
+                              label="Re-audit Workspace"
+                              disabled={busyTaskId() !== null}
+                              onPress={() => auditTask(cp.taskId)}
+                            />
+                            <Button
+                              variant="ghost"
+                              testID={`tasks-dismiss-${cp.taskId}`}
+                              label="Dismiss"
+                              disabled={busyTaskId() !== null}
+                              onPress={() => dismissTask(cp.taskId)}
+                            />
+                          </View>
+                        </View>
+                      );
+                    })()}
+                  </View>
+                </View>
+              </If>
+            </Scroll>
+          </View>
+        </If>
+      </View>
+    );
+  }
 
   return (
     <View

@@ -836,11 +836,12 @@
         if (node.background) div.style.background = resolveColor(tokens, node.background);
         const childPf = node.pane || parentPaneFrame;
         const children = node.children || [];
+        const allowResize = node.resizable !== false;
         let prevChild = null;
         for (const ch of children) {
           const childEl = renderNode(ch, node.type, tokens, childPf);
           if (!childEl) continue;
-          if (prevChild && (readSizePx(prevChild) != null || readSizePx(ch) != null)) {
+          if (allowResize && prevChild && (readSizePx(prevChild) != null || readSizePx(ch) != null)) {
             div.appendChild(createResizer(node.type, prevChild, ch));
           }
           div.appendChild(childEl);

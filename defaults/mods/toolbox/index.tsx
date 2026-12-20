@@ -40,12 +40,12 @@ const EXTENSIONS: ExtensionSpec[] = [
   },
 ];
 
-const STUDIO_STACK_TABS = [
-  { id: "studio-devtools", label: "DevTools" },
-  { id: "studio-tasks", label: "Tasks" },
-  { id: "studio-memory", label: "Memory" },
-  { id: "studio-toolbox", label: "Toolbox" },
-] as const;
+const STUDIO_STACK_TABS: ReadonlyArray<{ id: string; label: string; icon: IconName }> = [
+  { id: "studio-activity", label: "Activity", icon: "activity" },
+  { id: "studio-memory", label: "Memory", icon: "brain" },
+  { id: "studio-toolbox", label: "Toolbox", icon: "plugins" },
+  { id: "studio-context", label: "Context", icon: "info" },
+];
 
 function findExtension(id: ExtensionId): ExtensionSpec {
   return EXTENSIONS.find((item) => item.id === id) ?? EXTENSIONS[0];
@@ -105,10 +105,10 @@ function ToolboxMod() {
       <If when={embedded && stackId !== null}>
         <View
           testID="studio-stack-bar"
-          class="flex-row items-center justify-between px-2 py-1.5 border-b gap-1"
+          class="h-10 flex-row items-center justify-between px-2 border-b gap-1"
           style={{ borderColor: theme().border }}
         >
-          <View class="flex-row items-center gap-1">
+          <View class="flex-row items-center gap-0.5">
             <Each of={STUDIO_STACK_TABS} key={(t) => t.id}>
               {(tab) => {
                 const isActive = () => tab().id === "studio-toolbox";
@@ -116,26 +116,36 @@ function ToolboxMod() {
                   <Button
                     variant="ghost"
                     testID={`studio-tab-${tab().id}`}
-                    class="px-2 py-1 rounded-md"
+                    class="h-6 rounded-md flex-row items-center justify-center gap-1.5"
                     style={{
-                      backgroundColor: isActive() ? theme().selected : "transparent",
+                      paddingLeft: isActive() ? 8 : 6,
+                      paddingRight: isActive() ? 8 : 6,
+                      backgroundColor: isActive() ? theme().raised : "transparent",
                     }}
                     onPress={() => selectStackTab(tab().id)}
                   >
-                    <Text
-                      class="text-xs font-medium"
-                      style={{ color: isActive() ? theme().foreground : theme().muted }}
-                    >
-                      {tab().label}
-                    </Text>
+                    <Icon
+                      name={tab().icon}
+                      size={13}
+                      color={isActive() ? theme().foreground : theme().muted}
+                    />
+                    <If when={isActive()}>
+                      <Text
+                        class="font-mono"
+                        style={{
+                          fontSize: 11.5,
+                          fontWeight: "500",
+                          color: theme().foreground,
+                        }}
+                      >
+                        {tab().label}
+                      </Text>
+                    </If>
                   </Button>
                 );
               }}
             </Each>
           </View>
-          <Button variant="icon" testID="studio-collapse-panel" onPress={closeToolbox}>
-            <Icon name="panelRight" size={15} color={theme().muted} />
-          </Button>
         </View>
       </If>
 

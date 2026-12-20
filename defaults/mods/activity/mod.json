@@ -1,0 +1,18 @@
+{
+  "id": "mod.local.activity",
+  "name": "Activity",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.theme.get",
+      "v1.command.run",
+      "v1.agent.active.get",
+      "v1.agent.active.set",
+      "v1.projects.list",
+      "v1.task.checkpoint.list",
+      "v1.activity.list"
+    ]
+  }
+}

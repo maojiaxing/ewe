@@ -1,4 +1,4 @@
-import { keymap, Text } from "nsh";
+import { keymap, signal, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select, View } from "ewe/ui";
 import type { ConversationStore } from "./store";
@@ -6,11 +6,13 @@ import type { ConversationStore } from "./store";
 export interface ComposerProps {
   store: ConversationStore;
   docked: boolean;
+  studio?: boolean;
 }
 
 export function Composer(props: ComposerProps) {
   const colors = theme();
   const s = props.store;
+  const envOpen = signal(false);
 
   const machineOptions = () =>
     s.machines().map((m) => ({
@@ -135,6 +137,52 @@ export function Composer(props: ComposerProps) {
   const isAuto = () => s.permissionMode() === "auto";
   const hasDraft = () => s.draft().trim().length > 0;
 
+  const modelOnlyOptions = () => {
+    const models = s.availableModels();
+    const curModel = s.selectedModel() ?? "";
+    const items = [
+      { value: "model:", title: `${curModel === "" ? "✓ " : ""}Default model` },
+      ...models.map((m) => ({
+        value: `model:${m.model_id}`,
+        title: `${curModel === m.model_id ? "✓ " : ""}${m.name || m.model_id}`,
+      })),
+    ];
+    if (curModel && !models.some((m) => m.model_id === curModel)) {
+      items.push({ value: `model:${curModel}`, title: `✓ ${curModel}` });
+    }
+    return items;
+  };
+
+  const effortOnlyOptions = () =>
+    s.availableEfforts().map((e) => ({
+      value: `effort:${e.value}`,
+      title: `${s.selectedEffort() === e.value ? "✓ " : ""}${e.name || e.value}`,
+    }));
+
+  const modelOnlyLabel = () => {
+    const curModel = s.selectedModel();
+    const matched = s.availableModels().find((m) => m.model_id === curModel);
+    return curModel ? matched?.name || curModel : "Default model";
+  };
+
+  const effortOnlyLabel = () => {
+    const curEffort = s.selectedEffort();
+    const matched = s.availableEfforts().find((e) => e.value === curEffort);
+    return curEffort ? matched?.name || curEffort : "effort";
+  };
+
+  const envSummaryLabel = () => {
+    const parts: string[] = [];
+    if (s.selectedBotTag()) parts.push(`@${s.selectedBotTag()}`);
+    const proj = s.projects().find((p) => p.id === s.selectedProjectId());
+    if (proj) parts.push(proj.name);
+    else if (s.selectedCwd()) {
+      const segs = s.selectedCwd()!.split(/[\\/]/).filter(Boolean);
+      if (segs.length > 0) parts.push(segs[segs.length - 1]);
+    }
+    return parts.length > 0 ? parts.join(" · ") : "env";
+  };
+
   keymap.bind(
     "ctrl+enter",
     () => {
@@ -226,7 +274,242 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
-      {props.docked ? (
+      {props.studio ? (
+        <View class="flex-col w-full gap-1.5">
+          <If when={envOpen()}>
+            <View
+              testID="studio-composer-env-bar"
+              class="w-full rounded-lg border px-2.5 py-1.5 flex-row flex-wrap items-center gap-x-2.5 gap-y-1"
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              }}
+            >
+              <View class="flex-row items-center gap-1">
+                <Icon name="monitor" size={13} color={colors.dim} />
+                <Select
+                  items={machineOptions()}
+                  value={s.selectedMachineId() ?? ""}
+                  placeholder="This computer"
+                  onChange={s.selectMachine}
+                />
+              </View>
+              <View class="flex-row items-center gap-1">
+                <Icon name="spark" size={13} color={colors.dim} />
+                <Select
+                  items={agentOptions()}
+                  value={s.selectedProfileId() ?? ""}
+                  placeholder="Auto agent"
+                  onChange={s.selectProfile}
+                />
+              </View>
+              <If when={s.bots().length > 0}>
+                <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
+                  <Icon
+                    name="plugins"
+                    size={13}
+                    color={s.selectedBotTag() ? colors.accent : colors.dim}
+                  />
+                  <Select
+                    testID="conversation-bot-select"
+                    items={botOptions()}
+                    value={s.selectedBotTag() ?? ""}
+                    placeholder="@bot"
+                    onChange={s.selectBot}
+                  />
+                </View>
+              </If>
+              <View class="flex-row items-center gap-1">
+                <Icon name="folder" size={13} color={colors.dim} />
+                <Select
+                  items={folderOptions()}
+                  value={currentFolderValue()}
+                  placeholder="Choose folder"
+                  searchable
+                  onChange={s.selectFolder}
+                />
+              </View>
+            </View>
+          </If>
+
+          <View
+            testID="studio-composer-box"
+            class="flex-col rounded-xl border px-3 pt-2.5 pb-2 gap-2"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+            }}
+          >
+            <Input
+              testID="conversation-composer-input"
+              multiline
+              autoFocus
+              submitBehavior="submit"
+              value={s.draft()}
+              placeholder={
+                s.isRunning()
+                  ? "Enter to steer · Ctrl+Enter to queue"
+                  : "Ask ewe to change something..."
+              }
+              onChangeText={(t: string) => s.setDraftText(t)}
+              onSubmit={s.submitMessage}
+              class="w-full text-sm py-0.5"
+              style={{
+                backgroundColor: "transparent",
+                borderColor: "transparent",
+                borderWidth: 0,
+                color: colors.foreground,
+              }}
+            />
+
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row flex-wrap items-center gap-2">
+                <Select
+                  items={modelOnlyOptions()}
+                  value={`model:${s.selectedModel() ?? ""}`}
+                  onChange={s.selectModelOrEffort}
+                  trigger={
+                    <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded-md">
+                      <Icon name="cpu" size={12} color={colors.dim} />
+                      <Text class="font-mono" style={{ fontSize: 11.5, color: colors.muted }}>
+                        {modelOnlyLabel()}
+                      </Text>
+                      <Icon name="chevronDown" size={11} color={colors.dim} />
+                    </View>
+                  }
+                />
+
+                <If when={s.availableEfforts().length > 0}>
+                  <Select
+                    items={effortOnlyOptions()}
+                    value={`effort:${s.selectedEffort() ?? ""}`}
+                    onChange={s.selectModelOrEffort}
+                    trigger={
+                      <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded-md">
+                        <Icon name="sliders" size={12} color={colors.dim} />
+                        <Text class="font-mono" style={{ fontSize: 11.5, color: colors.muted }}>
+                          {effortOnlyLabel()}
+                        </Text>
+                        <Icon name="chevronDown" size={11} color={colors.dim} />
+                      </View>
+                    }
+                  />
+                </If>
+
+                <Button
+                  variant="ghost"
+                  testID="studio-composer-env-toggle"
+                  class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
+                  style={{
+                    backgroundColor: envOpen() ? colors.raised : "transparent",
+                  }}
+                  onPress={() => envOpen.update((v) => !v)}
+                >
+                  <Icon
+                    name="folder"
+                    size={11}
+                    color={s.selectedBotTag() || currentFolderValue() ? colors.accent : colors.dim}
+                  />
+                  <Text
+                    class="font-mono"
+                    style={{
+                      fontSize: 11,
+                      color:
+                        s.selectedBotTag() || currentFolderValue()
+                          ? colors.foreground
+                          : colors.dim,
+                    }}
+                  >
+                    {envSummaryLabel()}
+                  </Text>
+                </Button>
+
+                <Button
+                  variant="ghost"
+                  testID="studio-composer-permission-toggle"
+                  class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
+                  onPress={s.togglePermissionMode}
+                >
+                  <View
+                    class="rounded-full"
+                    style={{
+                      width: 6,
+                      height: 6,
+                      backgroundColor: isAuto() ? colors.done : colors.accent,
+                    }}
+                  />
+                  <Text
+                    class="font-mono"
+                    style={{
+                      fontSize: 11,
+                      color: isAuto() ? colors.done : colors.dim,
+                    }}
+                  >
+                    {isAuto() ? "auto" : "manual"}
+                  </Text>
+                </Button>
+              </View>
+
+              <If
+                when={s.isRunning()}
+                else={
+                  <Button
+                    variant="accent"
+                    testID="studio-composer-send"
+                    class="w-7 h-7 rounded-full flex-row items-center justify-center"
+                    style={{
+                      backgroundColor: hasDraft() ? colors.solid : colors.raised,
+                      opacity: hasDraft() ? 1 : 0.7,
+                    }}
+                    onPress={s.submitMessage}
+                  >
+                    <Icon
+                      name="arrowUp"
+                      size={14}
+                      color={hasDraft() ? colors.solid_foreground : colors.dim}
+                    />
+                  </Button>
+                }
+              >
+                <View class="flex-row items-center gap-1.5">
+                  <If when={hasDraft()}>
+                    <View class="flex-row items-center gap-1">
+                      <Button
+                        variant="surface"
+                        class="h-6 px-2 rounded-md border flex-row items-center justify-center"
+                        onPress={s.queueMessage}
+                      >
+                        <Text class="font-mono" style={{ fontSize: 11, color: colors.muted }}>
+                          Queue
+                        </Text>
+                      </Button>
+                      <Button
+                        variant="accent"
+                        class="h-6 px-2 rounded-md flex-row items-center justify-center"
+                        onPress={s.submitMessage}
+                      >
+                        <Text
+                          class="font-mono"
+                          style={{ fontSize: 11, color: colors.accent_foreground }}
+                        >
+                          Steer
+                        </Text>
+                      </Button>
+                    </View>
+                  </If>
+                  <Button
+                    variant="surface"
+                    class="w-7 h-7 rounded-full border flex-row items-center justify-center"
+                    onPress={s.cancelTurn}
+                  >
+                    <Icon name="stop" size={11} color={colors.foreground} />
+                  </Button>
+                </View>
+              </If>
+            </View>
+          </View>
+        </View>
+      ) : props.docked ? (
         <View
           class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
           style={{
@@ -358,103 +641,105 @@ export function Composer(props: ComposerProps) {
         </View>
       )}
 
-      <View class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1">
-        <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
-          <View class="flex-row items-center gap-1">
-            <Icon name="monitor" size={14} color={colors.muted} />
-            <Select
-              items={machineOptions()}
-              value={s.selectedMachineId() ?? ""}
-              placeholder="This computer"
-              onChange={s.selectMachine}
-            />
-          </View>
-          <View class="flex-row items-center gap-1">
-            <Icon name="spark" size={14} color={colors.muted} />
-            <Select
-              items={agentOptions()}
-              value={s.selectedProfileId() ?? ""}
-              placeholder="Auto agent"
-              onChange={s.selectProfile}
-            />
-          </View>
-          <If when={s.bots().length > 0}>
-            <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
-              <Icon
-                name="plugins"
-                size={14}
-                color={s.selectedBotTag() ? colors.accent : colors.muted}
-              />
+      {!props.studio ? (
+        <View class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1">
+          <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+            <View class="flex-row items-center gap-1">
+              <Icon name="monitor" size={14} color={colors.muted} />
               <Select
-                testID="conversation-bot-select"
-                items={botOptions()}
-                value={s.selectedBotTag() ?? ""}
-                placeholder="@bot"
-                onChange={s.selectBot}
+                items={machineOptions()}
+                value={s.selectedMachineId() ?? ""}
+                placeholder="This computer"
+                onChange={s.selectMachine}
               />
             </View>
-          </If>
-          <View class="flex-row items-center gap-1">
-            <Icon name="folder" size={14} color={colors.muted} />
-            <Select
-              items={folderOptions()}
-              value={currentFolderValue()}
-              placeholder="Choose folder"
-              searchable
-              onChange={s.selectFolder}
-            />
-          </View>
-        </View>
-        <View class="flex-row items-center gap-2.5">
-          <Select
-            items={modelAndEffortOptions()}
-            value={`model:${s.selectedModel() ?? ""}`}
-            onChange={s.selectModelOrEffort}
-            trigger={
-              <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-md">
-                <Text
-                  class="text-xs"
-                  style={{
-                    color:
-                      s.selectedModel() || s.selectedEffort()
-                        ? colors.foreground
-                        : colors.muted,
-                  }}
-                >
-                  {modelAndEffortLabel()}
-                </Text>
-                <Icon name="chevronDown" size={13} color={colors.dim} />
-              </View>
-            }
-          />
-          {props.docked ? (
-            <Button
-              variant="ghost"
-              class="px-1.5 py-0.5 rounded-md flex-row items-center gap-1.5"
-              onPress={s.togglePermissionMode}
-            >
-              <View
-                class="w-7 h-4 rounded-full flex-row items-center px-0.5"
-                style={{
-                  backgroundColor: isAuto() ? colors.done : colors.input,
-                  justifyContent: isAuto() ? "flex-end" : "flex-start",
-                }}
-              >
-                <View
-                  class="w-3 h-3 rounded-full"
-                  style={{ backgroundColor: isAuto() ? "#ffffff" : colors.muted }}
+            <View class="flex-row items-center gap-1">
+              <Icon name="spark" size={14} color={colors.muted} />
+              <Select
+                items={agentOptions()}
+                value={s.selectedProfileId() ?? ""}
+                placeholder="Auto agent"
+                onChange={s.selectProfile}
+              />
+            </View>
+            <If when={s.bots().length > 0}>
+              <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
+                <Icon
+                  name="plugins"
+                  size={14}
+                  color={s.selectedBotTag() ? colors.accent : colors.muted}
+                />
+                <Select
+                  testID="conversation-bot-select"
+                  items={botOptions()}
+                  value={s.selectedBotTag() ?? ""}
+                  placeholder="@bot"
+                  onChange={s.selectBot}
                 />
               </View>
-              <Text
-                class="text-xs font-medium"
-                style={{ color: isAuto() ? colors.done : colors.accent }}
+            </If>
+            <View class="flex-row items-center gap-1">
+              <Icon name="folder" size={14} color={colors.muted} />
+              <Select
+                items={folderOptions()}
+                value={currentFolderValue()}
+                placeholder="Choose folder"
+                searchable
+                onChange={s.selectFolder}
+              />
+            </View>
+          </View>
+          <View class="flex-row items-center gap-2.5">
+            <Select
+              items={modelAndEffortOptions()}
+              value={`model:${s.selectedModel() ?? ""}`}
+              onChange={s.selectModelOrEffort}
+              trigger={
+                <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-md">
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color:
+                        s.selectedModel() || s.selectedEffort()
+                          ? colors.foreground
+                          : colors.muted,
+                    }}
+                  >
+                    {modelAndEffortLabel()}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
+            />
+            {props.docked ? (
+              <Button
+                variant="ghost"
+                class="px-1.5 py-0.5 rounded-md flex-row items-center gap-1.5"
+                onPress={s.togglePermissionMode}
               >
-                {isAuto() ? "Auto" : "Manual"}
-              </Text>
-            </Button>
-          ) : null}
+                <View
+                  class="w-7 h-4 rounded-full flex-row items-center px-0.5"
+                  style={{
+                    backgroundColor: isAuto() ? colors.done : colors.input,
+                    justifyContent: isAuto() ? "flex-end" : "flex-start",
+                  }}
+                >
+                  <View
+                    class="w-3 h-3 rounded-full"
+                    style={{ backgroundColor: isAuto() ? colors.accent_foreground : colors.muted }}
+                  />
+                </View>
+                <Text
+                  class="text-xs font-medium"
+                  style={{ color: isAuto() ? colors.done : colors.accent }}
+                >
+                  {isAuto() ? "Auto" : "Manual"}
+                </Text>
+              </Button>
+            ) : null}
+          </View>
         </View>
-      </View>
+      ) : null}
     </View>
   );
 }

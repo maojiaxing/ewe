@@ -383,6 +383,16 @@ impl SharedDevTools {
         let sdk = absolute(&ctx.config_dir.join("ewe.d.ts"));
         let previews = self.service.previews.panel_summaries();
         let tests = self.service.verifies.panel_summaries();
+        let mods_val = obs_summary["mods"].take();
+        let reload_gen: u64 = mods_val
+            .as_array()
+            .map(|items| {
+                items
+                    .iter()
+                    .filter(|m| m.get("builtRevision").and_then(|v| v.as_str()).is_some())
+                    .count() as u64
+            })
+            .unwrap_or(0);
         json!({
             "enabled": true,
             "runtime": {
@@ -390,6 +400,7 @@ impl SharedDevTools {
                 "hostPlatform": host_platform,
                 "mode": if ctx.dev_defaults { "defaults" } else { "user" },
                 "version": env!("CARGO_PKG_VERSION"),
+                "reloadGen": reload_gen,
                 "views": obs_summary["views"].take(),
                 "modules": ctx.registry.module_names(),
                 "registeredHostMethodsCount": ctx.registry.method_names().len(),
@@ -400,7 +411,7 @@ impl SharedDevTools {
                     "sdk": sdk,
                 },
             },
-            "mods": obs_summary["mods"].take(),
+            "mods": mods_val,
             "layout": layout,
             "console": {
                 "diagnostics": obs_summary["diagnostics"].take(),
