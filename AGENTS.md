@@ -7,7 +7,7 @@
 ## 从哪里开始
 
 - 界面与布局：先看 `defaults/layouts/main.json` 的槽位映射，再查 `defaults/mods/` 或 `defaults/frame/`。默认界面开发不需要 `draft create`。
-- 自进化协调角色：`.agents/bots/ewe.md` 定义硬只读的 `@ewe` Bot（只评估、选路、动态派发通用子 Agent 并验收，不亲自修改代码），启动时由宿主自动加载到 `BotStore` 供 Chatbox `@ewe` 选择与提及。
+- 自进化协调角色：`.agents/bots/ewe.md` 定义硬只读的 `@ewe` Bot（只评估、选路、动态派发通用子 Agent 并验收，不亲自修改代码），启动时由宿主自动加载到 `BotStore` 供 Conversation `@ewe` 选择与提及。
 - 多个界面共用的组件、主题与 Agent API：先查 `crates/ewe-shell/sdk/`。声明生成逻辑在 `crates/ewe-shell/src/mods/sdk.rs`。
 - 宿主能力：业务域在 `crates/ewe-core/`，布局与构建在 `crates/ewe-shell/`，平台适配在 `crates/ewe-platform/` 和 `assets/web/`，Sheepcote 接入在 `crates/ewe-bridges/`。现有 SDK 能满足需求时，不新增宿主接口。
 

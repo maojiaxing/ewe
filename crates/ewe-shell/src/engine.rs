@@ -170,7 +170,7 @@ impl ShellEngine {
             click_states,
             frame_screens,
             active_frame_screen: None,
-            focused_pane_id: Some("chatbox".into()),
+            focused_pane_id: Some("conversation".into()),
             themes,
             settings,
             system_is_dark: false,

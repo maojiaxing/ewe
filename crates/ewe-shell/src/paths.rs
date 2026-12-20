@@ -502,7 +502,7 @@ mod tests {
         .unwrap();
         fs::write(
             shipped.join("layouts/main.json"),
-            r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"sidebar","content":{"mod":"sidebar"}},{"type":"block","id":"chatbox","content":{"mod":"chatbox"}}]}}"#,
+            r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"sidebar","content":{"mod":"sidebar"}},{"type":"block","id":"conversation","content":{"mod":"conversation"}}]}}"#,
         )
         .unwrap();
 
@@ -543,7 +543,7 @@ mod tests {
         assert!(
             fs::read_to_string(config.join("layouts/main.json"))
                 .unwrap()
-                .contains("\"chatbox\"")
+                .contains("\"conversation\"")
         );
         assert!(!config.join("layouts/focus.json").exists());
 

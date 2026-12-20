@@ -614,7 +614,7 @@ mod tests {
         doc["root"]["active"] = json!(SLOT);
         let authored: LayoutDocument = serde_json::from_value(doc.clone()).unwrap();
         derive_layout(&authored, &authored, NAME, SLOT).unwrap();
-        for active in ["chatbox", "missing"] {
+        for active in ["conversation", "missing"] {
             doc["root"]["active"] = json!(active);
             let effective = serde_json::from_value(doc.clone()).unwrap();
             assert!(derive_layout(&authored, &effective, NAME, SLOT).is_err());

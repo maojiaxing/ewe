@@ -71,7 +71,7 @@ export function resolveProfileModels(
   return Array.isArray(matched?.available_models) ? matched.available_models : [];
 }
 
-export function createChatboxStore() {
+export function createConversationStore() {
   const sidebarHidden = signal(false);
   const rightSidebarHidden = signal(true);
   const inspectorOpen = signal(true);
@@ -691,4 +691,4 @@ export function createChatboxStore() {
   };
 }
 
-export type ChatboxStore = ReturnType<typeof createChatboxStore>;
+export type ConversationStore = ReturnType<typeof createConversationStore>;

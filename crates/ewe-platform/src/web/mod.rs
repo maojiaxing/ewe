@@ -2187,7 +2187,7 @@ mod tests {
         // 1. 普通 Mod 和无 mod_key 调用均被拒绝
         let (reply_mod, outcome_mod) = dispatch_ws_call(
             &state,
-            &call_frame("v1.devtools.panel.get", Some("chatbox"), Some("chatbox")),
+            &call_frame("v1.devtools.panel.get", Some("conversation"), Some("conversation")),
         )
         .await;
         assert_eq!(outcome_mod, HostCallOutcome::Denied);

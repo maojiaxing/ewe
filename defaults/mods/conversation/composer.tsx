@@ -1,10 +1,10 @@
 import { keymap, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select, View } from "ewe/ui";
-import type { ChatboxStore } from "./store";
+import type { ConversationStore } from "./store";
 
 export interface ComposerProps {
-  store: ChatboxStore;
+  store: ConversationStore;
   docked: boolean;
 }
 
@@ -187,7 +187,7 @@ export function Composer(props: ComposerProps) {
 
       <If when={mentionCandidates().length > 0}>
         <View
-          testID="chatbox-bot-mention-list"
+          testID="conversation-bot-mention-list"
           class="flex-col w-full rounded-xl border p-1.5 gap-1"
           style={{
             backgroundColor: colors.popover,
@@ -198,7 +198,7 @@ export function Composer(props: ComposerProps) {
             {(bot) => (
               <Button
                 variant="ghost"
-                testID={`chatbox-bot-mention-${bot().tag}`}
+                testID={`conversation-bot-mention-${bot().tag}`}
                 class="w-full px-2.5 py-1.5 rounded-lg flex-row items-center justify-between gap-2"
                 onPress={() => applyBotMention(bot().tag)}
               >
@@ -238,7 +238,7 @@ export function Composer(props: ComposerProps) {
             <Icon name="plus" size={16} color={colors.muted} />
           </Button>
           <Input
-            testID="chatbox-composer-input"
+            testID="conversation-composer-input"
             multiline
             autoFocus
             submitBehavior="submit"
@@ -313,7 +313,7 @@ export function Composer(props: ComposerProps) {
           }}
         >
           <Input
-            testID="chatbox-composer-input"
+            testID="conversation-composer-input"
             multiline
             autoFocus
             submitBehavior="submit"
@@ -379,14 +379,14 @@ export function Composer(props: ComposerProps) {
             />
           </View>
           <If when={s.bots().length > 0}>
-            <View testID="chatbox-bot-select-wrap" class="flex-row items-center gap-1">
+            <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
               <Icon
                 name="plugins"
                 size={14}
                 color={s.selectedBotTag() ? colors.accent : colors.muted}
               />
               <Select
-                testID="chatbox-bot-select"
+                testID="conversation-bot-select"
                 items={botOptions()}
                 value={s.selectedBotTag() ?? ""}
                 placeholder="@bot"

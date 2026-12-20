@@ -54,7 +54,7 @@
 - **已实现**：
   - Sheepcote `b22dfba` 接入，移除旧 `--internal-worker` / `--internal-holder`；支持 `ConnectionMode::Auto`（外部受管 `managed_external` 与按需 detached `embedded_local`；`ewe` 退出不停止 Worker/Holder，重开 `adopt` 原进程）。
   - `AgentManager` 按会话与 Turn 持久化 `after_seq`，`src/bootstrap.rs` 在启动与断线重连时统一调用 `agent.turn_attach(after_seq)` 续接流，重连对账期间暂缓无 `seq` 广播，并重建 `@ewe` 只读拦截策略。
-  - 暴露 `worker_update_available` 到 `ConnectionSnapshot` 与 `chatbox` 状态。
+  - 暴露 `worker_update_available` 到 `ConnectionSnapshot` 与 `conversation` 状态。
 - **待补齐**：真实进程端到端回归（覆盖 ewe 重启时 Turn 运行中 / 已完成 / 等待审批、事件去重与缺口提示、Worker 崩溃与用户主动停止边界）及上游权威终态查询对齐。
 
 ### P1：默认工作台热迭代、独立 Mod 闭环与项目信任
@@ -120,11 +120,11 @@
 复用 `ShellEngine` 原生多布局（`defaults/layouts/*.json`）、独立交互状态（`state_dir/layouts/<name>.json`）与 `layout.switch` 命令，新增专用布局 `studio.json`，与日常聊天布局 `main.json` 随时往返切换：
 
 - **V1（纯 `defaults/` 交付，零新增宿主接口）**：
-  - 三栏结构：左栏 `sidebar`（后续可加按运行态 / Bot / Worktree 筛选），中栏 `chatbox`，右栏默认展开（`hidden: false`）并用 `stack` 承载运行/构建诊断、预览状态与任务检查点（复用 `v1.devtools.panel.get` 等只读数据）。
+  - 三栏结构：左栏 `sidebar`（后续可加按运行态 / Bot / Worktree 筛选），中栏 `conversation`，右栏默认展开（`hidden: false`）并用 `stack` 承载运行/构建诊断、预览状态与任务检查点（复用 `v1.devtools.panel.get` 等只读数据）。
   - 在 `defaults/frame/palette/`、`defaults/keys.json` 及 `sidebar` 提供清晰的 `main ↔ studio` 切换入口。
 - **V2（按真实痛点补齐的工程前提）**：
   - **切换保草稿**：Web 端切换不同结构布局会重建非 `frame:` iframe（`assets/web/index.html`）；后台 Turn 与历史不丢，但需为 composer 未发送草稿和滚动位置增加轻量持久化。
-  - **同屏双对话 / Side Chat**：扩展 `chatbox` 支持读取 `block.content.props` 绑定指定会话或 `@ewe` 旁路视图，解除单一全局 `active_conversation_id` 限制。
+  - **同屏双对话 / Side Chat**：扩展 `conversation` 支持读取 `block.content.props` 绑定指定会话或 `@ewe` 旁路视图，解除单一全局 `active_conversation_id` 限制。
   - **单键往返与布局记忆**：按需为 `ShellEngine` 补极小的 `layout.toggle_between` 或持久化上次激活布局。
 
 ### 4.2 轻量项目级 Memory（无向量库、可溯源、可裁剪）
@@ -142,7 +142,7 @@
 
 ### 4.3 高阶协作与减熵原语
 
-- **结构化决策卡片**：将 `.agents/bots/ewe.md` 的评估先行协议（编号选项 + 推荐项）在 `chatbox` 渲染为可点选卡片，减少人工确认的打字摩擦。
+- **结构化决策卡片**：将 `.agents/bots/ewe.md` 的评估先行协议（编号选项 + 推荐项）在 `conversation` 渲染为可点选卡片，减少人工确认的打字摩擦。
 - **`worktree + _dev-preview` 并行预览**：`@ewe` 派发 worktree 子任务后，除测试与 CDP 截图外返回临时可交互 Web 预览地址，支持用户在合入前直接点选验证。
 - **工具失败轻量留痕与定期减熵**：记录 `ewe_dev_*` / MCP 工具失败码、重试轮次与耗时，供 `@ewe` 定期审计，反向精简易错 SDK、冗余界面与模糊规则。
 - **Side Chat 与被动 Note**：支持从主会话带热上下文派生临时旁路对话（结束可选“汇总回注”或“丢弃”）；提供不唤醒对方 Turn 的轻量上下文提示（Note），在多分支并行时低噪音同步主干变更。
@@ -171,9 +171,9 @@
 
 ### 下一阶段（P4 工作台与高阶自进化体验）
 - [ ] **T5（工作台布局 V1）**：新增 `defaults/layouts/studio.json`（默认展开右栏 + `stack` 承载 DevTools 观测/预览/任务状态），并在 `palette` / `keys.json` / `sidebar` 提供 `main ↔ studio` 切换入口。
-- [ ] **T6（确认效率与切换体验）**：为 `chatbox` 增加结构化决策卡片渲染（对接 `@ewe` 评估协议）与切布局草稿保留；打通 `worktree + _dev-preview` 临时预览链接回报。
+- [ ] **T6（确认效率与切换体验）**：为 `conversation` 增加结构化决策卡片渲染（对接 `@ewe` 评估协议）与切布局草稿保留；打通 `worktree + _dev-preview` 临时预览链接回报。
 - [ ] **T7（轻量自省与记忆）**：记录 `ewe_dev_*` / MCP 工具调用失败摘要供 `@ewe` 定期减熵；实现项目级结构化 Memory（≤150 条、`slug/kind/line/body/source`、两级索引与原子 CRUD）。
-- [ ] **T8（并行协作原语）**：按需扩展 `chatbox` 多实例 `props` 绑定以支持 Side Chat（汇总回注 / 丢弃），并在会话/调度层引入不唤醒 Turn 的被动 Note 与多模型分层路由。
+- [ ] **T8（并行协作原语）**：按需扩展 `conversation` 多实例 `props` 绑定以支持 Side Chat（汇总回注 / 丢弃），并在会话/调度层引入不唤醒 Turn 的被动 Note 与多模型分层路由。
 
 ---
 

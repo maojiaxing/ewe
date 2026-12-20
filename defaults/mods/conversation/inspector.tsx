@@ -1,10 +1,10 @@
 import { Scroll, signal, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, View } from "ewe/ui";
-import type { ChatboxStore } from "./store";
+import type { ConversationStore } from "./store";
 
 export interface InspectorProps {
-  store: ChatboxStore;
+  store: ConversationStore;
 }
 
 export function Inspector(props: InspectorProps) {

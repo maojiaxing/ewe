@@ -315,20 +315,20 @@ mod tests {
         let user = base.join("user");
 
         fs::create_dir_all(shipped.join("sidebar")).unwrap();
-        fs::create_dir_all(shipped.join("chatbox")).unwrap();
+        fs::create_dir_all(shipped.join("conversation")).unwrap();
         fs::write(shipped.join("sidebar/index.tsx"), "v1").unwrap();
-        fs::write(shipped.join("chatbox/index.tsx"), "v1").unwrap();
+        fs::write(shipped.join("conversation/index.tsx"), "v1").unwrap();
 
         let r1 = sync_shipped_mods(&shipped, &user).unwrap();
         assert_eq!(r1.actions.len(), 2);
 
         fs::write(user.join("sidebar/index.tsx"), "user-custom").unwrap();
         fs::write(shipped.join("sidebar/index.tsx"), "v2").unwrap();
-        fs::write(shipped.join("chatbox/index.tsx"), "v2").unwrap();
+        fs::write(shipped.join("conversation/index.tsx"), "v2").unwrap();
 
         let r2 = sync_shipped_mods(&shipped, &user).unwrap();
         assert!(r2.actions.contains(&SyncAction::Upgraded {
-            name: "chatbox".into()
+            name: "conversation".into()
         }));
         assert!(r2.actions.contains(&SyncAction::PreservedEdited {
             name: "sidebar".into(),

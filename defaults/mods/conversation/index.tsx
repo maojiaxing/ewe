@@ -5,16 +5,16 @@ import { Spinner } from "./activity";
 import { Composer } from "./composer";
 import { Inspector } from "./inspector";
 import { MessageRow } from "./message-row";
-import { createChatboxStore } from "./store";
+import { createConversationStore } from "./store";
 import {
   formatElapsedDuration,
   getGreeting,
   groupMessagesIntoTurns,
 } from "./types";
 
-function ChatboxMod() {
+function ConversationMod() {
   const colors = theme();
-  const store = createChatboxStore();
+  const store = createConversationStore();
 
   store.refresh();
 
@@ -96,7 +96,7 @@ function ChatboxMod() {
               <If when={store.rightSidebarHidden()}>
                 <Button
                   variant="icon"
-                  testID="chatbox-open-right-sidebar"
+                  testID="conversation-open-right-sidebar"
                   onPress={() =>
                     host.call("v1.command.run", {
                       name: "layout.toggle",
@@ -114,7 +114,7 @@ function ChatboxMod() {
 
       <If when={store.workerUpdateAvailable()}>
         <View
-          testID="chatbox-worker-update-banner"
+          testID="conversation-worker-update-banner"
           class="flex-row items-center justify-between px-4 py-2 border-b"
           style={{ backgroundColor: colors.surface, borderColor: colors.border }}
         >
@@ -132,7 +132,7 @@ function ChatboxMod() {
 
       <If when={store.turnState() === "unknown"}>
         <View
-          testID="chatbox-turn-unknown-banner"
+          testID="conversation-turn-unknown-banner"
           class="flex-row items-center justify-between px-4 py-2 border-b"
           style={{ backgroundColor: colors.surface, borderColor: colors.blocked }}
         >
@@ -263,4 +263,4 @@ function ChatboxMod() {
   );
 }
 
-mount(ChatboxMod);
+mount(ConversationMod);

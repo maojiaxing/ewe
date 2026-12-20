@@ -151,7 +151,7 @@ impl WebModRegistry {
     }
 
     /// 校验并返回合法 Mod key 对应的源码目录：
-    /// - `"chatbox"` -> 优先 `user_mods_dir/chatbox`，其次受信任项目 `.ewe/mods/chatbox`
+    /// - `"conversation"` -> 优先 `user_mods_dir/conversation`，其次受信任项目 `.ewe/mods/conversation`
     /// - `"frame/settings"` -> `user_frame_dir/settings`
     pub fn resolve_mod_dir(&self, raw_key: &str) -> Result<(String, PathBuf)> {
         let key = raw_key.trim().trim_start_matches('/');
@@ -550,7 +550,7 @@ mod tests {
 
         for key in [
             "sidebar",
-            "chatbox",
+            "conversation",
             "frame/search",
             "frame/palette",
             "frame/settings",

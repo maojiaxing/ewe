@@ -356,7 +356,7 @@ impl AppContext {
             sync_tasks_snapshot(&tasks, init_conn.worker_version.as_deref(), &mut snap_guard);
         }
 
-        // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Chatbox 细节
+        // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Conversation 细节
         if bridge.is_none() {
             let mut agent_guard = agents.lock().unwrap();
             let mut proj_guard = projects.lock().unwrap();

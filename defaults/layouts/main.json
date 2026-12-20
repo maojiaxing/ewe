@@ -31,11 +31,11 @@
       },
       {
         "type": "block",
-        "id": "chatbox",
+        "id": "conversation",
         "flex": 1,
         "background": "background",
         "content": {
-          "mod": "chatbox",
+          "mod": "conversation",
           "props": {}
         }
       },

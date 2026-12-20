@@ -1,6 +1,6 @@
-//! 通用 Agent 对话与 Turn 状态机（Chatbox 后端内核）：
+//! 通用 Agent 对话与 Turn 状态机（Conversation 后端内核）：
 //! - 维护跨布局/跨端一致的 `Conversation`、消息记录、流式增量、`AgentTurnState` 与待审批队列；
-//! - 维护当前激活会话（`active_conversation_id`）与按最近活跃排序的会话列表（供 Sidebar Recents 与 Chatbox 联动）；
+//! - 维护当前激活会话（`active_conversation_id`）与按最近活跃排序的会话列表（供 Sidebar Recents 与 Conversation 联动）；
 //! - 发送消息时结合 `Project` 指令与 `@bot` 配置装配上下文；
 //! - 向 `HostRegistry` 注册 `v1.agent.{send,cancel,approve,history,active.get,active.set,delete}` 供 Mods 调用。
 
@@ -690,7 +690,7 @@ impl AgentManager {
         list
     }
 
-    /// 创建并切换到一个新的空白会话（触发 Chatbox 回到欢迎输入界面）。
+    /// 创建并切换到一个新的空白会话（触发 Conversation 回到欢迎输入界面）。
     pub fn create_new_session(&mut self, project_id: Option<String>) -> Conversation {
         let id = next_session_id();
         self.active_conversation_id = id.clone();

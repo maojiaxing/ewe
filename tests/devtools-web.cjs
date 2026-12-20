@@ -76,7 +76,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.equal(dev('capabilities').granted[0], 'inspect');
     assert.equal(dev('mods','list').items.length, 1);
     assert.equal(dev('layout','tree').authored[0].hidden, true);
-    assert.equal(dev('inspect','--block','chatbox').error.kind, 'denied');
+    assert.equal(dev('inspect','--block','conversation').error.kind, 'denied');
     const inspect = () => dev('inspect','--block',slot).mod;
     await until(() => inspect()?.instance.state === 'mounted');
     assert.equal(inspect().instance.visible, false);

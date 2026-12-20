@@ -20,7 +20,7 @@ ewe 是基于 `longbridge/nsh 0.9.0` 的跨平台个人工作台与 Mod 宿主�
    - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`。
    - `src/desktop/`（`feature = "desktop"`）：NSH 原生布局渲染、macOS/Windows 槽位与 `HostChannel <-> HostRegistry` 桥接。
    - `src/web/`（`feature = "web"`）：Axum HTTP/WS 协议适配（控制面委派 `HostRegistry`）+ 编译期内嵌 `assets/web/`（支持 `--web-dir` 覆盖热调试）。
-   - `defaults/mods/*`（`sidebar`、`chatbox`）与 `defaults/frame/*`（`search`、`palette`、`settings`）。
+   - `defaults/mods/*`（`sidebar`、`conversation`）与 `defaults/frame/*`（`search`、`palette`、`settings`）。
 
 ## Sheepcote 本机节点
 
@@ -53,9 +53,9 @@ cargo run
 cargo run --no-default-features --features web -- web --dev-defaults --addr 127.0.0.1:8080
 # 打开页面后，在另一终端检查已有的聊天区域
 target/debug/ewe dev instances --json
-target/debug/ewe dev pair --block chatbox --scope inspect --json
+target/debug/ewe dev pair --block conversation --scope inspect --json
 # 在启动宿主的终端核对并确认配对码
-target/debug/ewe dev inspect --block chatbox --json
+target/debug/ewe dev inspect --block conversation --json
 ```
 
 `--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/mods/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。

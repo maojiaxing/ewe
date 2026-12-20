@@ -466,7 +466,7 @@ mod tests {
         for (sub, name) in [
             ("mods", "sidebar"),
             ("mods", "right-sidebar"),
-            ("mods", "chatbox"),
+            ("mods", "conversation"),
             ("frame", "search"),
             ("frame", "palette"),
             ("frame", "settings"),

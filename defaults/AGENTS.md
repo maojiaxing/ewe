@@ -6,7 +6,7 @@
 
 | 需求 | 先读 |
 |---|---|
-| 聊天消息、工具活动、输入框 | `mods/chatbox/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
+| 聊天消息、工具活动、输入框 | `mods/conversation/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
 | 会话列表、左栏与右栏 | `mods/sidebar/session-rail.tsx`、`mods/sidebar/index.tsx`、`mods/right-sidebar/index.tsx` |
 | 设置、搜索、命令面板 | `frame/settings/`、`frame/search/`、`frame/palette/` 的 `index.tsx` |
 | 布局、主题、默认设置、快捷键 | `layouts/main.json`、`themes/`、`settings.json`、`keys.json` |

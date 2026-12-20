@@ -1,6 +1,6 @@
 //! `Bot` 领域模型（类似 `@tag` 角色化 Agent：人设、系统提示词、工具权限与模型配置）。
 //!
-//! 权威模型与 `v1.bots.*` 能力归属 `ewe-core`，支持在 Chatbox 中通过 `@tag` 解析调用；
+//! 权威模型与 `v1.bots.*` 能力归属 `ewe-core`，支持在 Conversation 中通过 `@tag` 解析调用；
 //! 具体远端持久化与同步由 `ewe-bridges` 负责。
 
 use crate::{
@@ -20,7 +20,7 @@ const BUILTIN_EWE_BOT_MD: &str = include_str!("../../../.agents/bots/ewe.md");
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
     pub id: String,
-    /// 可在 Chatbox 中 `@tag` 提及的短句柄（如 `reviewer`、`coder`）
+    /// 可在 Conversation 中 `@tag` 提及的短句柄（如 `reviewer`、`coder`）
     pub tag: String,
     pub name: String,
     #[serde(default)]

@@ -1,6 +1,6 @@
 {
-  "id": "mod.local.chatbox",
-  "name": "Agent Chatbox",
+  "id": "mod.local.conversation",
+  "name": "Conversation",
   "version": "0.3.2",
   "build": 5,
   "entry": "index.tsx",

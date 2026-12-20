@@ -274,11 +274,11 @@ mod tests {
         assert!(escaped.starts_with(base.join("mods-data")));
         assert_ne!(escaped, base.join("store.json"));
 
-        let path = copy_store_path(&base, "chatbox", &Value::Null);
+        let path = copy_store_path(&base, "conversation", &Value::Null);
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::write(&path, "{not valid json").unwrap();
 
-        let mut storage = CopyStorage::open(&base, "chatbox", &Value::Null).unwrap();
+        let mut storage = CopyStorage::open(&base, "conversation", &Value::Null).unwrap();
         assert_eq!(storage.get("k"), None);
         let has_backup = fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -288,7 +288,7 @@ mod tests {
 
         storage.set("k", json!(1)).unwrap();
         assert_eq!(
-            CopyStorage::open(&base, "chatbox", &Value::Null)
+            CopyStorage::open(&base, "conversation", &Value::Null)
                 .unwrap()
                 .get("k"),
             Some(json!(1))
