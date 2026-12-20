@@ -112,6 +112,36 @@ function ChatboxMod() {
         </View>
       </If>
 
+      <If when={store.workerUpdateAvailable()}>
+        <View
+          testID="chatbox-worker-update-banner"
+          class="flex-row items-center justify-between px-4 py-2 border-b"
+          style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+        >
+          <Text class="text-xs" style={{ color: colors.foreground }}>
+            后台本地 Worker 版本与当前 ewe 不一致，可在无活跃任务时安全更新。
+          </Text>
+          <Button
+            variant="accent"
+            label={store.workerUpdating() ? "Updating…" : "Update Worker"}
+            disabled={store.workerUpdating()}
+            onPress={() => store.updateWorker()}
+          />
+        </View>
+      </If>
+
+      <If when={store.turnState() === "unknown"}>
+        <View
+          testID="chatbox-turn-unknown-banner"
+          class="flex-row items-center justify-between px-4 py-2 border-b"
+          style={{ backgroundColor: colors.surface, borderColor: colors.blocked }}
+        >
+          <Text class="text-xs" style={{ color: colors.foreground }}>
+            上次回合因后台中断状态未明（未自动重发），请核对工作区文件后再决定继续。
+          </Text>
+        </View>
+      </If>
+
       <If
         when={store.hasMessages()}
         else={

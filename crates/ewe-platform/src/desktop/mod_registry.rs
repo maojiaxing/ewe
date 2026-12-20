@@ -44,6 +44,8 @@ pub enum DesktopModEvent {
 pub struct DesktopModRegistry {
     user_mods_dir: PathBuf,
     user_frame_dir: PathBuf,
+    /// 受信任项目的 `.ewe/mods` 叠加根目录（只读、优先级低于 `user_mods_dir`，绝不覆盖同名用户 Mod）。
+    extra_mod_roots: Mutex<Vec<PathBuf>>,
     packages_cache_dir: PathBuf,
     signer: Arc<LocalSigner>,
     entries: Mutex<HashMap<String, DesktopBuiltEntry>>,
@@ -81,6 +83,7 @@ impl DesktopModRegistry {
         Arc::new(Self {
             user_mods_dir,
             user_frame_dir,
+            extra_mod_roots: Mutex::new(Vec::new()),
             packages_cache_dir,
             signer,
             entries: Mutex::new(HashMap::new()),
@@ -134,14 +137,48 @@ impl DesktopModRegistry {
         true
     }
 
-    /// 扫描 `mods/*` 与 `frame/*` 全部目录并编译签名为 `.nshpkg`。
+    /// 注册受信任项目的 `.ewe/mods` 叠加目录（不覆盖同名用户 Mod）。
+    pub fn add_extra_mod_root(&self, dir: PathBuf) {
+        let canon = dir.canonicalize().unwrap_or(dir);
+        let mut roots = self.extra_mod_roots.lock().unwrap();
+        if !roots.contains(&canon) {
+            roots.push(canon);
+        }
+    }
+
+    /// 撤销项目信任时移除叠加目录并失效其签包条目。
+    pub fn remove_extra_mod_root(&self, dir: &Path) {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut roots = self.extra_mod_roots.lock().unwrap();
+        roots.retain(|p| p != &canon && p != dir);
+        drop(roots);
+        if let Ok(rd) = fs::read_dir(&canon) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with('.') && !self.user_mods_dir.join(&name).is_dir() {
+                    self.invalidate(&name);
+                }
+            }
+        }
+    }
+
+    /// 扫描 `mods/*`、`frame/*` 与受信任项目 `.ewe/mods/*` 全部目录并编译签名为 `.nshpkg`。
     pub async fn build_all(&self) -> Result<usize> {
         let mut count = 0;
-        for (dir, prefix) in [(&self.user_mods_dir, ""), (&self.user_frame_dir, "frame/")] {
+        let mut seen = HashSet::new();
+        let extra = self.extra_mod_roots.lock().unwrap().clone();
+        let mut dirs: Vec<(PathBuf, &str)> = vec![
+            (self.user_mods_dir.clone(), ""),
+            (self.user_frame_dir.clone(), "frame/"),
+        ];
+        for r in extra {
+            dirs.push((r, ""));
+        }
+        for (dir, prefix) in dirs {
             if !dir.is_dir() {
                 continue;
             }
-            for entry in fs::read_dir(dir)? {
+            for entry in fs::read_dir(&dir)? {
                 let path = entry?.path();
                 if !path.is_dir() || !path.join("mod.json").is_file() {
                     continue;
@@ -151,6 +188,9 @@ impl DesktopModRegistry {
                     continue;
                 }
                 let key = format!("{prefix}{name}");
+                if !seen.insert(key.clone()) {
+                    continue;
+                }
                 self.rebuild_one(&key).await?;
                 count += 1;
             }
@@ -327,7 +367,21 @@ impl DesktopModRegistry {
             Ok(self.user_frame_dir.join(screen))
         } else {
             validate_segment(key)?;
-            Ok(self.user_mods_dir.join(key))
+            let primary = self.user_mods_dir.join(key);
+            if primary.is_dir() && primary.join("mod.json").is_file() {
+                return Ok(primary);
+            }
+            if let Some(extra) = self
+                .extra_mod_roots
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|r| r.join(key))
+                .find(|d| d.is_dir() && d.join("mod.json").is_file())
+            {
+                return Ok(extra);
+            }
+            Ok(primary)
         }
     }
 

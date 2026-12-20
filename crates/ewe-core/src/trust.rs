@@ -17,6 +17,9 @@ pub struct WorkspaceProjectScan {
     pub digest: String,
     pub bot_files: Vec<String>,
     pub mod_dirs: Vec<String>,
+    /// 每个 `.ewe/mods/<name>` 声明的 `capabilities.host` 方法列表，供可信审批界面展示。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub mod_capabilities: BTreeMap<String, Vec<String>>,
 }
 
 impl WorkspaceProjectScan {
@@ -74,11 +77,12 @@ impl ProjectTrustStore {
         store
     }
 
-    /// 扫描工作区 `.agents/bots/*.md` 与 `.ewe/mods/*`，跳过符号链接，计算确定性内容指纹。
+    /// 扫描工作区 `.agents/bots/*.md` 与 `.ewe/mods/*`（含全部源码文件，跳过符号链接），计算确定性 BLAKE3 摘要。
     pub fn scan_workspace(root: &Path) -> Result<WorkspaceProjectScan> {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut bot_files = Vec::new();
         let mut mod_dirs = Vec::new();
+        let mut mod_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut fingerprint_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
         // 1. 扫描 `.agents/bots/*.md`
@@ -115,7 +119,9 @@ impl ProjectTrustStore {
             }
         }
 
-        // 2. 扫描 `.ewe/mods/<name>/mod.json`
+        // 2. 扫描 `.ewe/mods/<name>/`（全目录普通文件纳入 BLAKE3 摘要，防止仅篡改 index.tsx 绕过信任校验）
+        const MAX_FILES_PER_MOD: usize = 64;
+        const MAX_BYTES_PER_MOD: usize = 2 * 1024 * 1024;
         let mods_dir = canonical_root.join(".ewe/mods");
         if let Ok(meta) = fs::symlink_metadata(&mods_dir)
             && !meta.file_type().is_symlink()
@@ -138,15 +144,42 @@ impl ProjectTrustStore {
                 if mm.file_type().is_symlink() || !mm.is_file() {
                     continue;
                 }
-                if let Ok(bytes) = fs::read(&manifest) {
-                    let name = dir
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or_default()
-                        .to_string();
-                    if !name.is_empty() {
+                let name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if name.is_empty() || name.starts_with('.') {
+                    continue;
+                }
+                if let Ok(manifest_bytes) = fs::read(&manifest) {
+                    let host_caps: Vec<String> =
+                        serde_json::from_slice::<serde_json::Value>(&manifest_bytes)
+                            .ok()
+                            .and_then(|v| {
+                                v.get("capabilities")
+                                    .and_then(|c| c.get("host"))
+                                    .and_then(|h| h.as_array())
+                                    .map(|arr| {
+                                        arr.iter()
+                                            .filter_map(|item| item.as_str().map(str::to_string))
+                                            .collect()
+                                    })
+                            })
+                            .unwrap_or_default();
+                    let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+                    let mut total_bytes = 0usize;
+                    if collect_mod_files_bounded(
+                        &dir,
+                        &format!(".ewe/mods/{name}"),
+                        MAX_FILES_PER_MOD,
+                        MAX_BYTES_PER_MOD,
+                        &mut total_bytes,
+                        &mut collected,
+                    ) {
                         mod_dirs.push(name.clone());
-                        fingerprint_entries.push((format!(".ewe/mods/{name}/mod.json"), bytes));
+                        mod_capabilities.insert(name, host_caps);
+                        fingerprint_entries.extend(collected);
                     }
                 }
             }
@@ -158,7 +191,25 @@ impl ProjectTrustStore {
             digest,
             bot_files,
             mod_dirs,
+            mod_capabilities,
         })
+    }
+
+    /// 返回当前已获准加载 `"mods"` 能力的项目 `.ewe/mods` 目录列表（实时复核当前磁盘摘要未漂移）。
+    pub fn trusted_mod_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for rec in self.trusted.values() {
+            if !rec.capabilities.contains("mods") {
+                continue;
+            }
+            let Ok(scan) = Self::scan_workspace(&rec.root) else {
+                continue;
+            };
+            if scan.digest == rec.digest && !scan.mod_dirs.is_empty() {
+                roots.push(rec.root.join(".ewe/mods"));
+            }
+        }
+        roots
     }
 
     /// 检查给定扫描结果是否已获信任（要求路径、能力与当前内容摘要均匹配）。
@@ -235,27 +286,65 @@ impl ProjectTrustStore {
     }
 }
 
-/// 确定性双路 64-bit FNV-1a 内容指纹（零外部依赖，用于检测项目扩展文件变更）。
-fn compute_digest(entries: &[(String, Vec<u8>)]) -> String {
-    let mut h1: u64 = 0xcbf29ce484222325;
-    let mut h2: u64 = 0x84222325cbf29ce4;
-    for (rel, bytes) in entries {
-        for &b in rel.as_bytes() {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b);
+/// 递归收集项目 Mod 目录下的所有普通文件（跳过符号链接与隐藏/依赖目录，带文件数与总字节上限）。
+fn collect_mod_files_bounded(
+    dir: &Path,
+    prefix: &str,
+    max_files: usize,
+    max_bytes: usize,
+    total_bytes: &mut usize,
+    out: &mut Vec<(String, Vec<u8>)>,
+) -> bool {
+    let Ok(rd) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+    entries.sort();
+    for path in entries {
+        let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name == "node_modules" || name == "target" {
+            continue;
         }
-        h1 ^= 0xff;
-        h1 = h1.wrapping_mul(0x100000001b3);
-        for &b in bytes {
-            h1 ^= u64::from(b);
-            h1 = h1.wrapping_mul(0x100000001b3);
-            h2 = h2.wrapping_mul(0x100000001b3) ^ u64::from(b);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() {
+            return false;
         }
-        h2 ^= 0xfe;
-        h2 = h2.wrapping_mul(0x100000001b3);
+        let rel = format!("{prefix}/{name}");
+        if meta.is_dir() {
+            if !collect_mod_files_bounded(&path, &rel, max_files, max_bytes, total_bytes, out) {
+                return false;
+            }
+        } else if meta.is_file() {
+            if out.len() >= max_files {
+                return false;
+            }
+            let Ok(bytes) = fs::read(&path) else {
+                return false;
+            };
+            *total_bytes = total_bytes.saturating_add(bytes.len());
+            if *total_bytes > max_bytes {
+                return false;
+            }
+            out.push((rel, bytes));
+        }
     }
-    format!("fnv128:{h1:016x}{h2:016x}")
+    true
+}
+
+/// 确定性 BLAKE3 内容摘要（绑定每个规范化相对路径与精确字节长度及内容）。
+fn compute_digest(entries: &[(String, Vec<u8>)]) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (rel, bytes) in entries {
+        hasher.update(&(rel.len() as u64).to_le_bytes());
+        hasher.update(rel.as_bytes());
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(bytes);
+    }
+    format!("blake3:{}", hasher.finalize().to_hex())
 }
 
 #[cfg(test)]
@@ -278,17 +367,28 @@ mod tests {
         fs::write(repo.join(".agents/bots/custom.md"), "---\nname: c\n---\nhi").unwrap();
         fs::write(
             repo.join(".ewe/mods/demo/mod.json"),
-            r#"{"id":"mod.demo","name":"demo","version":"0.1.0","entry":"index.tsx"}"#,
+            r#"{"id":"mod.demo","name":"demo","version":"0.1.0","entry":"index.tsx","capabilities":{"host":["v1.theme.get"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".ewe/mods/demo/index.tsx"),
+            "export default function Demo() { return null; }\n",
         )
         .unwrap();
 
         let trust_file = dir.join("state/trusted_projects.json");
         let mut store = ProjectTrustStore::load_or_new(&trust_file);
         let scan = ProjectTrustStore::scan_workspace(&repo).unwrap();
+        assert!(scan.digest.starts_with("blake3:"));
         assert_eq!(scan.bot_files, vec![".agents/bots/custom.md"]);
         assert_eq!(scan.mod_dirs, vec!["demo"]);
+        assert_eq!(
+            scan.mod_capabilities.get("demo"),
+            Some(&vec!["v1.theme.get".to_string()])
+        );
         assert!(!store.is_trusted(&scan, "bots"));
         assert!(!store.is_trusted(&scan, "mods"));
+        assert!(store.trusted_mod_roots().is_empty());
 
         store.record_untrusted(scan.clone());
         assert_eq!(store.pending_untrusted().len(), 1);
@@ -299,20 +399,22 @@ mod tests {
         assert!(store.is_trusted(&scan, "bots"));
         assert!(store.is_trusted(&scan, "mods"));
         assert!(store.pending_untrusted().is_empty());
+        assert_eq!(store.trusted_mod_roots(), vec![scan.root.join(".ewe/mods")]);
 
         // 重载后仍保持信任
         let reloaded = ProjectTrustStore::load_or_new(&trust_file);
         assert!(reloaded.is_trusted(&scan, "bots"));
 
-        // 仓库文件被修改后摘要变化，旧信任自动失效
+        // 仅修改项目 Mod 的 index.tsx（不改 mod.json）也必须使旧信任立即失效
         fs::write(
-            repo.join(".agents/bots/custom.md"),
-            "---\nname: c\n---\ntampered",
+            repo.join(".ewe/mods/demo/index.tsx"),
+            "export default function Demo() { return 'tampered'; }\n",
         )
         .unwrap();
-        let scan2 = ProjectTrustStore::scan_workspace(&repo).unwrap();
-        assert_ne!(scan.digest, scan2.digest);
-        assert!(!reloaded.is_trusted(&scan2, "bots"));
+        let scan_mod_tampered = ProjectTrustStore::scan_workspace(&repo).unwrap();
+        assert_ne!(scan.digest, scan_mod_tampered.digest);
+        assert!(!reloaded.is_trusted(&scan_mod_tampered, "mods"));
+        assert!(reloaded.trusted_mod_roots().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -99,7 +99,7 @@ async fn exercise_client() {
             {
                 assert_eq!(
                     conv.turn_state,
-                    Some(ewe_core::bridge::AgentTurnState::Failed)
+                    Some(ewe_core::bridge::AgentTurnState::Unknown)
                 );
                 break;
             }

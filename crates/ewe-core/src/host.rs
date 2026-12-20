@@ -57,8 +57,16 @@ pub mod host_methods {
     pub const TERMINAL_KILL: &str = "v1.terminal.kill";
 
     pub const CONNECTION_GET: &str = "v1.connection.get";
+    pub const CONNECTION_WORKER_UPDATE: &str = "v1.connection.worker.update";
+    pub const CONNECTION_WORKER_STOP: &str = "v1.connection.worker.stop";
     pub const MACHINES_LIST: &str = "v1.machines.list";
     pub const FS_LIST_DIRS: &str = "v1.fs.list_dirs";
+
+    // P3：任务检查点与中断后只读事实核对（恢复执行仅限可信宿主入口）
+    pub const TASK_CHECKPOINT_UPSERT: &str = "v1.task.checkpoint.upsert";
+    pub const TASK_CHECKPOINT_LIST: &str = "v1.task.checkpoint.list";
+    pub const TASK_CHECKPOINT_AUDIT: &str = "v1.task.checkpoint.audit";
+    pub const TASK_CHECKPOINT_DISMISS: &str = "v1.task.checkpoint.dismiss";
 
     // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
     pub const CLOUD_RPC: &str = "v1.cloud.rpc";

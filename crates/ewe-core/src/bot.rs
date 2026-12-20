@@ -89,6 +89,21 @@ impl BotStore {
         self.items.remove(id)
     }
 
+    /// 移除指定来源（如 `"workspace"`）加载的全部 Bot（供撤销项目信任时立即卸载）。
+    pub fn remove_by_source(&mut self, source: &str) -> usize {
+        let stale: Vec<String> = self
+            .items
+            .iter()
+            .filter(|(_, b)| b.metadata.get("source").and_then(Value::as_str) == Some(source))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let count = stale.len();
+        for id in stale {
+            self.items.remove(&id);
+        }
+        count
+    }
+
     /// 加载编译期内嵌的默认 `@ewe` Bot。
     pub fn load_builtin_ewe(&mut self) -> anyhow::Result<Bot> {
         let bot = parse_bot_markdown("ewe", BUILTIN_EWE_BOT_MD, "builtin")?;
@@ -452,10 +467,7 @@ mod tests {
         assert_eq!(ewe.tag, "ewe");
         assert_eq!(ewe.name, "ewe");
         assert!(ewe.system_prompt.contains("@ewe"));
-        assert_eq!(
-            ewe.metadata["disallowedTools"],
-            json!(["write", "edit"])
-        );
+        assert_eq!(ewe.metadata["disallowedTools"], json!(["write", "edit"]));
         assert_eq!(ewe.metadata["source"], json!("builtin"));
         assert!(store.resolve_tag("@ewe").is_some());
     }

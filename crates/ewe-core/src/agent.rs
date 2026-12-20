@@ -222,6 +222,8 @@ pub struct Conversation {
     #[serde(default)]
     pub projected_seq: u64,
     #[serde(default)]
+    pub history_incomplete: bool,
+    #[serde(default)]
     pub active_channel: Option<u32>,
     #[serde(default)]
     pub backend_session_id: Option<String>,
@@ -257,6 +259,7 @@ impl Conversation {
             turn_state: None,
             active_turn_id: None,
             projected_seq: 0,
+            history_incomplete: false,
             active_channel: None,
             backend_session_id: None,
             machine_id: None,
@@ -277,10 +280,12 @@ pub struct DevSessionPromptContext {
     pub scope: String,
     pub sdk_path: PathBuf,
     pub skill_path: PathBuf,
+    /// 私有短期句柄文件路径（仅用于向本机受信任 Worker 构造受限 MCP server，绝不写入提示词或磁盘）。
+    pub handle_path: Option<PathBuf>,
 }
 
 impl DevSessionPromptContext {
-    /// 装配精简的开发会话索引段落（仅提供目标与只读 Skill/SDK 路径，不暴露任何凭据）。
+    /// 装配精简的开发会话索引段落（仅提供目标与只读 Skill/SDK 路径，不暴露任何凭据或句柄路径）。
     pub fn format_prompt_section(&self) -> String {
         format!(
             "[DevTools Session]\n\
@@ -296,6 +301,21 @@ impl DevSessionPromptContext {
             self.sdk_path.display(),
         )
     }
+
+    /// 构造与 Sheepcote `McpServerSpec::Stdio` 兼容的受限 MCP Server 描述（仅当绑定了有效句柄路径时返回）。
+    pub fn mcp_server_spec(&self) -> Option<Value> {
+        let handle = self.handle_path.as_ref()?;
+        let exe = std::env::current_exe().ok()?;
+        Some(json!({
+            "transport": "stdio",
+            "name": "ewe-devtools",
+            "command": exe.to_string_lossy(),
+            "args": ["dev", "mcp", "--instance", self.instance_id, "--view", self.view_id],
+            "env": {
+                "EWE_DEV_AGENT_HANDLE": handle.to_string_lossy(),
+            }
+        }))
+    }
 }
 
 #[derive(Debug)]
@@ -307,6 +327,8 @@ pub struct AgentManager {
     /// 内存记录每个会话当前后端 session 绑定时的 `access` 级别（`"read_only"` / `"workspace"`），
     /// 避免在普通会话与只读 `@bot` 之间切换时复用宽松权限的后端 session。
     session_access: HashMap<String, String>,
+    /// 内存记录每个会话当前后端 session 绑定时的 DevTools MCP 句柄路径，授权/撤销后触发重开。
+    session_mcp_handle: HashMap<String, Option<PathBuf>>,
     /// 内存记录每个会话当前激活 Bot 声明的 `disallowedTools`，供审批流兜底硬拦截。
     disallowed_tools: HashMap<String, Vec<String>>,
 }
@@ -319,6 +341,7 @@ impl Default for AgentManager {
             persist_path: None,
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
+            session_mcp_handle: HashMap::new(),
             disallowed_tools: HashMap::new(),
         }
     }
@@ -338,6 +361,7 @@ impl AgentManager {
             persist_path: Some(path.clone()),
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
+            session_mcp_handle: HashMap::new(),
             disallowed_tools: HashMap::new(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -400,8 +424,13 @@ impl AgentManager {
         self.session_access.get(conversation_id).map(String::as_str)
     }
 
-    pub fn set_session_access(&mut self, conversation_id: impl Into<String>, access: impl Into<String>) {
-        self.session_access.insert(conversation_id.into(), access.into());
+    pub fn set_session_access(
+        &mut self,
+        conversation_id: impl Into<String>,
+        access: impl Into<String>,
+    ) {
+        self.session_access
+            .insert(conversation_id.into(), access.into());
     }
 
     pub fn disallowed_tools(&self, conversation_id: &str) -> &[String] {
@@ -418,6 +447,53 @@ impl AgentManager {
         } else {
             self.disallowed_tools.insert(id, tools);
         }
+    }
+
+    /// 启动恢复或 BotStore 更新后，按持久化的 `active_bot_tag` 重建所有会话的只读硬拦截策略，
+    /// 避免 ewe 重启后通过 `turn_attach` 续接 `@ewe` 回合时丢失 `disallowedTools` 防护。
+    pub fn sync_bot_policies(&mut self, bots: &BotStore) {
+        let pairs: Vec<(String, Option<String>)> = self
+            .conversations
+            .iter()
+            .map(|(id, c)| (id.clone(), c.active_bot_tag.clone()))
+            .collect();
+        for (conv_id, tag) in pairs {
+            let disallowed = tag
+                .as_deref()
+                .and_then(|t| bots.resolve_tag(t))
+                .map(|b| bot_disallowed_tools(&b))
+                .unwrap_or_default();
+            let access = if requires_read_only_access(&disallowed) {
+                "read_only"
+            } else {
+                "workspace"
+            };
+            self.set_disallowed_tools(conv_id.clone(), disallowed);
+            self.set_session_access(conv_id, access);
+        }
+    }
+
+    pub fn mark_history_incomplete(&mut self, conversation_id: &str, incomplete: bool) {
+        let conv = self.get_or_create(conversation_id);
+        if conv.history_incomplete != incomplete {
+            conv.history_incomplete = incomplete;
+            self.save_to_disk();
+        }
+    }
+
+    pub fn session_mcp_handle(&self, conversation_id: &str) -> Option<&PathBuf> {
+        self.session_mcp_handle
+            .get(conversation_id)
+            .and_then(Option::as_ref)
+    }
+
+    pub fn set_session_mcp_handle(
+        &mut self,
+        conversation_id: impl Into<String>,
+        handle: Option<PathBuf>,
+    ) {
+        self.session_mcp_handle
+            .insert(conversation_id.into(), handle);
     }
 
     pub fn prepare_disk_snapshot(&self) -> Option<(PathBuf, Vec<Conversation>)> {
@@ -1468,6 +1544,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             turn_state: Some(AgentTurnState::Completed),
             active_turn_id: Some("turn-demo-2".into()),
             projected_seq: 0,
+            history_incomplete: false,
             active_channel: None,
             backend_session_id: None,
             machine_id: None,
@@ -1881,6 +1958,7 @@ pub fn spawn_turn_stream_consumer(
                                 changed = true;
                             }
                             "events_truncated" => {
+                                guard.mark_history_incomplete(&conversation_id, true);
                                 guard.push_system_notice(
                                     &conversation_id,
                                     Some(&turn_id),
@@ -1899,7 +1977,8 @@ pub fn spawn_turn_stream_consumer(
                                         .unwrap_or("Permission requested")
                                         .to_string();
                                     let kind = event.get("kind").and_then(Value::as_str);
-                                    let disallowed = guard.disallowed_tools(&conversation_id).to_vec();
+                                    let disallowed =
+                                        guard.disallowed_tools(&conversation_id).to_vec();
                                     if is_tool_disallowed(&disallowed, kind, &summary) {
                                         let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
                                             TurnControlDecision::PermissionResponse {
@@ -2640,18 +2719,24 @@ impl HostModule for AgentModule {
                                 let mut guard = manager.lock().unwrap();
                                 guard.set_disallowed_tools(&conversation_id, disallowed.clone());
                             }
-                            let current_access = manager
-                                .lock()
-                                .unwrap()
-                                .session_access(&conversation_id)
-                                .map(str::to_string);
+                            let (current_access, current_mcp_handle, desired_mcp_spec, desired_mcp_handle) = {
+                                let guard = manager.lock().unwrap();
+                                let dev_ctx = guard.dev_session_context(&conversation_id);
+                                (
+                                    guard.session_access(&conversation_id).map(str::to_string),
+                                    guard.session_mcp_handle(&conversation_id).cloned(),
+                                    dev_ctx.and_then(DevSessionPromptContext::mcp_server_spec),
+                                    dev_ctx.and_then(|c| c.handle_path.clone()),
+                                )
+                            };
 
-                            // 若尚未绑定后端 session，或 profile / cwd / machine / access 发生变化，调用 agent.session_open
+                            // 若尚未绑定后端 session，或 profile / cwd / machine / access / mcp 句柄发生变化，调用 agent.session_open
                             let need_open = conv.backend_session_id.is_none()
                                 || conv.profile_id.as_deref() != Some(profile_id.as_str())
                                 || (target_cwd.is_some() && conv.cwd != target_cwd)
                                 || (target_machine.is_some() && conv.machine_id != target_machine)
-                                || current_access.as_deref() != Some(desired_access);
+                                || current_access.as_deref() != Some(desired_access)
+                                || current_mcp_handle != desired_mcp_handle;
                             let backend_session_id = if need_open {
                                 let mut open_params = json!({
                                     "profile_id": profile_id,
@@ -2666,7 +2751,25 @@ impl HostModule for AgentModule {
                                 if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
                                     open_params["model"] = json!(m);
                                 }
-                                match br.rpc("agent.session_open", open_params).await {
+                                let mut open_params_with_mcp = open_params.clone();
+                                let attached_mcp = if let Some(ref spec) = desired_mcp_spec {
+                                    open_params_with_mcp["mcp_servers"] = json!([spec]);
+                                    true
+                                } else {
+                                    false
+                                };
+                                let open_res = match br.rpc("agent.session_open", open_params_with_mcp).await {
+                                    Ok(val) => Ok(val),
+                                    Err(err) if attached_mcp => {
+                                        // 向后兼容尚未支持 session_open.mcp_servers 的旧版 Sheepcote Worker
+                                        log::warn!(
+                                            "[agent] agent.session_open 附带 mcp_servers 失败，降级为无 MCP 注入重试: {err}"
+                                        );
+                                        br.rpc("agent.session_open", open_params).await
+                                    }
+                                    Err(err) => Err(err),
+                                };
+                                match open_res {
                                     Ok(sess_val) => {
                                         let Some(sid) = sess_val
                                             .get("session_id")
@@ -2703,6 +2806,10 @@ impl HostModule for AgentModule {
                                             target_cwd.clone(),
                                         );
                                         guard.set_session_access(&conversation_id, desired_access);
+                                        guard.set_session_mcp_handle(
+                                            &conversation_id,
+                                            desired_mcp_handle.clone(),
+                                        );
                                         guard.sync_snapshot(&mut snapshots.lock().unwrap());
                                         conv = guard
                                             .get(&conversation_id)
@@ -3146,7 +3253,9 @@ fn bot_disallowed_tools(bot: &crate::bot::Bot) -> Vec<String> {
 }
 
 fn requires_read_only_access(disallowed: &[String]) -> bool {
-    disallowed.iter().any(|t| matches!(t.as_str(), "write" | "edit"))
+    disallowed
+        .iter()
+        .any(|t| matches!(t.as_str(), "write" | "edit"))
 }
 
 fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, title: &str) -> bool {
@@ -3159,7 +3268,13 @@ fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, title: &str) ->
         let single = [rule.as_str()];
         let aliases: &[&str] = match rule.as_str() {
             "write" => &["write", "write_to_file", "create_file", "save_file"],
-            "edit" => &["edit", "edit_file", "replace_file_content", "patch", "delete"],
+            "edit" => &[
+                "edit",
+                "edit_file",
+                "replace_file_content",
+                "patch",
+                "delete",
+            ],
             _ => &single,
         };
         if let Some(ref k) = kind_norm {
@@ -4192,6 +4307,7 @@ mod tests {
                 scope: "inspect,draft,preview".into(),
                 sdk_path: PathBuf::from("/tmp/ewe/ewe.d.ts"),
                 skill_path: PathBuf::from("/tmp/ewe/skills/mod-evolution/SKILL.md"),
+                handle_path: Some(PathBuf::from("/tmp/ewe/run/secret-handle-1.json")),
             },
         );
         registry
@@ -4253,7 +4369,11 @@ mod tests {
                 .unwrap()
                 .parse()
                 .unwrap();
-            assert!(num > 42, "new session id should advance past 42: {}", created.id);
+            assert!(
+                num > 42,
+                "new session id should advance past 42: {}",
+                created.id
+            );
             assert!(reloaded.delete_session("session-42"));
         }
         {
@@ -4289,7 +4409,11 @@ mod tests {
             fn endpoint(&self) -> String {
                 "mock".into()
             }
-            fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
                 let manager = Arc::clone(&self.manager);
                 let calls = Arc::clone(&self.calls);
                 let m = method.to_string();
@@ -4309,21 +4433,31 @@ mod tests {
                     }
                 })
             }
-            fn open_stream(&self, _: &str, _: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+            fn open_stream(
+                &self,
+                _: &str,
+                _: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
                 Box::pin(async move {
                     let (tx, _rx_out) = mpsc::unbounded_channel();
                     let (_tx_in, rx) = mpsc::unbounded_channel();
                     Ok(BridgeStream::new(1, tx, rx))
                 })
             }
-            fn send_turn_decision(&self, _: u32, _: TurnControlDecision) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
                 Box::pin(async move { Ok(()) })
             }
             fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
                 let (_tx, rx) = mpsc::unbounded_channel();
                 rx
             }
-            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
                 let (tx, rx) = tokio::sync::broadcast::channel(4);
                 drop(tx);
                 rx
@@ -4451,7 +4585,11 @@ mod tests {
             fn endpoint(&self) -> String {
                 "local".into()
             }
-            fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
                 let m = method.to_string();
                 self.calls.lock().unwrap().push((m.clone(), params));
                 Box::pin(async move {
@@ -4513,7 +4651,9 @@ mod tests {
                 let (_tx, rx) = mpsc::unbounded_channel();
                 rx
             }
-            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
                 let (tx, rx) = tokio::sync::broadcast::channel(4);
                 drop(tx);
                 rx
@@ -4584,5 +4724,55 @@ mod tests {
         assert!(conv.messages.iter().any(|m| {
             m.role == MessageRole::System && m.content.contains("自动拒绝权限请求")
         }));
+    }
+
+    #[test]
+    fn sync_bot_policies_restores_readonly_after_restart_and_mcp_spec_hides_handle_from_prompt() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-agent-policy-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let path = dir.join("conversations.json");
+        let mut mgr = AgentManager::load_or_new(&path);
+        mgr.record_user_turn("c-ro", None, Some("ewe".into()), "evaluate".into());
+        mgr.mark_history_incomplete("c-ro", true);
+
+        let mut restored = AgentManager::load_or_new(&path);
+        assert!(restored.get("c-ro").unwrap().history_incomplete);
+        assert!(restored.disallowed_tools("c-ro").is_empty());
+
+        let mut bots = BotStore::new();
+        bots.load_builtin_ewe().unwrap();
+        restored.sync_bot_policies(&bots);
+        assert!(
+            restored
+                .disallowed_tools("c-ro")
+                .iter()
+                .any(|t| t == "write")
+        );
+        assert_eq!(restored.session_access("c-ro"), Some("read_only"));
+
+        let ctx = DevSessionPromptContext {
+            instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
+            view_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
+            block_id: "right-sidebar".into(),
+            scope: "inspect,draft,preview".into(),
+            sdk_path: PathBuf::from("/tmp/ewe.d.ts"),
+            skill_path: PathBuf::from("/tmp/SKILL.md"),
+            handle_path: Some(PathBuf::from("/run/user/1000/ewe/agent-secret-42.handle")),
+        };
+        assert!(!ctx.format_prompt_section().contains("agent-secret-42"));
+        let spec = ctx.mcp_server_spec().unwrap();
+        assert_eq!(spec["transport"], "stdio");
+        assert_eq!(spec["name"], "ewe-devtools");
+        assert_eq!(
+            spec["env"]["EWE_DEV_AGENT_HANDLE"],
+            "/run/user/1000/ewe/agent-secret-42.handle"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

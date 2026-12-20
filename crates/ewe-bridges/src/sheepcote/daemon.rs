@@ -258,6 +258,14 @@ fn load_embedded_worker_config(
     }
     if cfg.allowed_exec_prefixes.is_empty() {
         cfg.allowed_exec_prefixes = default_shell_exec_prefixes();
+        // 精确放行当前 ewe 自身二进制的 `dev mcp` 子命令（满足上游 R6 Stdio MCP 校验）
+        if let Ok(exe) = std::env::current_exe() {
+            cfg.allowed_exec_prefixes.push(vec![
+                exe.to_string_lossy().into_owned(),
+                "dev".to_string(),
+                "mcp".to_string(),
+            ]);
+        }
     }
     if cfg.machine_allowed_roots.is_empty() {
         if !extra_roots.is_empty() {

@@ -12,6 +12,7 @@ use ewe_core::{
     host::{HostRegistry, host_methods},
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
+    task::{TaskCheckpointStore, TaskModule, sync_tasks_snapshot},
     terminal::{TerminalManager, TerminalModule},
     trust::ProjectTrustStore,
 };
@@ -47,6 +48,7 @@ pub struct AppContext {
     pub projects: Arc<Mutex<ProjectStore>>,
     pub bots: Arc<Mutex<BotStore>>,
     pub trust: Arc<Mutex<ProjectTrustStore>>,
+    pub tasks: Arc<TaskCheckpointStore>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub active_agent_streams: ActiveStreamMap,
@@ -267,6 +269,12 @@ impl AppContext {
         let agents = Arc::new(Mutex::new(AgentManager::load_or_new(
             data_dir.join("conversations.json"),
         )));
+        // 启动恢复后立即按 BotStore 重建各会话的只读硬拦截策略，避免 turn_attach 续接 @ewe 时丢失防护
+        agents
+            .lock()
+            .unwrap()
+            .sync_bot_policies(&bots.lock().unwrap());
+        let tasks = Arc::new(TaskCheckpointStore::new(&state_dir));
         let active_agent_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
 
         let (state_tx, _) = broadcast::channel(64);
@@ -345,6 +353,7 @@ impl AppContext {
             let mut snap_guard = snapshots.lock().unwrap();
             snap_guard.publish(topics::CONNECTION, json!(init_conn));
             snap_guard.publish(topics::AGENT_PROFILES, json!({ "items": [] }));
+            sync_tasks_snapshot(&tasks, init_conn.worker_version.as_deref(), &mut snap_guard);
         }
 
         // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Chatbox 细节
@@ -581,6 +590,15 @@ impl AppContext {
             Arc::clone(&active_agent_streams),
             Arc::clone(&notify),
         ));
+        {
+            let conn_for_tasks = Arc::clone(&connection);
+            registry.register_module(&TaskModule::new(
+                Arc::clone(&tasks),
+                Arc::clone(&snapshots),
+                Arc::new(move || conn_for_tasks.lock().unwrap().worker_version.clone()),
+                Arc::clone(&notify),
+            ));
+        }
 
         log::info!(
             "[host-registry] 已注册模块: {:?}（共 {} 个 v1.* 方法）",
@@ -595,6 +613,7 @@ impl AppContext {
             projects,
             bots,
             trust,
+            tasks,
             terminals,
             agents,
             active_agent_streams,
@@ -705,6 +724,7 @@ impl AppContext {
         if let Some(sc) = &self.sheepcote {
             let terminals = Arc::clone(&self.terminals);
             let agents = Arc::clone(&self.agents);
+            let tasks = Arc::clone(&self.tasks);
             let active_streams = Arc::clone(&self.active_agent_streams);
             let profiles = Arc::clone(&self.agent_profiles);
             let connection = Arc::clone(&self.connection);
@@ -851,11 +871,50 @@ impl AppContext {
                                 ),
                                 Err(err) => {
                                     log::warn!("[bridge] 无法续接 Turn {tid}: {err}");
+                                    // 对接上游 Sheepcote PR 1：尝试只读查询 `agent.turn_get` 获取权威终态，
+                                    // 区分「离线正常完成但缓冲已淘汰」与「崩溃/中断导致结果未知」。
+                                    let turn_info = sc
+                                        .rpc_call(
+                                            "agent.turn_get",
+                                            json!({"session_id": sid, "turn_id": tid}),
+                                        )
+                                        .await
+                                        .ok();
                                     let mut manager = agents.lock().unwrap();
                                     if manager.get(&conv_id).is_some_and(|c| {
                                         c.active_turn_id.as_deref() == Some(&tid)
                                             && c.active_channel.is_none()
                                     }) {
+                                        if let Some(info) = turn_info {
+                                            let interrupted =
+                                                info["interrupted"].as_bool().unwrap_or(false);
+                                            let evicted = info["evicted"].as_bool().unwrap_or(true);
+                                            let parsed_state = info.get("state").and_then(|s| {
+                                                serde_json::from_value::<AgentTurnState>(s.clone())
+                                                    .ok()
+                                            });
+                                            if !interrupted
+                                                && let Some(
+                                                    final_state @ (AgentTurnState::Completed
+                                                    | AgentTurnState::Failed
+                                                    | AgentTurnState::Cancelled),
+                                                ) = parsed_state
+                                            {
+                                                if evicted {
+                                                    manager.mark_history_incomplete(&conv_id, true);
+                                                    manager.push_system_notice(
+                                                        &conv_id,
+                                                        Some(&tid),
+                                                        SystemNoticeLevel::Info,
+                                                        "上次回合已在离线期间结束，但部分尾部流历史已过期，输出可能不完整。",
+                                                    );
+                                                }
+                                                manager.set_turn_state(&conv_id, final_state);
+                                                manager
+                                                    .sync_snapshot(&mut snapshots.lock().unwrap());
+                                                continue;
+                                            }
+                                        }
                                         manager.push_system_notice(
                                             &conv_id,
                                             Some(&tid),
@@ -908,6 +967,12 @@ impl AppContext {
                             manager.sync_snapshot(&mut snapshots.lock().unwrap());
                         }
                     }
+                    // 5) P3：对账完成后刷新未完成任务检查点的只读现实审计（结合当前实测 Worker 版本）
+                    sync_tasks_snapshot(
+                        &tasks,
+                        snap.worker_version.as_deref(),
+                        &mut snapshots.lock().unwrap(),
+                    );
                     reconciling_flag.store(false, Ordering::Release);
                     let _ = state_tx.send(());
                 }

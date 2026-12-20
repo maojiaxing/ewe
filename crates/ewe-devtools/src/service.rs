@@ -202,8 +202,9 @@ impl SharedDevTools {
         public: Option<std::path::PathBuf>,
     ) {
         *self.service.web_runtime.lock().unwrap() = Some(web_runtime);
-        *self.service.preview_worker.lock().unwrap() =
-            Some(Arc::new(preview_worker::PreviewWorkerManager::new(worker_exe)));
+        *self.service.preview_worker.lock().unwrap() = Some(Arc::new(
+            preview_worker::PreviewWorkerManager::new(worker_exe),
+        ));
         if public.is_some() {
             *self.service.public.lock().unwrap() = public;
         }
@@ -211,9 +212,7 @@ impl SharedDevTools {
 
     /// 当前按需预览子进程是否处于运行态（用于诊断与测试验证“平时不启、用时才拉起”）。
     pub fn preview_worker_port(&self) -> Option<u16> {
-        self.service
-            .preview_worker()
-            .and_then(|w| w.running_port())
+        self.service.preview_worker().and_then(|w| w.running_port())
     }
 
     /// C2：由受信任宿主为指定 Agent 会话签发独立短期授权句柄（与人类 CLI 凭据完全分离），
@@ -1362,6 +1361,7 @@ impl Service {
                 scope: scope.to_owned(),
                 sdk_path: sdk_path.clone(),
                 skill_path: skill_path.clone(),
+                handle_path: Some(handle_path.clone()),
             },
         );
 
@@ -1415,10 +1415,7 @@ impl Service {
         &self,
         preview_id: &str,
     ) -> Result<preview::DesktopReviewWindow> {
-        ensure!(
-            self.has_web_preview(),
-            "未启用本机 Web 预览服务"
-        );
+        ensure!(self.has_web_preview(), "未启用本机 Web 预览服务");
         if let Some(addr) = self.web_addr() {
             ensure!(addr.ip().is_loopback(), "预览审阅弹窗仅允许 loopback 地址");
         }

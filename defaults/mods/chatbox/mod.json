@@ -20,6 +20,7 @@
       "v1.agent.delete",
       "v1.agent.profiles.list",
       "v1.connection.get",
+      "v1.connection.worker.update",
       "v1.machines.list",
       "v1.fs.list_dirs",
       "v1.projects.list",

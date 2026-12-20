@@ -55,7 +55,8 @@ impl HostModule for SheepcoteModule {
                         let raw_ch = payload["channel"]
                             .as_u64()
                             .context("缺少 payload.channel")?;
-                        let channel = u32::try_from(raw_ch).context("payload.channel 超出 u32 范围")?;
+                        let channel =
+                            u32::try_from(raw_ch).context("payload.channel 超出 u32 范围")?;
                         let frame: AgentTurnClientFrame = serde_json::from_value(
                             payload
                                 .get("frame")
@@ -79,6 +80,34 @@ impl HostModule for SheepcoteModule {
                 Arc::new(move |_| {
                     let client = Arc::clone(&client);
                     Box::pin(async move { client.poll_events_raw().await })
+                }),
+            );
+        }
+
+        // 受控生命周期动作：仅由内置受信任界面调用，普通 Mod 不得通过能力检查调用
+        {
+            let client = Arc::clone(&self.client);
+            reg.register_method(
+                host_methods::CONNECTION_WORKER_UPDATE,
+                Arc::new(move |_| {
+                    let client = Arc::clone(&client);
+                    Box::pin(async move {
+                        let generation = client.update_embedded_worker().await?;
+                        Ok(serde_json::json!({ "ok": true, "generation": generation }))
+                    })
+                }),
+            );
+        }
+        {
+            let client = Arc::clone(&self.client);
+            reg.register_method(
+                host_methods::CONNECTION_WORKER_STOP,
+                Arc::new(move |_| {
+                    let client = Arc::clone(&client);
+                    Box::pin(async move {
+                        let stopped = client.stop_embedded_worker().await?;
+                        Ok(serde_json::json!({ "ok": stopped }))
+                    })
                 }),
             );
         }

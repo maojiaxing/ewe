@@ -92,7 +92,8 @@ fn resolve_launch_plan(
     let cli_data_dir = arg_value(args, "--data-dir").map(PathBuf::from);
     let cli_state_dir = arg_value(args, "--state-dir").map(PathBuf::from);
     let cli_cache_dir = arg_value(args, "--cache-dir").map(PathBuf::from);
-    let has_cloud = arg_value(args, "--cloud-url").is_some() || arg_value(args, "--hub-url").is_some();
+    let has_cloud =
+        arg_value(args, "--cloud-url").is_some() || arg_value(args, "--hub-url").is_some();
 
     if explicit_dev_defaults {
         anyhow::ensure!(
@@ -105,7 +106,10 @@ fn resolve_launch_plan(
         );
     }
     if mock {
-        anyhow::ensure!(!has_cloud, "--mock 离线示例模式不接受 --cloud-url/--hub-url");
+        anyhow::ensure!(
+            !has_cloud,
+            "--mock 离线示例模式不接受 --cloud-url/--hub-url"
+        );
     }
 
     let dev_defaults = if is_build_runtime {
@@ -325,7 +329,9 @@ fn main() -> Result<()> {
             let out_dir = arg_value(&args, "--out-dir")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| {
-                    ewe::web::runtime_builder::default_web_runtime_dir(&EwePaths::resolve().cache_dir)
+                    ewe::web::runtime_builder::default_web_runtime_dir(
+                        &EwePaths::resolve().cache_dir,
+                    )
                 });
             let release = !args.iter().any(|a| a == "--debug");
             let manifest = ewe::web::runtime_builder::build_and_sync_web_runtime(
@@ -355,6 +361,7 @@ fn main() -> Result<()> {
     let connection_mode = arg_value(&args, "--connection-mode");
     let preflight_out = arg_value(&args, "--preflight").map(PathBuf::from);
     let health_receipt = arg_value(&args, "--health-receipt").map(PathBuf::from);
+    let recovered_reason_path = arg_value(&args, "--recovered-from-handoff").map(PathBuf::from);
     let devtools = plan.devtools;
 
     // 统一在入口创建唯一 Tokio Runtime 并进入上下文，消除同步初始化阶段缺少 Reactor 的 panic
@@ -372,7 +379,12 @@ fn main() -> Result<()> {
 
     // 跨进程 data_dir 独占锁，防止热切换窗口内新旧 ewe 并发写入同一份 conversations.json
     let _instance_lock = if preflight_out.is_none() {
-        Some(ewe::handoff::InstanceLock::try_acquire(&plan.paths.data_dir)?)
+        let lock = ewe::handoff::InstanceLock::try_acquire(&plan.paths.data_dir)?;
+        let _ = ewe::handoff::write_data_schema_version(
+            &plan.paths.data_dir,
+            ewe::handoff::DATA_SCHEMA_VERSION,
+        );
+        Some(lock)
     } else {
         None
     };
@@ -436,18 +448,49 @@ fn main() -> Result<()> {
         }
         std::fs::write(&report_path, serde_json::to_vec_pretty(&report)?)?;
         ctx.shutdown();
-        anyhow::ensure!(report.ok, "候选版本预检失败，详情见 {}", report_path.display());
+        anyhow::ensure!(
+            report.ok,
+            "候选版本预检失败，详情见 {}",
+            report_path.display()
+        );
         return Ok(());
     }
 
-    if let Some(receipt) = health_receipt.as_deref() {
-        let generation = format!("pid-{}", std::process::id());
-        if let Err(err) =
-            ewe::handoff::write_health_receipt(receipt, env!("CARGO_PKG_VERSION"), &generation)
-        {
-            log::warn!("[handoff] 写入健康回执失败: {err}");
-        }
+    // 若本次是由 `_handoff` 失败后自动回退启动，向当前活动会话报告明确原因并清理一次性标记文件
+    if let Some(reason_path) = recovered_reason_path {
+        let reason = std::fs::read_to_string(&reason_path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "候选新版 ewe 未通过启动就绪检查".to_string());
+        let _ = std::fs::remove_file(&reason_path);
+        log::warn!("[handoff] 已自动回退到当前版本 ewe：{reason}");
+        let mut agents = ctx.agents.lock().unwrap();
+        let active_id = agents.active_conversation_id().to_string();
+        agents.push_system_notice(
+            &active_id,
+            None,
+            ewe_core::agent::SystemNoticeLevel::Warning,
+            &format!("候选新版 ewe 启动失败，已自动回退到旧版本：{reason}"),
+        );
+        agents.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
     }
+
+    #[cfg(feature = "desktop")]
+    let make_health_cb = move |path: Option<PathBuf>| -> Option<Box<dyn FnOnce() + Send>> {
+        path.map(|receipt| {
+            Box::new(move || {
+                let generation = format!("pid-{}", std::process::id());
+                if let Err(err) = ewe::handoff::write_health_receipt(
+                    &receipt,
+                    env!("CARGO_PKG_VERSION"),
+                    &generation,
+                ) {
+                    log::warn!("[handoff] 写入健康回执失败: {err}");
+                }
+            }) as Box<dyn FnOnce() + Send>
+        })
+    };
 
     match args.first().map(String::as_str) {
         Some("web") => {
@@ -458,12 +501,24 @@ fn main() -> Result<()> {
                     .unwrap_or_else(|| "127.0.0.1:8080".to_string())
                     .parse()
                     .context("解析监听地址失败")?;
+                let on_ready = health_receipt.map(|receipt| {
+                    Box::new(move |_bound: SocketAddr| {
+                        let generation = format!("pid-{}", std::process::id());
+                        if let Err(err) = ewe::handoff::write_health_receipt(
+                            &receipt,
+                            env!("CARGO_PKG_VERSION"),
+                            &generation,
+                        ) {
+                            log::warn!("[handoff] 写入健康回执失败: {err}");
+                        }
+                    }) as Box<dyn FnOnce(SocketAddr) + Send>
+                });
                 drop(_rt_guard);
                 let pctx = ctx.platform_context();
                 rt.block_on(async move {
                     ctx.spawn_bridge_projector();
                     let res = tokio::select! {
-                        res = ewe::web::serve_with_devtools(addr, pctx, web_dir, web_token, devtools) => res,
+                        res = ewe::web::serve_with_devtools_and_ready(addr, pctx, web_dir, web_token, devtools, on_ready) => res,
                         _ = wait_shutdown_signal() => Ok(()),
                     };
                     ctx.shutdown();
@@ -482,6 +537,7 @@ fn main() -> Result<()> {
                     Some(raw) => Some(raw.parse::<SocketAddr>().context("解析 --web-addr 失败")?),
                     None => None,
                 };
+                let on_ready = make_health_cb(health_receipt);
                 ctx.spawn_bridge_projector();
                 let pctx = ctx.platform_context();
                 drop(_rt_guard);
@@ -492,6 +548,7 @@ fn main() -> Result<()> {
                         web_dir,
                         web_token,
                         devtools,
+                        on_ready,
                     },
                     rt,
                 );
@@ -507,12 +564,24 @@ fn main() -> Result<()> {
                         .unwrap_or_else(|| "127.0.0.1:8080".to_string())
                         .parse()
                         .context("解析监听地址失败")?;
+                    let on_ready = health_receipt.map(|receipt| {
+                        Box::new(move |_bound: SocketAddr| {
+                            let generation = format!("pid-{}", std::process::id());
+                            if let Err(err) = ewe::handoff::write_health_receipt(
+                                &receipt,
+                                env!("CARGO_PKG_VERSION"),
+                                &generation,
+                            ) {
+                                log::warn!("[handoff] 写入健康回执失败: {err}");
+                            }
+                        }) as Box<dyn FnOnce(SocketAddr) + Send>
+                    });
                     drop(_rt_guard);
                     let pctx = ctx.platform_context();
                     rt.block_on(async move {
                         ctx.spawn_bridge_projector();
                         let res = tokio::select! {
-                            res = ewe::web::serve_with_devtools(addr, pctx, web_dir, web_token, devtools) => res,
+                            res = ewe::web::serve_with_devtools_and_ready(addr, pctx, web_dir, web_token, devtools, on_ready) => res,
                             _ = wait_shutdown_signal() => Ok(()),
                         };
                         ctx.shutdown();
@@ -562,7 +631,10 @@ mod tests {
         assert!(plan.devtools);
         assert!(!plan.mock);
         assert_eq!(plan.paths.data_dir, tmp.path().join("target/ewe-dev/data"));
-        assert_eq!(plan.paths.state_dir, tmp.path().join("target/ewe-dev/state"));
+        assert_eq!(
+            plan.paths.state_dir,
+            tmp.path().join("target/ewe-dev/state")
+        );
         assert_eq!(plan.paths.cache_dir, PathBuf::from("/home/u/.cache/ewe"));
     }
 

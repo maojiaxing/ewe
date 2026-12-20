@@ -290,7 +290,10 @@ fn build_router(
         .route("/__dev/preview.cmd", get(serve_dev_preview_cmd))
         .route("/__dev/shell/approvals", get(serve_dev_shell_approvals))
         .route("/__dev/shell/decide", post(serve_dev_shell_decide))
-        .route("/__dev/shell/agent-grant", post(serve_dev_shell_agent_grant))
+        .route(
+            "/__dev/shell/agent-grant",
+            post(serve_dev_shell_agent_grant),
+        )
         .route("/__dev/shell/trust", post(serve_dev_shell_trust));
 
     let app = match web_dir {
@@ -340,7 +343,18 @@ pub async fn serve_with_devtools(
     auth_token: Option<String>,
     devtools: bool,
 ) -> Result<()> {
-    serve_inner(addr, ctx, web_dir, auth_token, devtools, None).await
+    serve_inner(addr, ctx, web_dir, auth_token, devtools, None, None).await
+}
+
+pub async fn serve_with_devtools_and_ready(
+    addr: SocketAddr,
+    ctx: PlatformContext,
+    web_dir: Option<PathBuf>,
+    auth_token: Option<String>,
+    devtools: bool,
+    on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
+) -> Result<()> {
+    serve_inner(addr, ctx, web_dir, auth_token, devtools, None, on_ready).await
 }
 
 /// 生成强随机鉴权令牌（256-bit CSPRNG，不写入磁盘）。
@@ -388,8 +402,9 @@ async fn serve_inner(
     auth_token: Option<String>,
     devtools: bool,
     shared_devtools: Option<Arc<ewe_devtools::SharedDevTools>>,
+    on_ready: Option<Box<dyn FnOnce(SocketAddr) + Send>>,
 ) -> Result<()> {
-    let (listener, _addr, app, _owned_devtools) = prepare_web_server(
+    let (listener, bound_addr, app, _owned_devtools) = prepare_web_server(
         addr,
         ctx,
         web_dir,
@@ -399,6 +414,9 @@ async fn serve_inner(
         shared_devtools,
     )
     .await?;
+    if let Some(cb) = on_ready {
+        cb(bound_addr);
+    }
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -466,6 +484,10 @@ async fn prepare_web_server(
         },
         dev.as_ref().map(|d| d.obs.clone()),
     );
+    // 注册已获信任项目的 `.ewe/mods` 叠加目录（只读、不覆盖用户同名 Mod）
+    for extra_root in ctx.trust.lock().unwrap().trusted_mod_roots() {
+        mods.add_extra_mod_root(extra_root);
+    }
     if let Some(shared) = active_devtools {
         shared.attach_web(
             mods.clone(),
@@ -533,10 +555,7 @@ async fn embedded_index(State(state): State<WebState>, headers: HeaderMap) -> Re
         .unwrap_or_else(|_| Html(EMBEDDED_INDEX_HTML).into_response())
 }
 
-async fn serve_dev_shell_approvals(
-    State(state): State<WebState>,
-    headers: HeaderMap,
-) -> Response {
+async fn serve_dev_shell_approvals(State(state): State<WebState>, headers: HeaderMap) -> Response {
     let Some(dev) = &state.dev else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -545,8 +564,23 @@ async fn serve_dev_shell_approvals(
     }
     let mut payload = dev.shared.pending_approvals_for_host_shell();
     let untrusted = state.ctx.trust.lock().unwrap().pending_untrusted();
+    let (active_conv_id, active_dev_grant) = {
+        let agents = state.ctx.agents.lock().unwrap();
+        let active_id = agents.active_conversation_id().to_string();
+        let grant = agents.dev_session_context(&active_id).map(|ctx| {
+            json!({
+                "sessionId": active_id,
+                "viewId": ctx.view_id,
+                "blockId": ctx.block_id,
+                "scope": ctx.scope,
+            })
+        });
+        (active_id, grant)
+    };
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("untrustedProjects".into(), json!(untrusted));
+        obj.insert("activeConversationId".into(), json!(active_conv_id));
+        obj.insert("activeAgentGrant".into(), json!(active_dev_grant));
     }
     (StatusCode::OK, Json(payload)).into_response()
 }
@@ -573,8 +607,14 @@ async fn serve_dev_shell_decide(
         "activate" => {
             if allow {
                 match dev.shared.confirm_activation_from_host(code).await {
-                    Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))).into_response(),
-                    Err(err) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": err }))).into_response(),
+                    Ok(res) => {
+                        (StatusCode::OK, Json(json!({ "ok": true, "result": res }))).into_response()
+                    }
+                    Err(err) => (
+                        StatusCode::CONFLICT,
+                        Json(json!({ "ok": false, "error": err })),
+                    )
+                        .into_response(),
                 }
             } else {
                 let ok = dev.shared.reject_activation_from_host(code);
@@ -583,13 +623,21 @@ async fn serve_dev_shell_decide(
         }
         "rollback" => match dev.shared.rollback_last_from_host() {
             Ok(res) => (StatusCode::OK, Json(json!({ "ok": true, "result": res }))).into_response(),
-            Err(err) => (StatusCode::CONFLICT, Json(json!({ "ok": false, "error": err }))).into_response(),
+            Err(err) => (
+                StatusCode::CONFLICT,
+                Json(json!({ "ok": false, "error": err })),
+            )
+                .into_response(),
         },
         "revoke_all" => {
             dev.shared.revoke_all_from_host();
             (StatusCode::OK, Json(json!({ "ok": true }))).into_response()
         }
-        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_kind" }))).into_response(),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_kind" })),
+        )
+            .into_response(),
     }
 }
 
@@ -610,7 +658,9 @@ async fn serve_dev_shell_agent_grant(
         "grant" => {
             let view_id = body["viewId"].as_str().unwrap_or_default();
             let block_id = body["blockId"].as_str().unwrap_or("right-sidebar");
-            let scope = body["scope"].as_str().unwrap_or("inspect,draft,preview,capture");
+            let scope = body["scope"]
+                .as_str()
+                .unwrap_or("inspect,draft,preview,capture");
             match dev
                 .shared
                 .grant_agent_session_from_host(session_id, view_id, block_id, scope)
@@ -639,7 +689,11 @@ async fn serve_dev_shell_agent_grant(
             let ok = dev.shared.revoke_agent_session_from_host(session_id);
             (StatusCode::OK, Json(json!({ "ok": ok }))).into_response()
         }
-        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_action" }))).into_response(),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_action" })),
+        )
+            .into_response(),
     }
 }
 
@@ -656,7 +710,11 @@ async fn serve_dev_shell_trust(
     }
     let action = body["action"].as_str().unwrap_or_default();
     let Some(root_str) = body["root"].as_str().filter(|s| !s.is_empty()) else {
-        return (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "missing_root" }))).into_response();
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "missing_root" })),
+        )
+            .into_response();
     };
     let root = PathBuf::from(root_str);
     match action {
@@ -671,15 +729,25 @@ async fn serve_dev_shell_trust(
                         .collect()
                 })
                 .unwrap_or_else(|| vec!["bots".to_string(), "mods".to_string()]);
-            match state.ctx.trust.lock().unwrap().approve(&root, digest, caps.clone()) {
+            match state
+                .ctx
+                .trust
+                .lock()
+                .unwrap()
+                .approve(&root, digest, caps.clone())
+            {
                 Ok(rec) => {
                     if caps.iter().any(|c| c == "bots") {
-                        state
-                            .ctx
-                            .bots
-                            .lock()
-                            .unwrap()
-                            .load_dir(&rec.root.join(".agents/bots"), "workspace");
+                        let mut bots = state.ctx.bots.lock().unwrap();
+                        bots.load_dir(&rec.root.join(".agents/bots"), "workspace");
+                        bots.sync_snapshot(&mut state.ctx.snapshots.lock().unwrap());
+                        state.ctx.agents.lock().unwrap().sync_bot_policies(&bots);
+                    }
+                    if caps.iter().any(|c| c == "mods") {
+                        let mods_dir = rec.root.join(".ewe/mods");
+                        if mods_dir.is_dir() {
+                            state.mods.add_extra_mod_root(mods_dir);
+                        }
                     }
                     state.ctx.notify_state_changed();
                     (StatusCode::OK, Json(json!({ "ok": true, "record": rec }))).into_response()
@@ -693,6 +761,14 @@ async fn serve_dev_shell_trust(
         }
         "revoke" => match state.ctx.trust.lock().unwrap().revoke(&root) {
             Ok(removed) => {
+                if removed {
+                    let canon = root.canonicalize().unwrap_or(root.clone());
+                    state.mods.remove_extra_mod_root(&canon.join(".ewe/mods"));
+                    let mut bots = state.ctx.bots.lock().unwrap();
+                    bots.remove_by_source("workspace");
+                    bots.sync_snapshot(&mut state.ctx.snapshots.lock().unwrap());
+                    state.ctx.agents.lock().unwrap().sync_bot_policies(&bots);
+                }
                 state.ctx.notify_state_changed();
                 (StatusCode::OK, Json(json!({ "ok": removed }))).into_response()
             }
@@ -702,7 +778,11 @@ async fn serve_dev_shell_trust(
             )
                 .into_response(),
         },
-        _ => (StatusCode::BAD_REQUEST, Json(json!({ "ok": false, "error": "invalid_action" }))).into_response(),
+        _ => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "ok": false, "error": "invalid_action" })),
+        )
+            .into_response(),
     }
 }
 
@@ -2580,7 +2660,10 @@ mod tests {
 
         // Host 校验拒绝非 loopback Host（防 DNS rebinding）
         let mut bad_headers = HeaderMap::new();
-        bad_headers.insert(header::HOST, HeaderValue::from_static("localhost.evil.com:8080"));
+        bad_headers.insert(
+            header::HOST,
+            HeaderValue::from_static("localhost.evil.com:8080"),
+        );
         assert!(!is_request_host_allowed(&state, &bad_headers));
 
         let mut ok_headers = HeaderMap::new();
@@ -2668,9 +2751,15 @@ mod tests {
         assert!(!verify_shell_trust_headers(&h, &dev));
 
         // 正确 nonce + host + same-origin 通过
-        h.insert("x-ewe-shell-nonce", HeaderValue::from_static("secret-nonce-123"));
+        h.insert(
+            "x-ewe-shell-nonce",
+            HeaderValue::from_static("secret-nonce-123"),
+        );
         h.insert("sec-fetch-site", HeaderValue::from_static("same-origin"));
-        h.insert(header::ORIGIN, HeaderValue::from_static("http://127.0.0.1:9123"));
+        h.insert(
+            header::ORIGIN,
+            HeaderValue::from_static("http://127.0.0.1:9123"),
+        );
         assert!(verify_shell_trust_headers(&h, &dev));
 
         // 跨站 Origin 或 cross-site Sec-Fetch-Site 拒绝
@@ -2716,8 +2805,9 @@ mod tests {
         )
         .unwrap();
 
-        let mut trust_store =
-            ewe_core::trust::ProjectTrustStore::load_or_new(state_dir.join("trusted_projects.json"));
+        let mut trust_store = ewe_core::trust::ProjectTrustStore::load_or_new(
+            state_dir.join("trusted_projects.json"),
+        );
         let scan = ewe_core::trust::ProjectTrustStore::scan_workspace(&repo_dir).unwrap();
         trust_store.record_untrusted(scan);
 

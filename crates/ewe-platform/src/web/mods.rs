@@ -65,6 +65,8 @@ pub struct ModReloadEvent {
 pub struct WebModRegistry {
     user_mods_dir: PathBuf,
     user_frame_dir: PathBuf,
+    /// 受信任项目的 `.ewe/mods` 叠加根目录（只读、优先级低于 `user_mods_dir`，绝不覆盖同名用户 Mod）。
+    extra_mod_roots: Mutex<Vec<PathBuf>>,
     cache_dir: PathBuf,
     entries: Mutex<HashMap<String, Arc<WebModBundle>>>,
     compile_locks: Mutex<HashMap<String, Arc<AsyncMutex<()>>>>,
@@ -88,6 +90,7 @@ impl WebModRegistry {
         let reg = Arc::new(Self {
             user_mods_dir,
             user_frame_dir,
+            extra_mod_roots: Mutex::new(Vec::new()),
             cache_dir: cache_dir.join("web-bundles"),
             entries: Mutex::new(HashMap::new()),
             compile_locks: Mutex::new(HashMap::new()),
@@ -99,12 +102,56 @@ impl WebModRegistry {
         reg
     }
 
+    /// 注册受信任项目的 `.ewe/mods` 叠加目录（不覆盖已有同名用户 Mod）。
+    pub fn add_extra_mod_root(&self, dir: PathBuf) {
+        let canon = dir.canonicalize().unwrap_or(dir);
+        let mut roots = self.extra_mod_roots.lock().unwrap();
+        if !roots.contains(&canon) {
+            roots.push(canon.clone());
+        }
+        drop(roots);
+        if let Ok(rd) = fs::read_dir(&canon) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_dir() && path.join("mod.json").is_file() {
+                    let name = entry.file_name().to_string_lossy().to_string();
+                    if !name.starts_with('.') && !self.user_mods_dir.join(&name).is_dir() {
+                        let _ = self.reload_tx.send(ModReloadEvent {
+                            key: name,
+                            fingerprint: String::new(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// 撤销项目信任时移除叠加目录并立即失效其内存缓存。
+    pub fn remove_extra_mod_root(&self, dir: &Path) {
+        let canon = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        let mut roots = self.extra_mod_roots.lock().unwrap();
+        roots.retain(|p| p != &canon && p != dir);
+        drop(roots);
+        if let Ok(rd) = fs::read_dir(&canon) {
+            for entry in rd.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if !name.starts_with('.') && !self.user_mods_dir.join(&name).is_dir() {
+                    self.invalidate(&name);
+                    let _ = self.reload_tx.send(ModReloadEvent {
+                        key: name,
+                        fingerprint: String::new(),
+                    });
+                }
+            }
+        }
+    }
+
     pub fn subscribe_reload(&self) -> broadcast::Receiver<ModReloadEvent> {
         self.reload_tx.subscribe()
     }
 
     /// 校验并返回合法 Mod key 对应的源码目录：
-    /// - `"chatbox"` -> `user_mods_dir/chatbox`
+    /// - `"chatbox"` -> 优先 `user_mods_dir/chatbox`，其次受信任项目 `.ewe/mods/chatbox`
     /// - `"frame/settings"` -> `user_frame_dir/settings`
     pub fn resolve_mod_dir(&self, raw_key: &str) -> Result<(String, PathBuf)> {
         let key = raw_key.trim().trim_start_matches('/');
@@ -116,7 +163,19 @@ impl WebModRegistry {
             (format!("frame/{screen}"), self.user_frame_dir.join(screen))
         } else {
             validate_segment(key)?;
-            (key.to_string(), self.user_mods_dir.join(key))
+            let primary = self.user_mods_dir.join(key);
+            if primary.is_dir() && primary.join("mod.json").is_file() {
+                (key.to_string(), primary)
+            } else {
+                let extra = self
+                    .extra_mod_roots
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|root| root.join(key))
+                    .find(|d| d.is_dir() && d.join("mod.json").is_file());
+                (key.to_string(), extra.unwrap_or(primary))
+            }
         };
         if !dir.is_dir() || !dir.join("mod.json").is_file() {
             bail!("Mod `{canonical}` 不存在或缺少 mod.json");
@@ -124,11 +183,20 @@ impl WebModRegistry {
         Ok((canonical, dir))
     }
 
-    /// 枚举当前可用的全部 Mod 与 Frame key。
+    /// 枚举当前可用的全部 Mod 与 Frame key（含受信任项目叠加目录，去重且用户 Mod 优先）。
     pub fn list_mod_keys(&self) -> Vec<String> {
+        let mut seen = HashSet::new();
         let mut keys = Vec::new();
-        for (root, prefix) in [(&self.user_mods_dir, ""), (&self.user_frame_dir, "frame/")] {
-            let Ok(rd) = fs::read_dir(root) else {
+        let extra_roots = self.extra_mod_roots.lock().unwrap().clone();
+        let mut scan_roots: Vec<(PathBuf, &str)> = vec![
+            (self.user_mods_dir.clone(), ""),
+            (self.user_frame_dir.clone(), "frame/"),
+        ];
+        for r in extra_roots {
+            scan_roots.push((r, ""));
+        }
+        for (root, prefix) in scan_roots {
+            let Ok(rd) = fs::read_dir(&root) else {
                 continue;
             };
             for entry in rd.flatten() {
@@ -140,7 +208,10 @@ impl WebModRegistry {
                 if name.starts_with('.') {
                     continue;
                 }
-                keys.push(format!("{prefix}{name}"));
+                let full = format!("{prefix}{name}");
+                if seen.insert(full.clone()) {
+                    keys.push(full);
+                }
             }
         }
         keys.sort();

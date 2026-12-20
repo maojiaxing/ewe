@@ -93,6 +93,8 @@ export function createChatboxStore() {
   const pendingPermissions = signal<PendingPermission[]>([]);
   const hasMessages = signal<boolean>(false);
   const showWaitingIndicator = signal<boolean>(false);
+  const workerUpdateAvailable = signal<boolean>(false);
+  const workerUpdating = signal<boolean>(false);
 
   const projects = signal<ProjectItem[]>([]);
   const bots = signal<BotItem[]>([]);
@@ -334,6 +336,10 @@ export function createChatboxStore() {
       const list = await host.call<BotItem[]>("v1.bots.list", {});
       if (Array.isArray(list)) bots.set(list);
     } catch {}
+    try {
+      const conn = await host.call<any>("v1.connection.get", {});
+      setIfChanged(workerUpdateAvailable, Boolean(conn?.worker_update_available));
+    } catch {}
     await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
   };
 
@@ -341,7 +347,10 @@ export function createChatboxStore() {
   agent.onProfilesChange((items) => {
     agentProfiles.set(items);
   });
-  host.on("v1.connection.changed", () => {
+  host.on("v1.connection.changed", (conn: any) => {
+    if (conn && typeof conn.worker_update_available === "boolean") {
+      setIfChanged(workerUpdateAvailable, conn.worker_update_available);
+    }
     loadMachines();
   });
   host.on("v1.projects.changed", (list: any) => {
@@ -612,6 +621,17 @@ export function createChatboxStore() {
     await refresh();
   };
 
+  const updateWorker = async () => {
+    if (workerUpdating()) return;
+    workerUpdating.set(true);
+    try {
+      await host.call("v1.connection.worker.update", {});
+      setIfChanged(workerUpdateAvailable, false);
+    } finally {
+      workerUpdating.set(false);
+    }
+  };
+
   return {
     sidebarHidden,
     rightSidebarHidden,
@@ -633,6 +653,9 @@ export function createChatboxStore() {
     pendingPermissions,
     hasMessages,
     showWaitingIndicator,
+    workerUpdateAvailable,
+    workerUpdating,
+    updateWorker,
     projects,
     bots,
     machines,

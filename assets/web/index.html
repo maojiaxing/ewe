@@ -1833,7 +1833,11 @@
 
           for (const proj of (data.untrustedProjects || [])) {
             count++;
-            const items = [...(proj.botFiles || []), ...(proj.modDirs || []).map(m => `.ewe/mods/${m}`)].join(", ");
+            const modItems = (proj.modDirs || []).map(m => {
+              const caps = (proj.modCapabilities && proj.modCapabilities[m]) || [];
+              return caps.length > 0 ? `.ewe/mods/${m} [${caps.join(", ")}]` : `.ewe/mods/${m}`;
+            });
+            const items = [...(proj.botFiles || []), ...modItems].join(", ");
             bar.appendChild(makeRow(
               `未信任工作区扩展：${proj.root}（${items}）`,
               [
@@ -1846,6 +1850,24 @@
                     root: proj.root,
                     digest: proj.digest,
                     capabilities: ["bots", "mods"],
+                  }),
+                },
+              ]
+            ));
+          }
+
+          if (data.activeAgentGrant) {
+            const g = data.activeAgentGrant;
+            count++;
+            bar.appendChild(makeRow(
+              `当前会话 ${g.sessionId} 已授权 DevTools MCP（槽位 ${g.blockId} · 范围 ${g.scope}）`,
+              [
+                {
+                  label: "撤销会话授权",
+                  testId: "agent-grant-revoke-btn",
+                  onClick: () => shellFetch("/__dev/shell/agent-grant", {
+                    action: "revoke",
+                    sessionId: g.sessionId,
                   }),
                 },
               ]

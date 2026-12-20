@@ -25,6 +25,8 @@ pub struct DesktopOptions {
     pub web_token: Option<String>,
     /// 是否显式开启本机 DevTools IPC 服务（默认关闭；与内置 Web 共享同一服务）
     pub devtools: bool,
+    /// 可选：在 Mod 构建完成、可选 Web 监听绑定就绪后触发（供 P2 `_handoff` 延迟写入健康回执）
+    pub on_ready: Option<Box<dyn FnOnce() + Send>>,
 }
 
 fn desktop_host_platform() -> &'static str {
@@ -69,6 +71,9 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
         Arc::clone(&signer),
         obs.clone(),
     );
+    for extra_root in ctx.trust.lock().unwrap().trusted_mod_roots() {
+        mods.add_extra_mod_root(extra_root);
+    }
     if let Some(shared) = &shared_devtools {
         shared.attach_desktop(mods.clone());
     }
@@ -105,6 +110,10 @@ pub fn run(ctx: PlatformContext, opts: DesktopOptions, rt: tokio::runtime::Runti
             exe,
             opts.web_dir.clone(),
         );
+    }
+
+    if let Some(cb) = opts.on_ready {
+        cb();
     }
 
     // 2. macOS 端启动原生 AppKit 窗口与主事件循环，同时支持后台挂载内置 Web 服务

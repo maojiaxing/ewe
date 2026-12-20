@@ -6,11 +6,17 @@
 //! - 发生 Worker 崩溃、机器重启或 Sheepcote 升级中断后，先对真实工作区文件、Git 状态与运行版本做只读核对，
 //!   无法证实副作用结果时停留在 `UnknownOutcome` 请求人工确认，绝不自动重试有副作用操作或批准旧审批。
 
+use crate::{
+    host::{HostModule, HostRegistry, host_methods},
+    snapshot::{LiveSnapshotStore, topics},
+};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -161,6 +167,15 @@ impl TaskCheckpointStore {
         Ok(Some(serde_json::from_str(&raw)?))
     }
 
+    pub fn delete(&self, task_id: &str) -> Result<bool> {
+        let path = self.path_for(task_id)?;
+        if !path.is_file() {
+            return Ok(false);
+        }
+        fs::remove_file(&path)?;
+        Ok(true)
+    }
+
     pub fn list_incomplete(&self) -> Vec<TaskCheckpoint> {
         let Ok(rd) = fs::read_dir(&self.dir) else {
             return Vec::new();
@@ -219,7 +234,21 @@ pub fn audit_checkpoint_after_interruption(
                 .expected_value
                 .as_deref()
                 .is_some_and(|want| observed_worker_version == Some(want)),
-            "artifact" => Path::new(&se.target).is_file(),
+            "artifact" => {
+                verify_file_target(target_dir, &se.target, se.expected_value.as_deref(), true)
+            }
+            "file_write" => {
+                verify_file_target(target_dir, &se.target, se.expected_value.as_deref(), false)
+            }
+            "git_commit" => se.expected_value.as_deref().is_some_and(|commit| {
+                workspace_exists
+                    && Command::new("git")
+                        .args(["merge-base", "--is-ancestor", commit, "HEAD"])
+                        .current_dir(target_dir)
+                        .status()
+                        .ok()
+                        .is_some_and(|s| s.success())
+            }),
             _ => false,
         };
         if !verified {
@@ -281,6 +310,190 @@ pub fn audit_checkpoint_after_interruption(
         requires_human_confirmation,
         suggested_state,
         summary,
+    }
+}
+
+/// 对 `artifact` / `file_write` 做只读存在性与 BLAKE3 哈希核对；
+/// `file_write` 必须给出 `blake3:<hex>` 期望摘要才可自动证实，防止把未写完的脏文件误判为已成功。
+fn verify_file_target(
+    base_dir: &Path,
+    raw_target: &str,
+    expected_digest: Option<&str>,
+    allow_existence_only: bool,
+) -> bool {
+    let target = Path::new(raw_target);
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        base_dir.join(target)
+    };
+    if !resolved.is_file() {
+        return false;
+    }
+    let Some(expected) = expected_digest.map(str::trim).filter(|s| !s.is_empty()) else {
+        return allow_existence_only;
+    };
+    let Some(want_hex) = expected.strip_prefix("blake3:") else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(&resolved) else {
+        return false;
+    };
+    blake3::hash(&bytes).to_hex().as_str() == want_hex
+}
+
+/// 将未完成检查点与只读审计摘要同步写入 `LiveSnapshotStore`（`topics::TASKS`）。
+pub fn sync_tasks_snapshot(
+    store: &TaskCheckpointStore,
+    observed_worker_version: Option<&str>,
+    snapshots: &mut LiveSnapshotStore,
+) -> Value {
+    let items: Vec<Value> = store
+        .list_incomplete()
+        .into_iter()
+        .map(|cp| {
+            let audit = audit_checkpoint_after_interruption(&cp, observed_worker_version);
+            json!({
+                "checkpoint": cp,
+                "audit": audit,
+            })
+        })
+        .collect();
+    let val = json!({ "items": items });
+    snapshots.publish(topics::TASKS, val.clone());
+    val
+}
+
+/// 向统一 `HostRegistry` 暴露 P3 任务检查点 CRUD 与只读审计接口（不含自动重放副作用的恢复命令）。
+pub struct TaskModule {
+    store: Arc<TaskCheckpointStore>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    worker_version: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl TaskModule {
+    pub fn new(
+        store: Arc<TaskCheckpointStore>,
+        snapshots: Arc<Mutex<LiveSnapshotStore>>,
+        worker_version: Arc<dyn Fn() -> Option<String> + Send + Sync>,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        Self {
+            store,
+            snapshots,
+            worker_version,
+            on_changed,
+        }
+    }
+}
+
+impl HostModule for TaskModule {
+    fn name(&self) -> &'static str {
+        "tasks"
+    }
+
+    fn register(&self, reg: &mut HostRegistry) {
+        {
+            let store = Arc::clone(&self.store);
+            let snapshots = Arc::clone(&self.snapshots);
+            let worker_version = Arc::clone(&self.worker_version);
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TASK_CHECKPOINT_UPSERT,
+                Arc::new(move |payload| {
+                    let store = Arc::clone(&store);
+                    let snapshots = Arc::clone(&snapshots);
+                    let worker_version = Arc::clone(&worker_version);
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let mut cp: TaskCheckpoint =
+                            serde_json::from_value(payload).context("解析 TaskCheckpoint 失败")?;
+                        store.save(&mut cp)?;
+                        let ver = worker_version();
+                        sync_tasks_snapshot(&store, ver.as_deref(), &mut snapshots.lock().unwrap());
+                        on_changed();
+                        Ok(json!({ "ok": true, "checkpoint": cp }))
+                    })
+                }),
+            );
+        }
+        {
+            let store = Arc::clone(&self.store);
+            let snapshots = Arc::clone(&self.snapshots);
+            let worker_version = Arc::clone(&self.worker_version);
+            reg.register_method(
+                host_methods::TASK_CHECKPOINT_LIST,
+                Arc::new(move |_| {
+                    let store = Arc::clone(&store);
+                    let snapshots = Arc::clone(&snapshots);
+                    let worker_version = Arc::clone(&worker_version);
+                    Box::pin(async move {
+                        let ver = worker_version();
+                        let val = sync_tasks_snapshot(
+                            &store,
+                            ver.as_deref(),
+                            &mut snapshots.lock().unwrap(),
+                        );
+                        Ok(val)
+                    })
+                }),
+            );
+        }
+        {
+            let store = Arc::clone(&self.store);
+            let worker_version = Arc::clone(&self.worker_version);
+            reg.register_method(
+                host_methods::TASK_CHECKPOINT_AUDIT,
+                Arc::new(move |payload| {
+                    let store = Arc::clone(&store);
+                    let worker_version = Arc::clone(&worker_version);
+                    Box::pin(async move {
+                        let task_id = payload["taskId"]
+                            .as_str()
+                            .or_else(|| payload["task_id"].as_str())
+                            .context("缺少 taskId")?;
+                        let cp = store
+                            .load(task_id)?
+                            .ok_or_else(|| anyhow::anyhow!("未找到任务检查点 {task_id}"))?;
+                        let ver = worker_version();
+                        let audit = audit_checkpoint_after_interruption(&cp, ver.as_deref());
+                        let resume_prompt = audit.format_resume_prompt(&cp);
+                        Ok(json!({
+                            "checkpoint": cp,
+                            "audit": audit,
+                            "resumePrompt": resume_prompt,
+                        }))
+                    })
+                }),
+            );
+        }
+        {
+            let store = Arc::clone(&self.store);
+            let snapshots = Arc::clone(&self.snapshots);
+            let worker_version = Arc::clone(&self.worker_version);
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TASK_CHECKPOINT_DISMISS,
+                Arc::new(move |payload| {
+                    let store = Arc::clone(&store);
+                    let snapshots = Arc::clone(&snapshots);
+                    let worker_version = Arc::clone(&worker_version);
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let task_id = payload["taskId"]
+                            .as_str()
+                            .or_else(|| payload["task_id"].as_str())
+                            .context("缺少 taskId")?;
+                        let removed = store.delete(task_id)?;
+                        let ver = worker_version();
+                        sync_tasks_snapshot(&store, ver.as_deref(), &mut snapshots.lock().unwrap());
+                        on_changed();
+                        Ok(json!({ "ok": removed }))
+                    })
+                }),
+            );
+        }
     }
 }
 
@@ -373,6 +586,42 @@ mod tests {
         );
 
         assert_eq!(store.list_incomplete().len(), 2);
+
+        // 3) file_write 必须命中精确 blake3 哈希才算已证实
+        let target_file = ws.join("out.txt");
+        fs::write(&target_file, b"expected-content").unwrap();
+        let good_hash = format!("blake3:{}", blake3::hash(b"expected-content").to_hex());
+        let mut cp3 = TaskCheckpoint {
+            task_id: "task-file-hash".into(),
+            conversation_id: "session-3".into(),
+            last_turn_id: None,
+            state: TaskState::Running,
+            goal: "写入结果文件".into(),
+            workspace_root: ws.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: None,
+            verified_steps: vec![],
+            pending_side_effects: vec![PendingSideEffect {
+                kind: "file_write".into(),
+                target: "out.txt".into(),
+                idempotency_key: "op-hash".into(),
+                expected_value: Some(good_hash),
+            }],
+            remaining_acceptance: vec![],
+            updated_at: 0,
+        };
+        store.save(&mut cp3).unwrap();
+        let audit_ok = audit_checkpoint_after_interruption(&cp3, None);
+        assert_eq!(audit_ok.suggested_state, TaskState::Running);
+        assert!(!audit_ok.requires_human_confirmation);
+
+        fs::write(&target_file, b"corrupted").unwrap();
+        let audit_bad = audit_checkpoint_after_interruption(&cp3, None);
+        assert_eq!(audit_bad.suggested_state, TaskState::UnknownOutcome);
+        assert!(audit_bad.requires_human_confirmation);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

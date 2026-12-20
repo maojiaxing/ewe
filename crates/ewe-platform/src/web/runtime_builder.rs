@@ -761,8 +761,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 
     #[test]
     fn default_web_runtime_dir_prefers_exe_sibling_nsh() {
-        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let exe_dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
         let fallback_cache = std::env::temp_dir().join("ewe-fallback-cache-unused");
-        assert_eq!(default_web_runtime_dir(&fallback_cache), exe_dir.join("nsh"));
+        assert_eq!(
+            default_web_runtime_dir(&fallback_cache),
+            exe_dir.join("nsh")
+        );
     }
 }
