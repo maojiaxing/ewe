@@ -140,6 +140,22 @@
   - `updated`：更新时间戳
 - **两级加载与原子维护**：平时仅向模型注入单行索引 `slug [kind] — line (YYYY-MM-DD)` 节省 Token，按需再展开 `body`；通过整批校验的 `add / update / delete` 原子写入，并鼓励在定期审计或旁路会话中合并/删除过期条目。
 
+#### 4.2.1 参考机制：Anthropic Dreaming（供 T7 实现借鉴）
+
+Anthropic Claude Managed Agents 的 [Dreams](https://platform.claude.com/docs/en/managed-agents/dreams)（research preview，beta header `dreaming-2026-04-21`）与本节的 Memory 解决的是同构的"记忆熵增"问题，可作为 T7 落地时的参考：
+
+- **它解决的问题**：Agent 会话中每次写记忆都是 `local and incremental`（局部、增量），多会话累积后必然出现**重复、矛盾、过期**条目——这正是 ewe Memory 需要"定期合并/删除过期条目"的同一熵增来源。
+- **Dreaming 机制**：一个**异步后台作业**，输入 = 既有 memory store + 1~100 个历史会话 transcript，输出 = 一个**全新的、重新组织的 store**：
+  - **合并重复**、用最新值替换**过时/矛盾**条目、浮现单会话看不到的**新洞察**；
+  - **输入 store 永不修改**，产物可审查、可丢弃；
+  - 可选 `instructions` 引导蒸馏方向（如"聚焦代码风格偏好，忽略一次性调试笔记"）；
+  - 生命周期 `pending → running → completed / failed / canceled`，可定时（如 cron）触发。
+- **对 ewe 的借鉴（保留克制底线）**：
+  - 把 Memory 维护拆成两层：**会话内增量写入**（`add / update / delete`，受整批校验与原子写保护）＋ **定期"重写式"整理**（后台/旁路，读历史会话 + 现有 store，产出候选新 store，经人工审查后再替换）；
+  - 整理产物**只写新文件、不原地覆盖**，保留 `source` 溯源与 `archive` 归档，契合"输入不改、产出可审查"的信任边界；
+  - 用 `kind`（`decision / fact / lesson / archive`）与 `slug` 充当蒸馏方向，等价于 dream 的 `instructions`；
+  - **不照搬**：不引入无人值守自动合并或自动替换——整理结果仍需 `@ewe` 定期审计或用户确认后生效（对齐 §4.4 底线）。
+
 ### 4.3 高阶协作与减熵原语
 
 - **结构化决策卡片**：将 `.agents/bots/ewe.md` 的评估先行协议（编号选项 + 推荐项）在 `conversation` 渲染为可点选卡片，减少人工确认的打字摩擦。
