@@ -915,7 +915,7 @@ mod tests {
             "desk-1",
             Slot::new(
                 "desk-1".into(),
-                "right-sidebar".into(),
+                "toolbox".into(),
                 "panel".into(),
                 1,
                 Some(rev1.clone()),
@@ -926,14 +926,14 @@ mod tests {
             ),
         );
         // AppView::load 仅产生 loading，不得提前报告 mountedRevision
-        let loading = obs.inspect("desk-1", "right-sidebar", "panel");
+        let loading = obs.inspect("desk-1", "toolbox", "panel");
         assert_eq!(loading["instance"]["state"], "loading");
         assert!(loading["instance"]["mountedRevision"].is_null());
 
         // 错误 load_id 不能确认挂载；正确 load_id 确认挂载
-        assert!(!obs.confirm_mounted("desk-1", "right-sidebar", "panel", 99, Some(&rev1)));
-        assert!(obs.confirm_mounted("desk-1", "right-sidebar", "panel", 1, Some(&rev1)));
-        let mounted = obs.inspect("desk-1", "right-sidebar", "panel");
+        assert!(!obs.confirm_mounted("desk-1", "toolbox", "panel", 99, Some(&rev1)));
+        assert!(obs.confirm_mounted("desk-1", "toolbox", "panel", 1, Some(&rev1)));
+        let mounted = obs.inspect("desk-1", "toolbox", "panel");
         assert_eq!(mounted["instance"]["state"], "mounted");
         assert_eq!(mounted["instance"]["mountedRevision"], rev1);
         assert_eq!(mounted["instance"]["visible"], true);
@@ -943,16 +943,16 @@ mod tests {
         assert!(obs.built("panel", &rev2, "1.1"));
         obs.record_mount_error(
             "desk-1",
-            "right-sidebar",
+            "toolbox",
             "panel",
             2,
             Some(&rev2),
             "桌面槽位校验候选包失败",
         );
-        let after_err = obs.inspect("desk-1", "right-sidebar", "panel");
+        let after_err = obs.inspect("desk-1", "toolbox", "panel");
         assert_eq!(after_err["instance"]["state"], "mounted");
         assert_eq!(after_err["instance"]["mountedRevision"], rev1);
-        let diags = obs.diagnostics("desk-1", "right-sidebar", "panel", 0);
+        let diags = obs.diagnostics("desk-1", "toolbox", "panel", 0);
         assert_eq!(diags["items"].as_array().unwrap().len(), 1);
         assert_eq!(diags["items"][0]["phase"], "mount");
         assert_eq!(diags["items"][0]["loadId"], 2);

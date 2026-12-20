@@ -12,6 +12,7 @@ pub mod inspect_socket;
 pub mod preview;
 pub mod preview_worker;
 pub mod service;
+pub mod telemetry;
 
 mod drafts;
 mod verify;

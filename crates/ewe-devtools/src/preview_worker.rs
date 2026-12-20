@@ -36,6 +36,7 @@ pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
 ];
 
 const STANDALONE_TICKET_TTL: Duration = Duration::from_secs(120);
+const INTERACTIVE_TICKET_TTL: Duration = Duration::from_secs(600);
 const MAX_STANDALONE_TICKETS: usize = 32;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_STATE_BODY_BYTES: usize = 4096;
@@ -200,7 +201,18 @@ impl PreviewWorkerManager {
         web_dir: Option<&Path>,
         payload: StandalonePreviewPayload,
     ) -> Result<(u16, StandaloneTicketHandle), &'static str> {
-        let fut = self.issue_ticket(cache_dir, web_dir, payload);
+        self.issue_ticket_with_options_sync(cache_dir, web_dir, payload, false)
+    }
+
+    /// 供需要人类可刷新查看的场景（如 worktree / previewUrl 审阅）同步签发长效可复用票据。
+    pub fn issue_ticket_with_options_sync(
+        &self,
+        cache_dir: &Path,
+        web_dir: Option<&Path>,
+        payload: StandalonePreviewPayload,
+        reusable: bool,
+    ) -> Result<(u16, StandaloneTicketHandle), &'static str> {
+        let fut = self.issue_ticket_with_options(cache_dir, web_dir, payload, reusable);
         if tokio::runtime::Handle::try_current().is_ok() {
             tokio::task::block_in_place(|| self.rt_handle.block_on(fut))
         } else {
@@ -266,6 +278,17 @@ impl PreviewWorkerManager {
         web_dir: Option<&Path>,
         payload: StandalonePreviewPayload,
     ) -> Result<(u16, StandaloneTicketHandle), &'static str> {
+        self.issue_ticket_with_options(cache_dir, web_dir, payload, false)
+            .await
+    }
+
+    pub async fn issue_ticket_with_options(
+        &self,
+        cache_dir: &Path,
+        web_dir: Option<&Path>,
+        payload: StandalonePreviewPayload,
+        reusable: bool,
+    ) -> Result<(u16, StandaloneTicketHandle), &'static str> {
         let worker = self
             .ensure_running(cache_dir, web_dir)
             .await
@@ -296,6 +319,7 @@ impl PreviewWorkerManager {
         let issue_line = json!({
             "cmd": "issue_ticket",
             "ticket": ticket,
+            "reusable": reusable,
             "payload": payload,
         })
         .to_string();
@@ -471,6 +495,7 @@ async fn spawn_worker(
 struct WorkerTicket {
     payload: StandalonePreviewPayload,
     expires: Instant,
+    reusable: bool,
     html_consumed: bool,
     bundle_consumed: bool,
     state_consumed: bool,
@@ -549,12 +574,19 @@ pub async fn run_worker_cli(args: &[String]) -> Result<()> {
                         let mut tickets = ctrl_state.tickets.lock().unwrap();
                         tickets.retain(|_, t| !t.is_expired(now));
                         if tickets.len() < MAX_STANDALONE_TICKETS {
+                            let reusable = cmd["reusable"].as_bool().unwrap_or(false);
+                            let ttl = if reusable {
+                                INTERACTIVE_TICKET_TTL
+                            } else {
+                                STANDALONE_TICKET_TTL
+                            };
                             let (cmd_tx, cmd_rx) = mpsc::channel(16);
                             tickets.insert(
                                 ticket.clone(),
                                 WorkerTicket {
                                     payload,
-                                    expires: now + STANDALONE_TICKET_TTL,
+                                    expires: now + ttl,
+                                    reusable,
                                     html_consumed: false,
                                     bundle_consumed: false,
                                     state_consumed: false,
@@ -828,8 +860,10 @@ async fn serve_preview_html(
         let mut tickets = state.tickets.lock().unwrap();
         tickets.retain(|_, t| !t.is_expired(now));
         match tickets.get_mut(ticket) {
-            Some(entry) if !entry.html_consumed && !entry.is_expired(now) => {
-                entry.html_consumed = true;
+            Some(entry) if (entry.reusable || !entry.html_consumed) && !entry.is_expired(now) => {
+                if !entry.reusable {
+                    entry.html_consumed = true;
+                }
                 Some(entry.payload.clone())
             }
             _ => None,
@@ -914,8 +948,10 @@ async fn serve_preview_bundle(
         let mut tickets = state.tickets.lock().unwrap();
         tickets.retain(|_, t| !t.is_expired(now));
         match tickets.get_mut(ticket) {
-            Some(entry) if !entry.bundle_consumed && !entry.is_expired(now) => {
-                entry.bundle_consumed = true;
+            Some(entry) if (entry.reusable || !entry.bundle_consumed) && !entry.is_expired(now) => {
+                if !entry.reusable {
+                    entry.bundle_consumed = true;
+                }
                 Some(entry.payload.js_code.clone())
             }
             _ => None,

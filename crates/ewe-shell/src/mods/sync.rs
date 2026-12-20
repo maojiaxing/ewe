@@ -314,16 +314,16 @@ mod tests {
         let shipped = base.join("shipped");
         let user = base.join("user");
 
-        fs::create_dir_all(shipped.join("sidebar")).unwrap();
+        fs::create_dir_all(shipped.join("navigator")).unwrap();
         fs::create_dir_all(shipped.join("conversation")).unwrap();
-        fs::write(shipped.join("sidebar/index.tsx"), "v1").unwrap();
+        fs::write(shipped.join("navigator/index.tsx"), "v1").unwrap();
         fs::write(shipped.join("conversation/index.tsx"), "v1").unwrap();
 
         let r1 = sync_shipped_mods(&shipped, &user).unwrap();
         assert_eq!(r1.actions.len(), 2);
 
-        fs::write(user.join("sidebar/index.tsx"), "user-custom").unwrap();
-        fs::write(shipped.join("sidebar/index.tsx"), "v2").unwrap();
+        fs::write(user.join("navigator/index.tsx"), "user-custom").unwrap();
+        fs::write(shipped.join("navigator/index.tsx"), "v2").unwrap();
         fs::write(shipped.join("conversation/index.tsx"), "v2").unwrap();
 
         let r2 = sync_shipped_mods(&shipped, &user).unwrap();
@@ -331,15 +331,15 @@ mod tests {
             name: "conversation".into()
         }));
         assert!(r2.actions.contains(&SyncAction::PreservedEdited {
-            name: "sidebar".into(),
-            backup_name: "sidebar-edited".into(),
+            name: "navigator".into(),
+            backup_name: "navigator-edited".into(),
         }));
         assert_eq!(
-            fs::read_to_string(user.join("sidebar-edited/index.tsx")).unwrap(),
+            fs::read_to_string(user.join("navigator-edited/index.tsx")).unwrap(),
             "user-custom"
         );
         assert_eq!(
-            fs::read_to_string(user.join("sidebar/index.tsx")).unwrap(),
+            fs::read_to_string(user.join("navigator/index.tsx")).unwrap(),
             "v2"
         );
 

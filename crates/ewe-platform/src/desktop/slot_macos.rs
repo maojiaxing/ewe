@@ -381,7 +381,7 @@ impl MacModSlot {
             };
 
             let app_view = AppView::new(mtm, child_opts);
-            // 先登记 Loading 槽位再触发引擎加载：部分 Mod（如 sidebar）在首帧渲染即发起 host.call，
+            // 先登记 Loading 槽位再触发引擎加载：部分 Mod（如 navigator）在首帧渲染即发起 host.call，
             // 若真实调用早于槽位登记，`SlotObserver` 会因找不到 Loading 槽位而无法确认挂载。
             runtime.report_slot(
                 &instance_id,

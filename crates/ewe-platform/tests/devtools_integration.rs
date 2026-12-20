@@ -163,7 +163,7 @@ export async function createPlayer(root) {
     );
 
     // 2. 未挂载 DesktopModRegistry 时，桌面视图具备草稿与无头预览/验证能力，ui 与 activation 仍标 unsupported
-    shared.grant_for_test("desk-1", "tok-b1", "right-sidebar", true, true);
+    shared.grant_for_test("desk-1", "tok-b1", "toolbox", true, true);
     let caps = shared
         .authorized_for_test("dev.capabilities", "desk-1", Some("tok-b1"), &json!({}))
         .unwrap();
@@ -199,7 +199,7 @@ export async function createPlayer(root) {
             "desk-1",
             Some("tok-b1"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"right-sidebar","operationId":"op-b1-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-b1-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -342,7 +342,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         let _ = axum::serve(listener, app).await;
     });
 
-    shared.grant_for_test("desk-1", "tok-b2", "right-sidebar", true, true);
+    shared.grant_for_test("desk-1", "tok-b2", "toolbox", true, true);
 
     // 1. 挂载 DesktopModRegistry 后，桌面视图能力列表应包含 activation 且不再列在 unsupported 中
     let caps = shared
@@ -368,7 +368,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             "desk-1",
             Some("tok-b2"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"right-sidebar","operationId":"op-b2-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-b2-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -429,7 +429,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             "desk-1",
             Slot::new(
                 "desk-1".into(),
-                "right-sidebar".into(),
+                "toolbox".into(),
                 "session-stats".into(),
                 10,
                 entry.revision.clone(),
@@ -441,7 +441,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         );
         assert!(obs.confirm_mounted(
             "desk-1",
-            "right-sidebar",
+            "toolbox",
             "session-stats",
             10,
             entry.revision.as_deref(),
@@ -493,7 +493,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         let entry = mods_err.get("session-stats").unwrap();
         obs_err.lock().unwrap().record_mount_error(
             "desk-1",
-            "right-sidebar",
+            "toolbox",
             "session-stats",
             11,
             entry.revision.as_deref(),
@@ -543,7 +543,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             "desk-1",
             Slot::new(
                 "desk-1".into(),
-                "right-sidebar".into(),
+                "toolbox".into(),
                 "session-stats".into(),
                 12,
                 entry.revision.clone(),

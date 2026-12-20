@@ -7,9 +7,9 @@
 | 需求 | 先读 |
 |---|---|
 | 聊天消息、工具活动、输入框 | `mods/conversation/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
-| 会话列表、左栏与右栏 | `mods/sidebar/session-rail.tsx`、`mods/sidebar/index.tsx`、`mods/right-sidebar/index.tsx` |
+| 会话列表、左栏与右栏 | `mods/navigator/session-rail.tsx`、`mods/navigator/index.tsx`、`mods/toolbox/index.tsx`、`mods/tasks/index.tsx` |
 | 设置、搜索、命令面板 | `frame/settings/`、`frame/search/`、`frame/palette/` 的 `index.tsx` |
-| 布局、主题、默认设置、快捷键 | `layouts/main.json`、`themes/`、`settings.json`、`keys.json` |
+| 布局、主题、默认设置、快捷键 | `layouts/main.json`、`layouts/studio.json`、`themes/`、`settings.json`、`keys.json` |
 
 ## 按需读取 Skill
 
@@ -44,8 +44,9 @@ const sessions = agent.sessions(); // 响应式会话列表；或调用 agent.se
 Mod 和 Frame 从 `ewe/ui` 导入 `View`、`Image`、`Animated`、`createMotion`、`Easing`、`effect` 及已有的主题控件。SDK 负责主题适配，`Spinner` 等业务组件由各 Mod 组合实现。未封装的能力（如 `mount`、`signal`）仍从 `nsh` 导入。
 
 ## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
-- `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。
-- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `sidebar`）。
+- `layout.switch` `{ "name": "main" | "studio" | "<custom>" }`：切换当前激活布局。
+- `layout.toggle_between` `{ "layouts": ["main", "studio"] }`：在给定布局列表中顺序往返切换（默认绑定 `mod+shift+l`）。
+- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `navigator`、`toolbox`）。
 - `layout.resize` `{ "id": "<node-id>", "px": <number> }`：调整指定布局节点的像素宽/高度并持久化到交互状态（Web 外壳面板分隔条拖拽自动调用）。
 - `stack.select` `{ "stackId": "<stack-id>", "blockId": "<child-id>" }`：切换 `stack` 节点当前显示的页签。
 - `theme.toggle` `{}`：切换宿主亮/暗色主题并透传到所有活跃 Mod。

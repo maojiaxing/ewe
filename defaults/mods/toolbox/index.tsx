@@ -40,13 +40,31 @@ const EXTENSIONS: ExtensionSpec[] = [
   },
 ];
 
+const STUDIO_STACK_TABS = [
+  { id: "studio-devtools", label: "DevTools" },
+  { id: "studio-tasks", label: "Tasks" },
+  { id: "studio-memory", label: "Memory" },
+  { id: "studio-toolbox", label: "Toolbox" },
+] as const;
+
 function findExtension(id: ExtensionId): ExtensionSpec {
   return EXTENSIONS.find((item) => item.id === id) ?? EXTENSIONS[0];
 }
 
-function RightSidebarMod() {
+function ToolboxMod() {
+  const params = (host.params ?? {}) as Record<string, unknown>;
+  const embedded = Boolean(params.embedded);
+  const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const openTabs = signal<ExtensionId[]>([]);
   const activeTab = signal<ExtensionId | null>(null);
+
+  const selectStackTab = (blockId: string) => {
+    if (!stackId) return;
+    host.call("v1.command.run", {
+      name: "stack.select",
+      args: { stackId, blockId },
+    });
+  };
 
   const openExtension = (id: ExtensionId) => {
     if (!openTabs().includes(id)) {
@@ -63,10 +81,10 @@ function RightSidebarMod() {
     }
   };
 
-  const closeSidebar = () => {
+  const closeToolbox = () => {
     host.call("v1.command.run", {
       name: "layout.toggle",
-      args: { id: "right-sidebar" },
+      args: { id: stackId ?? "toolbox" },
     });
   };
 
@@ -77,16 +95,53 @@ function RightSidebarMod() {
 
   return (
     <View
-      testID="right-sidebar"
+      testID="toolbox"
       class="flex-1 flex-col border-l"
       style={{
         backgroundColor: theme().chrome,
         borderColor: theme().border,
       }}
     >
+      <If when={embedded && stackId !== null}>
+        <View
+          testID="studio-stack-bar"
+          class="flex-row items-center justify-between px-2 py-1.5 border-b gap-1"
+          style={{ borderColor: theme().border }}
+        >
+          <View class="flex-row items-center gap-1">
+            <Each of={STUDIO_STACK_TABS} key={(t) => t.id}>
+              {(tab) => {
+                const isActive = () => tab().id === "studio-toolbox";
+                return (
+                  <Button
+                    variant="ghost"
+                    testID={`studio-tab-${tab().id}`}
+                    class="px-2 py-1 rounded-md"
+                    style={{
+                      backgroundColor: isActive() ? theme().selected : "transparent",
+                    }}
+                    onPress={() => selectStackTab(tab().id)}
+                  >
+                    <Text
+                      class="text-xs font-medium"
+                      style={{ color: isActive() ? theme().foreground : theme().muted }}
+                    >
+                      {tab().label}
+                    </Text>
+                  </Button>
+                );
+              }}
+            </Each>
+          </View>
+          <Button variant="icon" testID="studio-collapse-panel" onPress={closeToolbox}>
+            <Icon name="panelRight" size={15} color={theme().muted} />
+          </Button>
+        </View>
+      </If>
+
       {/* Top tab & utility bar */}
       <View
-        testID="right-sidebar-header"
+        testID="toolbox-header"
         class="flex-row items-center justify-between px-2 py-2 border-b gap-1"
         style={{ borderColor: theme().border }}
       >
@@ -99,14 +154,14 @@ function RightSidebarMod() {
                 class="text-xs font-medium"
                 style={{ color: theme().foreground }}
               >
-                Extensions
+                Toolbox
               </Text>
             </View>
           }
         >
           <Scroll horizontal class="flex-1">
             <View
-              testID="right-sidebar-tabs"
+              testID="toolbox-tabs"
               class="flex-row items-center gap-1"
             >
               <Each of={openTabs()} key={(id) => id}>
@@ -115,7 +170,7 @@ function RightSidebarMod() {
                   const isActive = () => activeTab() === tabId();
                   return (
                     <View
-                      testID={`right-sidebar-tab-${tabId()}`}
+                      testID={`toolbox-tab-${tabId()}`}
                       class="flex-row items-center rounded-md border"
                       style={{
                         backgroundColor: isActive()
@@ -151,7 +206,7 @@ function RightSidebarMod() {
                       </Button>
                       <Button
                         variant="ghost"
-                        testID={`right-sidebar-close-${tabId()}`}
+                        testID={`toolbox-close-${tabId()}`}
                         class="w-4 h-4 mr-1 rounded flex-row items-center justify-center"
                         onPress={() => closeTab(tabId())}
                       >
@@ -169,7 +224,7 @@ function RightSidebarMod() {
           <If when={openTabs().length > 0}>
             <Button
               variant="icon"
-              testID="right-sidebar-new-tab"
+              testID="toolbox-new-tab"
               selected={activeTab() === null}
               style={{
                 backgroundColor:
@@ -180,13 +235,15 @@ function RightSidebarMod() {
               <Icon name="plus" size={14} color={theme().muted} />
             </Button>
           </If>
-          <Button
-            variant="icon"
-            testID="right-sidebar-toggle"
-            onPress={closeSidebar}
-          >
-            <Icon name="panelRight" size={15} color={theme().muted} />
-          </Button>
+          <If when={!embedded}>
+            <Button
+              variant="icon"
+              testID="toolbox-toggle"
+              onPress={closeToolbox}
+            >
+              <Icon name="panelRight" size={15} color={theme().muted} />
+            </Button>
+          </If>
         </View>
       </View>
 
@@ -196,7 +253,7 @@ function RightSidebarMod() {
         else={
           <Scroll class="flex-1">
             <View
-              testID="right-sidebar-catalog"
+              testID="toolbox-catalog"
               class="flex-col p-3.5 gap-3"
             >
               <View class="flex-col gap-1 px-0.5">
@@ -210,7 +267,7 @@ function RightSidebarMod() {
                   class="text-xs"
                   style={{ color: theme().muted }}
                 >
-                  Open a tool in a sidebar tab alongside your conversation.
+                  Open a tool tab alongside your conversation.
                 </Text>
               </View>
 
@@ -221,7 +278,7 @@ function RightSidebarMod() {
                     return (
                       <Button
                         variant="ghost"
-                        testID={`right-sidebar-open-${item().id}`}
+                        testID={`toolbox-open-${item().id}`}
                         class="w-full px-2.5 py-2.5 rounded-xl border flex-row items-center justify-between gap-2.5"
                         style={{
                           backgroundColor: theme().surface,
@@ -285,7 +342,7 @@ function RightSidebarMod() {
         }
       >
         <View
-          testID="right-sidebar-active-panel"
+          testID="toolbox-active-panel"
           class="flex-1 flex-col items-center justify-center px-5 gap-3"
         >
           <View
@@ -331,7 +388,7 @@ function RightSidebarMod() {
           <View class="flex-row items-center gap-2 pt-1">
             <Button
               variant="ghost"
-              testID="right-sidebar-back-to-catalog"
+              testID="toolbox-back-to-catalog"
               class="px-2.5 py-1.5 rounded-lg border"
               style={{
                 backgroundColor: theme().surface,
@@ -350,4 +407,4 @@ function RightSidebarMod() {
   );
 }
 
-mount(RightSidebarMod);
+mount(ToolboxMod);

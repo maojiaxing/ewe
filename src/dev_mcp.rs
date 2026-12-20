@@ -84,6 +84,14 @@ const TOOLS: &[ToolSpec] = &[
         with_view: true,
     },
     ToolSpec {
+        name: "ewe_dev_telemetry",
+        method: "dev.telemetry.summary",
+        description: "Read aggregated DevTools/MCP tool call failure counts, latency, and recent failure samples for periodic entropy reduction.",
+        keys: &["limit"],
+        required: &[],
+        with_view: true,
+    },
+    ToolSpec {
         name: "ewe_dev_draft_create",
         method: "dev.draft.create",
         description: "Create an isolated draft workspace for a new mod in an authorized slot.",
@@ -137,6 +145,14 @@ const TOOLS: &[ToolSpec] = &[
         description: "Close and destroy an isolated preview instance.",
         keys: &["previewId", "operationId"],
         required: &["previewId"],
+        with_view: true,
+    },
+    ToolSpec {
+        name: "ewe_dev_worktree_preview",
+        method: "dev.preview.worktree",
+        description: "Build a single shipped mod or frame from a registered git worktree and return a temporary loopback previewUrl (isolated, no production session access).",
+        keys: &["worktreePath", "modKey", "fixture", "theme", "operationId"],
+        required: &["worktreePath", "modKey"],
         with_view: true,
     },
     ToolSpec {

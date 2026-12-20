@@ -5,6 +5,12 @@ import { Button, Icon, View } from "ewe/ui";
 type TabId = "Runtime" | "Mods" | "Layout" | "Console" | "Preview" | "Tests";
 
 const TABS: TabId[] = ["Runtime", "Mods", "Layout", "Console", "Preview", "Tests"];
+const STUDIO_STACK_TABS = [
+  { id: "studio-devtools", label: "DevTools" },
+  { id: "studio-tasks", label: "Tasks" },
+  { id: "studio-memory", label: "Memory" },
+  { id: "studio-toolbox", label: "Toolbox" },
+] as const;
 
 type PanelSnapshot = {
   enabled: boolean;
@@ -71,12 +77,28 @@ function flattenLayout(node: any, depth = 0): Array<{ depth: number; line: strin
 
 function DevToolsFrame() {
   const colors = theme();
+  const params = (host.params ?? {}) as Record<string, unknown>;
+  const embedded = Boolean(params.embedded);
+  const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const activeTab = signal<TabId>("Runtime");
   const snapshot = signal<PanelSnapshot | null>(null);
   const errorText = signal<string | null>(null);
   const loading = signal(false);
 
   const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
+  const selectStackTab = (blockId: string) => {
+    if (!stackId) return;
+    host.call("v1.command.run", {
+      name: "stack.select",
+      args: { stackId, blockId },
+    });
+  };
+  const collapsePanel = () => {
+    host.call("v1.command.run", {
+      name: "layout.toggle",
+      args: { id: stackId ?? "toolbox" },
+    });
+  };
 
   const refresh = async () => {
     loading.set(true);
@@ -115,10 +137,18 @@ function DevToolsFrame() {
 
   const Row = (label: string, value: string) => (
     <View class="flex-row items-center justify-between py-1.5 gap-3">
-      <Text class="text-xs" style={{ color: colors.muted }}>
+      <Text class="text-xs" style={{ color: colors.muted, flexShrink: 0 }}>
         {label}
       </Text>
-      <Text class="text-xs" style={{ color: colors.foreground }}>
+      <Text
+        class="text-xs"
+        style={{
+          color: colors.foreground,
+          flexShrink: 1,
+          textAlign: "right",
+          wordBreak: "break-all",
+        }}
+      >
         {value}
       </Text>
     </View>
@@ -377,18 +407,62 @@ function DevToolsFrame() {
   return (
     <View
       testID="devtools-frame"
-      class="flex-1 flex-col"
-      style={{ backgroundColor: colors.popover }}
+      class={embedded ? "flex-1 flex-col border-l" : "flex-1 flex-col"}
+      style={{
+        backgroundColor: embedded ? colors.chrome : colors.popover,
+        borderColor: colors.border,
+      }}
     >
+      {embedded && stackId ? (
+        <View
+          testID="studio-stack-bar"
+          class="flex-row items-center justify-between px-2 py-1.5 border-b gap-1"
+          style={{ borderColor: colors.border }}
+        >
+          <View class="flex-row items-center gap-1">
+            {STUDIO_STACK_TABS.map((tab) => {
+              const isActive = tab.id === "studio-devtools";
+              return (
+                <Button
+                  variant="ghost"
+                  testID={`studio-tab-${tab.id}`}
+                  class="px-2 py-1 rounded-md"
+                  style={{
+                    backgroundColor: isActive ? colors.selected : "transparent",
+                  }}
+                  onPress={() => selectStackTab(tab.id)}
+                >
+                  <Text
+                    class="text-xs font-medium"
+                    style={{ color: isActive ? colors.foreground : colors.muted }}
+                  >
+                    {tab.label}
+                  </Text>
+                </Button>
+              );
+            })}
+          </View>
+          <Button variant="icon" testID="studio-collapse-panel" onPress={collapsePanel}>
+            <Icon name="panelRight" size={15} color={colors.muted} />
+          </Button>
+        </View>
+      ) : null}
+
       {/* Header */}
       <View
-        class="flex-row items-center justify-between px-4 py-3 border-b gap-2"
+        class={
+          embedded
+            ? "flex-row items-center justify-between px-3 py-2 border-b gap-2"
+            : "flex-row items-center justify-between px-4 py-3 border-b gap-2"
+        }
         style={{ borderColor: colors.border }}
       >
         <View class="flex-row items-center gap-2">
-          <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
-            DevTools
-          </Text>
+          {!embedded ? (
+            <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+              DevTools
+            </Text>
+          ) : null}
           <Text
             class="text-xs px-2 py-0.5 rounded"
             style={{
@@ -405,56 +479,62 @@ function DevToolsFrame() {
               {loading() ? "Refreshing..." : "Refresh"}
             </Text>
           </Button>
-          <Button variant="icon" onPress={close}>
-            <Icon name="close" size={16} color={colors.muted} />
-          </Button>
+          {!embedded ? (
+            <Button variant="icon" onPress={close}>
+              <Icon name="close" size={16} color={colors.muted} />
+            </Button>
+          ) : null}
         </View>
       </View>
 
       {/* Tabs */}
-      <View
-        class="flex-row items-center px-3 py-2 border-b gap-1"
-        style={{ borderColor: colors.border }}
-      >
-        {TABS.map((tab) => {
-          const selected = activeTab() === tab;
-          return (
-            <Button
-              variant="ghost"
-              class="px-2.5 py-1 rounded-md"
-              style={{
-                backgroundColor: selected ? colors.selected : "transparent",
-              }}
-              onPress={() => activeTab.set(tab)}
-            >
-              <Text
-                class="text-xs"
-                style={{ color: selected ? colors.foreground : colors.muted }}
-              >
-                {tab}
-              </Text>
-            </Button>
-          );
-        })}
+      <View class="border-b" style={{ borderColor: colors.border }}>
+        <Scroll horizontal>
+          <View class="flex-row items-center px-2.5 py-1.5 gap-1">
+            {TABS.map((tab) => {
+              const selected = activeTab() === tab;
+              return (
+                <Button
+                  variant="ghost"
+                  testID={`devtools-tab-${tab.toLowerCase()}`}
+                  class="px-2.5 py-1 rounded-md"
+                  style={{
+                    backgroundColor: selected ? colors.selected : "transparent",
+                  }}
+                  onPress={() => activeTab.set(tab)}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{ color: selected ? colors.foreground : colors.muted }}
+                  >
+                    {tab}
+                  </Text>
+                </Button>
+              );
+            })}
+          </View>
+        </Scroll>
       </View>
 
       {/* Body */}
       <Scroll class="flex-1">
-        <View class="p-4">{renderContent()}</View>
+        <View class={embedded ? "p-3" : "p-4"}>{renderContent()}</View>
       </Scroll>
 
       {/* Footer */}
-      <View
-        class="flex-row items-center justify-between px-4 py-2 border-t"
-        style={{ borderColor: colors.border }}
-      >
-        <Text class="text-xs" style={{ color: colors.dim }}>
-          Read-only view · Pairing, activation & rollback require the trusted host terminal
-        </Text>
-        <Text class="text-xs" style={{ color: colors.dim }}>
-          Esc to close
-        </Text>
-      </View>
+      {!embedded ? (
+        <View
+          class="flex-row items-center justify-between px-4 py-2 border-t"
+          style={{ borderColor: colors.border }}
+        >
+          <Text class="text-xs" style={{ color: colors.dim }}>
+            Read-only view · Pairing, activation & rollback require the trusted host terminal
+          </Text>
+          <Text class="text-xs" style={{ color: colors.dim }}>
+            Esc to close
+          </Text>
+        </View>
+      ) : null}
     </View>
   );
 }

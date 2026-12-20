@@ -1,6 +1,6 @@
 {
-  "id": "mod.local.sidebar",
-  "name": "Sidebar",
+  "id": "mod.local.navigator",
+  "name": "Navigator",
   "version": "0.3.0",
   "build": 3,
   "entry": "index.tsx",

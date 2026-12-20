@@ -8,6 +8,9 @@
     "host": [
       "v1.state.get",
       "v1.theme.get",
+      "v1.storage.get",
+      "v1.storage.set",
+      "v1.storage.remove",
       "v1.command.run",
       "v1.agent.send",
       "v1.agent.steer",

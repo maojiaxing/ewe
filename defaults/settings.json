@@ -12,7 +12,7 @@
   "copy_on_select": true,
   "layouts": {
     "main": {
-      "compactSidebar": false
+      "compactNavigator": false
     }
   }
 }

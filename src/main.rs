@@ -10,6 +10,7 @@
 
 #[cfg(any(feature = "web", feature = "desktop"))]
 mod dev;
+mod memory_cli;
 
 use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
@@ -271,6 +272,28 @@ fn main() -> Result<()> {
         )
         .init();
         return ewe::handoff::run_handoff_cli(&args[1..]);
+    }
+    if args.first().is_some_and(|s| s == "memory") {
+        let sub_args = &args[1..];
+        let state_dir = if let Some(dir) = arg_value(sub_args, "--state-dir") {
+            PathBuf::from(dir)
+        } else if cfg!(debug_assertions) && !sub_args.iter().any(|a| a == "--xdg") {
+            let current_exe = std::env::current_exe().ok();
+            let env_target_dir = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from);
+            let shipped_dir = arg_value(sub_args, "--defaults-dir")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("./defaults"));
+            detect_target_dev_root(
+                current_exe.as_deref(),
+                env_target_dir.as_deref(),
+                &shipped_dir,
+            )
+            .map(|r| r.join("state"))
+            .unwrap_or_else(|| EwePaths::resolve().state_dir)
+        } else {
+            EwePaths::resolve().state_dir
+        };
+        std::process::exit(memory_cli::run(&state_dir, sub_args));
     }
     if args.first().is_some_and(|s| s == "dev") {
         #[cfg(any(feature = "web", feature = "desktop"))]

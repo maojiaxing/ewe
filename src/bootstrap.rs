@@ -10,6 +10,7 @@ use ewe_core::{
     bridge::{Bridge, BridgeMode, ConnectionSnapshot, DomainEvent},
     copy_store::CopyCommandRouter,
     host::{HostRegistry, host_methods},
+    memory::{MemoryModule, MemoryStore, sync_memory_snapshot},
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
     task::{TaskCheckpointStore, TaskModule, sync_tasks_snapshot},
@@ -49,6 +50,7 @@ pub struct AppContext {
     pub bots: Arc<Mutex<BotStore>>,
     pub trust: Arc<Mutex<ProjectTrustStore>>,
     pub tasks: Arc<TaskCheckpointStore>,
+    pub memory: Arc<MemoryStore>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub active_agent_streams: ActiveStreamMap,
@@ -303,6 +305,7 @@ impl AppContext {
             .unwrap()
             .sync_bot_policies(&bots.lock().unwrap());
         let tasks = Arc::new(TaskCheckpointStore::new(&state_dir));
+        let memory = Arc::new(MemoryStore::new(&state_dir));
         let active_agent_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
 
         let (state_tx, _) = broadcast::channel(64);
@@ -390,6 +393,7 @@ impl AppContext {
             snap_guard.publish(topics::CONNECTION, json!(init_conn));
             snap_guard.publish(topics::AGENT_PROFILES, json!({ "items": [] }));
             sync_tasks_snapshot(&tasks, init_conn.worker_version.as_deref(), &mut snap_guard);
+            sync_memory_snapshot(&memory, &mut snap_guard);
         }
 
         // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Conversation 细节
@@ -617,15 +621,18 @@ impl AppContext {
             bridge.clone(),
             Arc::clone(&notify),
         ));
-        registry.register_module(&AgentModule::new_with_streams(
-            Arc::clone(&agents),
-            Arc::clone(&projects),
-            Arc::clone(&bots),
-            Arc::clone(&snapshots),
-            bridge.clone(),
-            Arc::clone(&active_agent_streams),
-            Arc::clone(&notify),
-        ));
+        registry.register_module(
+            &AgentModule::new_with_streams(
+                Arc::clone(&agents),
+                Arc::clone(&projects),
+                Arc::clone(&bots),
+                Arc::clone(&snapshots),
+                bridge.clone(),
+                Arc::clone(&active_agent_streams),
+                Arc::clone(&notify),
+            )
+            .with_memory(Arc::clone(&memory)),
+        );
         {
             let conn_for_tasks = Arc::clone(&connection);
             registry.register_module(&TaskModule::new(
@@ -635,6 +642,11 @@ impl AppContext {
                 Arc::clone(&notify),
             ));
         }
+        registry.register_module(&MemoryModule::new(
+            Arc::clone(&memory),
+            Arc::clone(&snapshots),
+            Arc::clone(&notify),
+        ));
 
         // 升级嵌入式 Worker 前确保无活跃 Turn，防止热更打断运行中的会话
         #[cfg(feature = "bridge-sheepcote")]
@@ -684,6 +696,7 @@ impl AppContext {
             bots,
             trust,
             tasks,
+            memory,
             terminals,
             agents,
             active_agent_streams,

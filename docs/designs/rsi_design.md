@@ -120,8 +120,8 @@
 复用 `ShellEngine` 原生多布局（`defaults/layouts/*.json`）、独立交互状态（`state_dir/layouts/<name>.json`）与 `layout.switch` 命令，新增专用布局 `studio.json`，与日常聊天布局 `main.json` 随时往返切换：
 
 - **V1（纯 `defaults/` 交付，零新增宿主接口）**：
-  - 三栏结构：左栏 `sidebar`（后续可加按运行态 / Bot / Worktree 筛选），中栏 `conversation`，右栏默认展开（`hidden: false`）并用 `stack` 承载运行/构建诊断、预览状态与任务检查点（复用 `v1.devtools.panel.get` 等只读数据）。
-  - 在 `defaults/frame/palette/`、`defaults/keys.json` 及 `sidebar` 提供清晰的 `main ↔ studio` 切换入口。
+  - 三栏结构：左栏 `navigator`（后续可加按运行态 / Bot / Worktree 筛选），中栏 `conversation`，右栏默认展开（`hidden: false`）并用 `stack` 承载运行/构建诊断、预览状态与任务检查点（复用 `v1.devtools.panel.get` 等只读数据）。
+  - 在 `defaults/frame/palette/`、`defaults/keys.json` 及 `navigator` 提供清晰的 `main ↔ studio` 切换入口。
 - **V2（按真实痛点补齐的工程前提）**：
   - **切换保草稿**：Web 端切换不同结构布局会重建非 `frame:` iframe（`assets/web/index.html`）；后台 Turn 与历史不丢，但需为 composer 未发送草稿和滚动位置增加轻量持久化。
   - **同屏双对话 / Side Chat**：扩展 `conversation` 支持读取 `block.content.props` 绑定指定会话或 `@ewe` 旁路视图，解除单一全局 `active_conversation_id` 限制。
@@ -186,9 +186,9 @@ Anthropic Claude Managed Agents 的 [Dreams](https://platform.claude.com/docs/en
 - [x] **T4（P3 恢复闭环）**：已在 `host_events::TASKS_CHANGED`（Web / Desktop 壳层）与 `defaults/mods/conversation/` 打通 `TaskCheckpoint` / `UnknownOutcome` / `WaitingUpgrade` 人工确认与新 Turn 续接入口，在 `src/bootstrap.rs` 增加活跃 Turn 期间拒绝热更 Worker 的门控，并在 `tests/worker_lifecycle.rs` 跑通“落盘检查点 → 结束当前 Turn → 管理入口升级 → 核对版本续接”与中断 `UnknownOutcome` 真实进程回归。
 
 ### 下一阶段（P4 工作台与高阶自进化体验）
-- [ ] **T5（工作台布局 V1）**：新增 `defaults/layouts/studio.json`（默认展开右栏 + `stack` 承载 DevTools 观测/预览/任务状态），并在 `palette` / `keys.json` / `sidebar` 提供 `main ↔ studio` 切换入口。
-- [ ] **T6（确认效率与切换体验）**：为 `conversation` 增加结构化决策卡片渲染（对接 `@ewe` 评估协议）与切布局草稿保留；打通 `worktree + _dev-preview` 临时预览链接回报。
-- [ ] **T7（轻量自省与记忆）**：记录 `ewe_dev_*` / MCP 工具调用失败摘要供 `@ewe` 定期减熵；实现项目级结构化 Memory（≤150 条、`slug/kind/line/body/source`、两级索引与原子 CRUD）。
+- [x] **T5（工作台布局 V1）**：新增 `defaults/layouts/studio.json`（默认展开 380px 右栏 `stack`，承载 `frame/devtools`、`tasks`、`toolbox` 三个可切页签，并修复 Web 端 `stack` 定宽渲染）、新增 `defaults/mods/tasks/`（独立检查点审计/续接/忽略面板）、`ShellEngine` 新增 `layout.toggle_between` 命令，并在 `palette` / `keys.json`（`mod+shift+l`） / `navigator` 提供 `main ↔ studio` 切换入口。
+- [x] **T6（确认效率与切换体验）**：为 `conversation` 增加按会话持久化草稿（复用 `v1.storage.*`，切 `main ↔ studio` 布局与切会话自动保留）、增加结构化决策卡片渲染（`defaults/mods/conversation/decision-card.tsx` 解析 ```` ```ewe-decision ```` 并支持点选/确认发送/填入草稿与本机 `previewUrl` 链接卡片，同步更新 `.agents/bots/ewe.md`）；在 `ewe-devtools` / `ewe dev` / `ewe dev mcp` 打通 `dev.preview.open` 的可复用 10 分钟 `previewUrl` 与 `dev.preview.worktree`（`ewe_dev_worktree_preview`）临时隔离预览链接回报。
+- [x] **T7（轻量自省与记忆）**：已在 `ewe-devtools` 统一分发层实现 `TelemetryStore`（滚动保留最近 200 条失败样本 + 按 method/errorKind 聚合耗时与计数）并暴露 `dev.telemetry.summary` / `ewe dev telemetry` / `ewe_dev_telemetry`；在 `ewe-core::memory` 实现三层作用域（`global` / `ewe` / `<project_id>`）结构化 Memory（每作用域 ≤150 条、`slug/kind/line/body/source`、原子批 CRUD、按对话类型自动组合注入非空 L1 Prompt 索引、`v1.memory.*` 宿主方法与 `ewe memory --scope` CLI）及 Dreaming 重写式候选存储（`candidate.json` 独立落盘、diff 对比与人工确认 apply/discard）；在 Studio 右栏新增 `defaults/mods/memory/` 面板支持作用域切换（内置 `Global` 与 `ewe (Studio)` + 项目列表）、筛选、编辑与候选 diff 审批，并同步更新 `.agents/bots/ewe.md`。
 - [ ] **T8（并行协作原语）**：按需扩展 `conversation` 多实例 `props` 绑定以支持 Side Chat（汇总回注 / 丢弃），并在会话/调度层引入不唤醒 Turn 的被动 Note 与多模型分层路由。
 
 ---

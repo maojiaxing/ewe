@@ -829,4 +829,18 @@ mod tests {
         doc.name = "my_custom-layout2".to_string();
         doc.validate().unwrap();
     }
+
+    #[test]
+    fn default_studio_layout_parses_and_validates() {
+        let doc: LayoutDocument =
+            serde_json::from_str(include_str!("../../../defaults/layouts/studio.json")).unwrap();
+        assert_eq!(doc.name, "studio");
+        doc.validate().unwrap();
+        assert_eq!(doc.find_node_hidden("toolbox"), Some(false));
+        assert_eq!(doc.find_node_size_px("toolbox"), Some(380.0));
+        assert_eq!(
+            doc.find_stack_active("toolbox").as_deref(),
+            Some("studio-devtools")
+        );
+    }
 }

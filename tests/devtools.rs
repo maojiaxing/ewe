@@ -201,13 +201,13 @@ fn no_host_no_side_effects() {
     }
     for (args, code) in [
         (vec!["dev", "instances"], 0),
-        (vec!["dev", "inspect", "--block", "right-sidebar"], 3),
+        (vec!["dev", "inspect", "--block", "toolbox"], 3),
         (
             vec![
                 "dev",
                 "pair",
                 "--block",
-                "right-sidebar",
+                "toolbox",
                 "--scope",
                 "draft",
             ],
@@ -389,7 +389,7 @@ fn mcp_no_host_no_side_effects() {
         .unwrap();
         writeln!(
             stdin,
-            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"ewe_dev_inspect","arguments":{{"blockId":"right-sidebar"}}}}}}"#
+            r#"{{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{{"name":"ewe_dev_inspect","arguments":{{"blockId":"toolbox"}}}}}}"#
         )
         .unwrap();
     }
@@ -455,7 +455,7 @@ async fn mcp_live_ipc_auth_forwarding_and_error_mapping() {
             "sessionId": "conv-mcp-test",
             "instanceId": INSTANCE,
             "viewId": VIEW,
-            "blockId": "right-sidebar",
+            "blockId": "toolbox",
             "scope": "inspect,draft,preview",
             "token": SECRET,
         }),
@@ -576,7 +576,7 @@ async fn mcp_live_ipc_auth_forwarding_and_error_mapping() {
         .unwrap();
     {
         let mut stdin = no_handle.stdin.take().unwrap();
-        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"blockId":"right-sidebar"}}});
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"blockId":"toolbox"}}});
         let mut line = serde_json::to_vec(&req).unwrap();
         line.push(b'\n');
         stdin.write_all(&line).await.unwrap();
@@ -613,13 +613,13 @@ async fn mcp_live_ipc_auth_forwarding_and_error_mapping() {
         let mut stdin = child.stdin.take().unwrap();
         let reqs = [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ewe_dev_instances","arguments":{}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"blockId":"right-sidebar"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ewe_dev_draft_create","arguments":{"modKey":"session-stats","blockId":"right-sidebar"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"blockId":"toolbox"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"ewe_dev_draft_create","arguments":{"modKey":"session-stats","blockId":"toolbox"}}}),
             json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"ewe_dev_verify_run","arguments":{"previewId":"p1"}}}),
             json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"ewe_dev_screenshot","arguments":{"previewId":"p1"}}}),
             json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"ewe_dev_check","arguments":{"draftId":"d42","operationId":"op-check-1"}}}),
             json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"ewe_dev_artifact_read","arguments":{"artifactId":"art-01ARZ3NDEKTSV4RRFFQ69G5FAV","offset":0,"limit":1024}}}),
-            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"viewId":"01ARZ3NDEKTSV4RRFFQ69G5FAY","blockId":"right-sidebar"}}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"ewe_dev_inspect","arguments":{"viewId":"01ARZ3NDEKTSV4RRFFQ69G5FAY","blockId":"toolbox"}}}),
         ];
         for req in reqs {
             let mut line = serde_json::to_vec(&req).unwrap();
@@ -653,7 +653,7 @@ async fn mcp_live_ipc_auth_forwarding_and_error_mapping() {
 
     // 2. inspect (authenticated via dev.auth)
     assert_eq!(replies[1]["result"]["isError"], false);
-    assert_eq!(body(1)["blockId"], "right-sidebar");
+    assert_eq!(body(1)["blockId"], "toolbox");
 
     // 3. draft create auto-generates operationId and echoes it
     assert_eq!(replies[2]["result"]["isError"], false);

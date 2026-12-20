@@ -95,7 +95,7 @@
 ### 4.2 授权办法
 
 - 本地端点先校验 OS 对端身份。**同一 OS 账户不等于同一 Agent 会话。** 用户通过可信入口选择目标、槽位、会话和操作范围。绑定 `instanceId + viewId + grantId + scope + expiry`，每次操作复核并支持即时撤销。实例 ID、草稿 ID 和 CLI 自报的会话名均不是凭据。
-- 首版人类交互采用本机配对：`ewe dev pair --block right-sidebar --scope inspect,draft,preview` 向指定目标申请权限，双方显示同一短校验码、宿主展示请求范围，用户在可信入口确认；短码仅用于比对。宿主确认后在受保护连接上发放短期凭据，CLI 存入当前用户私有运行目录（文件仅所有者读写），不进入发现记录。后续连接用 `dev.auth` 认证，默认 30 分钟过期；`ewe dev unpair` 或宿主侧撤销会使关联预览关闭、连接失效。未配对只接受发现、握手、配对申请和认证，对配对申请限频。
+- 首版人类交互采用本机配对：`ewe dev pair --block toolbox --scope inspect,draft,preview` 向指定目标申请权限，双方显示同一短校验码、宿主展示请求范围，用户在可信入口确认；短码仅用于比对。宿主确认后在受保护连接上发放短期凭据，CLI 存入当前用户私有运行目录（文件仅所有者读写），不进入发现记录。后续连接用 `dev.auth` 认证，默认 30 分钟过期；`ewe dev unpair` 或宿主侧撤销会使关联预览关闭、连接失效。未配对只接受发现、握手、配对申请和认证，对配对申请限频。
 - Agent 自动调用优先由已授权的执行方代理本地请求，或通过仅该开发会话可用的受限句柄传递短期授权。不得将人类 CLI 的授权文件共享给 Agent。不要把令牌写入仓库、会话文本、URL、进程参数或日志。
 - 若 ACP 后端不能隔离草稿写入或安全传递授权，只开放手动调用和补丁导出；不能仅靠设置 `cwd`、隐藏路径或 Skill 指令声称隔离。同账户拥有任意 Shell 权限的程序不在纯 IPC 权限可防护的范围内。
 - 范围按操作划分：`inspect`（脱敏结构）、`draft`（本次草稿）、`preview`（固定夹具与受限交互）、`capture`（指定预览裁剪）。正式启用、扩权和回退由用户在受信任的宿主界面单独确认，**没有面向 Agent 的批准命令**。
@@ -162,7 +162,7 @@
 
 ```json
 {
-  "viewId":"web-1","blockId":"right-sidebar","modKey":"session-stats",
+  "viewId":"web-1","blockId":"toolbox","modKey":"session-stats",
   "sourceRevision":"r15","builtRevision":"r14",
   "instance":{"modInstanceId":"slot-4","loadId":"l3","mountedRevision":"r14","state":"mounted","visible":true},
   "latestAttempt":{"revision":"r15","phase":"bundle","status":"failed","diagnosticId":104}
@@ -350,9 +350,9 @@ macOS 为候选创建独立 `AppView`、受限 `HostChannel`、临时存储和�
 
 ```bash
 ewe dev instances --json
-ewe dev inspect --block right-sidebar --json
+ewe dev inspect --block toolbox --json
 ewe dev capabilities --json
-ewe dev draft create --mod session-stats --block right-sidebar --json
+ewe dev draft create --mod session-stats --block toolbox --json
 # Agent 仅写返回的 work 目录，使用 SDK 和 testID 实现会话计数。
 ewe dev check --draft d42 --json
 ewe dev preview open --draft d42 --revision r15 --json
@@ -361,7 +361,7 @@ ewe dev verify --preview p7 --json
 # 若失败，检查诊断，编辑草稿；重新 check 后使用新的 revision 和 previewId。
 ewe dev diagnostics --mod session-stats --json
 # 若通过，用户在可信外壳中保留并切换。Agent 只复核结果。
-ewe dev inspect --block right-sidebar --json
+ewe dev inspect --block toolbox --json
 ```
 
 用户选择丢弃时执行 `ewe dev draft discard --draft d42`。只有正式实例复核成功才能说“已上线”；此前应分别报告“已构建”“已预览”“待人工确认”。

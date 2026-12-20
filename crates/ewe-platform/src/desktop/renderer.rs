@@ -1244,7 +1244,7 @@ mod tests {
             DevSessionPromptContext {
                 instance_id: "inst-1".into(),
                 view_id: "view-1".into(),
-                block_id: "right-sidebar".into(),
+                block_id: "toolbox".into(),
                 scope: "inspect,draft".into(),
                 sdk_path: root.join("ewe.d.ts"),
                 skill_path: root.join("SKILL.md"),
@@ -1256,7 +1256,7 @@ mod tests {
             .active_agent_grant
             .expect("should surface active agent grant in desktop approval bar");
         assert_eq!(grant.session_id, active_id);
-        assert_eq!(grant.block_id, "right-sidebar");
+        assert_eq!(grant.block_id, "toolbox");
         assert_eq!(grant.scope, "inspect,draft");
 
         let _ = fs::remove_dir_all(&root);

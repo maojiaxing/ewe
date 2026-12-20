@@ -2259,6 +2259,7 @@ pub struct AgentModule {
     snapshots: Arc<Mutex<LiveSnapshotStore>>,
     bridge: Option<Arc<dyn Bridge>>,
     active_streams: ActiveStreamMap,
+    memory: Option<Arc<crate::memory::MemoryStore>>,
     on_changed: Arc<dyn Fn() + Send + Sync>,
 }
 
@@ -2298,8 +2299,14 @@ impl AgentModule {
             snapshots,
             bridge,
             active_streams,
+            memory: None,
             on_changed,
         }
+    }
+
+    pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryStore>) -> Self {
+        self.memory = Some(memory);
+        self
     }
 }
 
@@ -2551,6 +2558,7 @@ impl HostModule for AgentModule {
             let snapshots = Arc::clone(&self.snapshots);
             let bridge = self.bridge.clone();
             let active_streams = Arc::clone(&self.active_streams);
+            let memory = self.memory.clone();
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
                 method_name,
@@ -2561,6 +2569,7 @@ impl HostModule for AgentModule {
                     let snapshots = Arc::clone(&snapshots);
                     let bridge = bridge.clone();
                     let active_streams = Arc::clone(&active_streams);
+                    let memory = memory.clone();
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let text = payload["text"]
@@ -2842,7 +2851,7 @@ impl HostModule for AgentModule {
                                 conv.backend_session_id.clone().unwrap()
                             };
 
-                            // 3) 装配 Project 指令、Bot 提示词、已授权开发会话索引并调用标准 agent.turn_start
+                            // 3) 装配 Project 指令、项目级 Memory L1 索引、Bot 提示词、已授权开发会话索引并调用标准 agent.turn_start
                             let mut prompt_sections = Vec::new();
                             if let Some(ref p) = project {
                                 if !p.instructions.trim().is_empty() {
@@ -2852,6 +2861,17 @@ impl HostModule for AgentModule {
                                         p.instructions.trim()
                                     ));
                                 }
+                            }
+                            let bound_project_id =
+                                project_id.as_deref().or(conv.project_id.as_deref());
+                            let is_ewe_bot = bot
+                                .as_ref()
+                                .is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"));
+                            if let Some(mem) = memory.as_ref()
+                                && let Some(index_block) =
+                                    mem.format_prompt_index_for_scopes(bound_project_id, is_ewe_bot)
+                            {
+                                prompt_sections.push(index_block);
                             }
                             if let Some(ref b) = bot {
                                 if !b.system_prompt.trim().is_empty() {
@@ -4303,7 +4323,7 @@ mod tests {
             DevSessionPromptContext {
                 instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
                 view_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
-                block_id: "right-sidebar".into(),
+                block_id: "toolbox".into(),
                 scope: "inspect,draft,preview".into(),
                 sdk_path: PathBuf::from("/tmp/ewe/ewe.d.ts"),
                 skill_path: PathBuf::from("/tmp/ewe/skills/mod-evolution/SKILL.md"),
@@ -4759,7 +4779,7 @@ mod tests {
         let ctx = DevSessionPromptContext {
             instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
             view_id: "01ARZ3NDEKTSV4RRFFQ69G5FAW".into(),
-            block_id: "right-sidebar".into(),
+            block_id: "toolbox".into(),
             scope: "inspect,draft,preview".into(),
             sdk_path: PathBuf::from("/tmp/ewe.d.ts"),
             skill_path: PathBuf::from("/tmp/SKILL.md"),
@@ -4773,6 +4793,199 @@ mod tests {
             spec["env"]["EWE_DEV_AGENT_HANDLE"],
             "/run/user/1000/ewe/agent-secret-42.handle"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn memory_index_injects_layered_scopes_for_plain_project_and_ewe_sessions() {
+        struct CaptureBridge {
+            prompts: Arc<Mutex<Vec<String>>>,
+        }
+        impl Bridge for CaptureBridge {
+            fn name(&self) -> &'static str {
+                "capture"
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                let prompts = Arc::clone(&self.prompts);
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "items": [{ "profile_id": "pi", "available": true, "auth_status": "ready" }]
+                        })),
+                        "agent.session_open" => Ok(json!({ "session_id": "s1" })),
+                        "agent.turn_start" => {
+                            if let Some(txt) = params["prompt"][0]["text"].as_str() {
+                                prompts.lock().unwrap().push(txt.to_string());
+                            }
+                            Ok(json!({ "turn_id": "t1" }))
+                        }
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                let (tx, rx) = tokio::sync::broadcast::channel(4);
+                drop(tx);
+                rx
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async move { Ok(json!({})) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-agent-mem-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let memory = Arc::new(crate::memory::MemoryStore::new(&dir));
+        memory
+            .apply_batch(
+                crate::memory::MEMORY_SCOPE_GLOBAL,
+                vec![crate::memory::MemoryOp::Add {
+                    slug: "reply-concise-zh".into(),
+                    kind: crate::memory::MemoryKind::Fact,
+                    line: "Prefer concise Chinese replies".into(),
+                    body: "Details".into(),
+                    source: None,
+                }],
+            )
+            .unwrap();
+        memory
+            .apply_batch(
+                crate::memory::MEMORY_SCOPE_EWE,
+                vec![crate::memory::MemoryOp::Add {
+                    slug: "studio-right-stack".into(),
+                    kind: crate::memory::MemoryKind::Decision,
+                    line: "Keep Studio right stack at 380px".into(),
+                    body: "Details".into(),
+                    source: None,
+                }],
+            )
+            .unwrap();
+        memory
+            .apply_batch(
+                "proj-alpha",
+                vec![crate::memory::MemoryOp::Add {
+                    slug: "prefer-small-diffs".into(),
+                    kind: crate::memory::MemoryKind::Decision,
+                    line: "Keep diffs minimal".into(),
+                    body: "Details".into(),
+                    source: None,
+                }],
+            )
+            .unwrap();
+
+        let prompts = Arc::new(Mutex::new(Vec::new()));
+        let bridge: Arc<dyn Bridge> = Arc::new(CaptureBridge {
+            prompts: Arc::clone(&prompts),
+        });
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            bots,
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        )
+        .with_memory(memory);
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        // 1) 普通对话：仅注入 global
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c-plain", "text": "hello" }),
+            )
+            .await
+            .unwrap();
+        // 2) 项目对话：注入 global + proj-alpha
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c-proj", "projectId": "proj-alpha", "text": "hello" }),
+            )
+            .await
+            .unwrap();
+        // 3) @ewe 对话：注入 global + ewe
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c-ewe", "botTag": "@ewe", "text": "hello" }),
+            )
+            .await
+            .unwrap();
+        // 4) @ewe + projectId="ewe"：去重，ewe 只注入一次
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "c-ewe-dedup", "botTag": "@ewe", "projectId": "ewe", "text": "hello" }),
+            )
+            .await
+            .unwrap();
+
+        let captured = prompts.lock().unwrap().clone();
+        assert_eq!(captured.len(), 4);
+
+        assert!(captured[0].contains("[Global Memory Index (1/150)"));
+        assert!(!captured[0].contains("[ewe Studio Memory Index"));
+        assert!(!captured[0].contains("[Project Memory Index"));
+
+        assert!(captured[1].contains("[Global Memory Index (1/150)"));
+        assert!(!captured[1].contains("[ewe Studio Memory Index"));
+        assert!(captured[1].contains("[Project Memory Index: proj-alpha (1/150)"));
+        assert!(captured[1].contains("prefer-small-diffs [decision] — Keep diffs minimal"));
+
+        assert!(captured[2].contains("[Global Memory Index (1/150)"));
+        assert!(captured[2].contains("[ewe Studio Memory Index (1/150)"));
+        assert!(captured[2].contains("studio-right-stack [decision] — Keep Studio right stack at 380px"));
+        assert!(!captured[2].contains("proj-alpha"));
+
+        assert_eq!(captured[3].matches("[ewe Studio Memory Index").count(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

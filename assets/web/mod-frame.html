@@ -502,7 +502,7 @@
             if (e.shiftKey) parts.push("shift");
             parts.push(key);
             const chord = parts.join("+");
-            if (["mod+k", "mod+b", "mod+,", "mod+shift+p"].includes(chord)) {
+            if (["mod+k", "mod+b", "mod+,", "mod+shift+p", "mod+shift+l"].includes(chord)) {
               e.preventDefault();
               parent.postMessage({ type: "nsh:host:keydown", chord, key: e.key, code: e.code }, "*");
             }

@@ -1,17 +1,18 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
 import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
 import { Button, Icon, type IconName, Input, View } from "ewe/ui";
-import { SessionRail, type SidebarProjectItem } from "./session-rail";
+import { SessionRail, type NavigatorProjectItem } from "./session-rail";
 
 type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
 
-function SidebarMod() {
+function NavigatorMod() {
   const colors = theme();
   const mode = signal<"chat" | "code">("chat");
   const activeNav = signal<NavSection>("chat");
+  const activeLayout = signal<string>("main");
   const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
-  const projects = signal<SidebarProjectItem[]>([]);
+  const projects = signal<NavigatorProjectItem[]>([]);
   const newProjectName = signal("");
 
   const run = (name: string, args: Record<string, unknown> = {}) =>
@@ -33,12 +34,23 @@ function SidebarMod() {
       applyAgentState(state);
     } catch {}
     try {
-      const list = await host.call<SidebarProjectItem[]>("v1.projects.list", {});
+      const shellState = await host.call<any>("v1.state.get", {});
+      if (typeof shellState?.active_layout === "string") {
+        activeLayout.set(shellState.active_layout);
+      }
+    } catch {}
+    try {
+      const list = await host.call<NavigatorProjectItem[]>("v1.projects.list", {});
       if (Array.isArray(list)) projects.set(list);
     } catch {}
   };
 
   agent.onChange(applyAgentState);
+  host.on("v1.state.changed", (s: any) => {
+    if (typeof s?.active_layout === "string") {
+      activeLayout.set(s.active_layout);
+    }
+  });
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
@@ -136,7 +148,7 @@ function SidebarMod() {
           </Button>
           <Button
             variant="icon"
-            onPress={() => run("layout.toggle", { id: "sidebar" })}
+            onPress={() => run("layout.toggle", { id: "navigator" })}
           >
             <Icon name="sidebar" size={16} color={colors.muted} />
           </Button>
@@ -256,6 +268,54 @@ function SidebarMod() {
         />
       </Scroll>
 
+      {/* Layout switcher (Main / Studio) */}
+      <View
+        testID="navigator-layout-switcher"
+        class="px-2.5 py-2 border-t"
+        style={{ borderColor: colors.border }}
+      >
+        <View
+          class="flex-row items-center rounded-lg p-0.5 border gap-0.5"
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+          }}
+        >
+          <Button
+            variant="ghost"
+            testID="navigator-layout-main"
+            class="flex-1 h-6 rounded-md flex-row items-center justify-center"
+            style={{
+              backgroundColor: activeLayout() === "main" ? colors.popover : "transparent",
+            }}
+            onPress={() => run("layout.switch", { name: "main" })}
+          >
+            <Text
+              class="text-xs font-medium"
+              style={{ color: activeLayout() === "main" ? colors.foreground : colors.muted }}
+            >
+              Main
+            </Text>
+          </Button>
+          <Button
+            variant="ghost"
+            testID="navigator-layout-studio"
+            class="flex-1 h-6 rounded-md flex-row items-center justify-center"
+            style={{
+              backgroundColor: activeLayout() === "studio" ? colors.popover : "transparent",
+            }}
+            onPress={() => run("layout.switch", { name: "studio" })}
+          >
+            <Text
+              class="text-xs font-medium"
+              style={{ color: activeLayout() === "studio" ? colors.foreground : colors.muted }}
+            >
+              Studio
+            </Text>
+          </Button>
+        </View>
+      </View>
+
       {/* Bottom account / settings footer */}
       <View
         class="flex-row items-center justify-between px-2.5 py-2 border-t gap-1"
@@ -293,4 +353,4 @@ function SidebarMod() {
   );
 }
 
-mount(SidebarMod);
+mount(NavigatorMod);

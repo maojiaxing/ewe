@@ -1,0 +1,106 @@
+{
+  "name": "studio",
+  "title": "ewe · Studio",
+  "options": {
+    "compactNavigator": {
+      "kind": "switch",
+      "label": "紧凑导航栏",
+      "default": false,
+      "set": {
+        "navigator": {
+          "size": { "px": 200 }
+        }
+      }
+    }
+  },
+  "root": {
+    "type": "row",
+    "id": "root-row",
+    "background": "background",
+    "children": [
+      {
+        "type": "block",
+        "id": "navigator",
+        "size": { "px": 250 },
+        "hidden": false,
+        "background": "chrome",
+        "content": {
+          "mod": "navigator",
+          "props": {}
+        }
+      },
+      {
+        "type": "block",
+        "id": "conversation",
+        "flex": 1,
+        "background": "background",
+        "content": {
+          "mod": "conversation",
+          "props": {}
+        }
+      },
+      {
+        "type": "stack",
+        "id": "toolbox",
+        "size": { "px": 380 },
+        "hidden": false,
+        "background": "chrome",
+        "active": "studio-devtools",
+        "children": [
+          {
+            "type": "block",
+            "id": "studio-devtools",
+            "flex": 1,
+            "background": "chrome",
+            "content": {
+              "mod": "frame/devtools",
+              "props": {
+                "embedded": true,
+                "stackId": "toolbox"
+              }
+            }
+          },
+          {
+            "type": "block",
+            "id": "studio-tasks",
+            "flex": 1,
+            "background": "chrome",
+            "content": {
+              "mod": "tasks",
+              "props": {
+                "embedded": true,
+                "stackId": "toolbox"
+              }
+            }
+          },
+          {
+            "type": "block",
+            "id": "studio-memory",
+            "flex": 1,
+            "background": "chrome",
+            "content": {
+              "mod": "memory",
+              "props": {
+                "embedded": true,
+                "stackId": "toolbox"
+              }
+            }
+          },
+          {
+            "type": "block",
+            "id": "studio-toolbox",
+            "flex": 1,
+            "background": "chrome",
+            "content": {
+              "mod": "toolbox",
+              "props": {
+                "embedded": true,
+                "stackId": "toolbox"
+              }
+            }
+          }
+        ]
+      }
+    ]
+  }
+}

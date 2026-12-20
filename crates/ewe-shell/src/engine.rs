@@ -33,8 +33,8 @@ pub struct ShellStateSnapshot {
     pub available_frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
     pub focused_pane_id: Option<String>,
-    pub sidebar_hidden: bool,
-    pub right_sidebar_hidden: bool,
+    pub navigator_hidden: bool,
+    pub toolbox_hidden: bool,
     pub layout_options: HashMap<String, Value>,
     pub has_click_state: bool,
     pub last_error: Option<String>,
@@ -381,13 +381,13 @@ impl ShellEngine {
             .get(&self.active_layout_name)
             .map(|c| !c.is_empty())
             .unwrap_or(false);
-        let sidebar_hidden = self
+        let navigator_hidden = self
             .effective_layout()
-            .find_node_hidden("sidebar")
+            .find_node_hidden("navigator")
             .unwrap_or(false);
-        let right_sidebar_hidden = self
+        let toolbox_hidden = self
             .effective_layout()
-            .find_node_hidden("right-sidebar")
+            .find_node_hidden("toolbox")
             .unwrap_or(true);
         ShellStateSnapshot {
             active_layout: self.active_layout_name.clone(),
@@ -398,8 +398,8 @@ impl ShellEngine {
             available_frame_screens: self.frame_screens.clone(),
             active_frame_screen: self.active_frame_screen.clone(),
             focused_pane_id: self.focused_pane_id.clone(),
-            sidebar_hidden,
-            right_sidebar_hidden,
+            navigator_hidden,
+            toolbox_hidden,
             layout_options: self.active_option_values(),
             has_click_state,
             last_error: self.last_error.clone(),
@@ -501,6 +501,31 @@ impl ShellEngine {
                     bail!("未知布局: {name}");
                 }
                 self.active_layout_name = name.to_string();
+                self.last_error = None;
+                Ok(json!(self.snapshot()))
+            }
+            "layout.toggle_between" => {
+                let layouts: Vec<&str> = cmd
+                    .args
+                    .get("layouts")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|v| v.as_str()).collect())
+                    .unwrap_or_default();
+                if layouts.len() < 2 {
+                    bail!("args.layouts 至少需要两个布局名称");
+                }
+                let target = if let Some(idx) = layouts
+                    .iter()
+                    .position(|name| *name == self.active_layout_name)
+                {
+                    layouts[(idx + 1) % layouts.len()]
+                } else {
+                    layouts[0]
+                };
+                if !self.layouts.contains_key(target) {
+                    bail!("未知布局: {target}");
+                }
+                self.active_layout_name = target.to_string();
                 self.last_error = None;
                 Ok(json!(self.snapshot()))
             }
@@ -744,7 +769,7 @@ mod tests {
         assert_eq!(initial.name, "night");
         assert!(initial.is_dark);
         assert_eq!(initial.tokens.accent, "#d97757");
-        assert!(!engine.snapshot().sidebar_hidden);
+        assert!(!engine.snapshot().navigator_hidden);
 
         // 切换到 light 主题，交互状态应持久化到 state_dir/layouts/main.json，而非 config_dir
         engine
@@ -760,22 +785,22 @@ mod tests {
         assert!(state_dir.join("layouts").join("main.json").is_file());
         assert!(!config_dir.join("layouts").join(".state").exists());
 
-        // 折叠侧边栏应反映到 snapshot.sidebar_hidden / right_sidebar_hidden
-        assert!(engine.snapshot().right_sidebar_hidden);
+        // 折叠左右栏应反映到 snapshot.navigator_hidden / toolbox_hidden
+        assert!(engine.snapshot().toolbox_hidden);
         engine
             .dispatch_command(CommandInvocation {
                 name: "layout.toggle".into(),
-                args: json!({ "id": "sidebar" }),
+                args: json!({ "id": "navigator" }),
             })
             .unwrap();
-        assert!(engine.snapshot().sidebar_hidden);
+        assert!(engine.snapshot().navigator_hidden);
         engine
             .dispatch_command(CommandInvocation {
                 name: "layout.toggle".into(),
-                args: json!({ "id": "right-sidebar" }),
+                args: json!({ "id": "toolbox" }),
             })
             .unwrap();
-        assert!(!engine.snapshot().right_sidebar_hidden);
+        assert!(!engine.snapshot().toolbox_hidden);
 
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&state_dir);
@@ -800,31 +825,31 @@ mod tests {
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let mut engine =
             ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
-        assert_eq!(engine.effective_layout().find_node_size_px("sidebar"), Some(250.0));
+        assert_eq!(engine.effective_layout().find_node_size_px("navigator"), Some(250.0));
         assert_eq!(
-            engine.effective_layout().find_node_size_px("right-sidebar"),
+            engine.effective_layout().find_node_size_px("toolbox"),
             Some(280.0)
         );
 
-        // 合法调整 sidebar 与 right-sidebar，小于 80px 时应钳位到 80px
+        // 合法调整 navigator 与 toolbox，小于 80px 时应钳位到 80px
         let r1 = engine
             .dispatch_command(CommandInvocation {
                 name: "layout.resize".into(),
-                args: json!({ "id": "sidebar", "px": 320.0 }),
+                args: json!({ "id": "navigator", "px": 320.0 }),
             })
             .unwrap();
         assert_eq!(r1["px"], json!(320.0));
         let r2 = engine
             .dispatch_command(CommandInvocation {
                 name: "layout.resize".into(),
-                args: json!({ "id": "right-sidebar", "px": 40.0 }),
+                args: json!({ "id": "toolbox", "px": 40.0 }),
             })
             .unwrap();
         assert_eq!(r2["px"], json!(80.0));
 
-        assert_eq!(engine.effective_layout().find_node_size_px("sidebar"), Some(320.0));
+        assert_eq!(engine.effective_layout().find_node_size_px("navigator"), Some(320.0));
         assert_eq!(
-            engine.effective_layout().find_node_size_px("right-sidebar"),
+            engine.effective_layout().find_node_size_px("toolbox"),
             Some(80.0)
         );
 
@@ -843,12 +868,91 @@ mod tests {
         let reloaded =
             ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots2).unwrap();
         assert_eq!(
-            reloaded.effective_layout().find_node_size_px("sidebar"),
+            reloaded.effective_layout().find_node_size_px("navigator"),
             Some(320.0)
         );
         assert_eq!(
-            reloaded.effective_layout().find_node_size_px("right-sidebar"),
+            reloaded.effective_layout().find_node_size_px("toolbox"),
             Some(80.0)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn layout_toggle_between_switches_main_and_studio_with_independent_stack_state() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-shell-studio-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = base.join("config");
+        let state_dir = base.join("state");
+        let frame_dir = base.join("frame");
+        let defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        crate::paths::seed_config_from_defaults(&defaults, &config_dir).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let mut engine =
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
+
+        assert_eq!(engine.snapshot().active_layout, "main");
+        assert!(engine.snapshot().toolbox_hidden);
+
+        // 单键往返：main -> studio
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.toggle_between".into(),
+                args: json!({ "layouts": ["main", "studio"] }),
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().active_layout, "studio");
+        assert!(!engine.snapshot().toolbox_hidden);
+        assert_eq!(
+            engine.effective_layout().find_stack_active("toolbox").as_deref(),
+            Some("studio-devtools")
+        );
+
+        // 在 studio 中切换右栏 stack 页签，交互状态应独立持久化
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "stack.select".into(),
+                args: json!({ "stackId": "toolbox", "blockId": "studio-tasks" }),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.effective_layout().find_stack_active("toolbox").as_deref(),
+            Some("studio-tasks")
+        );
+
+        // 再次往返：studio -> main，main 的 toolbox 仍保持隐藏
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "layout.toggle_between".into(),
+                args: json!({ "layouts": ["main", "studio"] }),
+            })
+            .unwrap();
+        assert_eq!(engine.snapshot().active_layout, "main");
+        assert!(engine.snapshot().toolbox_hidden);
+
+        // 少于 2 个布局或未知布局必须报错
+        assert!(
+            engine
+                .dispatch_command(CommandInvocation {
+                    name: "layout.toggle_between".into(),
+                    args: json!({ "layouts": ["main"] }),
+                })
+                .is_err()
+        );
+        assert!(
+            engine
+                .dispatch_command(CommandInvocation {
+                    name: "layout.toggle_between".into(),
+                    args: json!({ "layouts": ["main", "nonexistent"] }),
+                })
+                .is_err()
         );
 
         let _ = fs::remove_dir_all(&base);

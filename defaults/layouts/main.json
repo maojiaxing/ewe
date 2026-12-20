@@ -2,12 +2,12 @@
   "name": "main",
   "title": "ewe",
   "options": {
-    "compactSidebar": {
+    "compactNavigator": {
       "kind": "switch",
-      "label": "紧凑侧边栏",
+      "label": "紧凑导航栏",
       "default": false,
       "set": {
-        "sidebar": {
+        "navigator": {
           "size": { "px": 200 }
         }
       }
@@ -20,12 +20,12 @@
     "children": [
       {
         "type": "block",
-        "id": "sidebar",
+        "id": "navigator",
         "size": { "px": 250 },
         "hidden": false,
         "background": "chrome",
         "content": {
-          "mod": "sidebar",
+          "mod": "navigator",
           "props": {}
         }
       },
@@ -41,12 +41,12 @@
       },
       {
         "type": "block",
-        "id": "right-sidebar",
+        "id": "toolbox",
         "size": { "px": 280 },
         "hidden": true,
         "background": "chrome",
         "content": {
-          "mod": "right-sidebar",
+          "mod": "toolbox",
           "props": {}
         }
       }

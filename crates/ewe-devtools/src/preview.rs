@@ -23,6 +23,7 @@ pub(super) const METHODS: &[&str] = &[
     "dev.preview.open",
     "dev.preview.status",
     "dev.preview.close",
+    "dev.preview.worktree",
     "dev.fixture.apply",
 ];
 
@@ -32,6 +33,7 @@ const MAX_PENDING_UI: usize = 64;
 const VIEW_CHANNEL_CAP: usize = 32;
 const MAX_STANDALONE_TICKETS: usize = 32;
 const STANDALONE_TICKET_TTL: Duration = Duration::from_secs(60);
+const INTERACTIVE_TICKET_TTL: Duration = Duration::from_secs(600);
 
 struct PendingUiRequest {
     view_id: String,
@@ -70,6 +72,7 @@ pub struct StandaloneTicketHandle {
 struct StandaloneTicket {
     payload: StandalonePreviewPayload,
     expires: Instant,
+    reusable: bool,
     html_consumed: bool,
     bundle_consumed: bool,
     state_consumed: bool,
@@ -140,6 +143,9 @@ struct PreviewState {
     fixture_seq: u64,
     theme_mode: String,
     headless: bool,
+    preview_url: Option<String>,
+    interactive_ticket: Option<String>,
+    worktree_path: Option<String>,
     error: Option<String>,
     closed: bool,
 }
@@ -161,6 +167,8 @@ impl PreviewState {
             "fixture": self.fixture,
             "fixtureSeq": self.fixture_seq,
             "theme": self.theme_mode,
+            "previewUrl": self.preview_url,
+            "worktreePath": self.worktree_path,
             "error": self.error,
         })
     }
@@ -642,6 +650,15 @@ impl PreviewHub {
         &self,
         payload: StandalonePreviewPayload,
     ) -> Result<StandaloneTicketHandle, &'static str> {
+        self.issue_standalone_ticket_with_options(payload, false)
+    }
+
+    /// 签发独立预览 Ticket；`reusable = true` 时允许在 10 分钟 TTL 内重复刷新浏览器打开审阅，直到显式撤销或过期。
+    pub fn issue_standalone_ticket_with_options(
+        &self,
+        payload: StandalonePreviewPayload,
+        reusable: bool,
+    ) -> Result<StandaloneTicketHandle, &'static str> {
         let mut raw = [0u8; 24];
         getrandom::fill(&mut raw).map_err(|_| "denied")?;
         let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
@@ -653,11 +670,17 @@ impl PreviewHub {
         }
         let (tx, rx) = oneshot::channel();
         let (cmd_tx, cmd_rx) = mpsc::channel(16);
+        let ttl = if reusable {
+            INTERACTIVE_TICKET_TTL
+        } else {
+            STANDALONE_TICKET_TTL
+        };
         tickets.insert(
             token.clone(),
             StandaloneTicket {
                 payload,
-                expires: now + STANDALONE_TICKET_TTL,
+                expires: now + ttl,
+                reusable,
                 html_consumed: false,
                 bundle_consumed: false,
                 state_consumed: false,
@@ -672,29 +695,33 @@ impl PreviewHub {
         })
     }
 
-    /// 一次性消费 HTML 票据（同一 ticket 只能读取一次 `/__dev/preview.html`）。
+    /// 消费 HTML 票据（一次性票据仅可读一次；`reusable` 审阅票据可在 TTL 内刷新复用）。
     pub fn take_standalone_html(&self, token: &str) -> Option<StandalonePreviewPayload> {
         let now = Instant::now();
         let mut tickets = self.tickets.lock().unwrap();
         tickets.retain(|_, t| !t.is_expired(now));
         let entry = tickets.get_mut(token)?;
-        if entry.html_consumed || entry.is_expired(now) {
+        if (!entry.reusable && entry.html_consumed) || entry.is_expired(now) {
             return None;
         }
-        entry.html_consumed = true;
+        if !entry.reusable {
+            entry.html_consumed = true;
+        }
         Some(entry.payload.clone())
     }
 
-    /// 一次性消费候选 bundle 票据（同一 ticket 只能读取一次 `/__dev/preview.bundle.js`）。
+    /// 消费候选 bundle 票据（一次性票据仅可读一次；`reusable` 审阅票据可在 TTL 内刷新复用）。
     pub fn take_standalone_bundle(&self, token: &str) -> Option<String> {
         let now = Instant::now();
         let mut tickets = self.tickets.lock().unwrap();
         tickets.retain(|_, t| !t.is_expired(now));
         let entry = tickets.get_mut(token)?;
-        if entry.bundle_consumed || entry.is_expired(now) {
+        if (!entry.reusable && entry.bundle_consumed) || entry.is_expired(now) {
             return None;
         }
-        entry.bundle_consumed = true;
+        if !entry.reusable {
+            entry.bundle_consumed = true;
+        }
         Some(entry.payload.js_code.clone())
     }
 
@@ -933,6 +960,9 @@ impl Service {
         method: &str,
         p: &Value,
     ) -> RpcResult {
+        if method == "dev.preview.worktree" {
+            return self.preview_worktree(view, token, p);
+        }
         let expected = match method {
             "dev.preview.open" => &["viewId", "operationId", "draftId", "revision"][..],
             "dev.preview.status" => &["viewId", "previewId"],
@@ -1016,6 +1046,20 @@ impl Service {
         let initial_theme = fixture_theme(true);
         let headless = !self.is_web_view(view);
 
+        let (preview_url, interactive_ticket) = self
+            .issue_interactive_preview_url(
+                &preview_id,
+                &candidate.mod_key,
+                revision,
+                load_id,
+                candidate.declared_caps.clone(),
+                candidate.js_code.clone(),
+                "two-sessions",
+                "theme-dark",
+            )
+            .map(|(url, ticket)| (Some(url), Some(ticket)))
+            .unwrap_or((None, None));
+
         let entry = PreviewState {
             preview_id: preview_id.clone(),
             view_id: view.to_owned(),
@@ -1035,6 +1079,9 @@ impl Service {
             fixture_seq: 1,
             theme_mode: "theme-dark".into(),
             headless,
+            preview_url,
+            interactive_ticket,
+            worktree_path: None,
             error: None,
             closed: false,
         };
@@ -1090,7 +1137,7 @@ impl Service {
 
     fn preview_close(&self, view: &str, p: &Value) -> RpcResult {
         let preview_id = p["previewId"].as_str().ok_or("invalid_params")?;
-        let (revision, headless, snap) = {
+        let (revision, headless, interactive_ticket, snap) = {
             let mut previews = self.previews.previews.lock().unwrap();
             let entry = previews
                 .get_mut(preview_id)
@@ -1099,10 +1146,18 @@ impl Service {
             entry.closed = true;
             entry.state = "closed".into();
             entry.visible = false;
-            let res = (entry.revision.clone(), entry.headless, entry.snapshot());
+            entry.preview_url = None;
+            let ticket = entry.interactive_ticket.take();
+            let res = (entry.revision.clone(), entry.headless, ticket, entry.snapshot());
             PreviewHub::prune_closed_previews(&mut previews);
             res
         };
+        if let Some(ticket) = interactive_ticket {
+            if let Some(worker) = self.preview_worker() {
+                worker.revoke_ticket(&ticket);
+            }
+            self.previews.revoke_standalone_ticket(&ticket);
+        }
         if !headless {
             let _ = self.previews.send_to_view(
                 view,
@@ -1146,6 +1201,180 @@ impl Service {
             "fixtureSeq": seq,
             "sent": true,
         }))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_interactive_preview_url(
+        &self,
+        preview_id: &str,
+        mod_key: &str,
+        revision: &str,
+        load_id: u64,
+        declared_caps: Value,
+        js_code: String,
+        agent_fixture: &str,
+        theme_fixture: &str,
+    ) -> Result<(String, String), &'static str> {
+        if !self.has_web_preview() {
+            return Err("unsupported");
+        }
+        let payload = PreviewHub::build_standalone_payload(
+            preview_id.to_owned(),
+            mod_key.to_owned(),
+            revision.to_owned(),
+            load_id,
+            declared_caps,
+            js_code,
+            agent_fixture,
+            theme_fixture,
+        )?;
+        let (port, handle) = if let Some(addr) = self.web_addr() {
+            if !addr.ip().is_loopback() {
+                return Err("denied");
+            }
+            let handle = self
+                .previews
+                .issue_standalone_ticket_with_options(payload, true)?;
+            (addr.port(), handle)
+        } else if let Some(worker) = self.preview_worker() {
+            let public = self.public.lock().unwrap().clone();
+            worker.issue_ticket_with_options_sync(
+                &self.ctx.cache_dir,
+                public.as_deref(),
+                payload,
+                true,
+            )?
+        } else {
+            return Err("unsupported");
+        };
+        let url = format!(
+            "http://127.0.0.1:{port}/__dev/preview.html?ticket={}",
+            handle.ticket
+        );
+        Ok((url, handle.ticket))
+    }
+
+    /// 编译指定 Git worktree 中的单个默认 Mod（`defaults/mods/<modKey>` 或 `defaults/frame/<screen>`），
+    /// 并通过 `_dev-preview` / loopback Web 签发断网隔离的临时审阅链接 `previewUrl`（10 分钟有效，不触碰生产会话）。
+    fn preview_worktree(&self, view: &str, token: Option<&str>, p: &Value) -> RpcResult {
+        let obj = p.as_object().ok_or("invalid_params")?;
+        let allowed_keys = [
+            "viewId",
+            "worktreePath",
+            "modKey",
+            "fixture",
+            "theme",
+            "operationId",
+        ];
+        if obj.keys().any(|k| !allowed_keys.contains(&k.as_str())) {
+            return Err("invalid_params");
+        }
+        let worktree_raw = obj
+            .get("worktreePath")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid_params")?;
+        let mod_key = obj
+            .get("modKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("invalid_params")?;
+        let agent_fixture = obj
+            .get("fixture")
+            .and_then(Value::as_str)
+            .unwrap_or("two-sessions");
+        let theme_fixture = obj
+            .get("theme")
+            .and_then(Value::as_str)
+            .unwrap_or("theme-dark");
+
+        // 鉴权：需持有效授权令牌（`--dev-defaults` 模式允许 `inspect` 范围触发只读 worktree 预览；用户模式需 `preview` 范围）
+        {
+            let ctl = self.control.lock().unwrap();
+            let grant = ctl.grant(view, token, Instant::now())?;
+            if !self.ctx.dev_defaults && !grant.preview {
+                return Err("denied");
+            }
+        }
+        if !self.obs.lock().unwrap().connected(view) {
+            return Err("target_unavailable");
+        }
+        if !self.is_web_runtime_ready() {
+            return Err("runtime_not_ready");
+        }
+        if !self.has_web_preview() {
+            return Err("unsupported");
+        }
+
+        let worktree_root = resolve_registered_worktree(std::path::Path::new(worktree_raw))
+            .ok_or("denied")?;
+        let mod_dir = resolve_worktree_mod_dir(&worktree_root, mod_key).ok_or("invalid_params")?;
+        let fp = ewe_shell::mods::sync::fingerprint_dir(&mod_dir).map_err(|_| "invalid_params")?;
+        let revision = format!("wt-{}", &fp[..fp.len().min(12)]);
+        let folder_name = mod_key.strip_prefix("frame/").unwrap_or(mod_key);
+        let bundled = tokio::runtime::Handle::current()
+            .block_on(ewe_shell::mods::builder::bundle_mod_dir(
+                folder_name,
+                &mod_dir,
+                1,
+            ))
+            .map_err(|_| "build_failed")?;
+
+        let active_count = self
+            .previews
+            .previews
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|pr| pr.view_id == view && !pr.closed)
+            .count();
+        if active_count >= MAX_PREVIEWS_PER_GRANT {
+            return Err("busy");
+        }
+
+        let preview_id = format!("p-wt-{}", Ulid::new());
+        let load_id = 1u64;
+        let (preview_url, ticket) = self.issue_interactive_preview_url(
+            &preview_id,
+            mod_key,
+            &revision,
+            load_id,
+            json!({ "host": bundled.declared_caps }),
+            bundled.js_code,
+            agent_fixture,
+            theme_fixture,
+        )?;
+
+        let entry = PreviewState {
+            preview_id: preview_id.clone(),
+            view_id: view.to_owned(),
+            draft_id: "worktree".into(),
+            mod_key: mod_key.to_owned(),
+            revision: revision.clone(),
+            load_id,
+            state: "ready".into(),
+            visible: false,
+            width: 380.0,
+            height: 680.0,
+            fixture: agent_fixture.to_owned(),
+            fixture_seq: 1,
+            theme_mode: theme_fixture.to_owned(),
+            headless: true,
+            preview_url: Some(preview_url),
+            interactive_ticket: Some(ticket),
+            worktree_path: Some(worktree_root.to_string_lossy().into_owned()),
+            error: None,
+            closed: false,
+        };
+        let snap = entry.snapshot();
+        self.previews
+            .previews
+            .lock()
+            .unwrap()
+            .insert(preview_id, entry);
+        Ok(snap)
     }
 
     /// 通过独立 `/__dev/preview.html?ticket=...` 与无头 CDP 打开隔离预览页，返回可在同实例推送固定夹具的会话。
@@ -1330,6 +1559,74 @@ impl Drop for HeadlessPreviewSession {
     }
 }
 
+fn validate_safe_segment(seg: &str) -> bool {
+    !seg.is_empty()
+        && seg.len() <= 64
+        && !seg.starts_with('.')
+        && seg
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+}
+
+fn resolve_worktree_mod_dir(
+    worktree_root: &std::path::Path,
+    mod_key: &str,
+) -> Option<std::path::PathBuf> {
+    let dir = if let Some(screen) = mod_key.strip_prefix("frame/") {
+        if !validate_safe_segment(screen) {
+            return None;
+        }
+        worktree_root.join("defaults").join("frame").join(screen)
+    } else {
+        if !validate_safe_segment(mod_key) {
+            return None;
+        }
+        worktree_root.join("defaults").join("mods").join(mod_key)
+    };
+    let meta = std::fs::symlink_metadata(&dir).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return None;
+    }
+    if !dir.join("mod.json").is_file() {
+        return None;
+    }
+    let canon_root = worktree_root.canonicalize().ok()?;
+    let canon_dir = dir.canonicalize().ok()?;
+    if !canon_dir.starts_with(&canon_root) {
+        return None;
+    }
+    Some(canon_dir)
+}
+
+/// 校验传入路径是否为当前 Git 仓库已注册的 worktree（包含主工作树），防止读取仓库外任意目录。
+fn resolve_registered_worktree(candidate: &std::path::Path) -> Option<std::path::PathBuf> {
+    let canon_target = candidate.canonicalize().ok()?;
+    if !canon_target.is_dir() || !canon_target.join("defaults").is_dir() {
+        return None;
+    }
+    let repo_anchor = std::env::current_dir().ok()?;
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&repo_anchor)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    for line in stdout.lines() {
+        if let Some(wt) = line.strip_prefix("worktree ") {
+            if let Ok(canon_wt) = std::path::Path::new(wt.trim()).canonicalize()
+                && canon_wt == canon_target
+            {
+                return Some(canon_target);
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1372,6 +1669,9 @@ mod tests {
                 fixture_seq: 1,
                 theme_mode: "theme-dark".into(),
                 headless: false,
+                preview_url: None,
+                interactive_ticket: None,
+                worktree_path: None,
                 error: None,
                 closed: false,
             },
@@ -1542,5 +1842,45 @@ mod tests {
         assert!(!policy.is_allowed("http://127.0.0.1:8765/ws"));
         assert!(!policy.is_allowed("http://127.0.0.1:8765/index.html"));
         assert!(!policy.is_allowed("https://example.com/script.js"));
+    }
+
+    #[test]
+    fn reusable_interactive_ticket_allows_refresh_until_revoked() {
+        let hub = PreviewHub::default();
+        let payload = PreviewHub::build_standalone_payload(
+            "p-wt-1".into(),
+            "tasks".into(),
+            "wt-123456".into(),
+            1,
+            json!({"host": ["v1.theme.get"]}),
+            "export default function() {}".into(),
+            "two-sessions",
+            "theme-dark",
+        )
+        .unwrap();
+        let handle = hub
+            .issue_standalone_ticket_with_options(payload, true)
+            .unwrap();
+        let ticket = handle.ticket;
+        // 审阅模式支持浏览器刷新多次读取 HTML 与 bundle
+        assert!(hub.take_standalone_html(&ticket).is_some());
+        assert!(hub.take_standalone_html(&ticket).is_some());
+        assert!(hub.take_standalone_bundle(&ticket).is_some());
+        assert!(hub.take_standalone_bundle(&ticket).is_some());
+        hub.revoke_standalone_ticket(&ticket);
+        assert!(hub.take_standalone_html(&ticket).is_none());
+        assert!(hub.take_standalone_bundle(&ticket).is_none());
+    }
+
+    #[test]
+    fn resolve_worktree_mod_dir_rejects_traversal_and_accepts_shipped_mods() {
+        let repo_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        assert!(resolve_worktree_mod_dir(&repo_root, "tasks").is_some());
+        assert!(resolve_worktree_mod_dir(&repo_root, "frame/devtools").is_some());
+        assert!(resolve_worktree_mod_dir(&repo_root, "../Cargo.toml").is_none());
+        assert!(resolve_worktree_mod_dir(&repo_root, "frame/../mods/tasks").is_none());
+        assert!(resolve_worktree_mod_dir(&repo_root, "nonexistent-mod").is_none());
     }
 }

@@ -26,6 +26,7 @@ pub mod topics {
     pub const AGENT_PROFILES: &str = "domain.agent_profiles";
     pub const CONNECTION: &str = "domain.connection";
     pub const TASKS: &str = "domain.tasks";
+    pub const MEMORY: &str = "domain.memory";
 }
 
 #[derive(Debug, Default)]

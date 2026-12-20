@@ -68,6 +68,15 @@ pub mod host_methods {
     pub const TASK_CHECKPOINT_AUDIT: &str = "v1.task.checkpoint.audit";
     pub const TASK_CHECKPOINT_DISMISS: &str = "v1.task.checkpoint.dismiss";
 
+    // T7：项目级结构化 Memory 与 Dreaming 候选整理
+    pub const MEMORY_INDEX: &str = "v1.memory.index";
+    pub const MEMORY_GET: &str = "v1.memory.get";
+    pub const MEMORY_MUTATE: &str = "v1.memory.mutate";
+    pub const MEMORY_CANDIDATE_SAVE: &str = "v1.memory.candidate.save";
+    pub const MEMORY_CANDIDATE_GET: &str = "v1.memory.candidate.get";
+    pub const MEMORY_CANDIDATE_APPLY: &str = "v1.memory.candidate.apply";
+    pub const MEMORY_CANDIDATE_DISCARD: &str = "v1.memory.candidate.discard";
+
     // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
     pub const CLOUD_RPC: &str = "v1.cloud.rpc";
     pub const CLOUD_STREAM_SEND: &str = "v1.cloud.stream.send";
@@ -90,6 +99,7 @@ pub mod host_events {
     pub const PROJECTS_CHANGED: &str = "v1.projects.changed";
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
     pub const TASKS_CHANGED: &str = "v1.tasks.changed";
+    pub const MEMORY_CHANGED: &str = "v1.memory.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
     /// Mod 源码热重载完成通知（Web / Desktop 壳层据此局部重载对应槽位）
@@ -246,6 +256,7 @@ pub fn authorize_snapshot_topic(
         topics::AGENT_PROFILES => Some(host_methods::AGENT_PROFILES_LIST),
         topics::CONNECTION => Some(host_methods::CONNECTION_GET),
         topics::TASKS => Some(host_methods::TASK_CHECKPOINT_LIST),
+        topics::MEMORY => Some(host_methods::MEMORY_INDEX),
         _ => Some(host_methods::STATE_GET),
     };
     if let Some(method) = required

@@ -11,7 +11,7 @@ const runtime = fs.realpathSync(process.env.EWE_TEST_NSH);
 const root = fs.mkdtempSync('/tmp/ewe-dev-');
 const env = { HOME: root, XDG_RUNTIME_DIR: root, PATH: process.env.PATH, RUST_LOG: 'ewe_platform::web=info' };
 const exe = resolve('target/debug/ewe');
-const slot = 'right-sidebar';
+const slot = 'toolbox';
 const defaultsMode = process.argv.includes('--defaults');
 const source = defaultsMode ? `${root}/defaults` : `${root}/.config/ewe`;
 if (defaultsMode) fs.cpSync('defaults', source, { recursive: true });
@@ -104,7 +104,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       const old = inspect().builtRevision;
       fs.writeFileSync(src, good);
       await until(() => { const m = inspect(); return m.builtRevision !== old && m.instance.mountedRevision === m.builtRevision; });
-      const text = page.frameLocator('[data-node-id="right-sidebar"] iframe').getByTestId('session-count');
+      const text = page.frameLocator('[data-node-id="toolbox"] iframe').getByTestId('session-count');
       assert.equal(await text.innerText(), '会话 2');
       fs.writeFileSync(src, 'const broken = <View');
       await until(() => inspect()?.latestAttempt?.status === 'failed');
@@ -134,7 +134,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.equal(dev(...create, '--operation-id','first').draftId, draft.draftId);
     assert.equal(dev(...create.slice(0,-1),'other','--operation-id','first').error.kind,'invalid_params');
     assert.equal(dev(...create.slice(0,-1),'../outside').error.kind, 'invalid_params');
-    assert.equal(dev(...create.slice(0,-1),'sidebar').status,'failed');
+    assert.equal(dev(...create.slice(0,-1),'navigator').status,'failed');
     assert.ok(fs.existsSync(draft.skill) && fs.existsSync(draft.sdk));
     const id = ['--draft',draft.draftId];
     const check = () => dev('check',...id);
@@ -336,7 +336,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.ok(!JSON.stringify(events).includes(draft.workDir));
     assert.deepEqual(production(),before);
     assert.equal(inspect().instance.visible,false);
-    await page.evaluate(() => runCommand('layout.toggle', { id: 'right-sidebar' }));
+    await page.evaluate(() => runCommand('layout.toggle', { id: 'toolbox' }));
     await until(() => inspect()?.instance.visible);
     assert.equal(dev('draft', 'status', ...freshId).status,'stale');
     assert.equal(dev('check', ...freshId).error.kind,'base_changed');
@@ -352,7 +352,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.equal(dev(...create).status, 'failed');
     const initial = inspect();
     assert.equal(initial.instance.mountedRevision, initial.builtRevision);
-    const text = page.frameLocator('[data-node-id="right-sidebar"] iframe').getByTestId('session-count');
+    const text = page.frameLocator('[data-node-id="toolbox"] iframe').getByTestId('session-count');
     await text.waitFor({ state: 'visible', timeout: 10000 });
     assert.equal(await text.innerText(), '会话 2');
     fs.writeFileSync(src, 'const broken = <View SECRET_SENTINEL');

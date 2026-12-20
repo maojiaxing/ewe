@@ -170,13 +170,13 @@ mod tests {
         let mut router = CopyCommandRouter::new();
 
         let v1 = pool
-            .get_or_spawn("right-sidebar", "stats", json!({}), |_, _| Ok("v1"))
+            .get_or_spawn("toolbox", "stats", json!({}), |_, _| Ok("v1"))
             .unwrap();
         assert_eq!(v1.view, "v1");
 
         // 候选失败时必须保留原实例，且不销毁原 copy_id
         let err = pool.replace(
-            "right-sidebar",
+            "toolbox",
             "stats",
             json!({}),
             &mut snaps,
@@ -185,7 +185,7 @@ mod tests {
         );
         assert!(err.is_err());
         let still_v1 = pool
-            .get_or_spawn("right-sidebar", "stats", json!({}), |_, _| Ok("unexpected"))
+            .get_or_spawn("toolbox", "stats", json!({}), |_, _| Ok("unexpected"))
             .unwrap();
         assert_eq!(still_v1.view, "v1");
         assert_eq!(still_v1.copy_id, v1.copy_id);
@@ -193,7 +193,7 @@ mod tests {
         // 候选成功时原子替换并返回旧实例供调用方安全停止
         let (v2, prev) = pool
             .replace(
-                "right-sidebar",
+                "toolbox",
                 "stats",
                 json!({}),
                 &mut snaps,
@@ -205,20 +205,20 @@ mod tests {
         assert_eq!(prev.unwrap().copy_id, v1.copy_id);
 
         // 同槽位切换到不同 Mod（如正式启用/回退）时可通过 get 检测并原子替换
-        assert_eq!(pool.get("right-sidebar").unwrap().mod_name, "stats");
+        assert_eq!(pool.get("toolbox").unwrap().mod_name, "stats");
         let (v3, prev2) = pool
             .replace(
-                "right-sidebar",
-                "right-sidebar",
+                "toolbox",
+                "toolbox",
                 json!({}),
                 &mut snaps,
                 &mut router,
                 |_, _| Ok("placeholder"),
             )
             .unwrap();
-        assert_eq!(v3.mod_name, "right-sidebar");
+        assert_eq!(v3.mod_name, "toolbox");
         assert_eq!(prev2.unwrap().mod_name, "stats");
-        assert_eq!(pool.get("right-sidebar").unwrap().mod_name, "right-sidebar");
+        assert_eq!(pool.get("toolbox").unwrap().mod_name, "toolbox");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

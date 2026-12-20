@@ -913,7 +913,7 @@ impl Service {
         }
         self.ctx.notify_state_changed();
 
-        // 5. 正式窗口复核：等待目标 view 上 right-sidebar 挂载新 Mod 且可见、无运行错误、活动会话未改变
+        // 5. 正式窗口复核：等待目标 view 上 toolbox 挂载新 Mod 且可见、无运行错误、活动会话未改变
         record.stage = ActivationStage::Verifying;
         if write_record_atomic(&self.ctx.state_dir, &record).is_err() {
             return self.fail_and_rollback(&mut record, "recovery_required");

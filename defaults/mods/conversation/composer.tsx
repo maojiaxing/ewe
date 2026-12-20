@@ -57,7 +57,7 @@ export function Composer(props: ComposerProps) {
   };
 
   const applyBotMention = (tag: string) => {
-    s.draft.set(`@${tag} `);
+    s.setDraftText(`@${tag} `);
   };
 
   const folderOptions = () => [
@@ -129,7 +129,7 @@ export function Composer(props: ComposerProps) {
 
   const prependSlash = () => {
     const cur = s.draft();
-    if (!cur.startsWith("/")) s.draft.set(`/${cur}`);
+    if (!cur.startsWith("/")) s.setDraftText(`/${cur}`);
   };
 
   const isAuto = () => s.permissionMode() === "auto";
@@ -248,7 +248,7 @@ export function Composer(props: ComposerProps) {
                 ? "Enter to steer · Ctrl+Enter to queue"
                 : "Type @ for bots · / for commands"
             }
-            onChangeText={(t: string) => s.draft.set(t)}
+            onChangeText={(t: string) => s.setDraftText(t)}
             onSubmit={s.submitMessage}
             class="flex-1 text-sm py-0.5"
             style={{
@@ -319,7 +319,7 @@ export function Composer(props: ComposerProps) {
             submitBehavior="submit"
             value={s.draft()}
             placeholder="How can I help you today? (@bot to mention)"
-            onChangeText={(t: string) => s.draft.set(t)}
+            onChangeText={(t: string) => s.setDraftText(t)}
             onSubmit={s.submitMessage}
             class="w-full text-sm min-h-11"
             style={{

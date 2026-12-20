@@ -45,7 +45,7 @@ pub(crate) const SKILLS: &[(&str, &[u8])] = &[
 pub(crate) fn skill_names() -> Vec<&'static str> {
     SKILLS.iter().map(|(name, _)| *name).collect()
 }
-pub(super) const SLOT: &str = "right-sidebar";
+pub(super) const SLOT: &str = "toolbox";
 pub(super) const METHODS: &[&str] = &[
     "dev.draft.create",
     "dev.draft.status",
@@ -317,11 +317,11 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     ensure!(placeholder.symlink_metadata()?.is_dir() && fs::read_dir(&placeholder)?.count() == 2);
     ensure!(
         read(&placeholder.join("mod.json"), 16384)?
-            == include_bytes!("../../../defaults/mods/right-sidebar/mod.json")
+            == include_bytes!("../../../defaults/mods/toolbox/mod.json")
     );
     ensure!(
         read(&placeholder.join("index.tsx"), 262144)?
-            == include_bytes!("../../../defaults/mods/right-sidebar/index.tsx")
+            == include_bytes!("../../../defaults/mods/toolbox/index.tsx")
     );
     let mut installed = HashSet::from([name.to_owned()]);
     let expected_id = format!("mod.local.{name}");

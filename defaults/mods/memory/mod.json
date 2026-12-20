@@ -1,0 +1,22 @@
+{
+  "id": "mod.local.memory",
+  "name": "Memory",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "capabilities": {
+    "host": [
+      "v1.theme.get",
+      "v1.command.run",
+      "v1.projects.list",
+      "v1.agent.active.get",
+      "v1.agent.send",
+      "v1.memory.index",
+      "v1.memory.get",
+      "v1.memory.mutate",
+      "v1.memory.candidate.get",
+      "v1.memory.candidate.apply",
+      "v1.memory.candidate.discard"
+    ]
+  }
+}

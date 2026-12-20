@@ -59,6 +59,9 @@ fn parse_mcp_target(args: &[String]) -> Option<Result<(Option<&str>, Option<&str
                         | "--block"
                         | "--scope"
                         | "--mod"
+                        | "--worktree"
+                        | "--fixture"
+                        | "--theme"
                         | "--since"
                         | "--test-id"
                         | "--text"
@@ -236,6 +239,15 @@ async fn execute(args: &[String]) -> Result<Value> {
             "--mod" if p["modKey"].is_null() => {
                 p["modKey"] = json!(args.next().ok_or("invalid_params")?)
             }
+            "--worktree" if p["worktreePath"].is_null() => {
+                p["worktreePath"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--fixture" if p["fixture"].is_null() => {
+                p["fixture"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--theme" if p["theme"].is_null() => {
+                p["theme"] = json!(args.next().ok_or("invalid_params")?)
+            }
             "--since" if p["since"].is_null() => {
                 p["since"] = json!(
                     args.next()
@@ -337,6 +349,7 @@ async fn execute(args: &[String]) -> Result<Value> {
         ["layout", "tree"] => ("dev.layout.tree", &["blockId"]),
         ["diagnostics"] => ("dev.diagnostics.list", &["modKey", "since"]),
         ["events"] => ("dev.events.subscribe", &["modKey", "since"]),
+        ["telemetry"] => ("dev.telemetry.summary", &["limit"]),
         ["draft", "create"] if p["blockId"].is_string() && p["modKey"].is_string() => {
             ("dev.draft.create", &["modKey", "blockId", "operationId"])
         }
@@ -354,6 +367,10 @@ async fn execute(args: &[String]) -> Result<Value> {
         ["preview", "close"] if p["previewId"].is_string() => {
             ("dev.preview.close", &["previewId", "operationId"])
         }
+        ["preview", "worktree"] if p["worktreePath"].is_string() && p["modKey"].is_string() => (
+            "dev.preview.worktree",
+            &["worktreePath", "modKey", "fixture", "theme", "operationId"],
+        ),
         ["fixture", "apply"] if p["previewId"].is_string() && p["name"].is_string() => {
             ("dev.fixture.apply", &["previewId", "name", "operationId"])
         }

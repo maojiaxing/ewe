@@ -5,7 +5,7 @@ use crate::{
     headless::cdp,
     inspect_socket as ipc, preview, preview_worker,
     runtime_hooks::{DevContext, ModBuildHook, WebRuntimeHook},
-    verify,
+    telemetry, verify,
 };
 use anyhow::{Result, ensure};
 use ewe_shell::devtools::{Observations, block_path};
@@ -29,6 +29,7 @@ const METHODS: &[&str] = &[
     "dev.mod.inspect",
     "dev.diagnostics.list",
     "dev.events.subscribe",
+    "dev.telemetry.summary",
 ];
 
 pub(crate) struct Grant {
@@ -146,6 +147,7 @@ pub(crate) struct Service {
     pub(crate) preview_worker: Mutex<Option<Arc<preview_worker::PreviewWorkerManager>>>,
     pub(crate) desktop_mods: Mutex<Option<Arc<dyn ModBuildHook>>>,
     pub(crate) control: Mutex<Control>,
+    pub(crate) telemetry: Arc<telemetry::TelemetryStore>,
 }
 
 pub(crate) struct Server {
@@ -408,6 +410,7 @@ impl SharedDevTools {
             },
             "previews": previews,
             "tests": tests,
+            "telemetry": self.service.telemetry.summary(20),
         })
     }
     #[cfg(feature = "test-hooks")]
@@ -537,6 +540,7 @@ fn start_inner(
     let id = obs.lock().unwrap().instance_id().to_owned();
     let (mut listener, endpoint) = ipc::listen(&ipc::runtime_dir(true)?, &id)?;
     let cdp = Arc::new(cdp::CdpManager::default());
+    let telemetry_store = Arc::new(telemetry::TelemetryStore::load_or_new(&ctx.state_dir));
     let service = Arc::new(Service {
         id,
         host_platform,
@@ -553,6 +557,7 @@ fn start_inner(
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: telemetry_store,
     });
     if io::stdin().is_terminal() && io::stderr().is_terminal() {
         let weak = Arc::downgrade(&service);
@@ -693,6 +698,7 @@ impl Service {
             let method = req["method"].as_str().unwrap_or_default();
             ensure!(req["jsonrpc"] == "2.0" && (id.is_string() || id.is_number()) && p.is_object());
             let view = p["viewId"].as_str().unwrap_or_default();
+            let started = Instant::now();
             let result = if method == "dev.hello" {
                 greeted = p["protocol"] == 1 && p["instanceId"] == self.id;
                 if greeted {
@@ -746,7 +752,9 @@ impl Service {
                     .unwrap_or(Err("recovery_required"))
                 }
             } else if preview::METHODS.contains(&method) {
-                if !self.supports_draft_and_preview(view) {
+                if method != "dev.preview.worktree" && !self.supports_draft_and_preview(view) {
+                    Err("unsupported")
+                } else if method == "dev.preview.worktree" && !self.has_web_preview() {
                     Err("unsupported")
                 } else {
                     let service = self.clone();
@@ -795,6 +803,13 @@ impl Service {
                 }
                 self.authorized(method, view, auth.as_deref(), p)
             };
+            let duration_ms = started.elapsed().as_millis() as u64;
+            self.telemetry.record(
+                method,
+                result.is_ok(),
+                result.as_ref().err().copied(),
+                duration_ms,
+            );
             let reply = match result {
                 Ok(data) => json!({"jsonrpc":"2.0","id":id,"result":data}),
                 Err(kind) => {
@@ -887,7 +902,7 @@ impl Service {
                 scope,
                 "inspect,draft" | "inspect,draft,preview" | "inspect,draft,preview,capture"
             )
-            && block == "right-sidebar";
+            && block == "toolbox";
         let preview = draft
             && matches!(
                 scope,
@@ -1038,6 +1053,14 @@ impl Service {
         if !METHODS.contains(&method) {
             return Err("unsupported");
         }
+        if method == "dev.telemetry.summary" {
+            let limit = p
+                .get("limit")
+                .map(|v| v.as_u64().ok_or("invalid_params"))
+                .transpose()?
+                .unwrap_or(30) as usize;
+            return Ok(self.telemetry.summary(limit));
+        }
         if p.get("blockId").is_some_and(|b| b != &block) {
             return Err("denied");
         }
@@ -1145,7 +1168,7 @@ impl Service {
                         "granted": granted,
                         "blockId": block,
                         "scenario": ewe_shell::draft::SCENARIO,
-                        "draftBlock": "right-sidebar",
+                        "draftBlock": "toolbox",
                         "skill": drafts::PRIMARY_SKILL,
                         "skills": drafts::skill_names(),
                         "fixtures": ["two-sessions", "three-sessions", "empty-sessions", "theme-light", "theme-dark"],
@@ -1177,7 +1200,7 @@ impl Service {
                     vec!["capture"]
                 };
                 json!({"platform":"web","methods":([METHODS,drafts::METHODS,preview::METHODS,verify::METHODS,activation::METHODS].concat()),"granted":granted,"blockId":block,
-                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":"right-sidebar","skill":drafts::PRIMARY_SKILL,"skills":drafts::skill_names(),
+                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":"toolbox","skill":drafts::PRIMARY_SKILL,"skills":drafts::skill_names(),
                 "fixtures":["two-sessions","three-sessions","empty-sessions","theme-light","theme-dark"],
                 "sdk":sdk,"registeredHostMethods":ctx.registry.method_names(),"modules":ctx.registry.module_names(),
                 "unsupported":unsupported})
@@ -1294,7 +1317,7 @@ impl Service {
                 scope,
                 "inspect,draft" | "inspect,draft,preview" | "inspect,draft,preview,capture"
             )
-            && block_id == "right-sidebar";
+            && block_id == "toolbox";
         let preview = draft
             && matches!(
                 scope,
@@ -1602,14 +1625,14 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
         let mut o = obs.lock().unwrap();
         o.connect_with_platform("desk-view", "macos");
         o.connect("web-view");
-        let rev = o.source("right-sidebar", "fp-mac");
-        assert!(o.built("right-sidebar", &rev, "0.1.0"));
+        let rev = o.source("toolbox", "fp-mac");
+        assert!(o.built("toolbox", &rev, "0.1.0"));
         o.receive(
             "desk-view",
             Slot::new(
                 "desk-view".into(),
-                "right-sidebar".into(),
-                "right-sidebar".into(),
+                "toolbox".into(),
+                "toolbox".into(),
                 1,
                 Some(rev.clone()),
                 State::Loading,
@@ -1618,7 +1641,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
                 640.0,
             ),
         );
-        assert!(o.confirm_mounted("desk-view", "right-sidebar", "right-sidebar", 1, Some(&rev)));
+        assert!(o.confirm_mounted("desk-view", "toolbox", "toolbox", 1, Some(&rev)));
     }
 
     let svc = Service {
@@ -1640,6 +1663,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
     };
     {
         let mut ctl = svc.control.lock().unwrap();
@@ -1647,7 +1671,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
             "desk-view".into(),
             Grant {
                 token: "tok-desk".into(),
-                block: "right-sidebar".into(),
+                block: "toolbox".into(),
                 preview: false,
                 capture: false,
                 workspace: None,
@@ -1658,7 +1682,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
             "web-view".into(),
             Grant {
                 token: "tok-web".into(),
-                block: "right-sidebar".into(),
+                block: "toolbox".into(),
                 preview: true,
                 capture: false,
                 workspace: Some(Default::default()),
@@ -1949,6 +1973,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
     });
     let workspace = Arc::new(Mutex::new(drafts::Workspace::default()));
     {
@@ -1957,7 +1982,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
             "web-1".into(),
             Grant {
                 token: "tok-no-cap".into(),
-                block: "right-sidebar".into(),
+                block: "toolbox".into(),
                 preview: true,
                 capture: false,
                 workspace: Some(workspace.clone()),
@@ -1971,7 +1996,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
             "web-1",
             Some("tok-no-cap"),
             "dev.draft.create",
-            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"right-sidebar","operationId":"op-create"}),
+            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -2546,6 +2571,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
     });
     let workspace = Arc::new(Mutex::new(drafts::Workspace::default()));
     {
@@ -2554,7 +2580,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             "web-1".into(),
             Grant {
                 token: "tok-a4".into(),
-                block: "right-sidebar".into(),
+                block: "toolbox".into(),
                 preview: true,
                 capture: true,
                 workspace: Some(workspace.clone()),
@@ -2568,7 +2594,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             "web-1",
             Some("tok-a4"),
             "dev.draft.create",
-            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"right-sidebar","operationId":"op-a4-create"}),
+            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-a4-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -2731,12 +2757,13 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
     });
     svc_fb.control.lock().unwrap().grants.insert(
         "web-1".into(),
         Grant {
             token: "tok-fb".into(),
-            block: "right-sidebar".into(),
+            block: "toolbox".into(),
             preview: true,
             capture: false,
             workspace: Some(workspace),
@@ -2892,6 +2919,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::load_or_new(&state_dir)),
     };
 
     // 人类 CLI 授权与 Agent 会话授权共存但互不共享凭据
@@ -2899,7 +2927,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         view_id.clone(),
         Grant {
             token: "human-cli-secret".into(),
-            block: "right-sidebar".into(),
+            block: "toolbox".into(),
             preview: false,
             capture: false,
             workspace: None,
@@ -2910,7 +2938,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         .grant_agent_session(
             "conv-agent-1",
             &view_id,
-            "right-sidebar",
+            "toolbox",
             "inspect,draft,preview",
             Some(&run_dir),
         )
@@ -3054,12 +3082,13 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
         preview_worker: Mutex::new(None),
         desktop_mods: Mutex::new(None),
         control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
     };
     svc.control.lock().unwrap().grants.insert(
         "desk-1".into(),
         Grant {
             token: "tok-d1".into(),
-            block: "right-sidebar".into(),
+            block: "toolbox".into(),
             preview: true,
             capture: false,
             workspace: Some(Arc::new(Mutex::new(drafts::Workspace::default()))),
@@ -3072,7 +3101,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
             "desk-1",
             Some("tok-d1"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"right-sidebar","operationId":"op-d1-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-d1-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();

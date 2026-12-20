@@ -633,14 +633,14 @@ mod tests {
         let inspected = obs
             .lock()
             .unwrap()
-            .inspect("desk-1", "right-sidebar", "stats");
+            .inspect("desk-1", "toolbox", "stats");
         assert_eq!(inspected["builtRevision"], rev1);
         assert_ne!(inspected["sourceRevision"], rev1);
         assert_eq!(inspected["latestAttempt"]["status"], "failed");
         let diags = obs
             .lock()
             .unwrap()
-            .diagnostics("desk-1", "right-sidebar", "stats", 0);
+            .diagnostics("desk-1", "toolbox", "stats", 0);
         assert_eq!(diags["items"].as_array().unwrap().len(), 1);
         assert_eq!(diags["items"][0]["phase"], "bundle");
 

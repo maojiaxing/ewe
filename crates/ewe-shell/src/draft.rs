@@ -10,7 +10,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 pub const SCENARIO: &str = "session-count-reactivity";
-const SLOT: &str = "right-sidebar";
+const SLOT: &str = "toolbox";
 const HOST: [&str; 2] = ["v1.agent.active.get", "v1.theme.get"];
 
 /// 宿主能力的风险分级（用于泛化 Mod 草稿与正式启用时的权限校验与审批分层）。
@@ -567,10 +567,10 @@ mod tests {
         expected["root"]["children"][2]["content"]["mod"] = json!(NAME);
         assert_eq!(json!(derived), expected);
         assert_eq!(doc.find_node_hidden(SLOT), Some(true));
-        for name in ["main", "sidebar", "root-row", SLOT] {
+        for name in ["main", "navigator", "root-row", SLOT] {
             assert!(derive_layout(&doc, &doc, name, SLOT).is_err());
         }
-        assert!(derive_layout(&doc, &doc, NAME, "sidebar").is_err());
+        assert!(derive_layout(&doc, &doc, NAME, "navigator").is_err());
     }
 
     #[test]
@@ -671,9 +671,9 @@ mod tests {
 
         let doc = main_layout();
         // 替换已有槽位时，默认拒绝，显式允许才返回 replaced_existing=true
-        assert!(derive_layout_for_block(&doc, &doc, "git-bar", "sidebar", false).is_err());
+        assert!(derive_layout_for_block(&doc, &doc, "git-bar", "navigator", false).is_err());
         let (derived, replaced) =
-            derive_layout_for_block(&doc, &doc, "git-bar", "sidebar", true).unwrap();
+            derive_layout_for_block(&doc, &doc, "git-bar", "navigator", true).unwrap();
         assert!(replaced);
         assert_eq!(derived.name, "main-git-bar");
     }

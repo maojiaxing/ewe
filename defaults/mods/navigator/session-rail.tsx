@@ -10,7 +10,7 @@ export interface SessionGroup {
   items: Conversation[];
 }
 
-export interface SidebarProjectItem {
+export interface NavigatorProjectItem {
   id: string;
   name: string;
   workspace_path?: string | null;
@@ -20,7 +20,7 @@ export interface SessionRailProps {
   sessions: () => Conversation[];
   activeConversationId: () => string;
   mode: () => "chat" | "code";
-  projects: () => SidebarProjectItem[];
+  projects: () => NavigatorProjectItem[];
   onSelect: (id: string) => void;
   onRename: (id: string, title: string) => Promise<void>;
   onDelete: (id: string) => Promise<void>;

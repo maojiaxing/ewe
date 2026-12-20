@@ -73,8 +73,8 @@ export function resolveProfileModels(
 }
 
 export function createConversationStore() {
-  const sidebarHidden = signal(false);
-  const rightSidebarHidden = signal(true);
+  const navigatorHidden = signal(false);
+  const toolboxHidden = signal(true);
   const inspectorOpen = signal(true);
 
   const conversationId = signal<string>((host.params?.conversationId as string) || "session-1");
@@ -120,6 +120,78 @@ export function createConversationStore() {
   const draft = signal("");
   const sending = signal(false);
   const queuedByConv = signal<Record<string, QueuedMessage[]>>({});
+
+  const DRAFT_STORAGE_KEY = "composer_drafts_v1";
+  const MAX_STORED_DRAFTS = 32;
+  let draftsByConv: Record<string, string> = {};
+  let draftSaveTimer: ReturnType<typeof setTimeout> | null = null;
+  let draftHydrated = false;
+  let draftTouchedSinceInit = false;
+
+  const flushStoredDrafts = () => {
+    if (draftSaveTimer !== null) {
+      clearTimeout(draftSaveTimer);
+      draftSaveTimer = null;
+    }
+    const cleaned: Record<string, string> = {};
+    const entries = Object.entries(draftsByConv).filter(([, v]) => v.length > 0);
+    for (const [k, v] of entries.slice(-MAX_STORED_DRAFTS)) {
+      cleaned[k] = v;
+    }
+    draftsByConv = cleaned;
+    if (Object.keys(cleaned).length === 0) {
+      void host.call("v1.storage.remove", { key: DRAFT_STORAGE_KEY }).catch(() => {});
+    } else {
+      void host
+        .call("v1.storage.set", { key: DRAFT_STORAGE_KEY, value: cleaned })
+        .catch(() => {});
+    }
+  };
+
+  const scheduleDraftPersist = () => {
+    if (draftSaveTimer !== null) clearTimeout(draftSaveTimer);
+    draftSaveTimer = setTimeout(flushStoredDrafts, 250);
+  };
+
+  const setDraftText = (next: string, immediate = false) => {
+    draftTouchedSinceInit = true;
+    draft.set(next);
+    const cid = conversationId();
+    if (next.length > 0) {
+      draftsByConv[cid] = next;
+    } else {
+      delete draftsByConv[cid];
+    }
+    if (immediate) {
+      flushStoredDrafts();
+    } else {
+      scheduleDraftPersist();
+    }
+  };
+
+  const hydrateDrafts = async () => {
+    if (draftHydrated) return;
+    draftHydrated = true;
+    try {
+      const stored = await host.call<any>("v1.storage.get", { key: DRAFT_STORAGE_KEY });
+      if (stored && typeof stored === "object" && !Array.isArray(stored)) {
+        const merged: Record<string, string> = {};
+        for (const [k, v] of Object.entries(stored)) {
+          if (typeof v === "string" && v.length > 0) merged[k] = v;
+        }
+        for (const [k, v] of Object.entries(draftsByConv)) {
+          if (v.length > 0) merged[k] = v;
+        }
+        draftsByConv = merged;
+        if (!draftTouchedSinceInit && draft().length === 0) {
+          const saved = draftsByConv[conversationId()];
+          if (typeof saved === "string" && saved.length > 0) {
+            draft.set(saved);
+          }
+        }
+      }
+    } catch {}
+  };
 
   let threadScroll: any = null;
   let stickToBottom = true;
@@ -222,9 +294,22 @@ export function createConversationStore() {
     if (!conv) return;
 
     const nextId = conv.id || conversationId();
-    const switched = nextId !== conversationId();
+    const prevId = conversationId();
+    const switched = nextId !== prevId;
     const prevTurnState = turnState();
+    if (switched) {
+      const curDraft = draft();
+      if (curDraft.length > 0) {
+        draftsByConv[prevId] = curDraft;
+      } else {
+        delete draftsByConv[prevId];
+      }
+      flushStoredDrafts();
+    }
     setIfChanged(conversationId, nextId);
+    if (switched) {
+      draft.set(draftsByConv[nextId] ?? "");
+    }
     setIfChanged(title, conv.title || "");
     setIfChanged(branch, conv.branch || "main");
     setIfChanged(permissionMode, conv.permission_mode || "manual");
@@ -321,17 +406,24 @@ export function createConversationStore() {
   };
 
   const refresh = async () => {
+    await hydrateDrafts();
     try {
       const state = await agent.getActive();
       applyAgentState(state);
+      if (!draftTouchedSinceInit && draft().length === 0) {
+        const saved = draftsByConv[conversationId()];
+        if (typeof saved === "string" && saved.length > 0) {
+          draft.set(saved);
+        }
+      }
     } catch {}
     try {
       const shellState = await host.call<any>("v1.state.get", {});
-      if (typeof shellState?.sidebar_hidden === "boolean") {
-        setIfChanged(sidebarHidden, shellState.sidebar_hidden);
+      if (typeof shellState?.navigator_hidden === "boolean") {
+        setIfChanged(navigatorHidden, shellState.navigator_hidden);
       }
-      if (typeof shellState?.right_sidebar_hidden === "boolean") {
-        setIfChanged(rightSidebarHidden, shellState.right_sidebar_hidden);
+      if (typeof shellState?.toolbox_hidden === "boolean") {
+        setIfChanged(toolboxHidden, shellState.toolbox_hidden);
       }
     } catch {}
     try {
@@ -377,11 +469,11 @@ export function createConversationStore() {
     }
   });
   host.on("v1.state.changed", (s: any) => {
-    if (typeof s?.sidebar_hidden === "boolean") {
-      setIfChanged(sidebarHidden, s.sidebar_hidden);
+    if (typeof s?.navigator_hidden === "boolean") {
+      setIfChanged(navigatorHidden, s.navigator_hidden);
     }
-    if (typeof s?.right_sidebar_hidden === "boolean") {
-      setIfChanged(rightSidebarHidden, s.right_sidebar_hidden);
+    if (typeof s?.toolbox_hidden === "boolean") {
+      setIfChanged(toolboxHidden, s.toolbox_hidden);
     }
   });
 
@@ -564,7 +656,17 @@ export function createConversationStore() {
   const submitMessage = async () => {
     const raw = draft().trim();
     if (!raw) return;
-    draft.set("");
+    setDraftText("", true);
+    if (isRunning()) {
+      await steerWithText(raw);
+    } else {
+      await dispatchText(raw);
+    }
+  };
+
+  const sendDirectMessage = async (rawText: string) => {
+    const raw = rawText.trim();
+    if (!raw) return;
     if (isRunning()) {
       await steerWithText(raw);
     } else {
@@ -575,7 +677,7 @@ export function createConversationStore() {
   const queueMessage = async () => {
     const raw = draft().trim();
     if (!raw) return;
-    draft.set("");
+    setDraftText("", true);
     if (!isRunning()) {
       await dispatchText(raw);
       return;
@@ -676,8 +778,8 @@ export function createConversationStore() {
   };
 
   return {
-    sidebarHidden,
-    rightSidebarHidden,
+    navigatorHidden,
+    toolboxHidden,
     inspectorOpen,
     conversationId,
     title,
@@ -718,6 +820,7 @@ export function createConversationStore() {
     selectedModel,
     selectedEffort,
     draft,
+    setDraftText,
     sending,
     isRunning,
     queuedMessages,
@@ -731,6 +834,7 @@ export function createConversationStore() {
     selectFolder,
     selectModelOrEffort,
     submitMessage,
+    sendDirectMessage,
     queueMessage,
     removeQueued,
     sendQueuedNow,

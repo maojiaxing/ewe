@@ -21,7 +21,16 @@
     "mod+b": [
       "layout.toggle",
       {
-        "id": "sidebar"
+        "id": "navigator"
+      }
+    ],
+    "mod+shift+l": [
+      "layout.toggle_between",
+      {
+        "layouts": [
+          "main",
+          "studio"
+        ]
       }
     ]
   }

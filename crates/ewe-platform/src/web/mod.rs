@@ -657,7 +657,7 @@ async fn serve_dev_shell_agent_grant(
     match action {
         "grant" => {
             let view_id = body["viewId"].as_str().unwrap_or_default();
-            let block_id = body["blockId"].as_str().unwrap_or("right-sidebar");
+            let block_id = body["blockId"].as_str().unwrap_or("toolbox");
             let scope = body["scope"]
                 .as_str()
                 .unwrap_or("inspect,draft,preview,capture");
@@ -1632,6 +1632,12 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         .unwrap()
         .get(ewe_core::snapshot::topics::TASKS)
         .unwrap_or_else(|| json!({ "items": [] }));
+    let memory = ctx
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(ewe_core::snapshot::topics::MEMORY)
+        .unwrap_or_else(|| json!({ "projects": {} }));
     let events = [
         (
             host_events::LAYOUT_CHANGED,
@@ -1648,6 +1654,7 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         (host_events::CONNECTION_CHANGED, connection),
         (host_events::AGENT_PROFILES_CHANGED, agent_profiles),
         (host_events::TASKS_CHANGED, tasks),
+        (host_events::MEMORY_CHANGED, memory),
     ];
     for (name, payload) in events {
         let frame = json!({
@@ -2005,7 +2012,7 @@ mod tests {
             let rev = guard.source("panel", "fp1");
             assert!(guard.built("panel", &rev, "1.0"));
             let loading: Slot = serde_json::from_value(json!({
-                "type": "ewe:dev:slot", "viewId": "v1", "blockId": "right-sidebar",
+                "type": "ewe:dev:slot", "viewId": "v1", "blockId": "toolbox",
                 "modKey": "panel", "revision": rev, "loadId": 1, "state": "loading",
                 "width": 240, "height": 600, "visible": true,
             }))
@@ -2018,7 +2025,7 @@ mod tests {
             Some("panel"),
             &obs,
             "v1",
-            &call_frame(host_methods::STATE_GET, None, Some("right-sidebar")),
+            &call_frame(host_methods::STATE_GET, None, Some("toolbox")),
             HostCallOutcome::Ok,
             Duration::from_millis(2),
         ));
@@ -2029,7 +2036,7 @@ mod tests {
             &call_frame(
                 host_methods::STATE_GET,
                 Some("panel"),
-                Some("right-sidebar")
+                Some("toolbox")
             ),
             HostCallOutcome::Ok,
             Duration::from_millis(2),
@@ -2041,7 +2048,7 @@ mod tests {
             &call_frame(
                 host_methods::STATE_GET,
                 Some("panel"),
-                Some("right-sidebar")
+                Some("toolbox")
             ),
             HostCallOutcome::Ok,
             Duration::from_millis(2),
@@ -2055,7 +2062,7 @@ mod tests {
             &call_frame(
                 host_methods::AGENT_ACTIVE_GET,
                 Some("panel"),
-                Some("right-sidebar"),
+                Some("toolbox"),
             ),
             HostCallOutcome::Ok,
             Duration::from_millis(9),
@@ -2064,7 +2071,7 @@ mod tests {
             Some("panel"),
             &obs,
             "v1",
-            &call_frame("v1.unlisted.secret", Some("panel"), Some("right-sidebar")),
+            &call_frame("v1.unlisted.secret", Some("panel"), Some("toolbox")),
             HostCallOutcome::Denied,
             Duration::from_millis(1),
         ));
@@ -2072,7 +2079,7 @@ mod tests {
         let page = obs
             .lock()
             .unwrap()
-            .events("v1", "right-sidebar", "panel", 0);
+            .events("v1", "toolbox", "panel", 0);
         let calls: Vec<&Value> = page["items"]
             .as_array()
             .unwrap()
@@ -3135,7 +3142,7 @@ mod tests {
             );
         }
 
-        // 2. 通过真实无头 Chromium 打开 Web 应用并等待 right-sidebar 挂载回执
+        // 2. 通过真实无头 Chromium 打开 Web 应用并等待 toolbox 挂载回执
         let mgr = Arc::new(ewe_devtools::headless::cdp::CdpManager::new(
             Some(binary),
             ewe_devtools::headless::cdp::CdpTimeouts::default(),
@@ -3163,7 +3170,7 @@ mod tests {
                     let found = {
                         let g = obs.lock().unwrap();
                         g.views().into_iter().find_map(|vid| {
-                            let info = g.inspect(&vid, "right-sidebar", "right-sidebar");
+                            let info = g.inspect(&vid, "toolbox", "toolbox");
                             let built_rev = info["builtRevision"].as_str()?;
                             let inst = &info["instance"];
                             let mounted_ok = inst["state"].as_str() == Some("mounted")
@@ -3181,14 +3188,14 @@ mod tests {
                     }
                     tokio::time::sleep(Duration::from_millis(80)).await;
                 }
-                panic!("等待 --dev-defaults 浏览器挂载 right-sidebar 超时");
+                panic!("等待 --dev-defaults 浏览器挂载 toolbox 超时");
             }
         };
 
         let (view_id, rev1, vis1) = wait_mounted(Some(false), None).await;
-        assert!(!vis1, "main.json 默认隐藏 right-sidebar");
+        assert!(!vis1, "main.json 默认隐藏 toolbox");
 
-        // 3. 热更新布局取消隐藏 + 修改 defaults/mods/right-sidebar/index.tsx 验证浏览器端版本热切换
+        // 3. 热更新布局取消隐藏 + 修改 defaults/mods/toolbox/index.tsx 验证浏览器端版本热切换
         let layout_path = source.join("layouts/main.json");
         let mut authored: Value =
             serde_json::from_str(&fs::read_to_string(&layout_path).unwrap()).unwrap();
@@ -3196,15 +3203,15 @@ mod tests {
             .as_array_mut()
             .unwrap()
             .iter_mut()
-            .find(|n| n["id"] == "right-sidebar")
+            .find(|n| n["id"] == "toolbox")
             .unwrap()["hidden"] = json!(false);
         fs::write(&layout_path, serde_json::to_string_pretty(&authored).unwrap()).unwrap();
         assert!(shell.lock().unwrap().reload_config_path(&layout_path));
         ctx.notify_state_changed();
         let (_, _, vis2) = wait_mounted(Some(true), None).await;
-        assert!(vis2, "布局热重载后 right-sidebar 应变为可见");
+        assert!(vis2, "布局热重载后 toolbox 应变为可见");
 
-        let mod_src = source.join("mods/right-sidebar/index.tsx");
+        let mod_src = source.join("mods/toolbox/index.tsx");
         fs::write(
             &mod_src,
             "import { mount, Text } from 'nsh';\nmount(() => <Text>DEFAULTS_HOT_V2</Text>);\n",
@@ -3221,7 +3228,7 @@ mod tests {
                 .obs
                 .lock()
                 .unwrap()
-                .inspect(&view_id, "right-sidebar", "right-sidebar");
+                .inspect(&view_id, "toolbox", "toolbox");
             if info["latestAttempt"]["status"].as_str() == Some("failed") {
                 assert_eq!(
                     info["builtRevision"].as_str(),

@@ -1,6 +1,6 @@
 {
-  "id": "mod.local.right-sidebar",
-  "name": "Right Sidebar",
+  "id": "mod.local.toolbox",
+  "name": "Toolbox",
   "version": "0.1.0",
   "build": 1,
   "entry": "index.tsx",

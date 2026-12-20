@@ -576,7 +576,9 @@ mod tests {
         );
 
         for key in [
-            "sidebar",
+            "navigator",
+            "toolbox",
+            "tasks",
             "conversation",
             "frame/search",
             "frame/palette",

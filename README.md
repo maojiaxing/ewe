@@ -20,7 +20,7 @@ ewe 是基于 `longbridge/nsh 0.9.0` 的跨平台个人工作台与 Mod 宿主�
    - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`。
    - `src/desktop/`（`feature = "desktop"`）：NSH 原生布局渲染、macOS/Windows 槽位与 `HostChannel <-> HostRegistry` 桥接。
    - `src/web/`（`feature = "web"`）：Axum HTTP/WS 协议适配（控制面委派 `HostRegistry`）+ 编译期内嵌 `assets/web/`（支持 `--web-dir` 覆盖热调试）。
-   - `defaults/mods/*`（`sidebar`、`conversation`）与 `defaults/frame/*`（`search`、`palette`、`settings`）。
+   - `defaults/mods/*`（`navigator`、`conversation`、`toolbox`）与 `defaults/frame/*`（`search`、`palette`、`settings`、`devtools`）。
 
 ## Sheepcote 本机节点
 
@@ -68,15 +68,15 @@ target/debug/ewe dev inspect --block conversation --json
 
 ```bash
 ewe dev instances --json
-ewe dev pair --block right-sidebar --scope inspect --json
+ewe dev pair --block toolbox --scope inspect --json
 # 对照两个终端的校验码，在启动宿主的终端输入 allow <校验码> 或 deny <校验码>
-ewe dev inspect --block right-sidebar --json
+ewe dev inspect --block toolbox --json
 ewe dev capabilities --json
 ewe dev layout tree --json
 ewe dev mods list --json
-ewe dev mods inspect right-sidebar --json
-ewe dev diagnostics --mod right-sidebar --since 0 --json
-ewe dev events --mod right-sidebar --since 0 --json  # 加 --follow 持续输出 NDJSON
+ewe dev mods inspect toolbox --json
+ewe dev diagnostics --mod toolbox --since 0 --json
+ewe dev events --mod toolbox --since 0 --json  # 加 --follow 持续输出 NDJSON
 ewe dev unpair --json
 ```
 
@@ -86,12 +86,12 @@ ewe dev unpair --json
 
 ## Web DevTools：隔离草稿与检查（M2）
 
-仅支持默认 `main` 布局未定制的 `right-sidebar`。先按上面的方式启动宿主、打开页面，在另一终端申请包含草稿操作的新授权：
+仅支持默认 `main` 布局未定制的 `toolbox`。先按上面的方式启动宿主、打开页面，在另一终端申请包含草稿操作的新授权：
 
 ```bash
-ewe dev pair --block right-sidebar --scope inspect,draft --json
+ewe dev pair --block toolbox --scope inspect,draft --json
 # 在宿主终端核对并确认，随后创建独立草稿
-ewe dev draft create --mod session-stats --block right-sidebar --json
+ewe dev draft create --mod session-stats --block toolbox --json
 # 用返回的 draftId 替换 D；只在 workDir 内编辑 index.tsx
 ewe dev check --draft D --json
 ewe dev draft status --draft D --json

@@ -40,7 +40,25 @@ skills:
   - **可复用点**：已有的组件、SDK、宿主方法或 Skill
   - **推荐方案** 与 **一个更简单的替代方案**（说明取舍）
   - **风险与用户可见影响**
-  - **待确认决策**：编号列出选项，标注推荐项
+  - **待确认决策**：编号列出选项，标注推荐项；并在回复末尾附带一个 ```` ```ewe-decision ```` JSON 块供 `conversation` 渲染为可点选决策卡片（可含可选 `previewUrl` 本机临时预览链接），例如：
+    ````json
+    ```ewe-decision
+    {
+      "title": "确认实现方案",
+      "previewUrl": "http://127.0.0.1:<port>/__dev/preview.html?ticket=...",
+      "questions": [
+        {
+          "id": "d1",
+          "title": "决策 1：实现方式",
+          "options": [
+            { "id": "A", "label": "推荐方案", "description": "简述权衡", "recommended": true },
+            { "id": "B", "label": "更简替代方案", "description": "简述权衡" }
+          ]
+        }
+      ]
+    }
+    ```
+    ````
 
 ## 4. 动态派发模板（调用通用子 Agent，按需注入职责与 Skill）
 
@@ -53,10 +71,14 @@ skills:
 | **代码侦察** | `Explorer` | 只读、低 effort | 只回答 1 个具体问题（调用链、槽位映射、权限声明、影响范围），返回结论 + `path:line` 证据，不贴大段原始转储 |
 | **方案拆解** | `Planner` | 只读 | 梳理依赖与边界，输出按步骤排序的最小改动计划与需同步更新的测试/声明 |
 | **Rust / SDK / 配置 / 独立 Mod 实现** | `Generalist` | 独立改动开 `isolation: "worktree"`（同文件串行） | 必读 `AGENTS.md` 及 `.agents/skills/mod-authoring/SKILL.md`（独立扩展改读 `mod-evolution/SKILL.md`）；要求跑最小相关测试（如 `cargo test -p ewe-core -p ewe-shell` 或 `cargo test -p ewe-platform --features web`）并返回：改动摘要、逐条验收证据、命令退出码、偏离说明与遗留风险 |
-| **UI 设计与交互改造** | `Generalist` | 默认当前树（便于 `--dev-defaults` 热加载）或按需 worktree | 描述**用户问题与体验目标**而非死抠像素；必读 `defaults/AGENTS.md`、`.agents/skills/ui-spec/SKILL.md` 与 `ui-inspect/SKILL.md`；要求遵守 NSH 规则（文本包 `<Text>`、响应式读取、语义色、`testID`、`capabilities.host` 一致），并通过 `--dev-defaults` / 隔离预览 + 无头 CDP 截图自审初始态、数据变化态、空态、亮/暗主题与窄宽，附诊断与截图路径 |
+| **UI 设计与交互改造** | `Generalist` | 默认当前树（便于 `--dev-defaults` 热加载）或按需 worktree | 描述**用户问题与体验目标**而非死抠像素；必读 `defaults/AGENTS.md`、`.agents/skills/ui-spec/SKILL.md` 与 `ui-inspect/SKILL.md`；要求遵守 NSH 规则（文本包 `<Text>`、响应式读取、语义色、`testID`、`capabilities.host` 一致），并通过 `--dev-defaults` / 隔离预览 + 无头 CDP 截图自审初始态、数据变化态、空态、亮/暗主题与窄宽，附诊断与截图路径；若在 worktree 中改动，可调用 `ewe_dev_worktree_preview`（或 `ewe dev preview worktree`）签发隔离 `previewUrl` 一并回报用户点选审阅 |
 | **变更审查** | `Explorer` | 只读 | 给定明确 `base..head` 或 diff 范围与验收标准；按 `P0–P3` 报告 `file:line`、影响、修复建议与 `Reach:` 复现路径；重点检查 `ewe` 专项坑（`capabilities.host` 漏申、裸文本进 `<View>`、硬编码颜色、误改 `ewe.d.ts`/XDG、把构建通过当挂载成功）；不跑全量测试套件 |
 
 ## 5. 验收与汇报
 
 - **不轻信口头“已完成”**：子 Agent 返回后，核对其修改文件列表、关键 diff、`path:line` 引用、测试命令真实输出与退出码，以及 UI 的诊断/截图证据；不达标则指出具体问题并重新派发。
 - **诚实汇报**：向用户简明汇报改动清单、验证证据来源（如 `cargo test` / `evidenceSource=browser`），并将受环境限制未覆盖的项目明确列为 `unverified` 及原因。
+- **定期自省与项目记忆减熵**：
+  - 定期调用 `ewe_dev_telemetry`（或 `ewe dev telemetry --json`）检查高频失败的 `dev.*` 工具、错误码与耗时，提出 SDK/规则/UI 精简建议。
+  - 长期记忆按三层作用域隔离存储（`global` 通用偏好、`ewe` 工作台/Studio 自身演进、`<project_id>` 项目专属，各自上限 150 条）并采用两级加载：普通对话自动注入 `global`，`@ewe` 对话注入 `global + ewe`，绑定项目对话注入 `global + <project_id>`（空作用域跳过）；需要细节时通过 `ewe memory get --scope <global|ewe|project_id> --slug <slug>` 展开，增量维护走 `ewe memory add/update/delete/mutate`。
+  - 需要去重或重写整理时，走 Dreaming 候选流（`ewe memory candidate save --scope <global|ewe|project_id> ...` 写入独立候选文件，`ewe memory candidate diff` 核对变更），**绝不绕过用户确认原地覆盖主存储**；待用户在 Studio `Memory` 面板或终端执行 `candidate apply` 后生效。

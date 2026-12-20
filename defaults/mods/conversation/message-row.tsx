@@ -3,6 +3,11 @@ import { theme, themeMeta } from "ewe";
 import { Button, Icon, TextView, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import {
+  DecisionCard,
+  PreviewLinkBanner,
+  parseAssistantContent,
+} from "./decision-card";
+import {
   describeRunningSteps,
   formatElapsedDuration,
   formatThinkingDuration,
@@ -19,6 +24,8 @@ export interface MessageRowProps {
   activeTurnId: () => string | null;
   isLatestActiveSegment?: () => boolean;
   turnElapsedMs?: () => number;
+  onConfirmDecision?: (text: string) => void;
+  onFillDecisionDraft?: (text: string) => void;
 }
 
 export function MessageRow(props: MessageRowProps) {
@@ -243,6 +250,8 @@ export function MessageRow(props: MessageRowProps) {
       lineHeight: 20,
     },
   });
+
+  const parsedContent = () => parseAssistantContent(props.msg().content || "");
 
   return (
     <View class="w-full flex-col gap-2.5">
@@ -504,8 +513,32 @@ export function MessageRow(props: MessageRowProps) {
         </View>
       </If>
 
-      <If when={hasContent()}>
-        <TextView markdown={props.msg().content} selectable styles={markdownStyles()} />
+      <If when={Boolean(parsedContent().markdown)}>
+        <TextView markdown={parsedContent().markdown} selectable styles={markdownStyles()} />
+      </If>
+
+      <If when={parsedContent().decisions.length > 0}>
+        <View class="w-full flex-col gap-2.5">
+          <Each of={parsedContent().decisions} key={(_d, i) => `dec-${props.msg().id}-${i}`}>
+            {(card, idx) => (
+              <DecisionCard
+                spec={card()}
+                cardIndex={idx()}
+                disabled={props.isRunning}
+                onConfirmSend={(text) => props.onConfirmDecision?.(text)}
+                onFillDraft={(text) => props.onFillDecisionDraft?.(text)}
+              />
+            )}
+          </Each>
+        </View>
+      </If>
+
+      <If when={parsedContent().previewUrls.length > 0}>
+        <View class="w-full flex-col gap-1.5">
+          <Each of={parsedContent().previewUrls} key={(url) => url}>
+            {(url, idx) => <PreviewLinkBanner url={url()} index={idx()} />}
+          </Each>
+        </View>
       </If>
     </View>
   );

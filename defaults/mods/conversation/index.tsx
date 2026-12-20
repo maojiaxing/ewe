@@ -54,19 +54,19 @@ function ConversationMod() {
 
   return (
     <View class="flex-1 flex-col" tone="background">
-      <If when={store.sidebarHidden() || store.hasMessages()}>
+      <If when={store.navigatorHidden() || store.hasMessages()}>
         <View
           class="h-11 flex-row items-center justify-between px-4 border-b"
           style={{ borderColor: colors.border }}
         >
           <View class="flex-row items-center gap-2">
-            <If when={store.sidebarHidden()}>
+            <If when={store.navigatorHidden()}>
               <Button
                 variant="icon"
                 onPress={() =>
                   host.call("v1.command.run", {
                     name: "layout.toggle",
-                    args: { id: "sidebar" },
+                    args: { id: "navigator" },
                   })
                 }
               >
@@ -93,14 +93,14 @@ function ConversationMod() {
                   color={store.inspectorOpen() ? colors.foreground : colors.muted}
                 />
               </Button>
-              <If when={store.rightSidebarHidden()}>
+              <If when={store.toolboxHidden()}>
                 <Button
                   variant="icon"
-                  testID="conversation-open-right-sidebar"
+                  testID="conversation-open-toolbox"
                   onPress={() =>
                     host.call("v1.command.run", {
                       name: "layout.toggle",
-                      args: { id: "right-sidebar" },
+                      args: { id: "toolbox" },
                     })
                   }
                 >
@@ -284,6 +284,12 @@ function ConversationMod() {
                                   activeTurnId={store.activeTurnId}
                                   isLatestActiveSegment={() => msg().id === activeSegmentId()}
                                   turnElapsedMs={store.turnElapsedMs}
+                                  onConfirmDecision={(text) => {
+                                    void store.sendDirectMessage(text);
+                                  }}
+                                  onFillDecisionDraft={(text) => {
+                                    store.setDraftText(text, true);
+                                  }}
                                 />
                               )}
                             </Each>

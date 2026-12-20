@@ -492,7 +492,7 @@ mod tests {
 
         fs::write(
             shipped.join("settings.json"),
-            r#"{"appearance":"dark","layouts":{"main":{"compactSidebar":false}}}"#,
+            r#"{"appearance":"dark","layouts":{"main":{"compactNavigator":false}}}"#,
         )
         .unwrap();
         fs::write(
@@ -502,7 +502,7 @@ mod tests {
         .unwrap();
         fs::write(
             shipped.join("layouts/main.json"),
-            r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"sidebar","content":{"mod":"sidebar"}},{"type":"block","id":"conversation","content":{"mod":"conversation"}}]}}"#,
+            r#"{"name":"main","root":{"type":"row","id":"root-row","children":[{"type":"block","id":"navigator","content":{"mod":"navigator"}},{"type":"block","id":"conversation","content":{"mod":"conversation"}}]}}"#,
         )
         .unwrap();
 

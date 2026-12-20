@@ -349,6 +349,7 @@
         "v1.connection.changed": "v1.connection.get",
         "v1.terminals.changed": "v1.terminal.list",
         "v1.tasks.changed": "v1.task.checkpoint.list",
+        "v1.memory.changed": "v1.memory.index",
       }[name];
       if (!requiredMethod) return { deliver: true, payload };
       return { deliver: isMethodAllowed(requiredMethod, allowed), payload };
@@ -410,7 +411,8 @@
       "mod+k": ["frame.open", { screen: "search" }],
       "mod+shift+p": ["frame.open", { screen: "palette" }],
       "mod+,": ["frame.open", { screen: "settings" }],
-      "mod+b": ["layout.toggle", { id: "sidebar" }]
+      "mod+b": ["layout.toggle", { id: "navigator" }],
+      "mod+shift+l": ["layout.toggle_between", { layouts: ["main", "studio"] }]
     };
 
     const store = {
@@ -632,6 +634,7 @@
       if (store.connection) sendFilteredEvent(entry, "v1.connection.changed", store.connection);
       if (store.terminals) sendFilteredEvent(entry, "v1.terminals.changed", store.terminals);
       if (store.tasks) sendFilteredEvent(entry, "v1.tasks.changed", store.tasks);
+      if (store.memory) sendFilteredEvent(entry, "v1.memory.changed", store.memory);
     }
 
     function broadcastEvent(name, payload) {
@@ -852,6 +855,10 @@
         div.dataset.parentDir = parentDir;
         if (node.hidden) div.style.display = "none";
         if (node.flex) div.style.flex = String(node.flex);
+        if (pxSize) {
+          div.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
+          div.style.flexShrink = "0";
+        }
         if (node.background) div.style.background = resolveColor(tokens, node.background);
         const activeChild = (node.children || []).find((c) => c.id === node.active) || node.children?.[0];
         if (activeChild) {
@@ -1402,6 +1409,9 @@
         } else if (msg.name === "v1.tasks.changed") {
           store.tasks = msg.payload;
           broadcastEvent("v1.tasks.changed", store.tasks);
+        } else if (msg.name === "v1.memory.changed") {
+          store.memory = msg.payload;
+          broadcastEvent("v1.memory.changed", store.memory);
         } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
           const reloadedKey = msg.payload.key;
           modBundleCache.delete(reloadedKey);
