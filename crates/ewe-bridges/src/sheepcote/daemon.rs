@@ -258,11 +258,17 @@ fn load_embedded_worker_config(
     }
     if cfg.allowed_exec_prefixes.is_empty() {
         cfg.allowed_exec_prefixes = default_shell_exec_prefixes();
-        // 精确放行当前 ewe 自身二进制的 `dev mcp` 子命令（满足上游 R6 Stdio MCP 校验）
+        // 精确放行当前 ewe 自身二进制的 `dev mcp` 与 `subagent mcp` 子命令（满足上游 R6 Stdio MCP 校验）
         if let Ok(exe) = std::env::current_exe() {
+            let exe_str = exe.to_string_lossy().into_owned();
             cfg.allowed_exec_prefixes.push(vec![
-                exe.to_string_lossy().into_owned(),
+                exe_str.clone(),
                 "dev".to_string(),
+                "mcp".to_string(),
+            ]);
+            cfg.allowed_exec_prefixes.push(vec![
+                exe_str,
+                "subagent".to_string(),
                 "mcp".to_string(),
             ]);
         }

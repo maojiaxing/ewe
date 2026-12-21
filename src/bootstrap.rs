@@ -1071,10 +1071,24 @@ impl AppContext {
         let bridge_ref = Arc::downgrade(bridge);
         let terminals = Arc::clone(&self.terminals);
         let agents = Arc::clone(&self.agents);
+        let active_streams = Arc::clone(&self.active_agent_streams);
         let connection = Arc::clone(&self.connection);
         let profiles = Arc::clone(&self.agent_profiles);
         let snapshots = Arc::clone(&self.snapshots);
         let state_tx = self.state_tx.clone();
+        let notify: Arc<dyn Fn() + Send + Sync> = {
+            let tx = state_tx.clone();
+            Arc::new(move || {
+                let _ = tx.send(());
+            })
+        };
+        let catchup_queue = ewe_core::agent::TerminalCatchupQueue::spawn(
+            Arc::clone(bridge),
+            Arc::clone(&agents),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            Arc::clone(&notify),
+        );
 
         tokio::spawn(async move {
             loop {
@@ -1104,36 +1118,21 @@ impl AppContext {
                         mgr.sync_snapshot(&mut snapshots.lock().unwrap());
                         let _ = state_tx.send(());
                     }
-                    DomainEvent::AgentTurnUpdated {
-                        conversation_id,
-                        turn_id,
-                        state,
-                        delta,
-                    } => {
+                    ev @ (DomainEvent::AgentSessionChanged { .. }
+                    | DomainEvent::AgentTurnUpdated { .. }) => {
                         // 重连对账期间暂不消费无 seq 的状态广播，等待 turn_attach(after_seq) 权威补全。
                         if reconciling.load(Ordering::Acquire) {
                             continue;
                         }
-                        let mut mgr = agents.lock().unwrap();
-                        let target_conv = mgr
-                            .find_by_backend_session_id(&conversation_id)
-                            .unwrap_or(conversation_id);
-                        // 有专属流时以带 seq 的流为准，避免状态广播先到而丢掉尾部输出；
-                        // 同时忽略过期旧 Turn 的迟到状态事件。
-                        if mgr.get(&target_conv).is_some_and(|c| {
-                            c.active_channel.is_some()
-                                || c.active_turn_id
-                                    .as_deref()
-                                    .is_some_and(|cur| cur != turn_id)
-                        }) {
-                            continue;
-                        }
-                        if let Some(chunk) = delta {
-                            mgr.append_assistant_delta(&target_conv, &turn_id, &chunk);
-                        }
-                        mgr.set_turn_state(&target_conv, state);
-                        mgr.sync_snapshot(&mut snapshots.lock().unwrap());
-                        let _ = state_tx.send(());
+                        let _ = ewe_core::agent::handle_hosted_domain_event(
+                            &ev,
+                            bridge_ref.upgrade(),
+                            &agents,
+                            &snapshots,
+                            &active_streams,
+                            Some(&catchup_queue),
+                            &notify,
+                        );
                     }
                     DomainEvent::ConnectionStateChanged { mode, cloud_url } => {
                         let Some(bridge_ref) = bridge_ref.upgrade() else {

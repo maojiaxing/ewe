@@ -139,6 +139,25 @@ pub struct ToolStep {
     /// 可选多步骤时间线明细
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub substeps: Vec<ToolSubstep>,
+    /// 关联的子会话 ID（用于 `kind == "subagent"` 卡片点击跳转）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_conversation_id: Option<String>,
+}
+
+/// 子 Agent 会话来源（区分后端内生只读子会话与宿主托管可交互子会话）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SubagentOrigin {
+    /// 外部 ACP 进程内部派生的子 Agent（复用父流，只读观测 + 经父通道审批）
+    EmbeddedReadOnly {
+        parent_turn_id: String,
+        parent_tool_call_id: String,
+    },
+    /// Sheepcote 托管独立子 Session（支持独立 steer / cancel / 追问）
+    Hosted {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent_tool_call_id: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -263,6 +282,8 @@ pub struct Conversation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_origin: Option<SubagentOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub role_label: Option<String>,
     #[serde(default)]
     pub concluded: bool,
@@ -314,6 +335,7 @@ impl Conversation {
             diff_added: 0,
             diff_removed: 0,
             parent_conversation_id: None,
+            subagent_origin: None,
             role_label: None,
             concluded: false,
             turn_state: None,
@@ -378,6 +400,82 @@ impl DevSessionPromptContext {
     }
 }
 
+/// 受控子代理编排 MCP（`ewe subagent mcp`）运行时上下文文件载荷。
+/// 仅保存本机 Worker IPC 目录与当前父会话/回合拓扑，不包含任何凭据；文件权限固定为 0600。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentMcpContext {
+    pub runtime_dir: PathBuf,
+    pub parent_conversation_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub access: Option<String>,
+}
+
+/// 生成受控子代理编排上下文文件路径（落在 Worker `runtime_dir/ewe-subagent-ctx/` 下）。
+pub fn subagent_mcp_context_path(runtime_dir: &Path, conversation_id: &str) -> PathBuf {
+    let safe: String = conversation_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "session".to_string()
+    } else {
+        safe
+    };
+    runtime_dir
+        .join("ewe-subagent-ctx")
+        .join(format!("{name}.json"))
+}
+
+/// 原子写入子代理编排上下文文件，Unix 下严格设置目录 0700 / 文件 0600。
+pub fn write_subagent_mcp_context(path: &Path, ctx: &SubagentMcpContext) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(ctx)?;
+    std::fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// 构造与 Sheepcote `McpServerSpec::Stdio` 兼容的受控子代理编排 MCP 描述（仅注入根会话）。
+pub fn subagent_mcp_server_spec(context_path: &Path) -> Option<Value> {
+    let exe = std::env::current_exe().ok()?;
+    Some(json!({
+        "transport": "stdio",
+        "name": "ewe-subagent",
+        "command": exe.to_string_lossy(),
+        "args": ["subagent", "mcp"],
+        "env": {
+            "EWE_SUBAGENT_CONTEXT": context_path.to_string_lossy(),
+        }
+    }))
+}
+
 #[derive(Debug)]
 pub struct AgentManager {
     conversations: BTreeMap<String, Conversation>,
@@ -389,6 +487,8 @@ pub struct AgentManager {
     session_access: HashMap<String, String>,
     /// 内存记录每个会话当前后端 session 绑定时的 DevTools MCP 句柄路径，授权/撤销后触发重开。
     session_mcp_handle: HashMap<String, Option<PathBuf>>,
+    /// 内存记录每个根会话绑定的子代理编排 MCP 上下文文件路径（删除会话时清理）。
+    subagent_mcp_ctx_paths: HashMap<String, PathBuf>,
     /// 内存记录每个会话当前激活 Bot 声明的 `disallowedTools`，供审批流兜底硬拦截。
     disallowed_tools: HashMap<String, Vec<String>>,
 }
@@ -402,6 +502,7 @@ impl Default for AgentManager {
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
             session_mcp_handle: HashMap::new(),
+            subagent_mcp_ctx_paths: HashMap::new(),
             disallowed_tools: HashMap::new(),
         }
     }
@@ -422,6 +523,7 @@ impl AgentManager {
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
             session_mcp_handle: HashMap::new(),
+            subagent_mcp_ctx_paths: HashMap::new(),
             disallowed_tools: HashMap::new(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
@@ -623,17 +725,36 @@ impl AgentManager {
         turn_id: Option<String>,
         channel: Option<u32>,
     ) {
-        let conv = self.get_or_create(conversation_id);
-        if let Some(tid) = turn_id {
+        let cleared_turn = if let Some(tid) = turn_id {
+            let conv = self.get_or_create(conversation_id);
             if conv.active_turn_id.as_ref() != Some(&tid) {
                 conv.projected_seq = 0;
             }
-            conv.active_turn_id = Some(tid);
+            conv.active_turn_id = Some(tid.clone());
             // 重接后由服务端重推仍有效的审批，旧通道上的审批不能再使用。
             conv.pending_permissions.clear();
             conv.turn_state = Some(AgentTurnState::Running);
+            conv.active_channel = channel;
+            Some(tid)
+        } else {
+            let conv = self.get_or_create(conversation_id);
+            conv.active_channel = channel;
+            None
+        };
+        if let Some(tid) = cleared_turn {
+            for child in self.conversations.values_mut() {
+                if child.parent_conversation_id.as_deref() == Some(conversation_id)
+                    && matches!(
+                        child.subagent_origin,
+                        Some(SubagentOrigin::EmbeddedReadOnly {
+                            ref parent_turn_id, ..
+                        }) if parent_turn_id == &tid
+                    )
+                {
+                    child.pending_permissions.clear();
+                }
+            }
         }
-        conv.active_channel = channel;
     }
 
     pub fn set_context_tokens(&mut self, conversation_id: &str, tokens: u64) {
@@ -689,6 +810,12 @@ impl AgentManager {
                         if step.substeps.is_empty() && !existing.substeps.is_empty() {
                             step.substeps = existing.substeps.clone();
                         }
+                        if step.child_conversation_id.is_none() {
+                            step.child_conversation_id = existing.child_conversation_id.clone();
+                        }
+                        if step.output.is_none() {
+                            step.output = existing.output.clone();
+                        }
                         *existing = step;
                         return;
                     }
@@ -717,6 +844,485 @@ impl AgentManager {
             turn_id: Some(turn_id.to_string()),
             steps: vec![step],
         });
+    }
+
+    /// 向指定 `tool_call_id` 对应的工具步骤追加流式输出块，返回 `(kind, child_conversation_id)`。
+    pub fn append_tool_step_output(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        text: &str,
+    ) -> Option<(String, Option<String>)> {
+        let conv = self.conversations.get_mut(conversation_id)?;
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.turn_id.as_deref() != Some(turn_id) {
+                break;
+            }
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    step.output.get_or_insert_with(String::new).push_str(text);
+                    conv.updated_at = next_update_seq();
+                    return Some((step.kind.clone(), step.child_conversation_id.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    pub fn set_tool_step_status(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        status: &str,
+    ) {
+        let Some(conv) = self.conversations.get_mut(conversation_id) else {
+            return;
+        };
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.turn_id.as_deref() != Some(turn_id) {
+                break;
+            }
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    step.status = status.to_string();
+                    conv.updated_at = next_update_seq();
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn link_tool_step_child(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        tool_call_id: &str,
+        child_conversation_id: &str,
+    ) {
+        let Some(conv) = self.conversations.get_mut(conversation_id) else {
+            return;
+        };
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.turn_id.as_deref() != Some(turn_id) {
+                break;
+            }
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    step.child_conversation_id = Some(child_conversation_id.to_string());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 按确定性幂等键创建或更新后端内生（B 类只读）子会话。
+    pub fn ensure_embedded_subagent_conversation(
+        &mut self,
+        parent_id: &str,
+        parent_turn_id: &str,
+        tool_call_id: &str,
+        title: &str,
+        input_summary: Option<&str>,
+        status: Option<&str>,
+    ) -> String {
+        let child_id = embedded_subagent_conversation_id(parent_id, tool_call_id);
+        let parent_meta = self.conversations.get(parent_id).map(|p| {
+            (
+                p.project_id.clone(),
+                p.machine_id.clone(),
+                p.profile_id.clone(),
+                p.cwd.clone(),
+                p.branch.clone(),
+                p.permission_mode.clone(),
+            )
+        });
+        let (parsed_title, role_label, user_prompt) = parse_subagent_input(title, input_summary);
+        let child_turn_id = format!("{parent_turn_id}:{tool_call_id}");
+        let now = next_update_seq();
+
+        let conv = self
+            .conversations
+            .entry(child_id.clone())
+            .or_insert_with(|| Conversation::new(child_id.clone()));
+        conv.updated_at = now;
+        conv.parent_conversation_id = Some(parent_id.to_string());
+        conv.subagent_origin = Some(SubagentOrigin::EmbeddedReadOnly {
+            parent_turn_id: parent_turn_id.to_string(),
+            parent_tool_call_id: tool_call_id.to_string(),
+        });
+        conv.active_turn_id = Some(child_turn_id.clone());
+
+        if let Some((project_id, machine_id, profile_id, cwd, branch, permission_mode)) =
+            parent_meta
+        {
+            if conv.project_id.is_none() {
+                conv.project_id = project_id;
+            }
+            if conv.machine_id.is_none() {
+                conv.machine_id = machine_id;
+            }
+            if conv.profile_id.is_none() {
+                conv.profile_id = profile_id;
+            }
+            if conv.cwd.is_none() {
+                conv.cwd = cwd;
+            }
+            if conv.branch.as_deref() == Some("main") && branch.is_some() {
+                conv.branch = branch;
+            }
+            conv.permission_mode = permission_mode;
+        }
+
+        let is_generic_title = conv.title.is_empty()
+            || conv.title == tool_call_id
+            || conv.title.eq_ignore_ascii_case("tool call")
+            || conv.title.eq_ignore_ascii_case("subagent");
+        if is_generic_title && !parsed_title.is_empty() {
+            conv.title = parsed_title;
+        }
+        if conv.role_label.is_none() && role_label.is_some() {
+            conv.role_label = role_label;
+        }
+
+        if let Some(prompt) = user_prompt {
+            let has_user_msg = conv.messages.iter().any(|m| m.role == MessageRole::User);
+            if !has_user_msg {
+                conv.messages.insert(
+                    0,
+                    ChatMessage {
+                        id: format!("msg-u-{tool_call_id}"),
+                        role: MessageRole::User,
+                        level: None,
+                        content: prompt,
+                        thinking: None,
+                        thinking_duration_ms: None,
+                        bot_tag: None,
+                        turn_id: Some(child_turn_id),
+                        steps: Vec::new(),
+                    },
+                );
+            }
+        }
+
+        if let Some(st) = status {
+            let mapped = tool_status_to_turn_state(st);
+            if conv.pending_permissions.is_empty()
+                || matches!(mapped, AgentTurnState::Completed | AgentTurnState::Failed)
+            {
+                conv.turn_state = Some(mapped);
+            }
+        } else if conv.turn_state.is_none() {
+            conv.turn_state = Some(AgentTurnState::Running);
+        }
+
+        child_id
+    }
+
+    pub fn replace_assistant_text(&mut self, conversation_id: &str, turn_id: &str, text: &str) {
+        let conv = self.get_or_create(conversation_id);
+        conv.updated_at = next_update_seq();
+        if let Some(last) = conv.messages.last_mut() {
+            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
+                last.content = text.to_string();
+                conv.context_tokens = estimate_tokens(&conv.messages);
+                return;
+            }
+        }
+        conv.messages.push(ChatMessage {
+            id: format!("msg-a-{}", conv.messages.len() + 1),
+            role: MessageRole::Assistant,
+            level: None,
+            content: text.to_string(),
+            thinking: None,
+            thinking_duration_ms: None,
+            bot_tag: conv.active_bot_tag.clone(),
+            turn_id: Some(turn_id.to_string()),
+            steps: Vec::new(),
+        });
+        conv.context_tokens = estimate_tokens(&conv.messages);
+    }
+
+    pub fn replace_assistant_thinking(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        text: &str,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        conv.updated_at = next_update_seq();
+        if let Some(last) = conv.messages.last_mut() {
+            if last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id) {
+                last.thinking = Some(text.to_string());
+                return;
+            }
+        }
+        conv.messages.push(ChatMessage {
+            id: format!("msg-a-{}", conv.messages.len() + 1),
+            role: MessageRole::Assistant,
+            level: None,
+            content: String::new(),
+            thinking: Some(text.to_string()),
+            thinking_duration_ms: None,
+            bot_tag: conv.active_bot_tag.clone(),
+            turn_id: Some(turn_id.to_string()),
+            steps: Vec::new(),
+        });
+    }
+
+    /// 父回合结束时，将仍处于非终态的内生（B 类）子会话收敛为终态，防止侧栏永久卡在 working。
+    pub fn converge_embedded_subagents(
+        &mut self,
+        parent_id: &str,
+        parent_turn_id: &str,
+        final_state: AgentTurnState,
+    ) {
+        let now = next_update_seq();
+        for child in self.conversations.values_mut() {
+            if child.parent_conversation_id.as_deref() != Some(parent_id) {
+                continue;
+            }
+            let same_turn = matches!(
+                child.subagent_origin,
+                Some(SubagentOrigin::EmbeddedReadOnly {
+                    parent_turn_id: ref ptid,
+                    ..
+                }) if ptid == parent_turn_id
+            );
+            if !same_turn {
+                continue;
+            }
+            if matches!(
+                child.turn_state,
+                None | Some(AgentTurnState::Running) | Some(AgentTurnState::WaitingPermission)
+            ) {
+                child.turn_state = Some(final_state);
+                child.pending_permissions.clear();
+                child.updated_at = now;
+            }
+        }
+    }
+
+    /// 按 `backend_session_id == child_session_id` 幂等创建或更新 A 类（Sheepcote 托管）子会话。
+    #[allow(clippy::too_many_arguments)]
+    pub fn ensure_hosted_subagent_conversation(
+        &mut self,
+        parent_id: &str,
+        child_session_id: &str,
+        child_turn_id: Option<&str>,
+        parent_tool_call_id: Option<&str>,
+        role_label: Option<&str>,
+        machine_id: Option<&str>,
+        profile_id: Option<&str>,
+    ) -> String {
+        let child_id = self
+            .find_by_backend_session_id(child_session_id)
+            .unwrap_or_else(|| child_session_id.to_string());
+        let parent_meta = self.conversations.get(parent_id).map(|p| {
+            (
+                p.project_id.clone(),
+                p.machine_id.clone(),
+                p.profile_id.clone(),
+                p.cwd.clone(),
+                p.branch.clone(),
+                p.permission_mode.clone(),
+            )
+        });
+        let now = next_update_seq();
+        let conv = self
+            .conversations
+            .entry(child_id.clone())
+            .or_insert_with(|| Conversation::new(child_id.clone()));
+        conv.updated_at = now;
+        conv.parent_conversation_id = Some(parent_id.to_string());
+        conv.backend_session_id = Some(child_session_id.to_string());
+        let preserved_tc = match &conv.subagent_origin {
+            Some(SubagentOrigin::Hosted {
+                parent_tool_call_id: existing,
+            }) => existing.clone(),
+            _ => None,
+        };
+        conv.subagent_origin = Some(SubagentOrigin::Hosted {
+            parent_tool_call_id: parent_tool_call_id
+                .map(str::to_string)
+                .or(preserved_tc),
+        });
+        if let Some((p_proj, p_mid, p_pid, p_cwd, p_branch, p_perm)) = parent_meta {
+            if conv.project_id.is_none() {
+                conv.project_id = p_proj;
+            }
+            if conv.machine_id.is_none() {
+                conv.machine_id = machine_id.map(str::to_string).or(p_mid);
+            }
+            if conv.profile_id.is_none() {
+                conv.profile_id = profile_id.map(str::to_string).or(p_pid);
+            }
+            if conv.cwd.is_none() {
+                conv.cwd = p_cwd;
+            }
+            if conv.branch.as_deref() == Some("main") && p_branch.is_some() {
+                conv.branch = p_branch;
+            }
+            conv.permission_mode = p_perm;
+        } else {
+            if conv.machine_id.is_none() {
+                conv.machine_id = machine_id.map(str::to_string);
+            }
+            if conv.profile_id.is_none() {
+                conv.profile_id = profile_id.map(str::to_string);
+            }
+        }
+        if let Some(rl) = role_label.map(str::trim).filter(|s| !s.is_empty()) {
+            if conv.role_label.is_none() {
+                conv.role_label = Some(rl.to_string());
+            }
+            if conv.title.is_empty() {
+                conv.title = rl.to_string();
+            }
+        }
+        if conv.title.is_empty() {
+            conv.title = "Subagent".to_string();
+        }
+        if let Some(tid) = child_turn_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if conv.active_turn_id.as_deref() != Some(tid) {
+                conv.active_turn_id = Some(tid.to_string());
+                conv.projected_seq = 0;
+            }
+            if conv.turn_state.is_none() {
+                conv.turn_state = Some(AgentTurnState::Running);
+            }
+        }
+        if let Some(tc_id) = parent_tool_call_id {
+            self.link_latest_tool_step_child(parent_id, tc_id, &child_id);
+        }
+        child_id
+    }
+
+    pub fn hosted_parent_link(&self, child_id: &str) -> Option<(String, String)> {
+        let conv = self.conversations.get(child_id)?;
+        let pid = conv.parent_conversation_id.clone()?;
+        match &conv.subagent_origin {
+            Some(SubagentOrigin::Hosted {
+                parent_tool_call_id: Some(tc_id),
+            }) => Some((pid, tc_id.clone())),
+            _ => None,
+        }
+    }
+
+    pub fn link_latest_tool_step_child(
+        &mut self,
+        parent_id: &str,
+        tool_call_id: &str,
+        child_conversation_id: &str,
+    ) {
+        let Some(conv) = self.conversations.get_mut(parent_id) else {
+            return;
+        };
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    step.child_conversation_id = Some(child_conversation_id.to_string());
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn set_latest_tool_step_status(
+        &mut self,
+        parent_id: &str,
+        tool_call_id: &str,
+        status: &str,
+    ) {
+        let Some(conv) = self.conversations.get_mut(parent_id) else {
+            return;
+        };
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    step.status = status.to_string();
+                    conv.updated_at = next_update_seq();
+                    return;
+                }
+            }
+        }
+    }
+
+    pub fn parent_tool_step_output(&self, parent_id: &str, tool_call_id: &str) -> Option<String> {
+        let conv = self.conversations.get(parent_id)?;
+        for msg in conv.messages.iter().rev() {
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    return step
+                        .output
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
+                }
+            }
+        }
+        None
+    }
+
+    /// 返回指定父会话下所有仍在运行或待审批的 A 类（Hosted）子孙会话。
+    pub fn active_hosted_children(
+        &self,
+        parent_id: &str,
+    ) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut visited = vec![parent_id.to_string()];
+        let mut idx = 0;
+        let mut out = Vec::new();
+        while idx < visited.len() {
+            let pid = visited[idx].clone();
+            idx += 1;
+            for c in self.conversations.values() {
+                if c.parent_conversation_id.as_deref() != Some(pid.as_str()) {
+                    continue;
+                }
+                if !visited.contains(&c.id) {
+                    visited.push(c.id.clone());
+                }
+                if matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+                    && matches!(
+                        c.turn_state,
+                        Some(AgentTurnState::Running | AgentTurnState::WaitingPermission)
+                    )
+                {
+                    out.push((
+                        c.id.clone(),
+                        c.backend_session_id.clone(),
+                        c.active_turn_id.clone(),
+                    ));
+                }
+            }
+        }
+        out
     }
 
     pub fn active_conversation_id(&self) -> &str {
@@ -801,11 +1407,38 @@ impl AgentManager {
         }
     }
 
-    /// 删除指定会话；若删除的是当前激活会话，则自动切到一个新的空白会话。
+    /// 删除指定会话及其全部子孙会话；若当前激活会话被删除，则自动切到一个新的空白会话。
     pub fn delete_session(&mut self, conversation_id: &str) -> bool {
-        let removed = self.conversations.remove(conversation_id).is_some();
-        self.dev_sessions.remove(conversation_id);
-        if self.active_conversation_id == conversation_id {
+        let mut to_remove = vec![conversation_id.to_string()];
+        let mut idx = 0;
+        while idx < to_remove.len() {
+            let pid = to_remove[idx].clone();
+            idx += 1;
+            let children: Vec<String> = self
+                .conversations
+                .values()
+                .filter(|c| c.parent_conversation_id.as_deref() == Some(pid.as_str()))
+                .map(|c| c.id.clone())
+                .collect();
+            for cid in children {
+                if !to_remove.contains(&cid) {
+                    to_remove.push(cid);
+                }
+            }
+        }
+        let mut removed = false;
+        for id in &to_remove {
+            if self.conversations.remove(id).is_some() {
+                removed = true;
+            }
+            self.dev_sessions.remove(id);
+            self.disallowed_tools.remove(id);
+            self.session_mcp_handle.remove(id);
+            if let Some(ctx_path) = self.subagent_mcp_ctx_paths.remove(id) {
+                let _ = std::fs::remove_file(ctx_path);
+            }
+        }
+        if to_remove.iter().any(|id| id == &self.active_conversation_id) {
             self.active_conversation_id = next_session_id();
         }
         if removed {
@@ -1781,6 +2414,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             diff_added: 11_543,
             diff_removed: 408,
             parent_conversation_id: None,
+            subagent_origin: None,
             role_label: None,
             concluded: false,
             turn_state: Some(AgentTurnState::Completed),
@@ -1825,6 +2459,80 @@ fn normalize_tool_status(raw: &str) -> String {
         "blocked" | "waiting" | "waiting_permission" => "blocked".into(),
         _ => "running".into(),
     }
+}
+
+fn tool_status_to_turn_state(status: &str) -> AgentTurnState {
+    match status.to_ascii_lowercase().as_str() {
+        "done" | "completed" => AgentTurnState::Completed,
+        "failed" | "error" => AgentTurnState::Failed,
+        "blocked" | "waiting_permission" => AgentTurnState::WaitingPermission,
+        _ => AgentTurnState::Running,
+    }
+}
+
+fn embedded_subagent_conversation_id(parent_id: &str, tool_call_id: &str) -> String {
+    format!("sub:{parent_id}:{tool_call_id}")
+}
+
+fn is_subagent_tool_call(kind: &str, title: &str, input_summary: Option<&str>) -> bool {
+    if kind == "subagent" {
+        return true;
+    }
+    let tl = title.trim().to_ascii_lowercase();
+    if tl.starts_with("agent:") || tl.starts_with("subagent") || tl.starts_with("run subagent") {
+        return true;
+    }
+    if let Some(raw) = input_summary {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+            if obj.contains_key("subagent_type")
+                || obj.contains_key("subagentType")
+                || obj.contains_key("agent_type")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn parse_subagent_input(
+    title: &str,
+    input_summary: Option<&str>,
+) -> (String, Option<String>, Option<String>) {
+    let mut role_label: Option<String> = None;
+    let mut desc: Option<String> = None;
+    let mut prompt: Option<String> = None;
+
+    if let Some(raw) = input_summary.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw) {
+            let pick = |keys: &[&str]| {
+                keys.iter().find_map(|k| {
+                    obj.get(*k)
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                })
+            };
+            role_label =
+                pick(&["subagent_type", "subagentType", "agent_type", "role", "agent", "name"]);
+            desc = pick(&["description", "title", "summary"]);
+            prompt = pick(&["prompt", "task", "instructions", "message"]);
+        } else {
+            prompt = Some(raw.to_string());
+        }
+    }
+
+    let cleaned_title = title.trim();
+    let conv_title = desc
+        .or_else(|| {
+            (!cleaned_title.is_empty() && !cleaned_title.eq_ignore_ascii_case("tool call"))
+                .then(|| cleaned_title.to_string())
+        })
+        .or_else(|| role_label.clone())
+        .unwrap_or_else(|| "Subagent".to_string());
+
+    (conv_title, role_label, prompt)
 }
 
 fn pick_ready_profile(profiles_resp: &Value) -> Option<(String, Option<String>)> {
@@ -2046,6 +2754,10 @@ pub fn spawn_turn_stream_consumer(
         let mut last_publish: Option<std::time::Instant> = None;
         let mut pending_save: Option<tokio::task::JoinHandle<()>> = None;
         let mut thinking_started_at: Option<std::time::Instant> = None;
+        let mut scoped_text_seen: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut chunked_subagents: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         while let Some(frame) = rx.recv().await {
             match frame {
                 BridgeStreamFrame::Data(bytes) => {
@@ -2056,6 +2768,12 @@ pub fn spawn_turn_stream_consumer(
                     let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
                         continue;
                     };
+                    let scope_tc_id = env
+                        .get("scope_tool_call_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     let mut changed = false;
                     let mut disk_snapshot: Option<(PathBuf, Vec<Conversation>)> = None;
                     let mut should_notify_now = false;
@@ -2088,8 +2806,28 @@ pub fn spawn_turn_stream_consumer(
                             }
                             conv.projected_seq = seq;
                         }
+                        let (target_conv_id, target_turn_id) =
+                            if let Some(ref parent_tc) = scope_tc_id {
+                                let child_id = guard.ensure_embedded_subagent_conversation(
+                                    &conversation_id,
+                                    &turn_id,
+                                    parent_tc,
+                                    parent_tc,
+                                    None,
+                                    None,
+                                );
+                                guard.link_tool_step_child(
+                                    &conversation_id,
+                                    &turn_id,
+                                    parent_tc,
+                                    &child_id,
+                                );
+                                (child_id, format!("{turn_id}:{parent_tc}"))
+                            } else {
+                                (conversation_id.clone(), turn_id.clone())
+                            };
                         match ev_type {
-                            "session_bound" | "config_updated" => {
+                            "session_bound" | "config_updated" if scope_tc_id.is_none() => {
                                 let (current_model, available_models) =
                                     extract_models_from_event(event);
                                 if current_model.is_some() || !available_models.is_empty() {
@@ -2117,43 +2855,137 @@ pub fn spawn_turn_stream_consumer(
                                     .or_else(|| event.get("thinking"))
                                     .and_then(Value::as_str);
                                 if let Some(text) = text {
-                                    let started = thinking_started_at
-                                        .get_or_insert_with(std::time::Instant::now);
+                                    let duration = if scope_tc_id.is_none() {
+                                        let started = thinking_started_at
+                                            .get_or_insert_with(std::time::Instant::now);
+                                        Some(started.elapsed().as_millis() as u64)
+                                    } else {
+                                        None
+                                    };
                                     guard.append_assistant_thinking(
-                                        &conversation_id,
-                                        &turn_id,
+                                        &target_conv_id,
+                                        &target_turn_id,
                                         text,
-                                        Some(started.elapsed().as_millis() as u64),
+                                        duration,
+                                    );
+                                    changed = true;
+                                }
+                            }
+                            "thought_replaced" => {
+                                if let Some(text) = event.get("text").and_then(Value::as_str) {
+                                    guard.replace_assistant_thinking(
+                                        &target_conv_id,
+                                        &target_turn_id,
+                                        text,
                                     );
                                     changed = true;
                                 }
                             }
                             "text_delta" => {
-                                if let Some(started) = thinking_started_at.take() {
-                                    guard.set_thinking_duration(
-                                        &conversation_id,
-                                        &turn_id,
-                                        started.elapsed().as_millis() as u64,
-                                    );
+                                if scope_tc_id.is_none() {
+                                    if let Some(started) = thinking_started_at.take() {
+                                        guard.set_thinking_duration(
+                                            &conversation_id,
+                                            &turn_id,
+                                            started.elapsed().as_millis() as u64,
+                                        );
+                                    }
+                                } else if let Some(ref ptc) = scope_tc_id {
+                                    scoped_text_seen.insert(ptc.clone());
                                 }
                                 if let Some(text) = event.get("text").and_then(Value::as_str) {
-                                    guard.append_assistant_delta(&conversation_id, &turn_id, text);
+                                    guard.append_assistant_delta(
+                                        &target_conv_id,
+                                        &target_turn_id,
+                                        text,
+                                    );
+                                    changed = true;
+                                }
+                            }
+                            "text_replaced" => {
+                                if let Some(ref ptc) = scope_tc_id {
+                                    scoped_text_seen.insert(ptc.clone());
+                                }
+                                if let Some(text) = event.get("text").and_then(Value::as_str) {
+                                    guard.replace_assistant_text(
+                                        &target_conv_id,
+                                        &target_turn_id,
+                                        text,
+                                    );
+                                    changed = true;
+                                }
+                            }
+                            "tool_call_content_chunk" => {
+                                if let (Some(tc_id), Some(text)) = (
+                                    event.get("tool_call_id").and_then(Value::as_str),
+                                    event.get("text").and_then(Value::as_str),
+                                ) {
+                                    if let Some((step_kind, child_conv_id)) = guard
+                                        .append_tool_step_output(
+                                            &target_conv_id,
+                                            &target_turn_id,
+                                            tc_id,
+                                            text,
+                                        )
+                                    {
+                                        if scope_tc_id.is_none()
+                                            && step_kind == "subagent"
+                                            && !scoped_text_seen.contains(tc_id)
+                                        {
+                                            if let Some(child_id) = child_conv_id {
+                                                chunked_subagents.insert(tc_id.to_string());
+                                                guard.append_assistant_delta(
+                                                    &child_id,
+                                                    &format!("{turn_id}:{tc_id}"),
+                                                    text,
+                                                );
+                                            }
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            "subagent_linked" if scope_tc_id.is_none() => {
+                                if let (Some(tc_id), Some(child_sid)) = (
+                                    event.get("tool_call_id").and_then(Value::as_str),
+                                    event.get("child_session_id").and_then(Value::as_str),
+                                ) {
+                                    let child_tid =
+                                        event.get("child_turn_id").and_then(Value::as_str);
+                                    let role = event.get("role_label").and_then(Value::as_str);
+                                    let child_id = guard.ensure_hosted_subagent_conversation(
+                                        &conversation_id,
+                                        child_sid,
+                                        child_tid,
+                                        Some(tc_id),
+                                        role,
+                                        None,
+                                        None,
+                                    );
+                                    guard.link_tool_step_child(
+                                        &conversation_id,
+                                        &turn_id,
+                                        tc_id,
+                                        &child_id,
+                                    );
                                     changed = true;
                                 }
                             }
                             "tool_call" => {
-                                if let Some(started) = thinking_started_at.take() {
-                                    guard.set_thinking_duration(
-                                        &conversation_id,
-                                        &turn_id,
-                                        started.elapsed().as_millis() as u64,
-                                    );
+                                if scope_tc_id.is_none() {
+                                    if let Some(started) = thinking_started_at.take() {
+                                        guard.set_thinking_duration(
+                                            &conversation_id,
+                                            &turn_id,
+                                            started.elapsed().as_millis() as u64,
+                                        );
+                                    }
                                 }
                                 let tool_id = event
                                     .get("tool_call_id")
                                     .and_then(Value::as_str)
                                     .map(str::to_string);
-                                let kind =
+                                let mut kind =
                                     normalize_tool_kind(event.get("kind").and_then(Value::as_str));
                                 let title = event
                                     .get("title")
@@ -2182,9 +3014,40 @@ pub fn spawn_turn_stream_consumer(
                                     .and_then(Value::as_str)
                                     .or_else(|| event.get("diff").and_then(Value::as_str))
                                     .map(str::to_string);
+
+                                let mut child_conversation_id = None;
+                                if scope_tc_id.is_none()
+                                    && is_subagent_tool_call(&kind, &title, command.as_deref())
+                                {
+                                    kind = "subagent".into();
+                                    if let Some(ref tc_id) = tool_id {
+                                        let child_id = guard.ensure_embedded_subagent_conversation(
+                                            &conversation_id,
+                                            &turn_id,
+                                            tc_id,
+                                            &title,
+                                            command.as_deref(),
+                                            Some(&status),
+                                        );
+                                        if let Some(ref out) = output {
+                                            if !out.trim().is_empty()
+                                                && !scoped_text_seen.contains(tc_id)
+                                                && !chunked_subagents.contains(tc_id)
+                                            {
+                                                guard.replace_assistant_text(
+                                                    &child_id,
+                                                    &format!("{turn_id}:{tc_id}"),
+                                                    out,
+                                                );
+                                            }
+                                        }
+                                        child_conversation_id = Some(child_id);
+                                    }
+                                }
+
                                 guard.upsert_tool_step(
-                                    &conversation_id,
-                                    &turn_id,
+                                    &target_conv_id,
+                                    &target_turn_id,
                                     ToolStep {
                                         id: tool_id,
                                         kind,
@@ -2195,12 +3058,28 @@ pub fn spawn_turn_stream_consumer(
                                         output,
                                         detail: String::new(),
                                         status,
+                                        child_conversation_id,
                                         ..Default::default()
                                     },
                                 );
                                 changed = true;
                             }
-                            "events_truncated" => {
+                            "state_updated" if scope_tc_id.is_some() => {
+                                if event.get("state").and_then(Value::as_str) == Some("idle") {
+                                    let stop_reason = event
+                                        .get("stop_reason")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("end_turn");
+                                    let child_final = match stop_reason {
+                                        "cancelled" | "steered" => AgentTurnState::Cancelled,
+                                        "failed" | "error" => AgentTurnState::Failed,
+                                        _ => AgentTurnState::Completed,
+                                    };
+                                    guard.set_turn_state(&target_conv_id, child_final);
+                                    changed = true;
+                                }
+                            }
+                            "events_truncated" if scope_tc_id.is_none() => {
                                 guard.mark_history_incomplete(&conversation_id, true);
                                 guard.push_system_notice(
                                     &conversation_id,
@@ -2221,7 +3100,7 @@ pub fn spawn_turn_stream_consumer(
                                         .to_string();
                                     let kind = event.get("kind").and_then(Value::as_str);
                                     let disallowed =
-                                        guard.disallowed_tools(&conversation_id).to_vec();
+                                        guard.disallowed_tools(&target_conv_id).to_vec();
                                     if is_tool_disallowed(&disallowed, kind, &summary) {
                                         let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
                                             TurnControlDecision::PermissionResponse {
@@ -2232,8 +3111,8 @@ pub fn spawn_turn_stream_consumer(
                                             },
                                         ));
                                         guard.push_system_notice(
-                                            &conversation_id,
-                                            Some(&turn_id),
+                                            &target_conv_id,
+                                            Some(&target_turn_id),
                                             SystemNoticeLevel::Warning,
                                             &format!(
                                                 "已根据当前角色禁用工具策略自动拒绝权限请求：{summary}"
@@ -2257,16 +3136,30 @@ pub fn spawn_turn_stream_consumer(
                                             })
                                             .unwrap_or_default();
                                         guard.push_pending_permission(
-                                            &conversation_id,
+                                            &target_conv_id,
                                             PendingPermission {
                                                 request_id: req_id.to_string(),
-                                                conversation_id: conversation_id.clone(),
+                                                conversation_id: target_conv_id.clone(),
                                                 turn_id: turn_id.clone(),
                                                 channel,
                                                 summary,
                                                 options,
                                             },
                                         );
+                                        if let Some(ref ptc) = scope_tc_id {
+                                            guard.set_tool_step_status(
+                                                &conversation_id,
+                                                &turn_id,
+                                                ptc,
+                                                "blocked",
+                                            );
+                                        } else if let Some((pid, ptc)) =
+                                            guard.hosted_parent_link(&target_conv_id)
+                                        {
+                                            guard.set_latest_tool_step_status(
+                                                &pid, &ptc, "blocked",
+                                            );
+                                        }
                                         changed = true;
                                     }
                                 }
@@ -2275,7 +3168,33 @@ pub fn spawn_turn_stream_consumer(
                                 if let Some(req_id) =
                                     event.get("request_id").and_then(Value::as_str)
                                 {
-                                    guard.resolve_permission(&conversation_id, req_id);
+                                    guard.resolve_permission(&target_conv_id, req_id);
+                                    if let Some(ref ptc) = scope_tc_id {
+                                        let still_pending = guard
+                                            .conversations
+                                            .get(&target_conv_id)
+                                            .is_some_and(|c| !c.pending_permissions.is_empty());
+                                        if !still_pending {
+                                            guard.set_tool_step_status(
+                                                &conversation_id,
+                                                &turn_id,
+                                                ptc,
+                                                "running",
+                                            );
+                                        }
+                                    } else if let Some((pid, ptc)) =
+                                        guard.hosted_parent_link(&target_conv_id)
+                                    {
+                                        let still_pending = guard
+                                            .conversations
+                                            .get(&target_conv_id)
+                                            .is_some_and(|c| !c.pending_permissions.is_empty());
+                                        if !still_pending {
+                                            guard.set_latest_tool_step_status(
+                                                &pid, &ptc, "running",
+                                            );
+                                        }
+                                    }
                                     changed = true;
                                 }
                             }
@@ -2295,7 +3214,7 @@ pub fn spawn_turn_stream_consumer(
                                         (i + o > 0).then_some(i + o)
                                     });
                                 if let Some(t) = tokens {
-                                    guard.set_context_tokens(&conversation_id, t);
+                                    guard.set_context_tokens(&target_conv_id, t);
                                     changed = true;
                                 }
                             }
@@ -2303,14 +3222,14 @@ pub fn spawn_turn_stream_consumer(
                                 if let Some(msg) = event.get("message").and_then(Value::as_str) {
                                     log::warn!(
                                         "[agent-stream] conv={} turn={} warning: {}",
-                                        conversation_id,
-                                        turn_id,
+                                        target_conv_id,
+                                        target_turn_id,
                                         msg
                                     );
                                     if !msg.trim().is_empty() {
                                         guard.push_system_notice(
-                                            &conversation_id,
-                                            Some(&turn_id),
+                                            &target_conv_id,
+                                            Some(&target_turn_id),
                                             SystemNoticeLevel::Warning,
                                             msg.trim(),
                                         );
@@ -2333,8 +3252,8 @@ pub fn spawn_turn_stream_consumer(
                                                 .and_then(Value::as_str),
                                         );
                                         guard.push_system_notice(
-                                            &conversation_id,
-                                            Some(&turn_id),
+                                            &target_conv_id,
+                                            Some(&target_turn_id),
                                             level,
                                             msg,
                                         );
@@ -2358,15 +3277,15 @@ pub fn spawn_turn_stream_consumer(
                                             .and_then(Value::as_str),
                                     );
                                     guard.push_system_notice(
-                                        &conversation_id,
-                                        Some(&turn_id),
+                                        &target_conv_id,
+                                        Some(&target_turn_id),
                                         level,
                                         msg,
                                     );
                                     changed = true;
                                 }
                             }
-                            "turn_completed" => {
+                            "turn_completed" if scope_tc_id.is_none() => {
                                 if let Some(started) = thinking_started_at.take() {
                                     guard.set_thinking_duration(
                                         &conversation_id,
@@ -2410,7 +3329,23 @@ pub fn spawn_turn_stream_consumer(
                                     "failed" | "error" => AgentTurnState::Failed,
                                     _ => AgentTurnState::Completed,
                                 };
+                                guard.converge_embedded_subagents(
+                                    &conversation_id,
+                                    &turn_id,
+                                    final_state,
+                                );
                                 guard.set_turn_state(&conversation_id, final_state);
+                                if let Some((pid, ptc)) =
+                                    guard.hosted_parent_link(&conversation_id)
+                                {
+                                    let step_status = match final_state {
+                                        AgentTurnState::Failed | AgentTurnState::Cancelled => {
+                                            "failed"
+                                        }
+                                        _ => "done",
+                                    };
+                                    guard.set_latest_tool_step_status(&pid, &ptc, step_status);
+                                }
                                 saw_terminal = true;
                                 changed = true;
                             }
@@ -2493,6 +3428,350 @@ pub fn spawn_turn_stream_consumer(
             on_changed();
         }
     });
+}
+
+/// 懒挂载指定会话的 `agent.turn_attach` 流（点击子会话、待审批唤醒或终态补拉复用）。
+/// 若 Worker 端已淘汰日志（`evicted` 或挂载失败），标记 `history_incomplete` 并从父 `ToolStep.output` 回填兜底文本。
+pub async fn lazy_attach_conversation(
+    conversation_id: String,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    let attach_target = {
+        let guard = manager.lock().unwrap();
+        let Some(conv) = guard.get(&conversation_id) else {
+            return false;
+        };
+        if conv.active_channel.is_some() {
+            return false;
+        }
+        let (Some(sid), Some(tid)) = (conv.backend_session_id, conv.active_turn_id) else {
+            return false;
+        };
+        (sid, tid, conv.projected_seq)
+    };
+    let (session_id, turn_id, after_seq) = attach_target;
+
+    if let Ok(turn_info) = bridge
+        .rpc(
+            "agent.turn_get",
+            json!({ "session_id": session_id, "turn_id": turn_id }),
+        )
+        .await
+    {
+        if turn_info.get("evicted").and_then(Value::as_bool) == Some(true) {
+            backfill_evicted_hosted_subagent(
+                &conversation_id,
+                &turn_id,
+                &manager,
+                &snapshots,
+                &on_changed,
+            );
+            return false;
+        }
+    }
+
+    match bridge
+        .open_stream(
+            "agent.turn_attach",
+            json!({
+                "session_id": session_id,
+                "turn_id": turn_id,
+                "after_seq": after_seq,
+            }),
+        )
+        .await
+    {
+        Ok(stream) => {
+            spawn_turn_stream_consumer(
+                conversation_id,
+                turn_id,
+                stream,
+                manager,
+                snapshots,
+                active_streams,
+                on_changed,
+            );
+            true
+        }
+        Err(err) => {
+            log::warn!(
+                "[agent-lazy-attach] conv={} turn={} attach 失败，降级兜底: {err}",
+                conversation_id,
+                turn_id
+            );
+            backfill_evicted_hosted_subagent(
+                &conversation_id,
+                &turn_id,
+                &manager,
+                &snapshots,
+                &on_changed,
+            );
+            false
+        }
+    }
+}
+
+fn backfill_evicted_hosted_subagent(
+    conversation_id: &str,
+    turn_id: &str,
+    manager: &Arc<Mutex<AgentManager>>,
+    snapshots: &Arc<Mutex<LiveSnapshotStore>>,
+    on_changed: &Arc<dyn Fn() + Send + Sync>,
+) {
+    {
+        let mut guard = manager.lock().unwrap();
+        let has_text = guard.get(conversation_id).is_some_and(|c| {
+            c.messages
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+        });
+        guard.mark_history_incomplete(conversation_id, true);
+        if !has_text {
+            if let Some((pid, ptc)) = guard.hosted_parent_link(conversation_id) {
+                if let Some(fallback) = guard.parent_tool_step_output(&pid, &ptc) {
+                    guard.append_assistant_delta(conversation_id, turn_id, &fallback);
+                }
+            }
+        }
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    }
+    on_changed();
+}
+
+/// 串行终态补拉队列（并发度 = 1）：在 Worker 保留窗口过期前拉齐未挂载托管子会话的完整历史并落盘。
+#[derive(Clone)]
+pub struct TerminalCatchupQueue {
+    tx: mpsc::UnboundedSender<String>,
+    queued: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+impl TerminalCatchupQueue {
+    pub fn spawn(
+        bridge: Arc<dyn Bridge>,
+        manager: Arc<Mutex<AgentManager>>,
+        snapshots: Arc<Mutex<LiveSnapshotStore>>,
+        active_streams: ActiveStreamMap,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Self {
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let queued = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let queued_worker = Arc::clone(&queued);
+        tokio::spawn(async move {
+            while let Some(conv_id) = rx.recv().await {
+                let attached = lazy_attach_conversation(
+                    conv_id.clone(),
+                    Arc::clone(&bridge),
+                    Arc::clone(&manager),
+                    Arc::clone(&snapshots),
+                    Arc::clone(&active_streams),
+                    Arc::clone(&on_changed),
+                )
+                .await;
+                if attached {
+                    // 等待该终态流排空释放通道后再处理下一条，严格维持串行并发度 = 1。
+                    for _ in 0..200 {
+                        let still_open = manager
+                            .lock()
+                            .unwrap()
+                            .get(&conv_id)
+                            .is_some_and(|c| c.active_channel.is_some());
+                        if !still_open {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                    }
+                }
+                queued_worker.lock().unwrap().remove(&conv_id);
+            }
+        });
+        Self { tx, queued }
+    }
+
+    pub fn enqueue(&self, conversation_id: String) {
+        let mut set = self.queued.lock().unwrap();
+        if set.insert(conversation_id.clone()) {
+            let _ = self.tx.send(conversation_id);
+        }
+    }
+}
+
+/// 消费 Bridge 广播的 `AgentSessionChanged` / `AgentTurnUpdated`：
+/// - 零通道开销刷新托管子会话树与状态；
+/// - 收到 `WaitingPermission` 时立即触发懒挂载以便用户审批；
+/// - 收到托管子会话终态时入队串行终态补拉队列。
+#[allow(clippy::too_many_arguments)]
+pub fn handle_hosted_domain_event(
+    event: &crate::bridge::DomainEvent,
+    bridge: Option<Arc<dyn Bridge>>,
+    manager: &Arc<Mutex<AgentManager>>,
+    snapshots: &Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: &ActiveStreamMap,
+    catchup: Option<&TerminalCatchupQueue>,
+    on_changed: &Arc<dyn Fn() + Send + Sync>,
+) -> bool {
+    match event {
+        crate::bridge::DomainEvent::AgentSessionChanged {
+            machine_id,
+            session_id,
+            profile_id,
+            parent_session_id: Some(parent_sid),
+            parent_tool_call_id,
+            role_label,
+            ..
+        } => {
+            let mut guard = manager.lock().unwrap();
+            let Some(parent_conv_id) = guard.find_by_backend_session_id(parent_sid) else {
+                return false;
+            };
+            guard.ensure_hosted_subagent_conversation(
+                &parent_conv_id,
+                session_id,
+                None,
+                parent_tool_call_id.as_deref(),
+                role_label.as_deref(),
+                Some(machine_id.as_str()),
+                Some(profile_id.as_str()),
+            );
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+            true
+        }
+        crate::bridge::DomainEvent::AgentTurnUpdated {
+            conversation_id: session_id,
+            turn_id,
+            state,
+            parent_session_id,
+            delta,
+        } => {
+            let (target_conv, is_hosted, needs_wake_attach, needs_terminal_catchup) = {
+                let mut guard = manager.lock().unwrap();
+                let target_conv = match guard.find_by_backend_session_id(session_id) {
+                    Some(id) => id,
+                    None => {
+                        if let Some(parent_sid) = parent_session_id.as_deref() {
+                            if let Some(parent_conv_id) =
+                                guard.find_by_backend_session_id(parent_sid)
+                            {
+                                guard.ensure_hosted_subagent_conversation(
+                                    &parent_conv_id,
+                                    session_id,
+                                    Some(turn_id),
+                                    None,
+                                    None,
+                                    None,
+                                    None,
+                                )
+                            } else {
+                                session_id.clone()
+                            }
+                        } else {
+                            session_id.clone()
+                        }
+                    }
+                };
+                // 有专属流时以带 seq 的流为准；同时忽略过期旧 Turn 的迟到状态事件。
+                if guard.get(&target_conv).is_some_and(|c| {
+                    c.active_channel.is_some()
+                        || (c
+                            .active_turn_id
+                            .as_deref()
+                            .is_some_and(|cur| cur != turn_id)
+                            && !matches!(
+                                c.subagent_origin,
+                                Some(SubagentOrigin::Hosted { .. })
+                            ))
+                }) {
+                    return false;
+                }
+                let is_hosted = guard.get(&target_conv).is_some_and(|c| {
+                    matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+                });
+                if is_hosted {
+                    if let Some(c) = guard.conversations.get_mut(&target_conv) {
+                        if c.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                            c.active_turn_id = Some(turn_id.clone());
+                            c.projected_seq = 0;
+                        }
+                    }
+                }
+                if let Some(chunk) = delta {
+                    guard.append_assistant_delta(&target_conv, turn_id, chunk);
+                }
+                guard.set_turn_state(&target_conv, *state);
+                if is_hosted {
+                    if let Some((pid, ptc)) = guard.hosted_parent_link(&target_conv) {
+                        let st = match state {
+                            AgentTurnState::WaitingPermission => "blocked",
+                            AgentTurnState::Completed => "done",
+                            AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
+                            _ => "running",
+                        };
+                        guard.set_latest_tool_step_status(&pid, &ptc, st);
+                    }
+                }
+                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                let wake_perm = is_hosted && *state == AgentTurnState::WaitingPermission;
+                let term_catchup = is_hosted
+                    && matches!(
+                        state,
+                        AgentTurnState::Completed
+                            | AgentTurnState::Failed
+                            | AgentTurnState::Cancelled
+                    );
+                (target_conv, is_hosted, wake_perm, term_catchup)
+            };
+            on_changed();
+
+            if needs_wake_attach {
+                if let Some(br) = bridge {
+                    let mgr = Arc::clone(manager);
+                    let snaps = Arc::clone(snapshots);
+                    let streams = Arc::clone(active_streams);
+                    let notify = Arc::clone(on_changed);
+                    tokio::spawn(async move {
+                        let _ = lazy_attach_conversation(
+                            target_conv,
+                            br,
+                            mgr,
+                            snaps,
+                            streams,
+                            notify,
+                        )
+                        .await;
+                    });
+                }
+            } else if needs_terminal_catchup {
+                if let Some(q) = catchup {
+                    q.enqueue(target_conv);
+                } else if let Some(br) = bridge {
+                    let mgr = Arc::clone(manager);
+                    let snaps = Arc::clone(snapshots);
+                    let streams = Arc::clone(active_streams);
+                    let notify = Arc::clone(on_changed);
+                    tokio::spawn(async move {
+                        let _ = lazy_attach_conversation(
+                            target_conv,
+                            br,
+                            mgr,
+                            snaps,
+                            streams,
+                            notify,
+                        )
+                        .await;
+                    });
+                }
+            }
+            let _ = is_hosted;
+            true
+        }
+        _ => false,
+    }
 }
 
 pub struct AgentModule {
@@ -2599,23 +3878,54 @@ impl HostModule for AgentModule {
         {
             let manager = Arc::clone(&self.manager);
             let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
+            let active_streams = Arc::clone(&self.active_streams);
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
                 host_methods::AGENT_ACTIVE_SET,
                 Arc::new(move |payload| {
                     let manager = Arc::clone(&manager);
                     let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
+                    let active_streams = Arc::clone(&active_streams);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let conversation_id = payload["conversationId"].as_str();
                         let project_id = payload["projectId"].as_str().map(str::to_string);
-                        let state = {
+                        let (state, lazy_target) = {
                             let mut guard = manager.lock().unwrap();
                             guard.select_session(conversation_id, project_id);
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            guard.active_state_json()
+                            let active_id = guard.active_conversation_id().to_string();
+                            // 点击未挂载的 A 类托管子会话时按需触发懒挂载。
+                            let should_attach = guard.get(&active_id).is_some_and(|c| {
+                                matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+                                    && c.active_channel.is_none()
+                                    && c.backend_session_id.is_some()
+                                    && c.active_turn_id.is_some()
+                                    && (matches!(
+                                        c.turn_state,
+                                        Some(
+                                            AgentTurnState::Running
+                                                | AgentTurnState::WaitingPermission
+                                        )
+                                    ) || c.projected_seq == 0)
+                            });
+                            (guard.active_state_json(), should_attach.then_some(active_id))
                         };
                         on_changed();
+                        if let (Some(cid), Some(br)) = (lazy_target, bridge) {
+                            let mgr = Arc::clone(&manager);
+                            let snaps = Arc::clone(&snapshots);
+                            let streams = Arc::clone(&active_streams);
+                            let notify = Arc::clone(&on_changed);
+                            tokio::spawn(async move {
+                                let _ = lazy_attach_conversation(
+                                    cid, br, mgr, snaps, streams, notify,
+                                )
+                                .await;
+                            });
+                        }
                         Ok(state)
                     })
                 }),
@@ -2898,6 +4208,20 @@ impl HostModule for AgentModule {
                             .unwrap_or_else(|| {
                                 manager.lock().unwrap().active_conversation_id().to_string()
                             });
+                        if manager
+                            .lock()
+                            .unwrap()
+                            .conversations
+                            .get(&conversation_id)
+                            .is_some_and(|c| {
+                                matches!(
+                                    c.subagent_origin,
+                                    Some(SubagentOrigin::EmbeddedReadOnly { .. })
+                                )
+                            })
+                        {
+                            bail!("该子 Agent 由父会话进程托管，当前仅支持只读查看与权限审批");
+                        }
                         let project_id = payload["projectId"]
                             .as_str()
                             .map(str::trim)
@@ -3043,6 +4367,41 @@ impl HostModule for AgentModule {
                                 )
                             };
 
+                            // 仅向根会话注入受控子代理编排 MCP（子会话绝不注入，防递归派发）
+                            let subagent_ctx_info = if conv.parent_conversation_id.is_none() {
+                                br.local_runtime_dir().and_then(|runtime_dir| {
+                                    let ctx_path =
+                                        subagent_mcp_context_path(&runtime_dir, &conversation_id);
+                                    let ctx = SubagentMcpContext {
+                                        runtime_dir,
+                                        parent_conversation_id: conversation_id.clone(),
+                                        parent_session_id: conv.backend_session_id.clone(),
+                                        parent_turn_id: Some(turn_id.clone()),
+                                        default_profile_id: Some(profile_id.clone()),
+                                        default_cwd: target_cwd.clone(),
+                                        access: Some(desired_access.to_string()),
+                                    };
+                                    match write_subagent_mcp_context(&ctx_path, &ctx) {
+                                        Ok(()) => {
+                                            manager
+                                                .lock()
+                                                .unwrap()
+                                                .subagent_mcp_ctx_paths
+                                                .insert(conversation_id.clone(), ctx_path.clone());
+                                            Some((ctx_path, ctx))
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                "[agent] 写入子代理编排上下文失败，跳过 ewe-subagent MCP 注入: {err}"
+                                            );
+                                            None
+                                        }
+                                    }
+                                })
+                            } else {
+                                None
+                            };
+
                             // 若尚未绑定后端 session，或 profile / cwd / machine / access / mcp 句柄发生变化，调用 agent.session_open
                             let need_open = conv.backend_session_id.is_none()
                                 || conv.profile_id.as_deref() != Some(profile_id.as_str())
@@ -3064,9 +4423,18 @@ impl HostModule for AgentModule {
                                 if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
                                     open_params["model"] = json!(m);
                                 }
+                                let mut mcp_specs = Vec::new();
+                                if let Some(ref spec) = desired_mcp_spec {
+                                    mcp_specs.push(spec.clone());
+                                }
+                                if let Some((ref ctx_path, _)) = subagent_ctx_info
+                                    && let Some(spec) = subagent_mcp_server_spec(ctx_path)
+                                {
+                                    mcp_specs.push(spec);
+                                }
                                 let mut open_params_with_mcp = open_params.clone();
-                                let attached_mcp = if let Some(ref spec) = desired_mcp_spec {
-                                    open_params_with_mcp["mcp_servers"] = json!([spec]);
+                                let attached_mcp = if !mcp_specs.is_empty() {
+                                    open_params_with_mcp["mcp_servers"] = json!(mcp_specs);
                                     true
                                 } else {
                                     false
@@ -3154,6 +4522,13 @@ impl HostModule for AgentModule {
                             } else {
                                 conv.backend_session_id.clone().unwrap()
                             };
+
+                            // 将最新解析到的 backend_session_id 写入子代理编排上下文，供首回合 MCP 工具立即可读
+                            if let Some((ref ctx_path, ref ctx)) = subagent_ctx_info {
+                                let mut updated = ctx.clone();
+                                updated.parent_session_id = Some(backend_session_id.clone());
+                                let _ = write_subagent_mcp_context(ctx_path, &updated);
+                            }
 
                             // 3) 装配 Project 指令、项目级 Memory L1 索引、Bot 提示词、已授权开发会话索引并调用标准 agent.turn_start
                             let mut prompt_sections = Vec::new();
@@ -3245,6 +4620,12 @@ impl HostModule for AgentModule {
                                         .map(str::to_string)
                                     {
                                         turn_id = backend_tid;
+                                    }
+                                    if let Some((ref ctx_path, ref ctx)) = subagent_ctx_info {
+                                        let mut updated = ctx.clone();
+                                        updated.parent_session_id = Some(backend_session_id.clone());
+                                        updated.parent_turn_id = Some(turn_id.clone());
+                                        let _ = write_subagent_mcp_context(ctx_path, &updated);
                                     }
                                     // 4) 立即原子挂载 agent.turn_attach 流消费增量文本/工具步骤/审批请求
                                     match br
@@ -3449,12 +4830,44 @@ impl HostModule for AgentModule {
 
                         {
                             let mut guard = manager.lock().unwrap();
-                            let pending =
-                                guard.conversations.get(&conversation_id).is_some_and(|c| {
+                            // B 类内生子会话复用父通道回传 PermissionResponse。
+                            let embedded_parent = guard
+                                .conversations
+                                .get(&conversation_id)
+                                .and_then(|c| match (&c.parent_conversation_id, &c.subagent_origin) {
+                                    (
+                                        Some(pid),
+                                        Some(SubagentOrigin::EmbeddedReadOnly {
+                                            parent_turn_id,
+                                            parent_tool_call_id,
+                                        }),
+                                    ) => Some((
+                                        pid.clone(),
+                                        parent_turn_id.clone(),
+                                        parent_tool_call_id.clone(),
+                                    )),
+                                    _ => None,
+                                });
+                            let stream_conv_id = embedded_parent
+                                .as_ref()
+                                .map(|(pid, _, _)| pid.as_str())
+                                .unwrap_or(conversation_id.as_str())
+                                .to_string();
+                            let stream_meta = guard
+                                .conversations
+                                .get(&stream_conv_id)
+                                .map(|c| (c.active_channel, c.active_turn_id.clone()));
+                            let pending = guard
+                                .conversations
+                                .get(&conversation_id)
+                                .is_some_and(|c| {
+                                    let Some((active_ch, active_tid)) = stream_meta.as_ref() else {
+                                        return false;
+                                    };
                                     c.pending_permissions.iter().any(|p| {
                                         p.request_id == request_id
-                                            && c.active_channel == Some(p.channel)
-                                            && c.active_turn_id.as_ref() == Some(&p.turn_id)
+                                            && *active_ch == Some(p.channel)
+                                            && active_tid.as_ref() == Some(&p.turn_id)
                                     })
                                 });
                             if !pending {
@@ -3469,11 +4882,20 @@ impl HostModule for AgentModule {
                             active_streams
                                 .lock()
                                 .unwrap()
-                                .get(&conversation_id)
+                                .get(&stream_conv_id)
                                 .context("等待重新挂载 Agent 流")?
                                 .send(BridgeStreamOutgoing::TurnDecision(decision))
                                 .context("审批流已关闭")?;
                             guard.resolve_permission(&conversation_id, &request_id);
+                            if let Some((pid, ptid, ptc)) = embedded_parent {
+                                let still_pending = guard
+                                    .conversations
+                                    .get(&conversation_id)
+                                    .is_some_and(|c| !c.pending_permissions.is_empty());
+                                if !still_pending {
+                                    guard.set_tool_step_status(&pid, &ptid, &ptc, "running");
+                                }
+                            }
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                         }
                         on_changed();
@@ -3506,16 +4928,21 @@ impl HostModule for AgentModule {
                                 manager.lock().unwrap().active_conversation_id().to_string()
                             });
                         let reason = payload["reason"].as_str().map(str::to_string);
-                        let (channel, backend_sid, active_tid) = {
+                        let (channel, backend_sid, active_tid, hosted_children) = {
                             let mut guard = manager.lock().unwrap();
+                            let children = guard.active_hosted_children(&conversation_id);
                             let info = guard.get(&conversation_id).map(|c| {
                                 (c.active_channel, c.backend_session_id, c.active_turn_id)
                             });
                             if info.is_some() {
                                 guard.set_turn_state(&conversation_id, AgentTurnState::Cancelled);
+                                for (child_cid, _, _) in &children {
+                                    guard.set_turn_state(child_cid, AgentTurnState::Cancelled);
+                                }
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             }
-                            info.unwrap_or((None, None, None))
+                            let (ch, sid, tid) = info.unwrap_or((None, None, None));
+                            (ch, sid, tid, children)
                         };
                         on_changed();
 
@@ -3543,7 +4970,8 @@ impl HostModule for AgentModule {
                                 )
                                 .await;
                         }
-                        if let (Some(br), Some(sid), Some(tid)) = (bridge, backend_sid, active_tid)
+                        if let (Some(br), Some(sid), Some(tid)) =
+                            (bridge.as_ref(), backend_sid, active_tid)
                         {
                             let _ = br
                                 .rpc(
@@ -3555,6 +4983,32 @@ impl HostModule for AgentModule {
                                     }),
                                 )
                                 .await;
+                        }
+                        // 级联取消父会话下所有活跃的 A 类托管子会话。
+                        for (child_cid, child_sid, child_tid) in hosted_children {
+                            if let Some(tx) =
+                                active_streams.lock().unwrap().get(&child_cid).cloned()
+                            {
+                                let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                                    TurnControlDecision::Cancel {
+                                        reason: reason.clone(),
+                                    },
+                                ));
+                            }
+                            if let (Some(br), Some(sid), Some(tid)) =
+                                (bridge.as_ref(), child_sid, child_tid)
+                            {
+                                let _ = br
+                                    .rpc(
+                                        "agent.turn_cancel",
+                                        json!({
+                                            "session_id": sid,
+                                            "turn_id": tid,
+                                            "reason": reason,
+                                        }),
+                                    )
+                                    .await;
+                            }
                         }
                         Ok(json!({ "ok": true }))
                     })
@@ -5399,5 +6853,826 @@ mod tests {
                 .iter()
                 .all(|i| i["kind"] == "landed")
         );
+    }
+
+    #[tokio::test]
+    async fn embedded_subagent_auto_creates_child_conversation_routes_scoped_events_permissions_and_converges()
+    {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let mut registry = HostRegistry::new();
+        AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            None,
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        )
+        .register(&mut registry);
+
+        let (turn_id, _) = manager.lock().unwrap().record_user_turn(
+            "parent-1",
+            Some("proj-1".into()),
+            Some("ewe".into()),
+            "Delegate audit".into(),
+        );
+        // Simulate @ewe parent read-only policy; child subagent permissions must NOT be auto-denied by parent's policy.
+        manager
+            .lock()
+            .unwrap()
+            .set_disallowed_tools("parent-1", vec!["write".into(), "edit".into()]);
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let stream = BridgeStream::new(9, out_tx, in_rx);
+        spawn_turn_stream_consumer(
+            "parent-1".into(),
+            turn_id.clone(),
+            stream,
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        );
+
+        let send_env = |v: Value| {
+            in_tx
+                .send(BridgeStreamFrame::Data(serde_json::to_vec(&v).unwrap()))
+                .unwrap();
+        };
+
+        // 1. Parent invokes subagent tool_call with JSON input_summary
+        send_env(json!({
+            "seq": 1,
+            "timestamp_ms": 1000,
+            "event": {
+                "type": "tool_call",
+                "tool_call_id": "tc_sub_1",
+                "kind": "task",
+                "title": "Run subagent",
+                "status": "in_progress",
+                "input_summary": "{\"subagent_type\":\"Explorer\",\"description\":\"Audit auth\",\"prompt\":\"Inspect auth.rs\"}"
+            }
+        }));
+        // 2. Scoped child text_delta + nested tool_call + scoped permission_requested
+        send_env(json!({
+            "seq": 2,
+            "timestamp_ms": 1001,
+            "scope_tool_call_id": "tc_sub_1",
+            "event": { "type": "text_delta", "text": "Checking auth..." }
+        }));
+        send_env(json!({
+            "seq": 3,
+            "timestamp_ms": 1002,
+            "scope_tool_call_id": "tc_sub_1",
+            "event": {
+                "type": "tool_call",
+                "tool_call_id": "tc_child_read",
+                "kind": "read",
+                "title": "Read auth.rs",
+                "status": "completed"
+            }
+        }));
+        send_env(json!({
+            "seq": 4,
+            "timestamp_ms": 1003,
+            "scope_tool_call_id": "tc_sub_1",
+            "event": {
+                "type": "permission_requested",
+                "request_id": "perm_child_1",
+                "tool_call_id": "tc_child_edit",
+                "title": "Edit auth.rs",
+                "kind": "edit",
+                "options": [{ "option_id": "allow_once", "name": "Allow once", "kind": "allow_once" }]
+            }
+        }));
+        // 3. Second subagent without scoped deltas: streams via tool_call_content_chunk
+        send_env(json!({
+            "seq": 5,
+            "timestamp_ms": 1004,
+            "event": {
+                "type": "tool_call",
+                "tool_call_id": "tc_sub_2",
+                "kind": "subagent",
+                "title": "Summarize diff",
+                "status": "in_progress"
+            }
+        }));
+        send_env(json!({
+            "seq": 6,
+            "timestamp_ms": 1005,
+            "event": {
+                "type": "tool_call_content_chunk",
+                "tool_call_id": "tc_sub_2",
+                "text": "Summary part 1",
+                "diff": false
+            }
+        }));
+
+        let child1_id = "sub:parent-1:tc_sub_1";
+        let child2_id = "sub:parent-1:tc_sub_2";
+        // Wait for async consumer to process through seq 6
+        for _ in 0..50 {
+            let ready = manager
+                .lock()
+                .unwrap()
+                .get("parent-1")
+                .is_some_and(|c| c.projected_seq >= 6);
+            if ready {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+
+        {
+            let guard = manager.lock().unwrap();
+            let parent = guard.get("parent-1").unwrap();
+            // Parent text must not be polluted by scoped child text
+            assert!(parent.messages.iter().all(|m| !m.content.contains("Checking auth")));
+            let step1 = parent
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some("tc_sub_1"))
+                .expect("parent subagent step");
+            assert_eq!(step1.child_conversation_id.as_deref(), Some(child1_id));
+            assert_eq!(step1.status, "blocked");
+
+            let child1 = guard.get(child1_id).expect("child1 auto-created");
+            assert_eq!(child1.parent_conversation_id.as_deref(), Some("parent-1"));
+            assert_eq!(child1.title, "Audit auth");
+            assert_eq!(child1.role_label.as_deref(), Some("Explorer"));
+            assert_eq!(child1.messages[0].role, MessageRole::User);
+            assert_eq!(child1.messages[0].content, "Inspect auth.rs");
+            assert!(
+                child1
+                    .messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::Assistant && m.content == "Checking auth...")
+            );
+            assert!(
+                child1
+                    .messages
+                    .iter()
+                    .flat_map(|m| &m.steps)
+                    .any(|s| s.id.as_deref() == Some("tc_child_read"))
+            );
+            assert_eq!(child1.pending_permissions.len(), 1);
+            assert_eq!(child1.pending_permissions[0].request_id, "perm_child_1");
+
+            let child2 = guard.get(child2_id).expect("child2 auto-created");
+            assert!(
+                child2
+                    .messages
+                    .iter()
+                    .any(|m| m.role == MessageRole::Assistant && m.content == "Summary part 1")
+            );
+        }
+
+        // 4. Sending a message into EmbeddedReadOnly child must be rejected
+        let send_err = registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": child1_id, "text": "hello" }),
+            )
+            .await;
+        assert!(send_err.is_err());
+
+        // 5. Approving child1's permission routes PermissionResponse over parent's BridgeStream
+        let reply = registry
+            .call(
+                host_methods::AGENT_APPROVE,
+                json!({ "conversationId": child1_id, "requestId": "perm_child_1", "allow": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply["ok"], true);
+        match out_rx.try_recv().ok() {
+            Some(BridgeStreamOutgoing::TurnDecision(
+                TurnControlDecision::PermissionResponse {
+                    request_id, allow, ..
+                },
+            )) => {
+                assert_eq!(request_id, "perm_child_1");
+                assert!(allow);
+            }
+            other => panic!("expected PermissionResponse over parent stream, got {other:?}"),
+        }
+        {
+            let guard = manager.lock().unwrap();
+            let parent = guard.get("parent-1").unwrap();
+            let step1 = parent
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some("tc_sub_1"))
+                .unwrap();
+            assert_eq!(step1.status, "running");
+        }
+
+        // 6. Parent turn_completed converges still-running embedded child conversations
+        send_env(json!({
+            "seq": 7,
+            "timestamp_ms": 1006,
+            "event": {
+                "type": "turn_completed",
+                "stop_reason": "end_turn",
+                "final_text": "All done",
+                "duration_ms": 50
+            }
+        }));
+        for _ in 0..50 {
+            if manager.lock().unwrap().get("parent-1").unwrap().turn_state
+                == Some(AgentTurnState::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let mut guard = manager.lock().unwrap();
+            assert_eq!(
+                guard.get(child1_id).unwrap().turn_state,
+                Some(AgentTurnState::Completed)
+            );
+            assert_eq!(
+                guard.get(child2_id).unwrap().turn_state,
+                Some(AgentTurnState::Completed)
+            );
+            // 7. Deleting parent cascades to embedded children
+            assert!(guard.delete_session("parent-1"));
+            assert!(guard.get(child1_id).is_none());
+            assert!(guard.get(child2_id).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_subagent_lazy_attach_permission_wakeup_serial_catchup_evicted_backfill_and_cascade_cancel()
+    {
+        struct HostedMockBridge {
+            rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+            attach_calls: Arc<Mutex<Vec<Value>>>,
+            evicted_turns: Arc<Mutex<std::collections::HashSet<String>>>,
+            attach_payloads: Arc<Mutex<HashMap<String, Vec<Value>>>>,
+            events_tx: tokio::sync::broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+        impl Bridge for HostedMockBridge {
+            fn name(&self) -> &'static str {
+                "hosted-mock"
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                self.rpc_calls.lock().unwrap().push((m.clone(), params.clone()));
+                let evicted = Arc::clone(&self.evicted_turns);
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.turn_get" => {
+                            let tid = params["turn_id"].as_str().unwrap_or_default();
+                            let is_evicted = evicted.lock().unwrap().contains(tid);
+                            Ok(json!({ "evicted": is_evicted }))
+                        }
+                        "agent.turn_cancel" => Ok(json!({ "cancelled": true })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                self.attach_calls.lock().unwrap().push(params.clone());
+                let tid = params["turn_id"].as_str().unwrap_or_default().to_string();
+                let frames = self
+                    .attach_payloads
+                    .lock()
+                    .unwrap()
+                    .remove(&tid)
+                    .unwrap_or_default();
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    for f in frames {
+                        let _ = in_tx.send(BridgeStreamFrame::Data(serde_json::to_vec(&f).unwrap()));
+                    }
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(42, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let rpc_calls = Arc::new(Mutex::new(Vec::new()));
+        let attach_calls = Arc::new(Mutex::new(Vec::new()));
+        let evicted_turns = Arc::new(Mutex::new(std::collections::HashSet::new()));
+        let attach_payloads = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = tokio::sync::broadcast::channel(16);
+        let bridge: Arc<dyn Bridge> = Arc::new(HostedMockBridge {
+            rpc_calls: Arc::clone(&rpc_calls),
+            attach_calls: Arc::clone(&attach_calls),
+            evicted_turns: Arc::clone(&evicted_turns),
+            attach_payloads: Arc::clone(&attach_payloads),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let mut registry = HostRegistry::new();
+        AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(Arc::clone(&bridge)),
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        )
+        .register(&mut registry);
+
+        let catchup = TerminalCatchupQueue::spawn(
+            Arc::clone(&bridge),
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        );
+
+        // Setup parent conversation bound to backend session `sess_parent`
+        {
+            let mut guard = manager.lock().unwrap();
+            let (ptid, _) = guard.record_user_turn("conv-parent", None, None, "Run tasks".into());
+            guard.set_backend_binding("conv-parent", "sess_parent".into(), None, None, None);
+            guard.upsert_tool_step(
+                "conv-parent",
+                &ptid,
+                ToolStep {
+                    id: Some("tc_hosted_1".into()),
+                    kind: "subagent".into(),
+                    label: "Spawn Explorer".into(),
+                    output: Some("Fallback summary from parent".into()),
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            );
+            guard.upsert_tool_step(
+                "conv-parent",
+                &ptid,
+                ToolStep {
+                    id: Some("tc_hosted_evicted".into()),
+                    kind: "subagent".into(),
+                    label: "Spawn Evicted".into(),
+                    output: Some("Evicted fallback output".into()),
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            );
+        }
+
+        // 1) AgentSessionChanged creates Hosted child without eagerly attaching
+        let handled = handle_hosted_domain_event(
+            &crate::bridge::DomainEvent::AgentSessionChanged {
+                machine_id: "m1".into(),
+                session_id: "sess_child_1".into(),
+                profile_id: "pi".into(),
+                parent_session_id: Some("sess_parent".into()),
+                parent_tool_call_id: Some("tc_hosted_1".into()),
+                role_label: Some("Explorer".into()),
+                state: "active".into(),
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            Some(&catchup),
+            &on_changed,
+        );
+        assert!(handled);
+        assert!(
+            attach_calls.lock().unwrap().is_empty(),
+            "session creation must NOT eagerly attach"
+        );
+        {
+            let guard = manager.lock().unwrap();
+            let child = guard.get("sess_child_1").expect("hosted child created");
+            assert_eq!(child.parent_conversation_id.as_deref(), Some("conv-parent"));
+            assert_eq!(child.role_label.as_deref(), Some("Explorer"));
+            assert_eq!(child.backend_session_id.as_deref(), Some("sess_child_1"));
+        }
+
+        // 2) WaitingPermission wakes lazy attach & blocks parent ToolStep
+        attach_payloads.lock().unwrap().insert(
+            "t_child_1".into(),
+            vec![json!({
+                "seq": 1,
+                "timestamp_ms": 100,
+                "event": {
+                    "type": "permission_requested",
+                    "request_id": "perm_hosted_1",
+                    "title": "Run cargo test",
+                    "kind": "execute",
+                    "options": [{ "option_id": "allow_once", "name": "Allow", "kind": "allow_once" }]
+                }
+            })],
+        );
+        handle_hosted_domain_event(
+            &crate::bridge::DomainEvent::AgentTurnUpdated {
+                conversation_id: "sess_child_1".into(),
+                turn_id: "t_child_1".into(),
+                state: AgentTurnState::WaitingPermission,
+                parent_session_id: Some("sess_parent".into()),
+                delta: None,
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            Some(&catchup),
+            &on_changed,
+        );
+        for _ in 0..50 {
+            if !attach_calls.lock().unwrap().is_empty()
+                && manager
+                    .lock()
+                    .unwrap()
+                    .get("sess_child_1")
+                    .is_some_and(|c| !c.pending_permissions.is_empty())
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(attach_calls.lock().unwrap().len(), 1);
+        assert_eq!(
+            manager
+                .lock()
+                .unwrap()
+                .get("sess_child_1")
+                .unwrap()
+                .pending_permissions[0]
+                .request_id,
+            "perm_hosted_1"
+        );
+
+        // 3) Terminal catch-up for evicted child falls back to parent ToolStep.output & sets history_incomplete
+        evicted_turns.lock().unwrap().insert("t_child_evicted".into());
+        handle_hosted_domain_event(
+            &crate::bridge::DomainEvent::AgentSessionChanged {
+                machine_id: "m1".into(),
+                session_id: "sess_child_evicted".into(),
+                profile_id: "pi".into(),
+                parent_session_id: Some("sess_parent".into()),
+                parent_tool_call_id: Some("tc_hosted_evicted".into()),
+                role_label: Some("Reviewer".into()),
+                state: "active".into(),
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            Some(&catchup),
+            &on_changed,
+        );
+        handle_hosted_domain_event(
+            &crate::bridge::DomainEvent::AgentTurnUpdated {
+                conversation_id: "sess_child_evicted".into(),
+                turn_id: "t_child_evicted".into(),
+                state: AgentTurnState::Completed,
+                parent_session_id: Some("sess_parent".into()),
+                delta: None,
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            Some(&catchup),
+            &on_changed,
+        );
+        for _ in 0..50 {
+            if manager
+                .lock()
+                .unwrap()
+                .get("sess_child_evicted")
+                .is_some_and(|c| c.history_incomplete)
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        {
+            let guard = manager.lock().unwrap();
+            let evicted_conv = guard.get("sess_child_evicted").unwrap();
+            assert!(evicted_conv.history_incomplete);
+            assert!(evicted_conv
+                .messages
+                .iter()
+                .any(|m| m.role == MessageRole::Assistant && m.content == "Evicted fallback output"));
+        }
+
+        // 4) Clicking an unattached running hosted child via v1.agent.active.set triggers lazy attach
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.ensure_hosted_subagent_conversation(
+                "conv-parent",
+                "sess_child_click",
+                Some("t_child_click"),
+                None,
+                Some("Planner"),
+                None,
+                None,
+            );
+        }
+        attach_payloads.lock().unwrap().insert(
+            "t_child_click".into(),
+            vec![
+                json!({
+                    "seq": 1,
+                    "timestamp_ms": 200,
+                    "event": { "type": "text_delta", "text": "Plan ready" }
+                }),
+                json!({
+                    "seq": 2,
+                    "timestamp_ms": 201,
+                    "event": { "type": "turn_completed", "stop_reason": "end_turn", "final_text": "Plan ready", "duration_ms": 10 }
+                }),
+            ],
+        );
+        registry
+            .call(
+                host_methods::AGENT_ACTIVE_SET,
+                json!({ "conversationId": "sess_child_click" }),
+            )
+            .await
+            .unwrap();
+        for _ in 0..50 {
+            if manager
+                .lock()
+                .unwrap()
+                .get("sess_child_click")
+                .is_some_and(|c| c.turn_state == Some(AgentTurnState::Completed))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(manager
+            .lock()
+            .unwrap()
+            .get("sess_child_click")
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.content == "Plan ready"));
+
+        // 5) Cancelling parent via v1.agent.cancel cascades to active hosted children
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.ensure_hosted_subagent_conversation(
+                "conv-parent",
+                "sess_child_running",
+                Some("t_child_running"),
+                None,
+                Some("Worker"),
+                None,
+                None,
+            );
+        }
+        registry
+            .call(
+                host_methods::AGENT_CANCEL,
+                json!({ "conversationId": "conv-parent", "reason": "stop" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .lock()
+                .unwrap()
+                .get("sess_child_running")
+                .unwrap()
+                .turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        assert!(rpc_calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "agent.turn_cancel"
+                && p["session_id"] == "sess_child_running"
+                && p["turn_id"] == "t_child_running"
+        }));
+    }
+
+    #[tokio::test]
+    async fn subagent_mcp_injected_for_root_sessions_only_and_syncs_context_file() {
+        struct LocalDirBridge {
+            runtime_dir: PathBuf,
+            open_calls: Arc<Mutex<Vec<Value>>>,
+            events_tx: tokio::sync::broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+        impl Bridge for LocalDirBridge {
+            fn name(&self) -> &'static str {
+                "local-dir-mock"
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn local_runtime_dir(&self) -> Option<PathBuf> {
+                Some(self.runtime_dir.clone())
+            }
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                if m == "agent.session_open" {
+                    self.open_calls.lock().unwrap().push(params);
+                }
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "machine_id": "m_test",
+                            "items": [{
+                                "profile_id": "pi",
+                                "available": true,
+                                "auth_status": "ready"
+                            }]
+                        })),
+                        "agent.session_open" => Ok(json!({ "session_id": "sess_root_42" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "turn_root_99" })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _: &str,
+                _: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(7, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ewe-subagent-mcp-test-{}",
+            next_update_seq()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _) = tokio::sync::broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(LocalDirBridge {
+            runtime_dir: tmp_dir.clone(),
+            open_calls: Arc::clone(&open_calls),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let mut registry = HostRegistry::new();
+        AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(Arc::clone(&bridge)),
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        )
+        .register(&mut registry);
+
+        // 1) Root @ewe session receives ewe-subagent MCP and updates context file with session_id + turn_id
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "conv-root-ewe",
+                    "botTag": "@ewe",
+                    "text": "Audit project"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let calls = open_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let mcp_servers = calls[0]["mcp_servers"].as_array().expect("mcp_servers injected");
+        let subagent_spec = mcp_servers
+            .iter()
+            .find(|s| s["name"] == "ewe-subagent")
+            .expect("ewe-subagent spec present");
+        assert_eq!(subagent_spec["args"], json!(["subagent", "mcp"]));
+        let ctx_path = PathBuf::from(
+            subagent_spec["env"]["EWE_SUBAGENT_CONTEXT"]
+                .as_str()
+                .unwrap(),
+        );
+        assert!(ctx_path.exists());
+        let saved: SubagentMcpContext =
+            serde_json::from_str(&std::fs::read_to_string(&ctx_path).unwrap()).unwrap();
+        assert_eq!(saved.parent_session_id.as_deref(), Some("sess_root_42"));
+        assert_eq!(saved.parent_turn_id.as_deref(), Some("turn_root_99"));
+        assert_eq!(saved.access.as_deref(), Some("read_only"));
+
+        // 2) Child hosted session must NOT receive ewe-subagent MCP on follow-up send
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.ensure_hosted_subagent_conversation(
+                "conv-root-ewe",
+                "sess_hosted_child",
+                None,
+                None,
+                Some("Explorer"),
+                None,
+                None,
+            );
+            // Force session_open on child by clearing backend_session_id temporarily
+            if let Some(c) = guard.conversations.get_mut("sess_hosted_child") {
+                c.backend_session_id = None;
+            }
+        }
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "sess_hosted_child",
+                    "text": "follow up"
+                }),
+            )
+            .await
+            .unwrap();
+        let calls = open_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 2);
+        assert!(
+            calls[1].get("mcp_servers").is_none(),
+            "child session must never get orchestration MCP"
+        );
+
+        // 3) Deleting root conversation cleans up context file
+        assert!(manager.lock().unwrap().delete_session("conv-root-ewe"));
+        assert!(!ctx_path.exists());
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

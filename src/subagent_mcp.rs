@@ -1,0 +1,1167 @@
+//! 受控子代理编排 stdio MCP（JSON-RPC 2.0）服务端进程。
+//! 仅供根会话（含 `@ewe`）通过 `ewe subagent mcp` 派发、等待、续写与取消 A 类 Sheepcote 托管子会话：
+//! - 父会话拓扑（`parent_session_id` / `parent_turn_id` / `runtime_dir`）只从宿主写入的 0600 上下文文件读取，绝不信任工具参数伪造；
+//! - 每次 `wait` / `message` / `cancel` 均通过 `agent.session_list(parent_session_id)` 校验归属，防止跨会话越权；
+//! - 不初始化 UI、AppContext 或 Worker，直接复用本机 Sheepcote Worker LocalIpc。
+
+use anyhow::{Context, Result, anyhow, bail};
+use ewe_core::agent::SubagentMcpContext;
+use serde_json::{Map, Value, json};
+use std::collections::HashMap;
+use std::future::Future;
+use std::path::{Component, Path, PathBuf};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+const MAX_LINE: usize = 256 * 1024;
+const DEFAULT_PROTOCOL: &str = "2024-11-05";
+const DEFAULT_WAIT_TIMEOUT_MS: u64 = 120_000;
+const MAX_WAIT_TIMEOUT_MS: u64 = 600_000;
+const WAIT_POLL_INTERVAL_MS: u64 = 200;
+
+type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+pub(crate) trait SubagentRpcClient: Send + Sync {
+    fn call_rpc<'a>(
+        &'a self,
+        runtime_dir: &'a Path,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value>>;
+}
+
+// shortcut: 当前直连本机 Sheepcote Worker LocalIpc（MCP 进程运行在父会话所在 Worker 机器上）；若未来需在纯远端 Cloud 无本机 Worker 场景运行，再改为经 ewe 宿主代理转发。
+#[cfg(feature = "bridge-sheepcote")]
+struct LocalWorkerClient {
+    inner: ewe_bridges::sheepcote::transport::LocalWorkerRpcClient,
+}
+
+#[cfg(feature = "bridge-sheepcote")]
+impl LocalWorkerClient {
+    fn new() -> Self {
+        Self {
+            inner: ewe_bridges::sheepcote::transport::LocalWorkerRpcClient::new(
+                "ewe-subagent-mcp",
+            ),
+        }
+    }
+}
+
+#[cfg(feature = "bridge-sheepcote")]
+impl SubagentRpcClient for LocalWorkerClient {
+    fn call_rpc<'a>(
+        &'a self,
+        runtime_dir: &'a Path,
+        method: &'a str,
+        params: Value,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move { self.inner.call_rpc(runtime_dir, method, params).await })
+    }
+}
+
+struct ServerState {
+    context_path: PathBuf,
+    rpc: Arc<dyn SubagentRpcClient>,
+    latest_turns: Mutex<HashMap<String, String>>,
+}
+
+impl ServerState {
+    fn new(context_path: PathBuf, rpc: Arc<dyn SubagentRpcClient>) -> Self {
+        Self {
+            context_path,
+            rpc,
+            latest_turns: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn load_context(&self) -> Result<SubagentMcpContext> {
+        let raw = std::fs::read_to_string(&self.context_path).with_context(|| {
+            format!(
+                "读取子代理编排上下文失败: {}",
+                self.context_path.display()
+            )
+        })?;
+        serde_json::from_str(&raw).context("解析子代理编排上下文 JSON 失败")
+    }
+
+    fn remember_turn(&self, child_session_id: &str, turn_id: &str) {
+        self.latest_turns
+            .lock()
+            .unwrap()
+            .insert(child_session_id.to_string(), turn_id.to_string());
+    }
+
+    fn known_turn(&self, child_session_id: &str) -> Option<String> {
+        self.latest_turns
+            .lock()
+            .unwrap()
+            .get(child_session_id)
+            .cloned()
+    }
+}
+
+fn tools_list() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "subagent_spawn",
+                "description": "Spawn a Sheepcote-hosted child agent session under the current parent session and start its first turn. Returns immediately with child_session_id and child_turn_id.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "prompt": { "type": "string", "description": "Initial task instructions for the subagent." },
+                        "role_label": { "type": "string", "description": "Short role badge displayed in the sidebar (e.g. Explorer, Planner, Generalist)." },
+                        "profile_id": { "type": "string", "description": "Optional agent profile override; defaults to the parent session profile." },
+                        "cwd": { "type": "string", "description": "Optional working directory inside the parent workspace." },
+                        "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional access ceiling (cannot exceed parent session access)." },
+                        "model": { "type": "string", "description": "Optional model override." },
+                        "effort": { "type": "string", "description": "Optional reasoning effort override." },
+                        "tool_call_id": { "type": "string", "description": "Optional parent tool call ID for explicit UI step linking." }
+                    },
+                    "required": ["prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "subagent_wait",
+                "description": "Wait for a hosted child subagent turn to reach a terminal state (completed, failed, cancelled) or return immediately if it is waiting_permission.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "child_session_id": { "type": "string", "description": "Child session ID returned by subagent_spawn." },
+                        "turn_id": { "type": "string", "description": "Optional child turn ID; defaults to the child's latest turn." },
+                        "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Wait timeout in milliseconds (default 120000, max 600000)." }
+                    },
+                    "required": ["child_session_id"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "subagent_message",
+                "description": "Send a follow-up prompt (or steer a running turn) to an existing hosted child subagent owned by the current parent session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "child_session_id": { "type": "string", "description": "Child session ID returned by subagent_spawn." },
+                        "prompt": { "type": "string", "description": "Follow-up or steering message for the child subagent." },
+                        "steer": { "type": "boolean", "description": "If true, deliver via agent.turn_steer instead of starting a new turn." }
+                    },
+                    "required": ["child_session_id", "prompt"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "subagent_cancel",
+                "description": "Cancel the active turn of a hosted child subagent owned by the current parent session.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "child_session_id": { "type": "string", "description": "Child session ID returned by subagent_spawn." },
+                        "turn_id": { "type": "string", "description": "Optional child turn ID; defaults to the child's latest active turn." },
+                        "reason": { "type": "string", "description": "Optional cancellation reason." }
+                    },
+                    "required": ["child_session_id"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
+fn rpc_ok(id: Value, result: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "result": result})
+}
+
+fn rpc_err(id: Value, code: i64, message: &str) -> Value {
+    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
+}
+
+fn tool_result(payload: Value, is_error: bool) -> Value {
+    json!({
+        "content": [{"type": "text", "text": payload.to_string()}],
+        "isError": is_error,
+    })
+}
+
+fn tool_err(kind: &str, message: impl Into<String>) -> Value {
+    tool_result(
+        json!({
+            "error": {
+                "kind": kind,
+                "message": message.into(),
+            }
+        }),
+        true,
+    )
+}
+
+fn access_rank(access: &str) -> Option<u8> {
+    match access {
+        "read_only" => Some(0),
+        "workspace" => Some(1),
+        _ => None,
+    }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// 校验并解析子代理工作目录：若父会话存在 `default_cwd`，禁止子代理越界逃逸到父工作区之外。
+fn resolve_child_cwd(parent_cwd: Option<&str>, requested: Option<&str>) -> Result<Option<String>> {
+    let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(parent_cwd.map(str::to_string));
+    };
+    let Some(parent_raw) = parent_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(Some(req_raw.to_string()));
+    };
+    let parent_path = Path::new(parent_raw);
+    let candidate = if Path::new(req_raw).is_absolute() {
+        PathBuf::from(req_raw)
+    } else {
+        parent_path.join(req_raw)
+    };
+    let parent_norm = std::fs::canonicalize(parent_path).unwrap_or_else(|_| normalize_lexical(parent_path));
+    let cand_norm = std::fs::canonicalize(&candidate).unwrap_or_else(|_| normalize_lexical(&candidate));
+    if !cand_norm.starts_with(&parent_norm) {
+        bail!(
+            "child cwd `{}` escapes parent workspace `{}`",
+            cand_norm.display(),
+            parent_norm.display()
+        );
+    }
+    Ok(Some(cand_norm.to_string_lossy().into_owned()))
+}
+
+fn require_parent_session_id(ctx: &SubagentMcpContext) -> Result<String> {
+    ctx.parent_session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .ok_or_else(|| anyhow!("parent session is not bound yet"))
+}
+
+/// 校验 `child_session_id` 属于当前 `parent_session_id`，并返回对应的 session 记录 JSON。
+async fn verify_child_ownership(
+    state: &ServerState,
+    ctx: &SubagentMcpContext,
+    parent_session_id: &str,
+    child_session_id: &str,
+) -> Result<Value> {
+    let list_val = state
+        .rpc
+        .call_rpc(
+            &ctx.runtime_dir,
+            "agent.session_list",
+            json!({ "parent_session_id": parent_session_id }),
+        )
+        .await?;
+    let items = list_val
+        .get("sessions")
+        .or_else(|| list_val.get("items"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| anyhow!("agent.session_list returned unexpected payload"))?;
+    items
+        .iter()
+        .find(|s| s.get("session_id").and_then(Value::as_str) == Some(child_session_id))
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!("child session `{child_session_id}` does not belong to current parent session")
+        })
+}
+
+async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
+    let allowed = [
+        "prompt",
+        "role_label",
+        "profile_id",
+        "cwd",
+        "access",
+        "model",
+        "effort",
+        "tool_call_id",
+    ];
+    if args.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return tool_err("invalid_params", "unexpected argument in subagent_spawn");
+    }
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err("invalid_params", "`prompt` must be a non-empty string");
+    };
+    let opt_str = |key: &str| -> std::result::Result<Option<String>, Value> {
+        match args.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(s)) => {
+                let t = s.trim();
+                Ok((!t.is_empty()).then(|| t.to_string()))
+            }
+            Some(_) => Err(tool_err("invalid_params", format!("`{key}` must be a string"))),
+        }
+    };
+    let role_label = match opt_str("role_label") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let profile_override = match opt_str("profile_id") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let cwd_override = match opt_str("cwd") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let access_override = match opt_str("access") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let model = match opt_str("model") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let effort = match opt_str("effort") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let tool_call_id = match opt_str("tool_call_id") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+
+    let ctx = match state.load_context() {
+        Ok(c) => c,
+        Err(err) => return tool_err("context_unavailable", err.to_string()),
+    };
+    let parent_session_id = match require_parent_session_id(&ctx) {
+        Ok(id) => id,
+        Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
+    };
+
+    if let Some(ref req_acc) = access_override {
+        let Some(req_rank) = access_rank(req_acc) else {
+            return tool_err("invalid_params", "`access` must be `read_only` or `workspace`");
+        };
+        if let Some(parent_rank) = ctx.access.as_deref().and_then(access_rank)
+            && req_rank > parent_rank
+        {
+            return tool_err(
+                "permission_denied",
+                format!(
+                    "requested access `{req_acc}` exceeds parent session access `{}`",
+                    ctx.access.as_deref().unwrap_or("read_only")
+                ),
+            );
+        }
+    }
+
+    let resolved_cwd = match resolve_child_cwd(ctx.default_cwd.as_deref(), cwd_override.as_deref()) {
+        Ok(v) => v,
+        Err(err) => return tool_err("permission_denied", err.to_string()),
+    };
+    let Some(profile_id) = profile_override.or_else(|| ctx.default_profile_id.clone()) else {
+        return tool_err("invalid_params", "missing `profile_id` and parent has no default profile");
+    };
+
+    let mut open_params = json!({
+        "profile_id": profile_id,
+        "parent_session_id": parent_session_id,
+    });
+    if let Some(ref ptid) = ctx.parent_turn_id {
+        open_params["parent_turn_id"] = json!(ptid);
+    }
+    if let Some(ref ptc) = tool_call_id {
+        open_params["parent_tool_call_id"] = json!(ptc);
+    }
+    if let Some(ref role) = role_label {
+        open_params["role_label"] = json!(role);
+    }
+    if let Some(ref cwd) = resolved_cwd {
+        open_params["cwd"] = json!(cwd);
+    }
+    if let Some(ref acc) = access_override.or_else(|| ctx.access.clone()) {
+        open_params["access"] = json!(acc);
+    }
+    if let Some(ref m) = model {
+        open_params["model"] = json!(m);
+    }
+
+    let open_val = match state
+        .rpc
+        .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => return tool_err("spawn_failed", format!("agent.session_open failed: {err}")),
+    };
+    let Some(child_session_id) = open_val
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return tool_err("spawn_failed", "agent.session_open response missing session_id");
+    };
+
+    let mut start_params = json!({
+        "session_id": child_session_id,
+        "prompt": [{ "type": "text", "text": prompt }],
+    });
+    if let Some(ref m) = model {
+        start_params["model"] = json!(m);
+    }
+    if let Some(ref e) = effort {
+        start_params["effort"] = json!(e);
+    }
+
+    let start_val = match state
+        .rpc
+        .call_rpc(&ctx.runtime_dir, "agent.turn_start", start_params)
+        .await
+    {
+        Ok(v) => v,
+        Err(err) => {
+            return tool_err(
+                "turn_start_failed",
+                format!("child session `{child_session_id}` opened but turn_start failed: {err}"),
+            );
+        }
+    };
+    let Some(child_turn_id) = start_val
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    else {
+        return tool_err("turn_start_failed", "agent.turn_start response missing turn_id");
+    };
+    state.remember_turn(&child_session_id, &child_turn_id);
+
+    tool_result(
+        json!({
+            "child_session_id": child_session_id,
+            "child_turn_id": child_turn_id,
+            "role_label": role_label,
+            "state": "running",
+        }),
+        false,
+    )
+}
+
+async fn handle_wait(state: &ServerState, args: &Map<String, Value>) -> Value {
+    let allowed = ["child_session_id", "turn_id", "timeout_ms"];
+    if args.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return tool_err("invalid_params", "unexpected argument in subagent_wait");
+    }
+    let Some(child_session_id) = args
+        .get("child_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err("invalid_params", "`child_session_id` must be a non-empty string");
+    };
+    let explicit_turn_id = match args.get("turn_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return tool_err("invalid_params", "`turn_id` must be a non-empty string"),
+    };
+    let timeout_ms = match args.get("timeout_ms") {
+        None | Some(Value::Null) => DEFAULT_WAIT_TIMEOUT_MS,
+        Some(v) => match v.as_u64() {
+            Some(ms) if (100..=MAX_WAIT_TIMEOUT_MS).contains(&ms) => ms,
+            _ => {
+                return tool_err(
+                    "invalid_params",
+                    format!("`timeout_ms` must be an integer in 100..={MAX_WAIT_TIMEOUT_MS}"),
+                );
+            }
+        },
+    };
+
+    let ctx = match state.load_context() {
+        Ok(c) => c,
+        Err(err) => return tool_err("context_unavailable", err.to_string()),
+    };
+    let parent_session_id = match require_parent_session_id(&ctx) {
+        Ok(id) => id,
+        Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
+    };
+    let sess_rec = match verify_child_ownership(state, &ctx, &parent_session_id, child_session_id).await {
+        Ok(rec) => rec,
+        Err(err) => return tool_err("permission_denied", err.to_string()),
+    };
+
+    let Some(turn_id) = explicit_turn_id
+        .or_else(|| state.known_turn(child_session_id))
+        .or_else(|| {
+            sess_rec
+                .get("active_turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+    else {
+        return tool_err(
+            "turn_not_found",
+            "unable to determine `turn_id` for child session; pass `turn_id` explicitly",
+        );
+    };
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let turn_val = match state
+            .rpc
+            .call_rpc(
+                &ctx.runtime_dir,
+                "agent.turn_get",
+                json!({ "session_id": child_session_id, "turn_id": turn_id }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return tool_err("wait_failed", format!("agent.turn_get failed: {err}")),
+        };
+        let st = turn_val
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("running");
+        match st {
+            "completed" | "failed" | "cancelled" => {
+                return tool_result(
+                    json!({
+                        "child_session_id": child_session_id,
+                        "child_turn_id": turn_id,
+                        "state": st,
+                        "final_text": turn_val.get("final_text").cloned().unwrap_or(Value::Null),
+                        "stop_reason": turn_val.get("stop_reason").cloned().unwrap_or(Value::Null),
+                        "error": turn_val.get("error").cloned().unwrap_or(Value::Null),
+                        "timed_out": false,
+                    }),
+                    st == "failed",
+                );
+            }
+            "waiting_permission" => {
+                return tool_result(
+                    json!({
+                        "child_session_id": child_session_id,
+                        "child_turn_id": turn_id,
+                        "state": "waiting_permission",
+                        "waiting_permission": true,
+                        "timed_out": false,
+                    }),
+                    false,
+                );
+            }
+            _ => {
+                if Instant::now() >= deadline {
+                    return tool_result(
+                        json!({
+                            "child_session_id": child_session_id,
+                            "child_turn_id": turn_id,
+                            "state": st,
+                            "timed_out": true,
+                        }),
+                        false,
+                    );
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                tokio::time::sleep(remaining.min(Duration::from_millis(WAIT_POLL_INTERVAL_MS))).await;
+            }
+        }
+    }
+}
+
+async fn handle_message(state: &ServerState, args: &Map<String, Value>) -> Value {
+    let allowed = ["child_session_id", "prompt", "steer"];
+    if args.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return tool_err("invalid_params", "unexpected argument in subagent_message");
+    }
+    let Some(child_session_id) = args
+        .get("child_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err("invalid_params", "`child_session_id` must be a non-empty string");
+    };
+    let Some(prompt) = args
+        .get("prompt")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err("invalid_params", "`prompt` must be a non-empty string");
+    };
+    let steer = match args.get("steer") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return tool_err("invalid_params", "`steer` must be a boolean"),
+    };
+
+    let ctx = match state.load_context() {
+        Ok(c) => c,
+        Err(err) => return tool_err("context_unavailable", err.to_string()),
+    };
+    let parent_session_id = match require_parent_session_id(&ctx) {
+        Ok(id) => id,
+        Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
+    };
+    if let Err(err) = verify_child_ownership(state, &ctx, &parent_session_id, child_session_id).await {
+        return tool_err("permission_denied", err.to_string());
+    }
+
+    let (method, params) = if steer {
+        (
+            "agent.turn_steer",
+            json!({
+                "session_id": child_session_id,
+                "prompt": [{ "type": "text", "text": prompt }],
+                "delivery": "steer",
+            }),
+        )
+    } else {
+        (
+            "agent.turn_start",
+            json!({
+                "session_id": child_session_id,
+                "prompt": [{ "type": "text", "text": prompt }],
+            }),
+        )
+    };
+
+    let val = match state.rpc.call_rpc(&ctx.runtime_dir, method, params).await {
+        Ok(v) => v,
+        Err(err) => return tool_err("message_failed", format!("{method} failed: {err}")),
+    };
+    let child_turn_id = val
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(ref tid) = child_turn_id {
+        state.remember_turn(child_session_id, tid);
+    }
+    tool_result(
+        json!({
+            "child_session_id": child_session_id,
+            "child_turn_id": child_turn_id,
+            "mode": val.get("mode").cloned().unwrap_or_else(|| json!("started")),
+            "state": "running",
+        }),
+        false,
+    )
+}
+
+async fn handle_cancel(state: &ServerState, args: &Map<String, Value>) -> Value {
+    let allowed = ["child_session_id", "turn_id", "reason"];
+    if args.keys().any(|k| !allowed.contains(&k.as_str())) {
+        return tool_err("invalid_params", "unexpected argument in subagent_cancel");
+    }
+    let Some(child_session_id) = args
+        .get("child_session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return tool_err("invalid_params", "`child_session_id` must be a non-empty string");
+    };
+    let explicit_turn_id = match args.get("turn_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+        Some(_) => return tool_err("invalid_params", "`turn_id` must be a non-empty string"),
+    };
+    let reason = match args.get("reason") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.trim().to_string()),
+        Some(_) => return tool_err("invalid_params", "`reason` must be a string"),
+    };
+
+    let ctx = match state.load_context() {
+        Ok(c) => c,
+        Err(err) => return tool_err("context_unavailable", err.to_string()),
+    };
+    let parent_session_id = match require_parent_session_id(&ctx) {
+        Ok(id) => id,
+        Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
+    };
+    let sess_rec = match verify_child_ownership(state, &ctx, &parent_session_id, child_session_id).await {
+        Ok(rec) => rec,
+        Err(err) => return tool_err("permission_denied", err.to_string()),
+    };
+    let Some(turn_id) = explicit_turn_id
+        .or_else(|| {
+            sess_rec
+                .get("active_turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+        })
+        .or_else(|| state.known_turn(child_session_id))
+    else {
+        return tool_err(
+            "turn_not_found",
+            "child session has no active turn to cancel",
+        );
+    };
+
+    let mut params = json!({
+        "session_id": child_session_id,
+        "turn_id": turn_id,
+    });
+    if let Some(ref r) = reason
+        && !r.is_empty()
+    {
+        params["reason"] = json!(r);
+    }
+
+    match state
+        .rpc
+        .call_rpc(&ctx.runtime_dir, "agent.turn_cancel", params)
+        .await
+    {
+        Ok(val) => tool_result(
+            json!({
+                "child_session_id": child_session_id,
+                "child_turn_id": turn_id,
+                "cancelled": val.get("cancelled").and_then(Value::as_bool).unwrap_or(true),
+            }),
+            false,
+        ),
+        Err(err) => tool_err("cancel_failed", format!("agent.turn_cancel failed: {err}")),
+    }
+}
+
+async fn handle_tool_call(id: Value, params: &Value, state: &ServerState) -> Value {
+    let Some(obj) = params.as_object() else {
+        return rpc_err(id, -32602, "params must be an object");
+    };
+    let Some(name) = obj.get("name").and_then(Value::as_str) else {
+        return rpc_err(id, -32602, "missing tool name");
+    };
+    let args = match obj.get("arguments") {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(map)) => map.clone(),
+        Some(_) => return rpc_ok(id, tool_err("invalid_params", "arguments must be an object")),
+    };
+    let result = match name {
+        "subagent_spawn" => handle_spawn(state, &args).await,
+        "subagent_wait" => handle_wait(state, &args).await,
+        "subagent_message" => handle_message(state, &args).await,
+        "subagent_cancel" => handle_cancel(state, &args).await,
+        _ => return rpc_err(id, -32602, "unknown tool"),
+    };
+    rpc_ok(id, result)
+}
+
+async fn handle_line(line: &[u8], state: &ServerState) -> Option<Value> {
+    let req: Value = match serde_json::from_slice(line) {
+        Ok(v) => v,
+        Err(_) => return Some(rpc_err(Value::Null, -32700, "parse error")),
+    };
+    let Some(obj) = req.as_object() else {
+        return Some(rpc_err(Value::Null, -32600, "invalid request"));
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Some(rpc_err(
+            obj.get("id").cloned().unwrap_or(Value::Null),
+            -32600,
+            "invalid jsonrpc version",
+        ));
+    }
+    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+        return Some(rpc_err(
+            obj.get("id").cloned().unwrap_or(Value::Null),
+            -32600,
+            "missing method",
+        ));
+    };
+    let id = match obj.get("id") {
+        None | Some(Value::Null) => return None,
+        Some(v) => v.clone(),
+    };
+    let params = obj.get("params").cloned().unwrap_or_else(|| json!({}));
+
+    Some(match method {
+        "initialize" => {
+            let protocol = params
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(DEFAULT_PROTOCOL);
+            rpc_ok(
+                id,
+                json!({
+                    "protocolVersion": protocol,
+                    "capabilities": { "tools": {} },
+                    "serverInfo": {
+                        "name": "ewe-subagent",
+                        "version": env!("CARGO_PKG_VERSION"),
+                    },
+                }),
+            )
+        }
+        "ping" => rpc_ok(id, json!({})),
+        "tools/list" => rpc_ok(id, tools_list()),
+        "tools/call" => handle_tool_call(id, &params, state).await,
+        _ => rpc_err(id, -32601, "method not found"),
+    })
+}
+
+async fn serve<R, W>(reader: R, mut writer: W, state: &ServerState) -> std::io::Result<()>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut reader = BufReader::new(reader);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .await?;
+        if n == 0 {
+            return Ok(());
+        }
+        if buf.len() > MAX_LINE && !buf.ends_with(b"\n") {
+            let reply = rpc_err(Value::Null, -32600, "message too large");
+            let mut out = serde_json::to_vec(&reply)?;
+            out.push(b'\n');
+            writer.write_all(&out).await?;
+            writer.flush().await?;
+            return Ok(());
+        }
+        let trimmed = std::str::from_utf8(&buf).map(str::trim);
+        if trimmed.is_ok_and(str::is_empty) {
+            continue;
+        }
+        let slice = trimmed.map(str::as_bytes).unwrap_or(&buf);
+        if let Some(reply) = handle_line(slice, state).await {
+            let mut out = serde_json::to_vec(&reply)?;
+            out.push(b'\n');
+            writer.write_all(&out).await?;
+            writer.flush().await?;
+        }
+    }
+}
+
+fn resolve_context_path(args: &[String]) -> std::result::Result<PathBuf, &'static str> {
+    let mut from_arg: Option<PathBuf> = None;
+    let mut iter = args.iter().map(String::as_str);
+    while let Some(word) = iter.next() {
+        match word {
+            "--context" if from_arg.is_none() => match iter.next() {
+                Some(v) if !v.trim().is_empty() => from_arg = Some(PathBuf::from(v)),
+                _ => return Err("invalid_params"),
+            },
+            _ => return Err("invalid_params"),
+        }
+    }
+    if let Some(p) = from_arg {
+        return Ok(p);
+    }
+    std::env::var_os("EWE_SUBAGENT_CONTEXT")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .ok_or("missing_context")
+}
+
+pub fn run(args: &[String]) -> i32 {
+    #[cfg(not(feature = "bridge-sheepcote"))]
+    {
+        let _ = args;
+        eprintln!("{}", json!({"error": {"kind": "unsupported"}}));
+        return 2;
+    }
+    #[cfg(feature = "bridge-sheepcote")]
+    {
+        let context_path = match resolve_context_path(args) {
+            Ok(p) => p,
+            Err(kind) => {
+                eprintln!("{}", json!({"error": {"kind": kind}}));
+                return 2;
+            }
+        };
+        let state = ServerState::new(context_path, Arc::new(LocalWorkerClient::new()));
+        let status = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| ())
+            .and_then(|rt| {
+                rt.block_on(serve(tokio::io::stdin(), tokio::io::stdout(), &state))
+                    .map_err(|_| ())
+            });
+        if status.is_ok() { 0 } else { 2 }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ewe_core::agent::write_subagent_mcp_context;
+
+    struct MockRpc {
+        calls: Mutex<Vec<(String, Value)>>,
+        children: Mutex<Vec<Value>>,
+        turn_states: Mutex<HashMap<String, Vec<Value>>>,
+    }
+
+    impl MockRpc {
+        fn new() -> Self {
+            Self {
+                calls: Mutex::new(Vec::new()),
+                children: Mutex::new(Vec::new()),
+                turn_states: Mutex::new(HashMap::new()),
+            }
+        }
+    }
+
+    impl SubagentRpcClient for MockRpc {
+        fn call_rpc<'a>(
+            &'a self,
+            _runtime_dir: &'a Path,
+            method: &'a str,
+            params: Value,
+        ) -> BoxFuture<'a, Result<Value>> {
+            let m = method.to_string();
+            self.calls.lock().unwrap().push((m.clone(), params.clone()));
+            Box::pin(async move {
+                match m.as_str() {
+                    "agent.session_open" => {
+                        let sid = format!("sess_child_{}", self.children.lock().unwrap().len() + 1);
+                        self.children.lock().unwrap().push(json!({
+                            "session_id": sid,
+                            "parent_session_id": params["parent_session_id"],
+                            "active_turn_id": Value::Null,
+                        }));
+                        Ok(json!({ "session_id": sid }))
+                    }
+                    "agent.turn_start" => {
+                        let sid = params["session_id"].as_str().unwrap_or_default().to_string();
+                        let tid = format!("turn_for_{sid}");
+                        if let Some(rec) = self
+                            .children
+                            .lock()
+                            .unwrap()
+                            .iter_mut()
+                            .find(|c| c["session_id"] == sid)
+                        {
+                            rec["active_turn_id"] = json!(tid);
+                        }
+                        Ok(json!({ "turn_id": tid }))
+                    }
+                    "agent.turn_steer" => {
+                        Ok(json!({ "turn_id": "turn_steered", "mode": "steered" }))
+                    }
+                    "agent.session_list" => {
+                        let pid = params["parent_session_id"].as_str();
+                        let items: Vec<Value> = self
+                            .children
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .filter(|c| c["parent_session_id"].as_str() == pid)
+                            .cloned()
+                            .collect();
+                        Ok(json!({ "sessions": items }))
+                    }
+                    "agent.turn_get" => {
+                        let tid = params["turn_id"].as_str().unwrap_or_default();
+                        let mut map = self.turn_states.lock().unwrap();
+                        if let Some(seq) = map.get_mut(tid)
+                            && !seq.is_empty()
+                        {
+                            return Ok(seq.remove(0));
+                        }
+                        Ok(json!({
+                            "state": "completed",
+                            "final_text": "done",
+                            "stop_reason": "end_turn"
+                        }))
+                    }
+                    "agent.turn_cancel" => Ok(json!({ "cancelled": true })),
+                    other => bail!("unexpected rpc {other}"),
+                }
+            })
+        }
+    }
+
+    async fn exchange(input: &str, state: &ServerState) -> Vec<Value> {
+        let mut out = Vec::new();
+        serve(input.as_bytes(), &mut out, state).await.unwrap();
+        String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect()
+    }
+
+    fn parse_tool_payload(resp: &Value) -> (Value, bool) {
+        let res = &resp["result"];
+        let text = res["content"][0]["text"].as_str().unwrap();
+        let is_err = res["isError"].as_bool().unwrap();
+        (serde_json::from_str(text).unwrap(), is_err)
+    }
+
+    #[tokio::test]
+    async fn subagent_mcp_spawn_wait_message_cancel_and_security_boundaries() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        let ctx_path = tmp.path().join("ctx.json");
+        write_subagent_mcp_context(
+            &ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-ewe".into(),
+                parent_session_id: Some("sess_parent".into()),
+                parent_turn_id: Some("turn_parent".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: Some(ws.to_string_lossy().into_owned()),
+                access: Some("read_only".into()),
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        rpc.turn_states.lock().unwrap().insert(
+            "turn_for_sess_child_1".into(),
+            vec![
+                json!({ "state": "running" }),
+                json!({ "state": "completed", "final_text": "audit report ok", "stop_reason": "end_turn" }),
+            ],
+        );
+        let state = ServerState::new(ctx_path, rpc.clone());
+
+        let reqs = [
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            // Reject privilege escalation above parent read_only
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"hack","access":"workspace"}}}),
+            // Reject cwd escape outside parent workspace
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"escape","cwd":"../outside"}}}),
+            // Reject forged extra parent_session_id argument
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"forge","parent_session_id":"sess_other"}}}),
+            // Valid spawn inside sub directory
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"audit auth","role_label":"Explorer","cwd":"sub"}}}),
+            // Wait until completed
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"subagent_wait","arguments":{"child_session_id":"sess_child_1","timeout_ms":5000}}}),
+            // Reject wait for unowned child session
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"subagent_wait","arguments":{"child_session_id":"sess_stranger"}}}),
+            // Follow-up steer message & cancel
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":"sess_child_1","prompt":"check tests","steer":true}}}),
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"subagent_cancel","arguments":{"child_session_id":"sess_child_1","reason":"done"}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+
+        let replies = exchange(&reqs, &state).await;
+        assert_eq!(replies.len(), 10);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "ewe-subagent");
+
+        let names: Vec<&str> = replies[1]["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "subagent_spawn",
+                "subagent_wait",
+                "subagent_message",
+                "subagent_cancel"
+            ]
+        );
+
+        let (p3, e3) = parse_tool_payload(&replies[2]);
+        assert!(e3 && p3["error"]["kind"] == "permission_denied");
+        let (p4, e4) = parse_tool_payload(&replies[3]);
+        assert!(e4 && p4["error"]["kind"] == "permission_denied");
+        let (p5, e5) = parse_tool_payload(&replies[4]);
+        assert!(e5 && p5["error"]["kind"] == "invalid_params");
+
+        let (p6, e6) = parse_tool_payload(&replies[5]);
+        assert!(!e6);
+        assert_eq!(p6["child_session_id"], "sess_child_1");
+        assert_eq!(p6["child_turn_id"], "turn_for_sess_child_1");
+        assert_eq!(p6["role_label"], "Explorer");
+
+        // Verify agent.session_open received authoritative parent topology from context file
+        let calls = rpc.calls.lock().unwrap();
+        let (_, open_params) = calls.iter().find(|(m, _)| m == "agent.session_open").unwrap();
+        assert_eq!(open_params["parent_session_id"], "sess_parent");
+        assert_eq!(open_params["parent_turn_id"], "turn_parent");
+        assert_eq!(open_params["role_label"], "Explorer");
+        assert_eq!(open_params["access"], "read_only");
+        drop(calls);
+
+        let (p7, e7) = parse_tool_payload(&replies[6]);
+        assert!(!e7);
+        assert_eq!(p7["state"], "completed");
+        assert_eq!(p7["final_text"], "audit report ok");
+        assert_eq!(p7["timed_out"], false);
+
+        let (p8, e8) = parse_tool_payload(&replies[7]);
+        assert!(e8 && p8["error"]["kind"] == "permission_denied");
+
+        let (p9, e9) = parse_tool_payload(&replies[8]);
+        assert!(!e9 && p9["child_turn_id"] == "turn_steered");
+
+        let (p10, e10) = parse_tool_payload(&replies[9]);
+        assert!(!e10 && p10["cancelled"] == true);
+    }
+
+    #[tokio::test]
+    async fn subagent_wait_returns_immediately_on_waiting_permission() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx_path = tmp.path().join("ctx.json");
+        write_subagent_mcp_context(
+            &ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-root".into(),
+                parent_session_id: Some("sess_root".into()),
+                parent_turn_id: Some("turn_root".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: None,
+                access: Some("workspace".into()),
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        rpc.children.lock().unwrap().push(json!({
+            "session_id": "sess_child_perm",
+            "parent_session_id": "sess_root",
+            "active_turn_id": "turn_perm"
+        }));
+        rpc.turn_states.lock().unwrap().insert(
+            "turn_perm".into(),
+            vec![json!({ "state": "waiting_permission" })],
+        );
+        let state = ServerState::new(ctx_path, rpc);
+        let req = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"subagent_wait","arguments":{"child_session_id":"sess_child_perm","timeout_ms":5000}}}).to_string() + "\n";
+        let replies = exchange(&req, &state).await;
+        let (payload, is_err) = parse_tool_payload(&replies[0]);
+        assert!(!is_err);
+        assert_eq!(payload["state"], "waiting_permission");
+        assert_eq!(payload["waiting_permission"], true);
+        assert_eq!(payload["timed_out"], false);
+    }
+}

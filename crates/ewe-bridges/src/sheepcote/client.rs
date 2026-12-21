@@ -1003,6 +1003,13 @@ impl Bridge for Sheepcote {
         self.worker_update_available()
     }
 
+    fn local_runtime_dir(&self) -> Option<PathBuf> {
+        match *self.resolved_connection_mode.read().unwrap() {
+            Some(ResolvedConnectionMode::ManagedExternal) => Some(self.paths.runtime_dir.clone()),
+            _ => Some(self.embedded_runtime_dir.clone()),
+        }
+    }
+
     fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, Result<Value>> {
         let method = method.to_string();
         Box::pin(async move { self.rpc_call(&method, params).await })

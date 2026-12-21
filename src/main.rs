@@ -11,6 +11,7 @@
 #[cfg(any(feature = "web", feature = "desktop"))]
 mod dev;
 mod memory_cli;
+mod subagent_mcp;
 
 use anyhow::{Context, Result};
 use ewe::bootstrap::AppContext;
@@ -294,6 +295,11 @@ fn main() -> Result<()> {
             EwePaths::resolve().state_dir
         };
         std::process::exit(memory_cli::run(&state_dir, sub_args));
+    }
+    if args.first().is_some_and(|s| s == "subagent")
+        && args.get(1).is_some_and(|s| s == "mcp")
+    {
+        std::process::exit(subagent_mcp::run(&args[2..]));
     }
     if args.first().is_some_and(|s| s == "dev") {
         #[cfg(any(feature = "web", feature = "desktop"))]

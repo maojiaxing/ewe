@@ -29,7 +29,19 @@ export interface ToolStep {
   started_at?: number | null;
   duration_ms?: number | null;
   substeps?: ToolSubstep[];
+  child_conversation_id?: string | null;
 }
+
+export type SubagentOrigin =
+  | {
+      kind: "embedded_readonly";
+      parent_turn_id: string;
+      parent_tool_call_id: string;
+    }
+  | {
+      kind: "hosted";
+      parent_tool_call_id?: string | null;
+    };
 
 export interface ChatMessage {
   id: string;
@@ -86,6 +98,7 @@ export interface Conversation {
   diff_added?: number;
   diff_removed?: number;
   parent_conversation_id?: string | null;
+  subagent_origin?: SubagentOrigin | null;
   role_label?: string | null;
   concluded?: boolean;
   turn_state?: AgentTurnState | null;

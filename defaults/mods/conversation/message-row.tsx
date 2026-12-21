@@ -1,5 +1,6 @@
 import { signal, Text } from "nsh";
 import { theme, themeMeta } from "ewe";
+import { agent } from "ewe/agent";
 import { Button, Icon, TextView, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import {
@@ -348,6 +349,10 @@ export function MessageRow(props: MessageRowProps) {
             const raw = (step() as any).substeps;
             return Array.isArray(raw) ? raw : [];
           };
+          const childConvId = () => {
+            const raw = (step() as any).child_conversation_id;
+            return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+          };
 
           return (
             <View
@@ -362,7 +367,10 @@ export function MessageRow(props: MessageRowProps) {
                 variant="ghost"
                 class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
                 onPress={() => {
-                  if (hasPanel() || substeps().length > 0) {
+                  const cid = childConvId();
+                  if (cid) {
+                    void agent.setActive({ conversationId: cid });
+                  } else if (hasPanel() || substeps().length > 0) {
                     toggleStep(idx(), stepExpanded());
                   }
                 }}
@@ -403,12 +411,19 @@ export function MessageRow(props: MessageRowProps) {
                       {rightMeta()}
                     </Text>
                   </If>
-                  <If when={hasPanel() || substeps().length > 0}>
-                    <Icon
-                      name={stepExpanded() ? "chevronDown" : "chevronRight"}
-                      size={12}
-                      color={colors.dim}
-                    />
+                  <If
+                    when={Boolean(childConvId())}
+                    else={
+                      <If when={hasPanel() || substeps().length > 0}>
+                        <Icon
+                          name={stepExpanded() ? "chevronDown" : "chevronRight"}
+                          size={12}
+                          color={colors.dim}
+                        />
+                      </If>
+                    }
+                  >
+                    <Icon name="externalLink" size={12} color={colors.accent} />
                   </If>
                 </View>
               </Button>

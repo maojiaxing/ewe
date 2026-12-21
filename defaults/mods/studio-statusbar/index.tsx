@@ -66,9 +66,13 @@ function StudioStatusBarMod() {
   const activeCount = () => runningSessions().length;
   const totalSessions = () => sessions().length;
 
+  const isEmbeddedSubagent = (s: Conversation): boolean =>
+    (s as any).subagent_origin?.kind === "embedded_readonly";
+
   const totalTokens = () => {
     let sum = 0;
     for (const s of sessions()) {
+      if (isEmbeddedSubagent(s)) continue;
       sum += s.context_tokens ?? 0;
     }
     return sum;
@@ -79,6 +83,7 @@ function StudioStatusBarMod() {
     let output = 0;
     let tps = 0;
     for (const s of sessions()) {
+      if (isEmbeddedSubagent(s)) continue;
       const ext = s as any;
       if (typeof ext.input_tokens === "number") input += ext.input_tokens;
       if (typeof ext.output_tokens === "number") output += ext.output_tokens;

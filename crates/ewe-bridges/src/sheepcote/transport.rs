@@ -4,17 +4,20 @@ use anyhow::{Context, Result, anyhow, bail};
 use bytes::BytesMut;
 use serde::{Deserialize, Serialize};
 use sheepcote_core::local_transport::{LocalEndpointKind, LocalStream, PrefixedStream};
-use sheepcote_core::ports::{SessionTransport, TransportKind};
+use sheepcote_core::ports::{PrincipalRecord, SessionTransport, TransportKind};
 use sheepcote_proto::methods::{FeatureFlag, HelloParams, HelloResult};
 use sheepcote_proto::rpc::{RpcId, RpcMessage, RpcRequest};
 use sheepcote_runtime::{
-    InstallMode, ManagedService, ServiceState, StandardPaths, SupervisorClient,
+    InstallMode, ManagedService, ServiceState, SessionConfig, SessionHandle, SessionHandler,
+    SessionRegistry, StandardPaths, SupervisorClient, spawn_framed_session,
 };
 use sheepcote_transport::FramedStreamTransport;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex as AsyncMutex;
 
 /// 供 `ewe` UI 连接 Cloud `/v1/websocket` 的客户端凭据（`role = "member"` 或复合角色）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +192,90 @@ pub async fn connect_cloud_websocket(
         None,
     )
     .await
+}
+
+/// 轻量级本机 Sheepcote Worker RPC 客户端（供 `ewe subagent mcp` 等受控子进程复用单条 LocalIpc 会话）。
+pub struct LocalWorkerRpcClient {
+    client_name: String,
+    session: AsyncMutex<Option<(PathBuf, SessionHandle)>>,
+}
+
+struct RejectInboundHandler;
+
+#[async_trait::async_trait]
+impl SessionHandler for RejectInboundHandler {
+    async fn handle_request(
+        &self,
+        _session: SessionHandle,
+        req: sheepcote_proto::rpc::RpcRequest,
+    ) -> sheepcote_proto::rpc::RpcResponse {
+        sheepcote_proto::rpc::RpcResponse::err(
+            Some(req.id),
+            sheepcote_proto::rpc::RpcError::from_kind(
+                sheepcote_proto::rpc::ErrorKind::NotFound,
+                "mcp client does not accept inbound rpc",
+            ),
+        )
+    }
+}
+
+impl LocalWorkerRpcClient {
+    pub fn new(client_name: impl Into<String>) -> Self {
+        Self {
+            client_name: client_name.into(),
+            session: AsyncMutex::new(None),
+        }
+    }
+
+    pub async fn call_rpc(
+        &self,
+        runtime_dir: &Path,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let mut guard = self.session.lock().await;
+        let need_connect = match guard.as_ref() {
+            Some((dir, _)) => dir != runtime_dir,
+            None => true,
+        };
+        if need_connect {
+            let (transport, hello) = tokio::time::timeout(
+                Duration::from_secs(5),
+                connect_local_ipc_framed(runtime_dir, &self.client_name),
+            )
+            .await
+            .context("连接本机 Worker LocalIpc 超时")??;
+            let sess = spawn_framed_session(
+                PrincipalRecord::local_admin(),
+                transport,
+                Arc::new(RejectInboundHandler),
+                SessionRegistry::new(),
+                SessionConfig::client_default(),
+            );
+            sess.set_negotiated_features(hello.features);
+            *guard = Some((runtime_dir.to_path_buf(), sess));
+        }
+        let sess = guard.as_ref().unwrap().1.clone();
+        match tokio::time::timeout(Duration::from_secs(30), sess.call_rpc(method, params)).await {
+            Ok(Ok(resp)) => {
+                if let Some(err) = resp.error {
+                    bail!("{} ({})", err.message, err.code);
+                }
+                Ok(resp.result.unwrap_or(serde_json::Value::Null))
+            }
+            Ok(Err(err)) => {
+                let msg = err.to_string();
+                if msg.contains("closed") || msg.contains("broken") {
+                    *guard = None;
+                }
+                Err(anyhow!("调用本机 Worker RPC `{method}` 失败: {msg}"))
+            }
+            Err(_) => {
+                *guard = None;
+                bail!("调用本机 Worker RPC `{method}` 超时")
+            }
+        }
+    }
 }
 
 #[cfg(test)]

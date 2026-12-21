@@ -72,15 +72,38 @@ pub fn event_envelope_to_domain_event(env: EventEnvelope) -> DomainEvent {
             exit_code,
             signal,
         },
+        EventPayload::AgentSessionChanged {
+            machine_id,
+            session_id,
+            profile_id,
+            parent_session_id,
+            parent_tool_call_id,
+            role_label,
+            state,
+            ..
+        } => DomainEvent::AgentSessionChanged {
+            machine_id,
+            session_id,
+            profile_id,
+            parent_session_id,
+            parent_tool_call_id,
+            role_label,
+            state: match state {
+                sheepcote_proto::methods::AgentSessionState::Active => "active".into(),
+                sheepcote_proto::methods::AgentSessionState::Closed => "closed".into(),
+            },
+        },
         EventPayload::AgentTurnStateChanged {
             session_id,
             turn_id,
             state,
+            parent_session_id,
             ..
         } => DomainEvent::AgentTurnUpdated {
             conversation_id: session_id,
             turn_id,
             state: map_turn_state(state),
+            parent_session_id,
             delta: None,
         },
         EventPayload::AgentProfilesChanged {

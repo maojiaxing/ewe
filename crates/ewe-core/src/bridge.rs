@@ -193,10 +193,25 @@ pub enum DomainEvent {
         #[serde(default)]
         signal: Option<String>,
     },
+    AgentSessionChanged {
+        machine_id: String,
+        session_id: String,
+        profile_id: String,
+        #[serde(default)]
+        parent_session_id: Option<String>,
+        #[serde(default)]
+        parent_tool_call_id: Option<String>,
+        #[serde(default)]
+        role_label: Option<String>,
+        #[serde(default)]
+        state: String,
+    },
     AgentTurnUpdated {
         conversation_id: String,
         turn_id: String,
         state: AgentTurnState,
+        #[serde(default)]
+        parent_session_id: Option<String>,
         #[serde(default)]
         delta: Option<String>,
     },
@@ -234,6 +249,11 @@ pub trait Bridge: Send + Sync + 'static {
 
     fn worker_update_available(&self) -> bool {
         false
+    }
+
+    /// 本机 Worker LocalIpc 目录（供受控编排 MCP 子进程直连本机 Worker）。
+    fn local_runtime_dir(&self) -> Option<std::path::PathBuf> {
+        None
     }
 
     /// 通用控制面 RPC 调用
