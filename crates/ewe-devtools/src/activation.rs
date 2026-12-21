@@ -656,6 +656,7 @@ impl Service {
             Ok(v) => v.clone(),
             Err(kind) => json!({
                 "code": proposal.code,
+                "viewId": proposal.view_id,
                 "status": "failed",
                 "error": kind,
                 "modKey": proposal.mod_key,
@@ -675,6 +676,7 @@ impl Service {
             &proposal.code,
             json!({
                 "code": proposal.code,
+                "viewId": proposal.view_id,
                 "status": "rejected",
                 "modKey": proposal.mod_key,
                 "layoutName": proposal.layout_name,

@@ -75,13 +75,16 @@ impl<V> ModInstancePool<V> {
 
     /// 候选先建后换：先用 `spawn` 构建新实例，成功后再替换旧实例并返回被换出的旧实例。
     /// 若 `spawn` 失败，保留原有实例与快照/命令路由不变。
+    ///
+    /// 仅在 `spawn` 完成后才短暂加锁清理旧副本的 `snapshots`/`router`，避免调用方在
+    /// `spawn` 内部推送初始状态（读取 `snapshots`）时与自身持锁发生同线程自死锁。
     pub fn replace<F>(
         &self,
         instance_id: &str,
         mod_name: &str,
         props: Value,
-        snapshots: &mut LiveSnapshotStore,
-        router: &mut CopyCommandRouter,
+        snapshots: &Mutex<LiveSnapshotStore>,
+        router: &Mutex<CopyCommandRouter>,
         spawn: F,
     ) -> anyhow::Result<(Arc<ModInstance<V>>, Option<Arc<ModInstance<V>>>)>
     where
@@ -109,8 +112,8 @@ impl<V> ModInstancePool<V> {
             .unwrap()
             .insert(instance_id.to_string(), Arc::clone(&inst));
         if let Some(old) = &prev {
-            snapshots.drop_copy(old.copy_id);
-            router.drop_copy(old.copy_id);
+            snapshots.lock().unwrap().drop_copy(old.copy_id);
+            router.lock().unwrap().drop_copy(old.copy_id);
         }
         Ok((inst, prev))
     }
@@ -166,8 +169,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ewe-pool-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let pool = ModInstancePool::new(&dir);
-        let mut snaps = LiveSnapshotStore::new();
-        let mut router = CopyCommandRouter::new();
+        let snaps = Mutex::new(LiveSnapshotStore::new());
+        let router = Mutex::new(CopyCommandRouter::new());
 
         let v1 = pool
             .get_or_spawn("toolbox", "stats", json!({}), |_, _| Ok("v1"))
@@ -179,8 +182,8 @@ mod tests {
             "toolbox",
             "stats",
             json!({}),
-            &mut snaps,
-            &mut router,
+            &snaps,
+            &router,
             |_, _| anyhow::bail!("verify failed"),
         );
         assert!(err.is_err());
@@ -190,15 +193,20 @@ mod tests {
         assert_eq!(still_v1.view, "v1");
         assert_eq!(still_v1.copy_id, v1.copy_id);
 
-        // 候选成功时原子替换并返回旧实例供调用方安全停止
+        // 候选成功时原子替换并返回旧实例供调用方安全停止；
+        // 且 spawn 回调内读取 snapshots/router 不会与 replace 发生同线程自死锁。
         let (v2, prev) = pool
             .replace(
                 "toolbox",
                 "stats",
                 json!({}),
-                &mut snaps,
-                &mut router,
-                |_, _| Ok("v2"),
+                &snaps,
+                &router,
+                |_, _| {
+                    let _ = snaps.lock().unwrap().get("tasks");
+                    drop(router.lock().unwrap());
+                    Ok("v2")
+                },
             )
             .unwrap();
         assert_eq!(v2.view, "v2");
@@ -211,8 +219,8 @@ mod tests {
                 "toolbox",
                 "toolbox",
                 json!({}),
-                &mut snaps,
-                &mut router,
+                &snaps,
+                &router,
                 |_, _| Ok("placeholder"),
             )
             .unwrap();

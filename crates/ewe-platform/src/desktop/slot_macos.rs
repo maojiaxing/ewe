@@ -418,14 +418,12 @@ impl MacModSlot {
 
         // 候选先建后换：先验证并构造新实例，成功后再切换视图并停止旧实例；失败时保留旧实例不变。
         let (inst, replaced_old) = if needs_replace {
-            let mut snaps = self.runtime.ctx.snapshots.lock().unwrap();
-            let mut router = self.runtime.ctx.command_router.lock().unwrap();
             match self.runtime.pool.replace(
                 &instance_id,
                 &mod_name,
                 props.clone(),
-                &mut snaps,
-                &mut router,
+                &self.runtime.ctx.snapshots,
+                &self.runtime.ctx.command_router,
                 spawn_candidate,
             ) {
                 Ok(pair) => pair,

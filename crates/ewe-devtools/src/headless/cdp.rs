@@ -48,7 +48,9 @@ pub struct CdpTimeouts {
 impl Default for CdpTimeouts {
     fn default() -> Self {
         Self {
-            launch: Duration::from_secs(10),
+            // Windows Edge 冷启动新 profile 与首个 Renderer 进程实测可达 ~9-10s，
+            // 留足 15s 启动预算同时保持常规 CDP 命令 5s 紧约束。
+            launch: Duration::from_secs(15),
             connect: Duration::from_secs(5),
             command: Duration::from_secs(5),
             navigate: Duration::from_secs(10),
@@ -314,14 +316,14 @@ fn platform_static_candidates() -> Vec<PathBuf> {
     {
         let mut out = Vec::new();
         for (env_key, rel) in [
+            ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
+            ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
+            ("LocalAppData", r"Google\Chrome\Application\chrome.exe"),
             (
                 "ProgramFiles(x86)",
                 r"Microsoft\Edge\Application\msedge.exe",
             ),
             ("ProgramFiles", r"Microsoft\Edge\Application\msedge.exe"),
-            ("ProgramFiles", r"Google\Chrome\Application\chrome.exe"),
-            ("ProgramFiles(x86)", r"Google\Chrome\Application\chrome.exe"),
-            ("LocalAppData", r"Google\Chrome\Application\chrome.exe"),
         ] {
             if let Some(base) = std::env::var_os(env_key) {
                 out.push(PathBuf::from(base).join(rel));
@@ -342,7 +344,7 @@ fn platform_path_names() -> &'static [&'static str] {
     }
     #[cfg(target_os = "windows")]
     {
-        &["msedge.exe", "chrome.exe", "chromium.exe"]
+        &["chrome.exe", "chromium.exe", "msedge.exe"]
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
@@ -464,18 +466,81 @@ fn parse_png_dimensions(png: &[u8]) -> Result<(u32, u32), CdpError> {
 /// 同步清理句柄：保证在超时、断连或 `Server::drop` 时立刻回收整个进程组与临时目录。
 struct ProcessGuard {
     pid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<usize>,
     user_data_dir: PathBuf,
+}
+
+#[cfg(windows)]
+fn attach_windows_kill_on_close_job(pid: u32) -> Option<usize> {
+    use std::mem::{size_of, zeroed};
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::JobObjects::{
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+    };
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let job = CreateJobObjectW(null_mut(), null_mut());
+        if job.is_null() {
+            return None;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        ) == 0
+        {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+        if proc_handle.is_null() {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        let assigned = AssignProcessToJobObject(job, proc_handle);
+        let _ = CloseHandle(proc_handle);
+        if assigned == 0 {
+            let _ = CloseHandle(job);
+            return None;
+        }
+        Some(job as usize)
+    }
 }
 
 impl ProcessGuard {
     fn new(pid: u32, user_data_dir: PathBuf) -> Self {
         Self {
             pid: Some(pid),
+            #[cfg(windows)]
+            job: attach_windows_kill_on_close_job(pid),
             user_data_dir,
         }
     }
 
     fn terminate(&mut self) {
+        #[cfg(windows)]
+        if let Some(raw_job) = self.job.take() {
+            unsafe {
+                use std::ffi::c_void;
+                use windows_sys::Win32::Foundation::CloseHandle;
+                use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+                let job = raw_job as *mut c_void;
+                let _ = TerminateJobObject(job, 1);
+                let _ = CloseHandle(job);
+            }
+        }
         if let Some(pid) = self.pid.take() {
             #[cfg(unix)]
             if let Ok(raw) = i32::try_from(pid)
@@ -499,7 +564,17 @@ impl ProcessGuard {
             #[cfg(not(any(unix, windows)))]
             let _ = pid;
         }
-        let _ = std::fs::remove_dir_all(&self.user_data_dir);
+        for attempt in 0..6 {
+            match std::fs::remove_dir_all(&self.user_data_dir) {
+                Ok(()) => break,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                Err(_) if attempt < 5 => {
+                    // Windows 上进程树终止后内核释放 profile 句柄存在短暂延迟
+                    std::thread::sleep(Duration::from_millis(30));
+                }
+                Err(_) => break,
+            }
+        }
     }
 }
 
@@ -810,6 +885,9 @@ async fn open_page_on_browser(
             .await?;
         registered_session = Some(session_id.clone());
 
+        // 首条 `Page.enable` 会触发浏览器冷启动首个 Renderer 进程（Windows Edge 新 profile
+        // 实测可达 ~9s），使用启动预算上限而非短命令超时，避免首帧误报超时。
+        let domain_timeout = timeouts.command.max(timeouts.launch);
         for method in [
             "Page.enable",
             "Runtime.enable",
@@ -823,7 +901,7 @@ async fn open_page_on_browser(
                     method,
                     json!({}),
                     "enable_domain",
-                    timeouts.command,
+                    domain_timeout,
                 )
                 .await?;
         }

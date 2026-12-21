@@ -24,16 +24,19 @@ use nsh_platform_windows::{
             System::LibraryLoader::GetModuleHandleW,
             UI::WindowsAndMessaging::{
                 CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, GW_CHILD, GWL_STYLE,
-                GetClientRect, GetWindow, GetWindowLongPtrW, HWND_MESSAGE, IsWindowVisible,
-                RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER,
-                SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WM_SIZE,
-                WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_POPUP,
+                GWLP_USERDATA, GetClientRect, GetWindow, GetWindowLongPtrW, HWND_MESSAGE,
+                IsWindowVisible, PostMessageW, RegisterClassW, SW_HIDE, SW_SHOWNOACTIVATE,
+                SWP_NOACTIVATE, SWP_NOZORDER, SetParent, SetWindowLongPtrW, SetWindowPos,
+                ShowWindow, WINDOW_EX_STYLE, WM_APP, WM_NCDESTROY, WM_SHOWWINDOW, WM_SIZE,
+                WM_WINDOWPOSCHANGED, WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS,
+                WS_POPUP, WS_VISIBLE,
             },
         },
         core::{PCWSTR, w},
     },
 };
 use serde_json::Value;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
@@ -48,7 +51,74 @@ use tokio::runtime::Handle;
 pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel, Arc<Vec<String>>)>>>;
 
 const SLOT_CONTAINER_CLASS: PCWSTR = w!("EweWinModSlotContainer");
+/// 延迟补刷一次容器可见性：首帧 `mounter.apply()` 先 `adopt` 并布局子槽位，再 `ShowWindow` 顶层主窗口；
+/// 顶层窗口首次显示不会再给已有 `WS_VISIBLE` 的子窗口重发 `WM_SHOWWINDOW`，通过投递此消息在下一拍读取真实可见性。
+const WM_APP_REFRESH_GEOMETRY: u32 = WM_APP + 1;
 static REGISTER_SLOT_CLASS: Once = Once::new();
+
+/// 单个槽位当前上报依据（`set_prop` 与容器 `WndProc` 几何/可见性回调共享）。
+#[derive(Default)]
+struct SlotGeometryState {
+    runtime: Option<Rc<WinSlotRuntime>>,
+    instance_id: Option<String>,
+    mod_name: Option<String>,
+    load_id: u64,
+    revision: Option<String>,
+    pending_visible_recheck: Cell<bool>,
+}
+
+impl SlotGeometryState {
+    /// 用容器当前真实客户区尺寸与可见性刷新观测回执。
+    /// 原生挂载首次回调发生在 NSH `adopt` 布局前（1×1、隐藏），只有后续
+    /// `WM_SIZE` / `WM_SHOWWINDOW` / `WM_WINDOWPOSCHANGED` / `WM_APP_REFRESH_GEOMETRY` 才能拿到真实几何与可见性。
+    fn refresh(&self, hwnd: HWND, schedule_recheck: bool) {
+        let (Some(runtime), Some(instance_id), Some(mod_name)) =
+            (&self.runtime, &self.instance_id, &self.mod_name)
+        else {
+            return;
+        };
+        if self.load_id == 0 || hwnd.is_invalid() {
+            return;
+        }
+        let (visible, width, height) = hwnd_geometry(hwnd);
+        let state = runtime.observed_slot_state(instance_id, mod_name, self.load_id);
+        runtime.report_slot(
+            instance_id,
+            mod_name,
+            self.load_id,
+            self.revision.clone(),
+            state,
+            visible,
+            width,
+            height,
+        );
+        if schedule_recheck && !visible && width > 0.0 && height > 0.0 {
+            let style = unsafe { GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 };
+            if (style & WS_VISIBLE.0) != 0 && !self.pending_visible_recheck.replace(true) {
+                let _ = unsafe {
+                    PostMessageW(Some(hwnd), WM_APP_REFRESH_GEOMETRY, WPARAM(0), LPARAM(0))
+                };
+            }
+        }
+    }
+}
+
+fn hwnd_geometry(hwnd: HWND) -> (bool, f64, f64) {
+    if hwnd.is_invalid() {
+        return (false, 0.0, 0.0);
+    }
+    let mut rect = RECT::default();
+    let (w, h) = if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
+        (
+            (rect.right - rect.left).max(0) as f64,
+            (rect.bottom - rect.top).max(0) as f64,
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
+    (visible, w, h)
+}
 
 unsafe extern "system" fn slot_container_wnd_proc(
     hwnd: HWND,
@@ -69,7 +139,41 @@ unsafe extern "system" fn slot_container_wnd_proc(
             }
         }
     }
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    if msg == WM_NCDESTROY {
+        let raw = unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) }
+            as *const RefCell<SlotGeometryState>;
+        if !raw.is_null() {
+            // SAFETY: 由 `create_slot_container` 通过 `Rc::into_raw` 移交并在销毁时释放一次。
+            unsafe { drop(Rc::from_raw(raw)) };
+        }
+        return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    }
+    if msg == WM_APP_REFRESH_GEOMETRY {
+        let raw =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<SlotGeometryState>;
+        if !raw.is_null() {
+            // SAFETY: 句柄尚未收到 `WM_NCDESTROY`，`Rc` 仍存活。
+            let cell = unsafe { &*raw };
+            if let Ok(state) = cell.try_borrow() {
+                state.pending_visible_recheck.set(false);
+                state.refresh(hwnd, false);
+            }
+        }
+        return LRESULT(0);
+    }
+    let result = unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) };
+    if matches!(msg, WM_SIZE | WM_SHOWWINDOW | WM_WINDOWPOSCHANGED) {
+        let raw =
+            unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const RefCell<SlotGeometryState>;
+        if !raw.is_null() {
+            // SAFETY: 句柄尚未收到 `WM_NCDESTROY`，`Rc` 仍存活。
+            let cell = unsafe { &*raw };
+            if let Ok(state) = cell.try_borrow() {
+                state.refresh(hwnd, true);
+            }
+        }
+    }
+    result
 }
 
 fn ensure_slot_class_registered() {
@@ -107,11 +211,14 @@ fn create_message_parking_window() -> Option<HWND> {
     }
 }
 
-fn create_slot_container(parking_hwnd: Option<HWND>) -> Option<HWND> {
+fn create_slot_container(
+    parking_hwnd: Option<HWND>,
+    geometry: Option<Rc<RefCell<SlotGeometryState>>>,
+) -> Option<HWND> {
     ensure_slot_class_registered();
     let hinstance = unsafe { GetModuleHandleW(None).unwrap_or_default() };
     // 先创建为隐藏窗口，交由 `nsh-platform-windows` 的 `adopt` 转为宿主子窗口并同步布局与可见性。
-    unsafe {
+    let hwnd = unsafe {
         CreateWindowExW(
             WINDOW_EX_STYLE(0),
             SLOT_CONTAINER_CLASS,
@@ -127,7 +234,12 @@ fn create_slot_container(parking_hwnd: Option<HWND>) -> Option<HWND> {
             None,
         )
         .ok()
+    }?;
+    if let Some(state) = geometry {
+        let raw = Rc::into_raw(state) as isize;
+        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw) };
     }
+    Some(hwnd)
 }
 
 fn attach_child_hwnd(parent: HWND, child: HWND) {
@@ -170,6 +282,37 @@ pub struct WinModView {
     pub load_id: u64,
 }
 
+/// 延迟在 `nsh-ui` 线程创建的 `HWND_MESSAGE` 后台停放窗口。
+/// `nsh_platform_windows::run_app` 会在独立 `nsh-ui` 线程运行消息循环而让主线程阻塞等待；
+/// 绝不能在主线程提前创建此窗口，否则 `nsh-ui` 以该跨线程 HWND 为父窗口调用
+/// `CreateWindowExW` / `SetParent` 时会触发 Win32 跨线程消息死锁。
+struct ParkingWindow(Cell<Option<HWND>>);
+
+impl ParkingWindow {
+    fn new() -> Self {
+        Self(Cell::new(None))
+    }
+
+    fn get_or_init(&self) -> Option<HWND> {
+        if let Some(hwnd) = self.0.get()
+            && !hwnd.is_invalid()
+        {
+            return Some(hwnd);
+        }
+        let hwnd = create_message_parking_window();
+        self.0.set(hwnd);
+        hwnd
+    }
+
+    fn destroy(&self) {
+        if let Some(parking) = self.0.take()
+            && !parking.is_invalid()
+        {
+            let _ = unsafe { DestroyWindow(parking) };
+        }
+    }
+}
+
 /// UI 线程共享的 Windows Mod 槽位运行时上下文。
 pub struct WinSlotRuntime {
     pub ctx: PlatformContext,
@@ -180,7 +323,7 @@ pub struct WinSlotRuntime {
     pub pool: ModInstancePool<WinModView>,
     pub active_channels: ActiveModChannels,
     pub obs: Option<(Arc<Mutex<Observations>>, String)>,
-    parking_hwnd: Option<HWND>,
+    parking: ParkingWindow,
     next_load_id: AtomicU64,
 }
 
@@ -204,9 +347,13 @@ impl WinSlotRuntime {
             pool,
             active_channels,
             obs,
-            parking_hwnd: create_message_parking_window(),
+            parking: ParkingWindow::new(),
             next_load_id: AtomicU64::new(1),
         }
+    }
+
+    fn parking_hwnd(&self) -> Option<HWND> {
+        self.parking.get_or_init()
     }
 
     fn alloc_load_id(&self) -> u64 {
@@ -257,6 +404,23 @@ impl WinSlotRuntime {
         }
     }
 
+    /// 读取当前观测里该槽位已确认的状态，避免几何回执把 `Mounted` 降级回 `Loading`。
+    fn observed_slot_state(&self, block_id: &str, mod_key: &str, load_id: u64) -> State {
+        let Some((obs, view_id)) = &self.obs else {
+            return State::Loading;
+        };
+        let info = obs.lock().unwrap().inspect(view_id, block_id, mod_key);
+        let inst = &info["instance"];
+        if inst["loadId"].as_u64() != Some(load_id) {
+            return State::Loading;
+        }
+        match inst["state"].as_str() {
+            Some("mounted") => State::Mounted,
+            Some("runtime_error") => State::RuntimeError,
+            _ => State::Loading,
+        }
+    }
+
     /// 退出宿主时停止所有保活中的子 Mod 引擎并销毁停放窗口。
     pub fn stop_all(&self) {
         self.pool.for_each(|inst| {
@@ -265,11 +429,7 @@ impl WinSlotRuntime {
         if let Ok(mut map) = self.active_channels.lock() {
             map.clear();
         }
-        if let Some(parking) = self.parking_hwnd
-            && !parking.is_invalid()
-        {
-            let _ = unsafe { DestroyWindow(parking) };
-        }
+        self.parking.destroy();
     }
 }
 
@@ -279,6 +439,7 @@ fn approved_host_methods(built: &BuiltMod) -> Vec<String> {
 
 struct WinModSlot {
     runtime: Rc<WinSlotRuntime>,
+    geometry: Rc<RefCell<SlotGeometryState>>,
     container: Option<HWND>,
     instance_id: Option<String>,
     mod_name: Option<String>,
@@ -292,9 +453,14 @@ struct WinModSlot {
 
 impl WinModSlot {
     fn new(runtime: Rc<WinSlotRuntime>) -> Self {
-        let container = create_slot_container(runtime.parking_hwnd);
+        let geometry = Rc::new(RefCell::new(SlotGeometryState {
+            runtime: Some(Rc::clone(&runtime)),
+            ..SlotGeometryState::default()
+        }));
+        let container = create_slot_container(runtime.parking_hwnd(), Some(Rc::clone(&geometry)));
         Self {
             runtime,
+            geometry,
             container,
             instance_id: None,
             mod_name: None,
@@ -308,20 +474,15 @@ impl WinModSlot {
     }
 
     fn container_geometry(&self) -> (bool, f64, f64) {
-        let Some(hwnd) = self.container else {
-            return (false, 0.0, 0.0);
-        };
-        let mut rect = RECT::default();
-        let (w, h) = if unsafe { GetClientRect(hwnd, &mut rect) }.is_ok() {
-            (
-                (rect.right - rect.left).max(0) as f64,
-                (rect.bottom - rect.top).max(0) as f64,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-        (visible, w, h)
+        self.container
+            .map(hwnd_geometry)
+            .unwrap_or((false, 0.0, 0.0))
+    }
+
+    fn refresh_geometry(&self) {
+        if let Some(hwnd) = self.container {
+            self.geometry.borrow().refresh(hwnd, true);
+        }
     }
 
     fn ensure_mounted(&mut self) {
@@ -353,7 +514,7 @@ impl WinModSlot {
             .get(&mod_name)
             .and_then(|entry| entry.revision);
         let load_id = self.runtime.alloc_load_id();
-        let (_, init_w_f, init_h_f) = self.container_geometry();
+        let (init_visible, init_w_f, init_h_f) = self.container_geometry();
         let init_w = init_w_f.max(1.0) as i32;
         let init_h = init_h_f.max(1.0) as i32;
         let runtime = Rc::clone(&self.runtime);
@@ -407,9 +568,21 @@ impl WinModSlot {
                 ..AppOptions::default()
             };
 
-            let parent = runtime.parking_hwnd.or(Some(container));
+            let parent = runtime.parking_hwnd().or(Some(container));
             let app_view = AppView::new(parent, child_opts)
                 .map_err(|e| anyhow::anyhow!("创建 Windows 子 AppView 失败: {e}"))?;
+            // 先登记 Loading 槽位再触发引擎加载：部分 Mod 在首帧渲染即发起 host.call，
+            // 若真实调用早于槽位登记，`SlotObserver` 会因找不到 Loading 槽位而无法确认挂载。
+            runtime.report_slot(
+                &instance_id,
+                &mod_name,
+                load_id,
+                entry.revision.clone(),
+                State::Loading,
+                init_visible,
+                init_w_f,
+                init_h_f,
+            );
             app_view.load(App::Js(loaded.bundle));
             bridge::push_full_state_for_mod(&channel, &runtime.ctx, Some(&approved));
 
@@ -435,14 +608,12 @@ impl WinModSlot {
 
         // 候选先建后换：校验并构造新实例成功后再替换旧 HWND 并停止旧引擎
         let (inst, replaced_old) = if needs_replace {
-            let mut snaps = self.runtime.ctx.snapshots.lock().unwrap();
-            let mut router = self.runtime.ctx.command_router.lock().unwrap();
             match self.runtime.pool.replace(
                 &instance_id,
                 &mod_name,
                 props.clone(),
-                &mut snaps,
-                &mut router,
+                &self.runtime.ctx.snapshots,
+                &self.runtime.ctx.command_router,
                 spawn_candidate,
             ) {
                 Ok(pair) => pair,
@@ -489,7 +660,7 @@ impl WinModSlot {
         if let Some(prev_hwnd) = self.attached_child.replace(child_hwnd)
             && prev_hwnd != child_hwnd
         {
-            park_child_hwnd(self.runtime.parking_hwnd, prev_hwnd);
+            park_child_hwnd(self.runtime.parking_hwnd(), prev_hwnd);
         }
         if let Some(old) = replaced_old {
             old.view.app_view.stop();
@@ -503,17 +674,16 @@ impl WinModSlot {
         self.mounted_key = Some(target_key);
         self.mounted_load_id = inst.view.load_id;
         self.mounted_revision = inst.view.revision.clone();
-        let (visible, width, height) = self.container_geometry();
-        self.runtime.report_slot(
-            &instance_id,
-            &mod_name,
-            inst.view.load_id,
-            inst.view.revision.clone(),
-            State::Loading,
-            visible,
-            width,
-            height,
-        );
+        {
+            let mut geometry = self.geometry.borrow_mut();
+            geometry.runtime = Some(Rc::clone(&self.runtime));
+            geometry.instance_id = Some(instance_id.clone());
+            geometry.mod_name = Some(mod_name.clone());
+            geometry.load_id = inst.view.load_id;
+            geometry.revision = inst.view.revision.clone();
+        }
+        // 此时容器可能尚未被 NSH `adopt` 或完成布局，后续由容器 `WndProc` 以真实几何刷新。
+        self.refresh_geometry();
     }
 }
 
@@ -550,9 +720,11 @@ impl NativeComponent for WinModSlot {
 
 impl Drop for WinModSlot {
     fn drop(&mut self) {
+        // 先清空几何回调身份，避免 DestroyWindow 过程中最后的消息把 Parked 覆盖回去。
+        *self.geometry.borrow_mut() = SlotGeometryState::default();
         // 先将池化子 AppView 的 HWND 隐藏并转移至停放窗口，避免 DestroyWindow(container) 连带销毁子引擎。
         if let Some(child_hwnd) = self.attached_child.take() {
-            park_child_hwnd(self.runtime.parking_hwnd, child_hwnd);
+            park_child_hwnd(self.runtime.parking_hwnd(), child_hwnd);
         }
         if let Some(container) = self.container.take()
             && !container.is_invalid()
@@ -596,4 +768,45 @@ pub fn register_mod_slot_windows(components: &Components, runtime: Rc<WinSlotRun
         "host.tab_pane_host",
         Rc::new(move |_ctx: ComponentContext| Box::new(WinTabPanePlaceholder)),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsh_platform_windows::windows::Win32::{
+        System::Threading::GetCurrentThreadId,
+        UI::WindowsAndMessaging::GetWindowThreadProcessId,
+    };
+
+    #[test]
+    fn parking_window_initializes_lazily_on_ui_thread_without_cross_thread_deadlock() {
+        // 模拟 `run_windows_window` 在主线程构造运行态后，由 `run_app` 移交给独立 `nsh-ui` 线程；
+        // 主线程在 `join()` 上阻塞、不泵消息，此时子线程懒创建停放窗口与槽位容器必须同线程且不死锁。
+        struct MoveParking(ParkingWindow);
+        // SAFETY: `ParkingWindow::new()` 尚未创建任何 HWND，整体移交到单一 UI 线程使用。
+        unsafe impl Send for MoveParking {}
+
+        let parking = MoveParking(ParkingWindow::new());
+        assert!(parking.0.0.get().is_none(), "主线程构造时不应提前创建 HWND");
+
+        let handle = std::thread::spawn(move || {
+            let parking = parking;
+            let ui_tid = unsafe { GetCurrentThreadId() };
+            let p_hwnd = parking
+                .0
+                .get_or_init()
+                .expect("应能在 UI 线程创建停放窗口");
+            let p_tid = unsafe { GetWindowThreadProcessId(p_hwnd, None) };
+            assert_eq!(p_tid, ui_tid, "停放窗口必须归属 UI 线程");
+
+            let container =
+                create_slot_container(Some(p_hwnd), None).expect("应能在 UI 线程创建槽位容器窗口");
+            let c_tid = unsafe { GetWindowThreadProcessId(container, None) };
+            assert_eq!(c_tid, ui_tid, "槽位容器必须归属 UI 线程");
+
+            let _ = unsafe { DestroyWindow(container) };
+            parking.0.destroy();
+        });
+        handle.join().expect("UI 线程创建/销毁槽位窗口不应 panic 或死锁");
+    }
 }
