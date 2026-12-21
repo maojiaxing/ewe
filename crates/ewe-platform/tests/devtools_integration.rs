@@ -416,8 +416,10 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             .get("session-stats")
             .expect("desktop mod built & signed");
         let pkg_bytes = std::fs::read(&entry.built.pkg_path).unwrap();
-        let loaded = nsh_engine::verify_package(&trust_store, &pkg_bytes, &assets_root)
-            .expect("signed nshpkg must pass verify_package");
+        let host_profile = nsh_engine::host_profile(&[nsh_base::registry()]);
+        let loaded =
+            nsh_engine::verify_package(&trust_store, &pkg_bytes, &assets_root, &host_profile)
+                .expect("signed nshpkg must pass verify_package");
         assert_eq!(loaded.app.id, "mod.local.session-stats");
         assert!(matches!(
             &loaded.bundle.code,

@@ -370,7 +370,7 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     }
     let base = json!({"config":config,"main":digest(&raw),"options":options,"effective":effective,
         "sdk":sdk_hash.finalize().to_hex().as_str(),"host":env!("CARGO_PKG_VERSION"),
-        "runtime":"nsh-platform-web@0.9.0/browser","scenario":draft::SCENARIO});
+        "runtime":"nsh-platform-web@0.10.1/browser","scenario":draft::SCENARIO});
     Ok(Baseline {
         digest: digest(&canonical(base)?),
         layout: canonical(json!(layout))?,

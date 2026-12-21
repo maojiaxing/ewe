@@ -313,20 +313,22 @@ pub async fn build_mod_dir(
 ) -> Result<BuiltMod> {
     let bundled = bundle_mod_dir(folder_name, source_dir, build_number).await?;
 
-    let contents = nsh_package::Contents {
-        app: nsh_package::App {
+    let mut contents = nsh_package::Contents::new(
+        nsh_package::App {
             id: bundled.mod_id.clone(),
             name: bundled.mod_name.clone(),
             version: bundled.version.clone(),
             build: build_number,
         },
-        capabilities: (!bundled.declared_caps.is_null()).then(|| bundled.declared_caps.clone()),
-        source: bundled.js_code,
-        bytecode: None,
-        source_map: bundled.source_map,
-        assets: Vec::new(),
-        min_runtime: Some(nsh_package::RUNTIME_VERSION.to_string()),
-    };
+        bundled.js_code,
+    )
+    .min_runtime(nsh_package::RUNTIME_VERSION);
+    if !bundled.declared_caps.is_null() {
+        contents = contents.capabilities(bundled.declared_caps.clone());
+    }
+    if let Some(source_map) = bundled.source_map {
+        contents = contents.source_map(source_map);
+    }
 
     let bytes = nsh_package::build(&contents, &signer.release_key, &signer.release_cert)?;
     fs::create_dir_all(out_dir)?;

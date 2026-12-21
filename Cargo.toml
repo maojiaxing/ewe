@@ -49,13 +49,13 @@ rust-version = "1.97"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-nsh-core = "0.9.0"
-nsh-base = "0.9.0"
-nsh-engine = { version = "0.9.0", features = ["js"] }
-nsh-package = "0.9.0"
-nsh-bundler = { version = "0.9.0", default-features = false }
-nsh-platform-macos = "0.9.0"
-nsh-platform-windows = "0.9.0"
+nsh-core = "0.10.1"
+nsh-base = "0.10.1"
+nsh-engine = { version = "0.10.1", features = ["js"] }
+nsh-package = "0.10.1"
+nsh-bundler = { version = "0.10.1", default-features = false }
+nsh-platform-macos = "0.10.1"
+nsh-platform-windows = "0.10.1"
 
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

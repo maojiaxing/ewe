@@ -1,4 +1,4 @@
-//! macOS 端 `host.mod_slot` 原生槽位（nsh-platform-macos 0.9.0，默认内联挂载）：
+//! macOS 端 `host.mod_slot` 原生槽位（nsh-platform-macos 0.10.1，默认内联挂载）：
 //! - 在宿主 `Components` 注册 `host.mod_slot` 与 `host.tab_pane_host`；
 //! - 按 `instanceId` 通过 `ModInstancePool` 复用子 `AppView`（空 `Components` 隔离 + `Limits` + `Capabilities`）；
 //! - 挂载时返回包装 `NSView`，收到 `instanceId` + `modName` 后将子 `AppView` 的 `NSView` 嵌入填满；
@@ -337,8 +337,13 @@ impl MacModSlot {
                 .ok_or_else(|| anyhow::anyhow!("未找到已构建 Mod `{mod_name}`"))?;
             let built = &entry.built;
             let pkg_bytes = fs::read(&built.pkg_path)?;
-            let loaded = verify_package(&runtime.trust_store, &pkg_bytes, &runtime.assets_root)
-                .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
+            let loaded = verify_package(
+                &runtime.trust_store,
+                &pkg_bytes,
+                &runtime.assets_root,
+                &nsh_platform_macos::host_profile(),
+            )
+            .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
 
             let channel = HostChannel::default();
             {

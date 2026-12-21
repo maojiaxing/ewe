@@ -365,7 +365,7 @@ fn run_macos_window(
         ..AppOptions::default()
     };
 
-    log::info!("正在启动 macOS 原生窗口（AppKit + NSH 0.9.0）...");
+    log::info!("正在启动 macOS 原生窗口（AppKit + NSH 0.10.1）...");
     let _exit = run_app(AppSource::Rust(root), options);
     slot_runtime.stop_all();
     log::info!("macOS 原生窗口已关闭");
@@ -468,7 +468,7 @@ fn run_windows_window(
         ..AppOptions::default()
     };
 
-    log::info!("正在启动 Windows 原生窗口（Win32 + Direct2D + NSH 0.9.0）...");
+    log::info!("正在启动 Windows 原生窗口（Win32 + Direct2D + NSH 0.10.1）...");
     let _exit = run_app(AppSource::Rust(root), options);
     slot_runtime.stop_all();
     log::info!("Windows 原生窗口已关闭");

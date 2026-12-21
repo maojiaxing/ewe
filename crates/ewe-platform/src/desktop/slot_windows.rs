@@ -1,4 +1,4 @@
-//! Windows 端 `host.mod_slot` 原生槽位（nsh-platform-windows 0.9.0，默认内联挂载）：
+//! Windows 端 `host.mod_slot` 原生槽位（nsh-platform-windows 0.10.1，默认内联挂载）：
 //! - 在宿主 `Components` 注册 `host.mod_slot` 与 `host.tab_pane_host`；
 //! - 为每个槽位创建一个轻量 Win32 容器 `HWND`，通过 `WM_SIZE` 自动同步内部子 `AppView::hwnd()` 尺寸；
 //! - 按 `instanceId` 通过 `ModInstancePool` 复用子 `AppView`（空 `Components` 隔离 + `Limits` + `Capabilities`），
@@ -527,8 +527,13 @@ impl WinModSlot {
                 .ok_or_else(|| anyhow::anyhow!("未找到已构建 Mod `{mod_name}`"))?;
             let built = &entry.built;
             let pkg_bytes = fs::read(&built.pkg_path)?;
-            let loaded = verify_package(&runtime.trust_store, &pkg_bytes, &runtime.assets_root)
-                .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
+            let loaded = verify_package(
+                &runtime.trust_store,
+                &pkg_bytes,
+                &runtime.assets_root,
+                &nsh_platform_windows::host_profile(),
+            )
+            .map_err(|e| anyhow::anyhow!("校验 Mod 包 `{mod_name}` 失败: {e}"))?;
 
             let channel = HostChannel::default();
             {
