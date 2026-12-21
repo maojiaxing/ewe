@@ -1,6 +1,6 @@
 import { host, Scroll, signal, Text } from "nsh";
 import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
-import { Button, Icon, Input, View } from "ewe/ui";
+import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 import {
   formatRelativeTime,
   sessionDisplayTitle,
@@ -9,21 +9,66 @@ import {
   type NavigatorProjectItem,
 } from "./session-rail";
 
-interface SubagentRowItem {
+export type SidebarTopTone = "default" | "accent" | "working" | "amber" | "done" | "blocked";
+
+export interface SidebarTopSlotItem {
   id: string;
   label: string;
-  status: "running" | "done" | "failed";
+  badge?: string | number;
+  tone?: SidebarTopTone;
+  icon?: IconName;
+  active?: boolean;
+  onPress?: () => void;
+  command?: { name: string; args?: Record<string, unknown> };
+  surface?: string;
   conversationId?: string;
 }
 
-interface MemorySummary {
+interface SidebarTopContributor {
+  id: string;
+  contributor: () => SidebarTopSlotItem[];
+}
+
+const sidebarTopContributors = signal<SidebarTopContributor[]>([]);
+
+export function registerSidebarTopContributor(
+  id: string,
+  contributor: () => SidebarTopSlotItem[],
+): () => void {
+  sidebarTopContributors.update((list) => [
+    ...list.filter((entry) => entry.id !== id),
+    { id, contributor },
+  ]);
+  return () => {
+    sidebarTopContributors.update((list) => list.filter((entry) => entry.id !== id));
+  };
+}
+
+interface SubagentRowItem {
+  id: string;
+  label: string;
+  status: "running" | "waiting" | "done" | "failed";
+  conversationId?: string;
+}
+
+interface PendingCandidateItem {
   scope: string;
-  total: number;
-  limit: number;
-  decisions: number;
-  facts: number;
-  lessons: number;
-  hasCandidate: boolean;
+  createdAtMs?: number;
+}
+
+interface PendingCheckpointItem {
+  taskId: string;
+  updatedAtMs?: number;
+}
+
+const MIN_EPOCH_MS = 1_000_000_000_000;
+const MIN_EPOCH_SEC = 1_000_000_000;
+
+function normalizeEpochMs(ts?: number | null): number | undefined {
+  if (typeof ts !== "number" || !Number.isFinite(ts) || ts <= 0) return undefined;
+  if (ts >= MIN_EPOCH_MS) return ts;
+  if (ts >= MIN_EPOCH_SEC) return ts * 1000;
+  return undefined;
 }
 
 function withAlpha(color: string, alpha: number): string {
@@ -69,7 +114,7 @@ function shortId(id: string): string {
 }
 
 function formatStudioAgo(updatedAt?: number): string {
-  const raw = formatRelativeTime(updatedAt);
+  const raw = formatRelativeTime(normalizeEpochMs(updatedAt));
   return raw ? raw.toLowerCase() : "";
 }
 
@@ -94,14 +139,21 @@ function extractSubagentRows(
   if (childConvs.length > 0) {
     return childConvs.map((child) => {
       const st = sessionStatus(child);
-      const ext = child as any;
-      const role = typeof ext.role_label === "string" && ext.role_label.trim()
-        ? ext.role_label.trim()
-        : sessionDisplayTitle(child);
+      const role =
+        typeof child.role_label === "string" && child.role_label.trim()
+          ? child.role_label.trim()
+          : sessionDisplayTitle(child);
       return {
         id: child.id,
         label: `${role} ${shortId(child.id)}`,
-        status: st === "running" ? "running" : st === "failed" ? "failed" : "done",
+        status:
+          st === "running"
+            ? "running"
+            : st === "waiting_permission"
+              ? "waiting"
+              : st === "failed"
+                ? "failed"
+                : "done",
         conversationId: child.id,
       };
     });
@@ -121,9 +173,12 @@ function extractSubagentRows(
         status:
           statusLower === "running"
             ? "running"
-            : statusLower === "failed" || statusLower === "error" || statusLower === "blocked"
-              ? "failed"
-              : "done",
+            : statusLower === "waiting" || statusLower === "waiting_permission"
+              ? "waiting"
+              : statusLower === "failed" || statusLower === "error" || statusLower === "blocked"
+                ? "failed"
+                : "done",
+        conversationId: st.child_conversation_id ?? undefined,
       });
     }
   }
@@ -152,31 +207,55 @@ function extractSummarySnippet(conv: Conversation | null): string {
   return "";
 }
 
+function parseStaticTopSlotItems(raw: unknown): SidebarTopSlotItem[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SidebarTopSlotItem[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const obj = item as Record<string, unknown>;
+    if (typeof obj.id !== "string" || !obj.id.trim()) continue;
+    if (typeof obj.label !== "string" || !obj.label.trim()) continue;
+    out.push(obj as unknown as SidebarTopSlotItem);
+  }
+  return out;
+}
+
+function extractAttentionCheckpoints(items: unknown): PendingCheckpointItem[] {
+  if (!Array.isArray(items)) return [];
+  const out: PendingCheckpointItem[] = [];
+  for (const entry of items) {
+    const cp = (entry as any)?.checkpoint;
+    const audit = (entry as any)?.audit;
+    if (!cp || typeof cp.taskId !== "string") continue;
+    const needsHuman =
+      audit?.requiresHumanConfirmation === true ||
+      audit?.suggestedState === "unknown_outcome" ||
+      cp.state === "waiting_approval" ||
+      cp.state === "unknown_outcome";
+    if (!needsHuman) continue;
+    out.push({
+      taskId: cp.taskId,
+      updatedAtMs: normalizeEpochMs(cp.updatedAt),
+    });
+  }
+  return out;
+}
+
 export function StudioSidebar() {
   const colors = theme();
   const params = (host.params ?? {}) as Record<string, unknown>;
-  const rightStackId =
-    typeof params.rightStackId === "string" ? params.rightStackId : "toolbox";
   const surfaceStackId =
     typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
+  const staticTopItems = parseStaticTopSlotItems(params.sidebarTop);
 
   const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
   const activeConversation = signal<Conversation | null>(null);
+  const activeSurface = signal<string>("surface-agent");
   const projects = signal<NavigatorProjectItem[]>([]);
-  const checkpointsCount = signal<number>(0);
-  const memorySummary = signal<MemorySummary>({
-    scope: "global",
-    total: 0,
-    limit: 150,
-    decisions: 0,
-    facts: 0,
-    lessons: 0,
-    hasCandidate: false,
-  });
+  const pendingCandidates = signal<PendingCandidateItem[]>([]);
+  const attentionCheckpoints = signal<PendingCheckpointItem[]>([]);
 
-  const landedOpen = signal(true);
-  const landedAll = signal(false);
   const inFlightOpen = signal(true);
   const concludedOpen = signal(false);
 
@@ -191,42 +270,11 @@ export function StudioSidebar() {
   const isEweTag = (tag?: string | null): boolean =>
     (tag || "").trim().replace(/^@/, "").toLowerCase() === "ewe";
 
-  const deriveMemoryScope = (conv: Conversation | null): string => {
-    if (conv?.project_id?.trim()) return conv.project_id.trim();
-    if (isEweTag(conv?.active_bot_tag)) return "ewe";
-    const pid = (conv as any)?.parent_conversation_id;
-    const standingId = standingSession()?.id;
-    if (typeof pid === "string" && pid && standingId && pid === standingId) {
-      return "ewe";
+  const applyShellState = (state: any) => {
+    const cur = state?.active_stacks?.[surfaceStackId];
+    if (typeof cur === "string" && cur) {
+      activeSurface.set(cur);
     }
-    return "global";
-  };
-
-  const refreshMemory = async (scope: string) => {
-    try {
-      const [memRes, candRes] = await Promise.all([
-        host.call<any>("v1.memory.get", { scope }),
-        host.call<any>("v1.memory.candidate.get", { scope }).catch(() => null),
-      ]);
-      const list = Array.isArray(memRes?.entries) ? memRes.entries : [];
-      let decisions = 0;
-      let facts = 0;
-      let lessons = 0;
-      for (const e of list) {
-        if (e?.kind === "decision") decisions += 1;
-        else if (e?.kind === "fact") facts += 1;
-        else if (e?.kind === "lesson") lessons += 1;
-      }
-      memorySummary.set({
-        scope,
-        total: list.length,
-        limit: typeof memRes?.limit === "number" ? memRes.limit : 150,
-        decisions,
-        facts,
-        lessons,
-        hasCandidate: Boolean(candRes?.hasCandidate),
-      });
-    } catch {}
   };
 
   const applyAgentState = (payload: AgentState) => {
@@ -243,37 +291,76 @@ export function StudioSidebar() {
         ? payload.sessions.find((s) => s.id === payload.activeConversationId) ?? null
         : null);
     activeConversation.set(nextConv);
-    const scope = deriveMemoryScope(nextConv);
-    if (scope !== memorySummary().scope) {
-      void refreshMemory(scope);
+  };
+
+  const refreshMemoryCandidates = async (projectList: NavigatorProjectItem[] = projects()) => {
+    const scopes = new Set<string>(["global", "ewe"]);
+    for (const p of projectList) {
+      if (typeof p?.id === "string" && p.id.trim()) {
+        scopes.add(p.id.trim());
+      }
     }
+    const found: PendingCandidateItem[] = [];
+    await Promise.all(
+      Array.from(scopes).map(async (scope) => {
+        try {
+          const diff = await host.call<any>("v1.memory.candidate.get", { scope });
+          if (diff?.hasCandidate) {
+            found.push({
+              scope,
+              createdAtMs: normalizeEpochMs(diff.createdAt),
+            });
+          }
+        } catch {}
+      }),
+    );
+    pendingCandidates.set(found);
+  };
+
+  const refreshCheckpoints = async () => {
+    try {
+      const tasksRes = await host.call<any>("v1.task.checkpoint.list", {});
+      attentionCheckpoints.set(extractAttentionCheckpoints(tasksRes?.items));
+    } catch {}
   };
 
   const refresh = async () => {
     try {
+      const shellState = await host.call<any>("v1.state.get", {});
+      applyShellState(shellState);
+    } catch {}
+    try {
       const st = await agent.getActive();
       applyAgentState(st);
-      await refreshMemory(deriveMemoryScope(st?.conversation ?? null));
     } catch {}
+    let loadedProjects: NavigatorProjectItem[] = projects();
     try {
       const list = await host.call<NavigatorProjectItem[]>("v1.projects.list", {});
-      if (Array.isArray(list)) projects.set(list);
+      if (Array.isArray(list)) {
+        loadedProjects = list;
+        projects.set(list);
+      }
     } catch {}
-    try {
-      const tasksRes = await host.call<any>("v1.task.checkpoint.list", {});
-      checkpointsCount.set(Array.isArray(tasksRes?.items) ? tasksRes.items.length : 0);
-    } catch {}
+    await Promise.all([refreshMemoryCandidates(loadedProjects), refreshCheckpoints()]);
   };
 
   agent.onChange(applyAgentState);
+  host.on("v1.state.changed", applyShellState);
   host.on("v1.projects.changed", (list: any) => {
-    if (Array.isArray(list)) projects.set(list);
+    if (Array.isArray(list)) {
+      projects.set(list);
+      void refreshMemoryCandidates(list);
+    }
   });
   host.on("v1.memory.changed", () => {
-    void refreshMemory(memorySummary().scope);
+    void refreshMemoryCandidates();
   });
   host.on("v1.tasks.changed", (payload: any) => {
-    if (Array.isArray(payload?.items)) checkpointsCount.set(payload.items.length);
+    if (Array.isArray(payload?.items)) {
+      attentionCheckpoints.set(extractAttentionCheckpoints(payload.items));
+    } else {
+      void refreshCheckpoints();
+    }
   });
 
   void refresh();
@@ -290,7 +377,7 @@ export function StudioSidebar() {
   const childrenByParent = () => {
     const map: Record<string, Conversation[]> = {};
     for (const s of sessions()) {
-      const pid = (s as any).parent_conversation_id;
+      const pid = s.parent_conversation_id;
       if (typeof pid === "string" && pid) {
         if (!map[pid]) map[pid] = [];
         map[pid].push(s);
@@ -303,40 +390,88 @@ export function StudioSidebar() {
     const standingId = standingSession()?.id;
     return sessions().filter((s) => {
       if (s.id === standingId) return false;
-      const pid = (s as any).parent_conversation_id;
+      const pid = s.parent_conversation_id;
       if (!pid) return true;
-      // 常驻 `@ewe` 直接派发的任务会话（如 `@coordinator`）提升为 `IN FLIGHT` 一级卡片，
-      // 其下再派发的设计/开发/审查子 Agent 通过 `childrenByParent` 缩进挂在该卡片下方。
+      // 常驻 `@ewe` 直接派发的任务会话提升为 `IN FLIGHT` 一级卡片，其下子 Agent 缩进挂载。
       return Boolean(standingId && pid === standingId);
     });
   };
 
-  const landedSessions = () =>
-    topLevelSessions().filter((s) => {
-      const hasDiff = (s.diff_added ?? 0) > 0 || (s.diff_removed ?? 0) > 0;
-      return s.turn_state === "completed" && hasDiff;
-    });
-
-  const concludedSessions = () => {
-    const now = Date.now();
-    const cutoff = now - 3 * 86_400_000;
-    return topLevelSessions().filter((s) => {
-      const ext = s as any;
-      if (ext.concluded === true) return true;
-      const st = sessionStatus(s);
-      if (st !== "idle") return false;
-      return Boolean(s.updated_at && s.updated_at >= 1_000_000_000_000 && s.updated_at < cutoff);
-    });
+  const isSessionConcluded = (s: Conversation): boolean => {
+    if (s.concluded === true) return true;
+    const st = sessionStatus(s);
+    if (st !== "idle") return false;
+    const cutoff = Date.now() - 3 * 86_400_000;
+    return Boolean(s.updated_at && s.updated_at >= MIN_EPOCH_MS && s.updated_at < cutoff);
   };
+
+  const concludedSessions = () => topLevelSessions().filter(isSessionConcluded);
 
   const inFlightSessions = () => {
     const concludedSet = new Set(concludedSessions().map((s) => s.id));
     return topLevelSessions().filter((s) => !concludedSet.has(s.id));
   };
 
+  const inboxSummary = () => {
+    let count = 0;
+    let oldestMs: number | undefined;
+    const recordTs = (ts?: number) => {
+      if (ts === undefined) return;
+      if (oldestMs === undefined || ts < oldestMs) oldestMs = ts;
+    };
+
+    for (const s of sessions()) {
+      const perms = Array.isArray(s.pending_permissions) ? s.pending_permissions : [];
+      if (perms.length > 0) {
+        count += perms.length;
+        recordTs(normalizeEpochMs(s.updated_at));
+      }
+    }
+
+    for (const cand of pendingCandidates()) {
+      count += 1;
+      recordTs(cand.createdAtMs);
+    }
+
+    for (const cp of attentionCheckpoints()) {
+      count += 1;
+      recordTs(cp.updatedAtMs);
+    }
+
+    return {
+      count,
+      oldestAgo: count > 0 && oldestMs !== undefined ? formatStudioAgo(oldestMs) : "",
+    };
+  };
+
+  const sidebarTopItems = (): SidebarTopSlotItem[] => {
+    const merged: SidebarTopSlotItem[] = [...staticTopItems];
+    for (const entry of sidebarTopContributors()) {
+      try {
+        const items = entry.contributor();
+        if (Array.isArray(items)) {
+          for (const it of items) {
+            if (it && typeof it.id === "string" && typeof it.label === "string") {
+              merged.push(it);
+            }
+          }
+        }
+      } catch {}
+    }
+    return merged;
+  };
+
+  const ensureAgentSurface = () => {
+    if (activeSurface() !== "surface-agent") {
+      activeSurface.set("surface-agent");
+      void run("stack.select", { stackId: surfaceStackId, blockId: "surface-agent" });
+    }
+  };
+
   const openSession = async (id: string) => {
     menuSessionId.set(null);
     confirmDeleteId.set(null);
+    ensureAgentSurface();
     const st = await agent.setActive({ conversationId: id });
     applyAgentState(st);
   };
@@ -344,11 +479,13 @@ export function StudioSidebar() {
   const startNewSession = async () => {
     menuSessionId.set(null);
     confirmDeleteId.set(null);
+    ensureAgentSurface();
     const st = await agent.setActive({ conversationId: null });
     applyAgentState(st);
   };
 
   const openStandingEwe = async () => {
+    ensureAgentSurface();
     const existing = standingSession();
     if (existing) {
       await openSession(existing.id);
@@ -368,12 +505,22 @@ export function StudioSidebar() {
     }
   };
 
-  const openMemoryPanel = async () => {
-    await run("stack.select", { stackId: rightStackId, blockId: "studio-memory" });
+  const openInbox = () => {
+    activeSurface.set("surface-review");
+    void run("stack.select", { stackId: surfaceStackId, blockId: "surface-review" });
   };
 
-  const openTasksSurface = async () => {
-    await run("stack.select", { stackId: surfaceStackId, blockId: "surface-tasks" });
+  const activateTopSlotItem = (item: SidebarTopSlotItem) => {
+    if (item.onPress) {
+      item.onPress();
+    } else if (item.command) {
+      void run(item.command.name, item.command.args ?? {});
+    } else if (item.surface) {
+      activeSurface.set(item.surface);
+      void run("stack.select", { stackId: surfaceStackId, blockId: item.surface });
+    } else if (item.conversationId) {
+      void openSession(item.conversationId);
+    }
   };
 
   const startRename = (item: Conversation) => {
@@ -390,6 +537,19 @@ export function StudioSidebar() {
     if (!next) return;
     const res = await agent.update({ conversationId: id, title: next });
     if (Array.isArray(res?.sessions)) sessions.set(res.sessions);
+  };
+
+  const toggleConclude = async (item: Conversation, nextConcluded?: boolean) => {
+    menuSessionId.set(null);
+    confirmDeleteId.set(null);
+    const concluded = nextConcluded ?? !isSessionConcluded(item);
+    try {
+      const res = await agent.update({ conversationId: item.id, concluded });
+      if (Array.isArray(res?.sessions)) sessions.set(res.sessions);
+      if (res?.conversation && res.conversation.id === activeConversationId()) {
+        activeConversation.set(res.conversation);
+      }
+    } catch {}
   };
 
   const handleDelete = async (id: string) => {
@@ -409,45 +569,61 @@ export function StudioSidebar() {
     }
   };
 
+  const isStandingActive = () =>
+    activeSurface() !== "surface-review" &&
+    Boolean(standingSession()?.id && standingSession()?.id === activeConversationId());
+
+  const isInboxActive = () => activeSurface() === "surface-review";
+
   const standingStatus = () => {
     const s = standingSession();
-    if (!s) return { text: "idle", color: colors.dim, ago: "now" };
+    if (!s) return { text: "idle", color: colors.dim, dot: colors.dim, ago: "" };
     const st = sessionStatus(s);
-    const ago = formatStudioAgo(s.updated_at) || "now";
-    if (st === "running") return { text: "working", color: colors.working, ago };
-    if (st === "waiting_permission") return { text: "waiting", color: colors.blocked, ago };
-    if (st === "failed") return { text: "failed", color: colors.blocked, ago };
-    return { text: "idle", color: colors.dim, ago };
-  };
-
-  const summarySnippet = () => extractSummarySnippet(activeConversation());
-
-  const renderStatusDot = (status: ReturnType<typeof sessionStatus>) => {
-    const dotColor =
-      status === "running"
-        ? colors.working
-        : status === "waiting_permission" || status === "failed"
-          ? colors.blocked
-          : colors.done;
-    return (
-      <View
-        class="rounded-full"
-        style={{
-          width: 6,
-          height: 6,
-          backgroundColor: status === "idle" ? colors.idle : dotColor,
-        }}
-      />
-    );
+    const ago = formatStudioAgo(s.updated_at);
+    if (st === "running") {
+      return { text: "working", color: colors.working, dot: colors.working, ago };
+    }
+    if (st === "waiting_permission") {
+      return { text: "waits on you", color: colors.ansi3, dot: colors.ansi3, ago };
+    }
+    if (st === "failed") {
+      return { text: "failed", color: colors.blocked, dot: colors.blocked, ago };
+    }
+    return { text: "idle", color: colors.dim, dot: colors.dim, ago };
   };
 
   const statusTextInfo = (item: Conversation) => {
     const st = sessionStatus(item);
-    if (st === "running") return { label: "working", color: colors.working };
-    if (st === "waiting_permission") return { label: "waiting", color: colors.blocked };
-    if (st === "failed") return { label: "failed", color: colors.blocked };
-    if (item.turn_state === "completed") return { label: "done", color: colors.done };
-    return { label: "idle", color: colors.dim };
+    if (st === "running") {
+      return { label: "working", color: colors.working, dot: colors.working };
+    }
+    if (st === "waiting_permission") {
+      return { label: "waits on you", color: colors.ansi3, dot: colors.ansi3 };
+    }
+    if (st === "failed") {
+      return { label: "failed", color: colors.blocked, dot: colors.blocked };
+    }
+    if (item.turn_state === "completed") {
+      return { label: "done", color: colors.done, dot: colors.done };
+    }
+    return { label: "idle", color: colors.dim, dot: colors.idle };
+  };
+
+  const slotToneColor = (tone?: SidebarTopTone, active?: boolean) => {
+    if (tone === "accent") return colors.accent;
+    if (tone === "working") return colors.working;
+    if (tone === "amber") return colors.ansi3;
+    if (tone === "done") return colors.done;
+    if (tone === "blocked") return colors.blocked;
+    return active ? colors.foreground : colors.muted;
+  };
+
+  const summarySnippet = () => {
+    const conv = activeConversation();
+    if (!conv) return "";
+    if (conv.id === standingSession()?.id || isEweTag(conv.active_bot_tag)) return "";
+    if (isSessionConcluded(conv)) return "";
+    return extractSummarySnippet(conv);
   };
 
   return (
@@ -486,237 +662,230 @@ export function StudioSidebar() {
       </View>
 
       <Scroll class="flex-1">
-        <View class="flex-col">
-          {/* Standing Agent Row: EWE @ewe */}
-          <View class="px-2 py-1.5 border-b" style={{ borderColor: colors.border }}>
+        <View class="flex-col pt-2 pb-2">
+          {/* Top standing block: @ewe + Inbox */}
+          <View
+            class="mb-2 px-2 flex-col gap-0.5 border-b pb-2"
+            style={{ borderColor: colors.border }}
+          >
+            {/* ① Standing Agent Row: EWE @ewe */}
             <Button
               variant="ghost"
               testID="studio-standing-ewe"
-              class="w-full px-2 py-1.5 rounded-lg flex-row items-center gap-2.5"
+              class="w-full h-12 px-2 rounded-md flex-row items-center justify-start gap-2.5"
               style={{
-                backgroundColor:
-                  standingSession()?.id && standingSession()?.id === activeConversationId()
-                    ? colors.raised
-                    : "transparent",
+                backgroundColor: isStandingActive() ? colors.raised : "transparent",
               }}
-              hoverStyle={{ backgroundColor: colors.hover }}
+              hoverStyle={{
+                backgroundColor: isStandingActive() ? colors.raised : colors.hover,
+              }}
               onPress={openStandingEwe}
             >
+              {/* AgentMark 24x24 with presence dot */}
               <View
-                class="w-6 h-6 rounded-md border items-center justify-center"
+                class="items-center justify-center"
                 style={{
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
+                  position: "relative",
+                  width: 24,
+                  height: 24,
+                  borderRadius: 5,
+                  borderWidth: 1,
+                  backgroundColor: withAlpha(
+                    colors.accent,
+                    themeMeta().is_dark ? 0.14 : 0.12,
+                  ),
+                  borderColor: withAlpha(colors.accent, 0.28),
                 }}
               >
                 <Text
-                  class="font-mono"
-                  style={{ fontSize: 11, fontWeight: "700", color: colors.accent }}
+                  style={{
+                    fontSize: 12,
+                    fontWeight: "700",
+                    lineHeight: 14,
+                    color: colors.accent,
+                  }}
                 >
                   E
                 </Text>
+                <View
+                  style={{
+                    position: "absolute",
+                    right: -2,
+                    bottom: -2,
+                    width: 8,
+                    height: 8,
+                    borderRadius: 4,
+                    borderWidth: 2,
+                    borderColor: colors.chrome,
+                    backgroundColor: standingStatus().dot,
+                  }}
+                />
               </View>
-              <View class="flex-1 flex-col gap-0.5" style={{ minWidth: 0 }}>
-                <View class="flex-row items-center gap-1.5">
-                  <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+
+              <View class="flex-1 flex-col" style={{ minWidth: 0 }}>
+                <View class="flex-row items-baseline gap-1.5">
+                  <Text
+                    style={{
+                      fontSize: 11.5,
+                      fontWeight: "600",
+                      letterSpacing: 2.8,
+                      lineHeight: 18,
+                      color: colors.accent,
+                    }}
+                  >
                     EWE
                   </Text>
-                  <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
+                  <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
                     @ewe
                   </Text>
                 </View>
-                <View class="flex-row items-center justify-between">
+                <View class="flex-row items-center justify-between gap-2">
                   <Text
                     class="font-mono"
-                    style={{ fontSize: 10.5, color: standingStatus().color }}
+                    style={{
+                      fontSize: 10,
+                      lineHeight: 15,
+                      color: standingStatus().color,
+                      numberOfLines: 1,
+                    }}
                   >
                     {standingStatus().text}
                   </Text>
-                  <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
-                    {standingStatus().ago}
-                  </Text>
+                  <If when={Boolean(standingStatus().ago)}>
+                    <Text
+                      class="font-mono"
+                      style={{ fontSize: 10, lineHeight: 15, color: colors.dim }}
+                    >
+                      {standingStatus().ago}
+                    </Text>
+                  </If>
                 </View>
               </View>
             </Button>
+
+            {/* ② Inbox Row */}
+            <Button
+              variant="ghost"
+              testID="studio-sidebar-inbox"
+              class="w-full py-1.5 pr-2 pl-9 rounded-md flex-row items-center justify-start gap-1.5"
+              style={{
+                backgroundColor: isInboxActive() ? colors.raised : "transparent",
+              }}
+              hoverStyle={{
+                backgroundColor: isInboxActive() ? colors.raised : colors.hover,
+              }}
+              onPress={openInbox}
+            >
+              <Icon
+                name="artifacts"
+                size={12}
+                color={inboxSummary().count > 0 ? colors.ansi3 : colors.dim}
+              />
+              <Text
+                class="flex-1 font-mono"
+                style={{
+                  fontSize: 10.5,
+                  color: inboxSummary().count > 0 ? colors.ansi3 : colors.muted,
+                  numberOfLines: 1,
+                }}
+              >
+                {inboxSummary().count > 0 ? `Inbox · ${inboxSummary().count}` : "Inbox"}
+              </Text>
+              <If when={Boolean(inboxSummary().oldestAgo)}>
+                <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                  {`oldest ${inboxSummary().oldestAgo}`}
+                </Text>
+              </If>
+              <Icon name="chevronRight" size={12} color={colors.dim} />
+            </Button>
           </View>
 
-          {/* Tasks / Checkpoints + LANDED section */}
-          <If when={checkpointsCount() > 0 || landedSessions().length > 0}>
-            <View class="px-2 py-1.5 border-b flex-col gap-1" style={{ borderColor: colors.border }}>
-              <If when={checkpointsCount() > 0}>
-                <Button
-                  variant="ghost"
-                  testID="studio-sidebar-tasks-row"
-                  class="w-full px-2 py-1 rounded-md flex-row items-center justify-between"
-                  hoverStyle={{ backgroundColor: colors.hover }}
-                  onPress={openTasksSurface}
-                >
-                  <View class="flex-row items-center gap-2">
-                    <Icon name="scheduled" size={13} color={colors.working} />
-                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
-                      Tasks
-                    </Text>
-                  </View>
-                  <Text class="font-mono" style={{ fontSize: 10.5, color: colors.working }}>
-                    {`${checkpointsCount()} active`}
-                  </Text>
-                </Button>
-              </If>
-
-              <If when={landedSessions().length > 0}>
-                <View class="flex-col gap-0.5">
-                  <Button
-                    variant="ghost"
-                    class="w-full px-1.5 py-0.5 rounded flex-row items-center gap-1"
-                    onPress={() => landedOpen.update((v) => !v)}
-                  >
-                    <Icon
-                      name={landedOpen() ? "chevronDown" : "chevronRight"}
-                      size={11}
-                      color={colors.dim}
-                    />
-                    <Text
-                      class="font-mono"
+          {/* ③ sidebar.top Generic Slot (zero footprint when empty) */}
+          <If when={sidebarTopItems().length > 0}>
+            <View
+              testID="studio-sidebar-top-slot"
+              class="mb-2 px-2 flex-col gap-0.5 border-b pb-2"
+              style={{ borderColor: colors.border }}
+            >
+              <Each of={sidebarTopItems()} key={(slotItem) => slotItem.id}>
+                {(slotItem) => {
+                  const isActive = () => Boolean(slotItem().active);
+                  const toneColor = () => slotToneColor(slotItem().tone, isActive());
+                  return (
+                    <Button
+                      variant="ghost"
+                      class="w-full px-2 py-1.5 rounded-md flex-row items-center justify-start gap-2"
                       style={{
-                        fontSize: 10,
-                        fontWeight: "600",
-                        letterSpacing: 0.9,
-                        color: colors.dim,
+                        backgroundColor: isActive() ? colors.raised : "transparent",
                       }}
+                      hoverStyle={{
+                        backgroundColor: isActive() ? colors.raised : colors.hover,
+                      }}
+                      onPress={() => activateTopSlotItem(slotItem())}
                     >
-                      {`LANDED  ${landedSessions().length}`}
-                    </Text>
-                  </Button>
-
-                  <If when={landedOpen()}>
-                    <View class="flex-col gap-0.5">
-                      <Each
-                        of={landedAll() ? landedSessions() : landedSessions().slice(0, 5)}
-                        key={(s) => `landed-${s.id}`}
-                      >
-                        {(item) => {
-                          const tag = () => deriveFeatureTag(item(), projectMap());
-                          const tagColor = () => hashTagColor(tag());
-                          const isDark = () => themeMeta().is_dark;
-                          return (
-                            <Button
-                              variant="ghost"
-                              class="w-full px-2 rounded-md flex-row items-center justify-between gap-1.5"
-                              style={{ height: 24 }}
-                              hoverStyle={{ backgroundColor: colors.hover }}
-                              onPress={() => openSession(item().id)}
-                            >
-                              <View
-                                class="px-1.5 rounded flex-row items-center"
-                                style={{
-                                  height: 17,
-                                  backgroundColor: withAlpha(tagColor(), isDark() ? 0.16 : 0.12),
-                                }}
-                              >
-                                <Text
-                                  class="font-mono"
-                                  style={{
-                                    fontSize: 10,
-                                    fontWeight: "500",
-                                    color: tagColor(),
-                                    numberOfLines: 1,
-                                  }}
-                                >
-                                  {tag()}
-                                </Text>
-                              </View>
-                              <View class="flex-row items-center gap-1.5">
-                                <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
-                                  {`+${item().diff_added ?? 0} -${item().diff_removed ?? 0}`}
-                                </Text>
-                                <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
-                                  {formatStudioAgo(item().updated_at)}
-                                </Text>
-                              </View>
-                            </Button>
-                          );
-                        }}
-                      </Each>
-
-                      <If when={landedSessions().length > 5}>
-                        <Button
-                          variant="ghost"
-                          class="px-2 py-0.5 rounded self-start"
-                          onPress={() => landedAll.update((v) => !v)}
-                        >
-                          <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
-                            {landedAll()
-                              ? "Show fewer"
-                              : `+${landedSessions().length - 5} more`}
-                          </Text>
-                        </Button>
+                      <If when={Boolean(slotItem().icon)}>
+                        <Icon
+                          name={slotItem().icon!}
+                          size={12}
+                          color={toneColor()}
+                        />
                       </If>
-                    </View>
-                  </If>
-                </View>
-              </If>
+                      <Text
+                        class="flex-1 font-mono"
+                        style={{
+                          fontSize: 10.5,
+                          color: toneColor(),
+                          numberOfLines: 1,
+                        }}
+                      >
+                        {slotItem().label}
+                      </Text>
+                      <If when={slotItem().badge !== undefined && slotItem().badge !== ""}>
+                        <Text
+                          class="font-mono"
+                          style={{
+                            fontSize: 10,
+                            color:
+                              slotItem().tone && slotItem().tone !== "default"
+                                ? toneColor()
+                                : colors.dim,
+                          }}
+                        >
+                          {String(slotItem().badge)}
+                        </Text>
+                      </If>
+                    </Button>
+                  );
+                }}
+              </Each>
             </View>
           </If>
 
-          {/* Memory Summary Card */}
-          <View class="px-2 py-2 border-b" style={{ borderColor: colors.border }}>
+          {/* ④ IN FLIGHT Active Work Tree */}
+          <View class="px-2 flex-col gap-0.5">
             <Button
               variant="ghost"
-              testID="studio-sidebar-memory-card"
-              class="w-full px-2 py-1.5 rounded-lg flex-col items-stretch gap-1"
-              hoverStyle={{ backgroundColor: colors.hover }}
-              onPress={openMemoryPanel}
-            >
-              <View class="w-full flex-row items-center justify-between gap-2">
-                <View class="flex-row items-center gap-2">
-                  <Icon name="brain" size={14} color={colors.muted} />
-                  <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
-                    Memory
-                  </Text>
-                  <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
-                    {`${memorySummary().total}/${memorySummary().limit}`}
-                  </Text>
-                </View>
-                <If when={memorySummary().hasCandidate}>
-                  <View
-                    class="rounded-full"
-                    style={{ width: 6, height: 6, backgroundColor: colors.working }}
-                  />
-                </If>
-              </View>
-              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
-                {`${memorySummary().decisions} decisions · ${memorySummary().facts} facts · ${memorySummary().lessons} lessons`}
-              </Text>
-              <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
-                {memorySummary().hasCandidate
-                  ? `scope: ${memorySummary().scope} · candidate diff ready`
-                  : `scope: ${memorySummary().scope}`}
-              </Text>
-            </Button>
-          </View>
-
-          {/* IN FLIGHT Branch & Subagent Tree */}
-          <View class="px-1.5 py-2 flex-col gap-1">
-            <Button
-              variant="ghost"
-              class="w-full px-1.5 py-0.5 rounded flex-row items-center gap-1"
+              class="w-full h-7 px-1 rounded-md flex-row items-center justify-start gap-1.5"
               onPress={() => inFlightOpen.update((v) => !v)}
             >
               <Icon
                 name={inFlightOpen() ? "chevronDown" : "chevronRight"}
-                size={11}
+                size={12}
                 color={colors.dim}
               />
               <Text
                 class="font-mono"
                 style={{
-                  fontSize: 10,
+                  fontSize: 11,
                   fontWeight: "600",
-                  letterSpacing: 0.9,
+                  letterSpacing: 0.4,
                   color: colors.dim,
                 }}
               >
-                {`IN FLIGHT  ${inFlightSessions().length}`}
+                In flight
+              </Text>
+              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim, opacity: 0.7 }}>
+                {String(inFlightSessions().length)}
               </Text>
             </Button>
 
@@ -724,21 +893,22 @@ export function StudioSidebar() {
               <If
                 when={inFlightSessions().length > 0}
                 else={
-                  <View class="px-2.5 py-3">
+                  <View class="px-2.5 py-2">
                     <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
                       No active conversations
                     </Text>
                   </View>
                 }
               >
-                <View class="flex-col gap-1">
+                <View class="flex-col gap-0.5">
                   <Each of={inFlightSessions()} key={(s) => s.id}>
                     {(item) => {
-                      const isActive = () => activeConversationId() === item().id;
+                      const isActive = () =>
+                        activeSurface() !== "surface-review" &&
+                        activeConversationId() === item().id;
                       const isEditing = () => editingId() === item().id;
                       const isMenuOpen = () => menuSessionId() === item().id;
                       const isConfirmDelete = () => confirmDeleteId() === item().id;
-                      const status = () => sessionStatus(item());
                       const stInfo = () => statusTextInfo(item());
                       const tag = () => deriveFeatureTag(item(), projectMap());
                       const tagColor = () => hashTagColor(tag());
@@ -754,7 +924,7 @@ export function StudioSidebar() {
                             when={isEditing()}
                             else={
                               <View
-                                class="w-full rounded-lg flex-col py-1"
+                                class="w-full rounded-md flex-col"
                                 style={{
                                   backgroundColor: isActive() ? colors.raised : "transparent",
                                 }}
@@ -763,16 +933,28 @@ export function StudioSidebar() {
                                   <Button
                                     variant="ghost"
                                     testID={`studio-session-${item().id}`}
-                                    class="flex-1 px-2 py-0.5 rounded-lg flex-col items-stretch gap-1"
+                                    class="flex-1 py-1.5 pr-2 pl-2.5 rounded-md flex-col items-stretch gap-0.5"
                                     style={{ backgroundColor: "transparent" }}
+                                    hoverStyle={{
+                                      backgroundColor: isActive() ? colors.raised : colors.hover,
+                                    }}
                                     onPress={() => openSession(item().id)}
                                   >
-                                    {/* Line 1: dot + title */}
+                                    {/* Line 1: 6px dot + 12px title */}
                                     <View class="w-full flex-row items-center gap-1.5">
-                                      {renderStatusDot(status())}
-                                      <Text
-                                        class={isActive() ? "flex-1 text-xs font-medium" : "flex-1 text-xs"}
+                                      <View
+                                        class="rounded-full"
                                         style={{
+                                          width: 6,
+                                          height: 6,
+                                          backgroundColor: stInfo().dot,
+                                        }}
+                                      />
+                                      <Text
+                                        class={isActive() ? "flex-1 font-medium" : "flex-1"}
+                                        style={{
+                                          fontSize: 12,
+                                          lineHeight: 16,
                                           color: isActive() ? colors.foreground : colors.muted,
                                           numberOfLines: 1,
                                         }}
@@ -781,14 +963,20 @@ export function StudioSidebar() {
                                       </Text>
                                     </View>
 
-                                    {/* Line 2: tag + status + time */}
+                                    {/* Line 2: feature tag + status word + relative time */}
                                     <View class="w-full flex-row items-center justify-between gap-1.5 pl-3">
-                                      <View class="flex-1 flex-row items-center gap-1.5" style={{ minWidth: 0 }}>
+                                      <View
+                                        class="flex-1 flex-row items-center gap-1.5"
+                                        style={{ minWidth: 0 }}
+                                      >
                                         <View
                                           class="px-1.5 rounded flex-row items-center"
                                           style={{
                                             height: 16,
-                                            backgroundColor: withAlpha(tagColor(), isDark() ? 0.16 : 0.12),
+                                            backgroundColor: withAlpha(
+                                              tagColor(),
+                                              isDark() ? 0.16 : 0.12,
+                                            ),
                                           }}
                                         >
                                           <Text
@@ -805,13 +993,21 @@ export function StudioSidebar() {
                                         </View>
                                         <Text
                                           class="font-mono"
-                                          style={{ fontSize: 10.5, color: stInfo().color }}
+                                          style={{
+                                            fontSize: 10,
+                                            lineHeight: 15,
+                                            color: stInfo().color,
+                                            numberOfLines: 1,
+                                          }}
                                         >
                                           {stInfo().label}
                                         </Text>
                                       </View>
                                       <If when={Boolean(relTime())}>
-                                        <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                                        <Text
+                                          class="font-mono"
+                                          style={{ fontSize: 10, color: colors.dim }}
+                                        >
                                           {relTime()}
                                         </Text>
                                       </If>
@@ -819,8 +1015,11 @@ export function StudioSidebar() {
 
                                     {/* Optional Line 3: diff summary */}
                                     <If when={hasDiff()}>
-                                      <View class="w-full flex-row items-center gap-1.5 pl-3">
-                                        <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                                      <View class="w-full flex-row items-center pl-3">
+                                        <Text
+                                          class="font-mono"
+                                          style={{ fontSize: 10, color: colors.dim }}
+                                        >
                                           {`+${item().diff_added ?? 0} -${item().diff_removed ?? 0} edits`}
                                         </Text>
                                       </View>
@@ -829,7 +1028,7 @@ export function StudioSidebar() {
 
                                   <Button
                                     variant="icon"
-                                    class="w-5 h-5 mt-0.5 rounded flex-row items-center justify-center"
+                                    class="w-5 h-5 mt-1 rounded flex-row items-center justify-center"
                                     style={{
                                       opacity: isActive() || isMenuOpen() ? 0.9 : 0.35,
                                       backgroundColor: isMenuOpen() ? colors.hover : "transparent",
@@ -843,79 +1042,12 @@ export function StudioSidebar() {
                                     <Icon name="dots" size={12} color={colors.muted} />
                                   </Button>
                                 </View>
-
-                                {/* Nested Subagent tree rows */}
-                                <If when={subagents().length > 0}>
-                                  <View class="flex-col pl-4 pr-2 pt-0.5 gap-0.5">
-                                    <Each of={subagents()} key={(sub) => sub.id}>
-                                      {(sub) => {
-                                        const subColor = () =>
-                                          sub().status === "running"
-                                            ? colors.working
-                                            : sub().status === "failed"
-                                              ? colors.blocked
-                                              : colors.done;
-                                        return (
-                                          <Button
-                                            variant="ghost"
-                                            class="w-full px-1 py-0.5 rounded flex-row items-center justify-between gap-1.5"
-                                            style={{ height: 20 }}
-                                            onPress={() => {
-                                              if (sub().conversationId) {
-                                                void openSession(sub().conversationId!);
-                                              } else {
-                                                void openSession(item().id);
-                                              }
-                                            }}
-                                          >
-                                            <View class="flex-1 flex-row items-center gap-1" style={{ minWidth: 0 }}>
-                                              <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
-                                                └
-                                              </Text>
-                                              <Icon
-                                                name={
-                                                  sub().status === "running"
-                                                    ? "spark"
-                                                    : sub().status === "failed"
-                                                      ? "xCircle"
-                                                      : "checkCircle"
-                                                }
-                                                size={10}
-                                                color={subColor()}
-                                              />
-                                              <Text
-                                                class="flex-1 font-mono"
-                                                style={{
-                                                  fontSize: 10.5,
-                                                  color: colors.dim,
-                                                  numberOfLines: 1,
-                                                }}
-                                              >
-                                                {sub().label}
-                                              </Text>
-                                            </View>
-                                            <Text
-                                              class="font-mono"
-                                              style={{ fontSize: 10, color: subColor() }}
-                                            >
-                                              {sub().status === "running"
-                                                ? "working"
-                                                : sub().status === "failed"
-                                                  ? "failed"
-                                                  : "done"}
-                                            </Text>
-                                          </Button>
-                                        );
-                                      }}
-                                    </Each>
-                                  </View>
-                                </If>
                               </View>
                             }
                           >
                             {/* Inline rename */}
                             <View
-                              class="mx-1 px-1.5 py-1 rounded-lg border flex-row items-center gap-1"
+                              class="w-full px-1.5 py-1 rounded-md border flex-row items-center gap-1"
                               style={{
                                 backgroundColor: colors.surface,
                                 borderColor: colors.accent,
@@ -953,10 +1085,10 @@ export function StudioSidebar() {
                             </View>
                           </If>
 
-                          {/* Action menu */}
+                          {/* Action menu: Rename, Conclude/Resume, Delete (2-step) */}
                           <If when={isMenuOpen() && !isEditing()}>
                             <View
-                              class="mx-1 mb-1 p-1 rounded-lg border flex-col gap-0.5"
+                              class="w-full mb-1 p-1 rounded-md border flex-col gap-0.5"
                               style={{
                                 backgroundColor: colors.popover,
                                 borderColor: colors.border,
@@ -970,6 +1102,16 @@ export function StudioSidebar() {
                                 <Icon name="pencil" size={12} color={colors.muted} />
                                 <Text class="text-xs" style={{ color: colors.foreground }}>
                                   Rename
+                                </Text>
+                              </Button>
+                              <Button
+                                variant="ghost"
+                                class="w-full h-7 px-2 rounded-md flex-row items-center justify-start gap-2"
+                                onPress={() => toggleConclude(item())}
+                              >
+                                <Icon name="checkCircle" size={12} color={colors.muted} />
+                                <Text class="text-xs" style={{ color: colors.foreground }}>
+                                  {isSessionConcluded(item()) ? "Resume" : "Conclude"}
                                 </Text>
                               </Button>
                               <View class="flex-row items-center gap-1">
@@ -1002,6 +1144,98 @@ export function StudioSidebar() {
                               </View>
                             </View>
                           </If>
+
+                          {/* Nested Subagent tree rows with left guide border */}
+                          <If when={subagents().length > 0}>
+                            <View
+                              class="ml-3 pl-2 border-l flex-col gap-0.5"
+                              style={{ borderColor: colors.border }}
+                            >
+                              <Each of={subagents()} key={(sub) => sub.id}>
+                                {(sub) => {
+                                  const isSubActive = () =>
+                                    Boolean(
+                                      sub().conversationId &&
+                                        activeSurface() !== "surface-review" &&
+                                        activeConversationId() === sub().conversationId,
+                                    );
+                                  const subColor = () =>
+                                    sub().status === "running"
+                                      ? colors.working
+                                      : sub().status === "waiting"
+                                        ? colors.ansi3
+                                        : sub().status === "failed"
+                                          ? colors.blocked
+                                          : colors.done;
+                                  const subIcon = (): IconName =>
+                                    sub().status === "running"
+                                      ? "spark"
+                                      : sub().status === "waiting"
+                                        ? "alertCircle"
+                                        : sub().status === "failed"
+                                          ? "xCircle"
+                                          : "checkCircle";
+                                  const subWord = () =>
+                                    sub().status === "running"
+                                      ? "working"
+                                      : sub().status === "waiting"
+                                        ? "waits on you"
+                                        : sub().status === "failed"
+                                          ? "failed"
+                                          : "done";
+
+                                  return (
+                                    <Button
+                                      variant="ghost"
+                                      class="w-full h-6 px-1.5 rounded-md flex-row items-center justify-between gap-1.5"
+                                      style={{
+                                        backgroundColor: isSubActive()
+                                          ? colors.raised
+                                          : "transparent",
+                                      }}
+                                      hoverStyle={{
+                                        backgroundColor: isSubActive()
+                                          ? colors.raised
+                                          : colors.hover,
+                                      }}
+                                      onPress={() => {
+                                        if (sub().conversationId) {
+                                          void openSession(sub().conversationId!);
+                                        } else {
+                                          void openSession(item().id);
+                                        }
+                                      }}
+                                    >
+                                      <View
+                                        class="flex-1 flex-row items-center gap-1.5"
+                                        style={{ minWidth: 0 }}
+                                      >
+                                        <Icon name={subIcon()} size={11} color={subColor()} />
+                                        <Text
+                                          class="flex-1 font-mono"
+                                          style={{
+                                            fontSize: 10.5,
+                                            color: isSubActive()
+                                              ? colors.foreground
+                                              : colors.muted,
+                                            numberOfLines: 1,
+                                          }}
+                                        >
+                                          {sub().label}
+                                        </Text>
+                                      </View>
+                                      <Text
+                                        class="font-mono"
+                                        style={{ fontSize: 10, color: subColor() }}
+                                      >
+                                        {subWord()}
+                                      </Text>
+                                    </Button>
+                                  );
+                                }}
+                              </Each>
+                            </View>
+                          </If>
                         </View>
                       );
                     }}
@@ -1013,7 +1247,7 @@ export function StudioSidebar() {
         </View>
       </Scroll>
 
-      {/* Bottom fixed summary snippet (max 4 lines) */}
+      {/* ⑤ Selected Session Summary (max 4 lines; hidden for @ewe or concluded) */}
       <If when={Boolean(summarySnippet())}>
         <View
           testID="studio-sidebar-summary"
@@ -1033,7 +1267,7 @@ export function StudioSidebar() {
         </View>
       </If>
 
-      {/* Collapsible CONCLUDED footer */}
+      {/* ⑥ Collapsible Concluded Footer */}
       <View class="border-t flex-col" style={{ borderColor: colors.border }}>
         <Button
           variant="ghost"
@@ -1050,13 +1284,13 @@ export function StudioSidebar() {
             <Text
               class="font-mono"
               style={{
-                fontSize: 10,
+                fontSize: 10.5,
                 fontWeight: "600",
-                letterSpacing: 0.9,
+                letterSpacing: 0.4,
                 color: colors.dim,
               }}
             >
-              {`CONCLUDED · ${concludedSessions().length}`}
+              {`Concluded · ${concludedSessions().length}`}
             </Text>
           </View>
         </Button>
@@ -1065,31 +1299,59 @@ export function StudioSidebar() {
           <Scroll style={{ maxHeight: 160 }}>
             <View class="flex-col px-2 pb-1.5 gap-0.5">
               <Each of={concludedSessions()} key={(s) => `conc-${s.id}`}>
-                {(item) => (
-                  <Button
-                    variant="ghost"
-                    class="w-full h-6 px-2 rounded flex-row items-center justify-between gap-2"
-                    hoverStyle={{ backgroundColor: colors.hover }}
-                    onPress={() => openSession(item().id)}
-                  >
-                    <Text
-                      class="flex-1 text-xs"
-                      style={{ color: colors.dim, numberOfLines: 1 }}
+                {(item) => {
+                  const isActive = () =>
+                    activeSurface() !== "surface-review" &&
+                    activeConversationId() === item().id;
+                  return (
+                    <View
+                      class="w-full rounded-md flex-row items-center"
+                      style={{
+                        backgroundColor: isActive() ? colors.raised : "transparent",
+                      }}
                     >
-                      {sessionDisplayTitle(item())}
-                    </Text>
-                    <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
-                      {formatStudioAgo(item().updated_at)}
-                    </Text>
-                  </Button>
-                )}
+                      <Button
+                        variant="ghost"
+                        class="flex-1 h-6 px-2 rounded-md flex-row items-center justify-between gap-2"
+                        style={{ backgroundColor: "transparent" }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
+                        onPress={() => openSession(item().id)}
+                      >
+                        <Text
+                          class="flex-1 text-xs"
+                          style={{
+                            color: isActive() ? colors.foreground : colors.dim,
+                            numberOfLines: 1,
+                          }}
+                        >
+                          {sessionDisplayTitle(item())}
+                        </Text>
+                        <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                          {formatStudioAgo(item().updated_at)}
+                        </Text>
+                      </Button>
+                      <If when={item().concluded === true}>
+                        <Button
+                          variant="ghost"
+                          class="h-6 px-1.5 rounded-md flex-row items-center justify-center"
+                          hoverStyle={{ backgroundColor: colors.hover }}
+                          onPress={() => toggleConclude(item(), false)}
+                        >
+                          <Text class="font-mono" style={{ fontSize: 9.5, color: colors.dim }}>
+                            Resume
+                          </Text>
+                        </Button>
+                      </If>
+                    </View>
+                  );
+                }}
               </Each>
             </View>
           </Scroll>
         </If>
       </View>
 
-      {/* Standard / Studio layout mode switcher (no theme/settings buttons per spec) */}
+      {/* Main | Studio layout mode switcher */}
       <View
         testID="navigator-layout-switcher"
         class="px-2 py-1.5 border-t"

@@ -9,17 +9,14 @@
       "v1.state.get",
       "v1.theme.get",
       "v1.command.run",
-      "v1.agent.history",
       "v1.agent.active.get",
       "v1.agent.active.set",
       "v1.agent.update",
       "v1.agent.delete",
       "v1.projects.list",
       "v1.projects.upsert",
-      "v1.memory.get",
       "v1.memory.candidate.get",
-      "v1.task.checkpoint.list",
-      "v1.bots.list"
+      "v1.task.checkpoint.list"
     ]
   }
 }
