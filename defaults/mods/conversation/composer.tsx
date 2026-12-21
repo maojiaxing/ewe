@@ -1,7 +1,13 @@
 import { keymap, signal, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select, View } from "ewe/ui";
-import type { ConversationStore } from "./store";
+import {
+  toBase64,
+  MAX_PENDING_ATTACHMENTS,
+  MAX_ATTACHMENT_BYTES,
+  type ConversationStore,
+  type PastedJsFile,
+} from "./store";
 
 export interface ComposerProps {
   store: ConversationStore;
@@ -134,8 +140,181 @@ export function Composer(props: ComposerProps) {
     if (!cur.startsWith("/")) s.setDraftText(`/${cur}`);
   };
 
+  const attachmentChipLabel = (name: string, size: number) => {
+    const kb = Math.max(1, Math.round(size / 1024));
+    const short = name.length > 24 ? `${name.slice(0, 21)}…` : name;
+    return `${short} · ${kb}KB`;
+  };
+
+  /** 待发附件芯片区（Studio / Docked / 空态三个变体共用）。 */
+  const renderAttachments = () => (
+    <If when={s.pendingAttachments().length > 0}>
+      <View
+        testID="conversation-composer-attachments"
+        class="flex-row flex-wrap gap-1.5"
+      >
+        <Each of={s.pendingAttachments()} key={(a) => a.id}>
+          {(att) => (
+            <View
+              testID={`conversation-composer-attachment-chip-${att().id}`}
+              class="flex-row items-center gap-1.5 rounded-lg border px-2 py-1"
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+              }}
+            >
+              <Icon name="fileText" size={13} color={colors.accent} />
+              <Text style={{ color: colors.foreground, fontSize: 11 }}>
+                {attachmentChipLabel(att().name, att().size)}
+              </Text>
+              <Button
+                variant="icon"
+                testID={`conversation-composer-attachment-remove-${att().id}`}
+                onPress={() => s.removeAttachment(att().id)}
+              >
+                <Icon name="close" size={12} color={colors.muted} />
+              </Button>
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
+
+  /** 粘贴 / 发送反馈临时提示条（三个变体共用，可手动关闭）。 */
+  const renderPasteNotice = () => (
+    <If when={Boolean(s.pasteNotice())}>
+      <View
+        testID="conversation-paste-notice"
+        class="flex-row items-center gap-1.5 rounded-lg border px-2.5 py-1.5"
+        style={{
+          backgroundColor: colors.surface,
+          borderColor: colors.blocked,
+        }}
+      >
+        <Icon name="alertCircle" size={13} color={colors.blocked} />
+        <Text
+          class="flex-1 text-xs"
+          style={{ color: colors.foreground, numberOfLines: 2 }}
+        >
+          {s.pasteNotice() || ""}
+        </Text>
+        <Button
+          variant="icon"
+          testID="conversation-paste-notice-dismiss"
+          onPress={s.clearPasteNotice}
+        >
+          <Icon name="close" size={12} color={colors.muted} />
+        </Button>
+      </View>
+    </If>
+  );
+
   const isAuto = () => s.permissionMode() === "auto";
   const hasDraft = () => s.draft().trim().length > 0;
+  const canSubmit = () => hasDraft() || s.pendingAttachments().length > 0;
+
+  /** 把 `onPaste` 事件里的 File 转为 base64 附件并交给 store；被拒文件合并为一条提示。 */
+  const handlePaste = (e?: {
+    files?: PastedJsFile[];
+    tooLarge?: { name?: string; type?: string; size?: number }[];
+  }) => {
+    const oversizeNames = (e?.tooLarge ?? []).map((f) => f.name || "图片");
+    const files = e?.files ?? [];
+    // 异步读取期间可能切换会话：读完后若已不在原会话，直接丢弃附件与提示，避免串会话。
+    const originConvId = s.conversationId();
+    const nonImage: string[] = [];
+    // 各类被拒文件的归并状态，统一在全部读取 settle 后汇总成一条提示，避免闪烁覆盖。
+    let readFailed = 0;
+    let limitHit = false;
+    let pendingReads = 0;
+    let reported = false;
+    // tooLarge（nsh 原生判定超限）与 store 层拒收的超限文件合并去重后统一输出一次。
+    const allOversize = [...oversizeNames];
+
+    const reportNotice = () => {
+      if (reported) return;
+      reported = true;
+      if (s.conversationId() !== originConvId) return;
+      const parts: string[] = [];
+      if (allOversize.length > 0) {
+        const shown = allOversize.slice(0, 3).join("、");
+        parts.push(`已跳过超过 10MB 的文件：${shown}${allOversize.length > 3 ? " 等" : ""}`);
+      }
+      if (nonImage.length > 0) {
+        const shown = nonImage.slice(0, 3).join("、");
+        parts.push(`仅支持粘贴图片，已跳过：${shown}${nonImage.length > 3 ? " 等" : ""}`);
+      }
+      if (readFailed > 0) {
+        parts.push(
+          readFailed === 1 ? "有 1 个文件读取失败，已跳过" : `${readFailed} 个文件读取失败，已跳过`,
+        );
+      }
+      if (limitHit) {
+        parts.push(`单条消息最多附加 ${MAX_PENDING_ATTACHMENTS} 张图片，已跳过其余文件`);
+      }
+      if (parts.length > 0) {
+        s.showPasteNotice(parts.join("；"));
+      }
+    };
+    const finishIfDone = () => {
+      if (pendingReads === 0) reportNotice();
+    };
+
+    for (const file of files) {
+      const mime = file.type || "";
+      if (!mime.startsWith("image/")) {
+        nonImage.push(file.name || "文件");
+        continue;
+      }
+      if (typeof file.arrayBuffer !== "function") {
+        readFailed += 1;
+        continue;
+      }
+      pendingReads += 1;
+      // 捕获读取失败与空文件，避免 unhandled rejection。
+      Promise.resolve()
+        .then(() => Promise.resolve(file.arrayBuffer!()))
+        .then((buf: ArrayBuffer) => {
+          if (s.conversationId() !== originConvId) return;
+          const bytes = new Uint8Array(buf);
+          if (bytes.length === 0) {
+            readFailed += 1;
+            return;
+          }
+          // 超大或已达上限时提前短路，不做无谓的 toBase64 编码。
+          if (bytes.length > MAX_ATTACHMENT_BYTES) {
+            const name = file.name || "图片";
+            if (!allOversize.includes(name)) allOversize.push(name);
+            return;
+          }
+          if (s.pendingAttachments().length >= MAX_PENDING_ATTACHMENTS) {
+            limitHit = true;
+            return;
+          }
+          const result = s.addPastedFiles([
+            {
+              name: file.name || "pasted-image.png",
+              mimeType: mime,
+              size: bytes.length,
+              data: toBase64(bytes),
+            },
+          ]);
+          if (result.rejectedLimit > 0) limitHit = true;
+          for (const name of result.rejectedOversize) {
+            if (!allOversize.includes(name)) allOversize.push(name);
+          }
+        })
+        .catch(() => {
+          readFailed += 1;
+        })
+        .then(() => {
+          pendingReads -= 1;
+          finishIfDone();
+        });
+    }
+    finishIfDone();
+  };
 
   const modelOnlyOptions = () => {
     const models = s.availableModels();
@@ -186,7 +365,7 @@ export function Composer(props: ComposerProps) {
   keymap.bind(
     "ctrl+enter",
     () => {
-      if (hasDraft()) void s.queueMessage();
+      if (canSubmit()) void s.queueMessage();
     },
     { when: "always", overFocused: true },
   );
@@ -208,7 +387,9 @@ export function Composer(props: ComposerProps) {
                   class="flex-1 text-xs"
                   style={{ color: colors.foreground, numberOfLines: 1 }}
                 >
-                  {item().text}
+                  {item().attachments.length > 0
+                    ? `[${item().attachments.length} 张图片]${item().text ? ` ${item().text}` : ""}`
+                    : item().text}
                 </Text>
                 <View class="flex-row items-center gap-1">
                   <Button
@@ -340,6 +521,8 @@ export function Composer(props: ComposerProps) {
               borderColor: colors.border,
             }}
           >
+            {renderPasteNotice()}
+            {renderAttachments()}
             <Input
               testID="conversation-composer-input"
               multiline
@@ -353,6 +536,8 @@ export function Composer(props: ComposerProps) {
               }
               onChangeText={(t: string) => s.setDraftText(t)}
               onSubmit={s.submitMessage}
+              onPaste={handlePaste}
+              pasteMaxSize={MAX_ATTACHMENT_BYTES}
               class="w-full text-sm py-0.5"
               style={{
                 backgroundColor: "transparent",
@@ -458,21 +643,21 @@ export function Composer(props: ComposerProps) {
                     testID="studio-composer-send"
                     class="w-7 h-7 rounded-full flex-row items-center justify-center"
                     style={{
-                      backgroundColor: hasDraft() ? colors.solid : colors.raised,
-                      opacity: hasDraft() ? 1 : 0.7,
+                      backgroundColor: canSubmit() ? colors.solid : colors.raised,
+                      opacity: canSubmit() ? 1 : 0.7,
                     }}
                     onPress={s.submitMessage}
                   >
                     <Icon
                       name="arrowUp"
                       size={14}
-                      color={hasDraft() ? colors.solid_foreground : colors.dim}
+                      color={canSubmit() ? colors.solid_foreground : colors.dim}
                     />
                   </Button>
                 }
               >
                 <View class="flex-row items-center gap-1.5">
-                  <If when={hasDraft()}>
+                  <If when={canSubmit()}>
                     <View class="flex-row items-center gap-1">
                       <Button
                         variant="surface"
@@ -511,12 +696,15 @@ export function Composer(props: ComposerProps) {
         </View>
       ) : props.docked ? (
         <View
-          class="flex-row items-center rounded-xl border px-2.5 py-2 gap-2"
+          class="flex-col rounded-xl border px-2.5 py-2 gap-2"
           style={{
             backgroundColor: colors.raised,
             borderColor: colors.border,
           }}
         >
+          {renderPasteNotice()}
+          {renderAttachments()}
+          <View class="flex-row items-center gap-2">
           <Button variant="icon" onPress={prependSlash}>
             <Icon name="plus" size={16} color={colors.muted} />
           </Button>
@@ -533,6 +721,8 @@ export function Composer(props: ComposerProps) {
             }
             onChangeText={(t: string) => s.setDraftText(t)}
             onSubmit={s.submitMessage}
+            onPaste={handlePaste}
+            pasteMaxSize={MAX_ATTACHMENT_BYTES}
             class="flex-1 text-sm py-0.5"
             style={{
               backgroundColor: "transparent",
@@ -547,7 +737,7 @@ export function Composer(props: ComposerProps) {
               <Button
                 variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-                style={{ opacity: hasDraft() ? 1 : 0.45 }}
+                style={{ opacity: canSubmit() ? 1 : 0.45 }}
                 onPress={s.submitMessage}
               >
                 <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
@@ -555,7 +745,7 @@ export function Composer(props: ComposerProps) {
             }
           >
             <View class="flex-row items-center gap-1.5">
-              <If when={hasDraft()}>
+              <If when={canSubmit()}>
                 <View class="flex-row items-center gap-1.5">
                   <Button
                     variant="surface"
@@ -586,6 +776,7 @@ export function Composer(props: ComposerProps) {
               </Button>
             </View>
           </If>
+          </View>
         </View>
       ) : (
         <View
@@ -595,6 +786,8 @@ export function Composer(props: ComposerProps) {
             borderColor: colors.border,
           }}
         >
+          {renderPasteNotice()}
+          {renderAttachments()}
           <Input
             testID="conversation-composer-input"
             multiline
@@ -604,6 +797,8 @@ export function Composer(props: ComposerProps) {
             placeholder="How can I help you today? (@bot to mention)"
             onChangeText={(t: string) => s.setDraftText(t)}
             onSubmit={s.submitMessage}
+            onPaste={handlePaste}
+            pasteMaxSize={MAX_ATTACHMENT_BYTES}
             class="w-full text-sm min-h-11"
             style={{
               backgroundColor: "transparent",
@@ -622,7 +817,7 @@ export function Composer(props: ComposerProps) {
                 <Button
                   variant="accent"
                   class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                  style={{ opacity: hasDraft() ? 1 : 0.45 }}
+                  style={{ opacity: canSubmit() ? 1 : 0.45 }}
                   onPress={s.submitMessage}
                 >
                   <Icon name="arrowUp" size={16} color={colors.accent_foreground} />

@@ -2,6 +2,70 @@ import { host, signal } from "nsh";
 
 export type AgentMessageRole = "user" | "assistant" | "system";
 
+/** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
+export type SessionScope = "chat" | "studio";
+
+/**
+ * 判断会话是否归属 Studio 工作台：显式 `scope` 优先；存量无 `scope` 时按
+ * `parent_conversation_id` / `subagent_origin` / `role_label` / ewe 系 `active_bot_tag`
+ * 兜底，并沿 `allSessions` 中的父链向上追溯（防环上限 16 层）。
+ */
+export function isStudioSession(
+  conv: Conversation | null | undefined,
+  allSessions?: readonly Conversation[],
+): boolean {
+  return sessionScopeOf(conv, allSessions) === "studio";
+}
+
+/** 返回会话的有效工作台归属（判定逻辑与后端 `effective_scope` 完全对齐）。 */
+export function sessionScopeOf(
+  conv: Conversation | null | undefined,
+  allSessions?: readonly Conversation[],
+): SessionScope {
+  if (!conv) return "chat";
+  if (conv.scope === "chat" || conv.scope === "studio") return conv.scope;
+  if (hasLegacyStudioMarker(conv)) return "studio";
+  if (Array.isArray(allSessions) && allSessions.length > 0) {
+    const byId = new Map(allSessions.map((s) => [s.id, s]));
+    let current = conv.id;
+    for (let i = 0; i < 16; i++) {
+      const cur = byId.get(current);
+      const pid = cur?.parent_conversation_id;
+      if (!pid || pid === current) break;
+      const parent = byId.get(pid);
+      if (!parent) break;
+      if (parent.scope === "studio" || (parent.scope == null && hasLegacyStudioMarker(parent))) {
+        return "studio";
+      }
+      current = pid;
+    }
+  }
+  return "chat";
+}
+
+/** 按工作台归属过滤会话列表（显式 `scope` 优先，其余按存量标记兜底判定）。 */
+export function filterSessionsByScope(
+  sessions: readonly Conversation[],
+  scope: SessionScope,
+): Conversation[] {
+  return sessions.filter((s) => sessionScopeOf(s, sessions) === scope);
+}
+
+function hasLegacyStudioMarker(conv: Conversation): boolean {
+  return (
+    (typeof conv.parent_conversation_id === "string" && conv.parent_conversation_id.trim().length > 0) ||
+    conv.subagent_origin != null ||
+    (typeof conv.role_label === "string" && conv.role_label.trim().length > 0) ||
+    isStudioBotTag(conv.active_bot_tag)
+  );
+}
+
+function isStudioBotTag(tag?: string | null): boolean {
+  if (typeof tag !== "string") return false;
+  const t = tag.trim().replace(/^@+/, "").toLowerCase();
+  return t === "ewe" || t === "coordinator";
+}
+
 export type SystemNoticeLevel = "info" | "warning" | "error";
 
 export type AgentTurnState =
@@ -55,6 +119,16 @@ export interface ChatMessage {
   bot_tag?: string | null;
   turn_id?: string | null;
   steps?: ToolStep[];
+  /** 随消息附带的文件附件（宿主已落盘的路径引用）。
+   */
+  attachments?: ChatAttachment[];
+}
+
+export interface ChatAttachment {
+  path: string;
+  mime_type?: string | null;
+  name?: string | null;
+  size?: number;
 }
 
 export interface PendingPermission {
@@ -83,6 +157,8 @@ export interface Conversation {
   title?: string;
   updated_at?: number;
   project_id?: string | null;
+  /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
+  scope?: SessionScope | null;
   active_bot_tag?: string | null;
   model?: string | null;
   available_models?: AgentModelOption[];
@@ -138,6 +214,20 @@ export interface AgentProfilesResponse {
 export interface AgentSetActiveParams {
   conversationId?: string | null;
   projectId?: string | null;
+  /** 新建空白会话时的工作台归属；切到已存在会话时不覆写其已有归属。 */
+  scope?: SessionScope;
+}
+
+export interface AgentAttachmentInput {
+  /** 原始文件名（如 `shot.png`）。
+   */
+  name?: string;
+  /** MIME 类型（如 `image/png`）。
+   */
+  mimeType?: string;
+  /** 文件字节：标准 base64 或 data URL（`data:image/png;base64,…`）。
+   */
+  data: string;
 }
 
 export interface AgentSendParams {
@@ -151,6 +241,11 @@ export interface AgentSendParams {
   model?: string;
   effort?: string;
   delivery?: "steer" | "queue";
+  /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
+  scope?: SessionScope;
+  /** 随消息附带的文件（宿主写盘后经 `local_file` prompt 块透传给 harness）。
+   */
+  attachments?: AgentAttachmentInput[];
 }
 
 export interface AgentSendResult {
@@ -172,6 +267,8 @@ export interface AgentUpdateParams {
   parentConversationId?: string | null;
   roleLabel?: string | null;
   concluded?: boolean;
+  /** 显式设置会话工作台归属。 */
+  scope?: SessionScope | null;
 }
 
 export interface AgentUpdateResult {

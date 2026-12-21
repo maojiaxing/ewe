@@ -1,7 +1,9 @@
 export type {
+  AgentAttachmentInput,
   AgentEffortOption,
   AgentModelOption,
   AgentProfile as AgentProfileItem,
+  ChatAttachment,
   ChatMessage,
   Conversation,
   PendingPermission,
@@ -52,9 +54,23 @@ export function withAlpha(color: string, alpha: number): string {
   return color;
 }
 
+/** 待发送的粘贴附件（文件字节在内存中，随下一条消息发送）。 */
+export type PendingAttachment = {
+  id: string;
+  name: string;
+  mimeType: string;
+  /** base64（无 data URL 前缀）。 */
+  data: string;
+  size: number;
+  /** 是否为图片（用于缩略芯片渲染）。 */
+  isImage: boolean;
+};
+
 export type QueuedMessage = {
   id: string;
   text: string;
+  /** 排队时随文本一起入队的附件快照（queuedByConv 仅内存 signal，不落盘），派发时只跟这条文本一起发出。 */
+  attachments: PendingAttachment[];
 };
 
 export type MachineItem = {

@@ -389,6 +389,21 @@ mod tests {
     }
 
     #[test]
+    fn exports_session_scope_helpers_from_root_and_agent_submodule() {
+        let index = render_index_ts(BUILTIN_SUBMODULES);
+        assert!(index.contains("export * from \"./agent\";"));
+        let declarations = render_ambient_dts(BUILTIN_SUBMODULES);
+        for module in ["ewe", "ewe/agent"] {
+            let start = declarations.find(&format!("declare module \"{module}\" {{")).unwrap();
+            let body = declarations[start..].split("\n}\n").next().unwrap();
+            assert!(body.contains("export type SessionScope = \"chat\" | \"studio\";"));
+            for helper in ["isStudioSession", "sessionScopeOf", "filterSessionsByScope"] {
+                assert!(body.contains(&format!("export function {helper}(")));
+            }
+        }
+    }
+
+    #[test]
     fn theme_tokens_flat_map_contains_semantic_and_ansi_colors() {
         let builtins = builtin_themes();
         assert_eq!(builtins.len(), 2);

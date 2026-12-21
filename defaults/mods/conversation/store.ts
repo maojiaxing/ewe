@@ -1,15 +1,18 @@
 import { host, signal } from "nsh";
 import { agent } from "ewe";
 import type {
+  AgentAttachmentInput,
   AgentEffortOption,
   AgentModelOption,
   AgentProfileItem,
   BotItem,
+  ChatAttachment,
   ChatMessage,
   Conversation,
   DirEntry,
   MachineItem,
   PendingPermission,
+  PendingAttachment,
   ProjectItem,
   QueuedMessage,
   TaskCheckpointEntry,
@@ -38,7 +41,8 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
       (a.thinking ?? null) !== (b.thinking ?? null) ||
       (a.thinking_duration_ms ?? null) !== (b.thinking_duration_ms ?? null) ||
       (a.bot_tag ?? null) !== (b.bot_tag ?? null) ||
-      (a.turn_id ?? null) !== (b.turn_id ?? null)
+      (a.turn_id ?? null) !== (b.turn_id ?? null) ||
+      JSON.stringify(a.attachments ?? []) !== JSON.stringify(b.attachments ?? [])
     ) {
       return false;
     }
@@ -61,6 +65,28 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
   return true;
 }
 
+/** 粘贴附件的最大字节数。 */
+export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+export const MAX_PENDING_ATTACHMENTS = 10;
+
+let attachmentSeq = 0;
+
+export function toBase64(bytes: Uint8Array): string {
+  const table = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const b0 = bytes[i];
+    const b1 = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const b2 = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const n = (b0 << 16) | (b1 << 8) | b2;
+    out += table[(n >> 18) & 63];
+    out += table[(n >> 12) & 63];
+    out += i + 1 < bytes.length ? table[(n >> 6) & 63] : "=";
+    out += i + 2 < bytes.length ? table[n & 63] : "=";
+  }
+  return out;
+}
+
 export function resolveProfileModels(
   profiles: AgentProfileItem[],
   profileId: string | null,
@@ -72,7 +98,8 @@ export function resolveProfileModels(
   return Array.isArray(matched?.available_models) ? matched.available_models : [];
 }
 
-export function createConversationStore() {
+export function createConversationStore(options: { studio?: boolean } = {}) {
+  const scope: "chat" | "studio" = options.studio ? "studio" : "chat";
   const navigatorHidden = signal(false);
   const toolboxHidden = signal(true);
   const inspectorOpen = signal(true);
@@ -126,6 +153,28 @@ export function createConversationStore() {
   const draft = signal("");
   const sending = signal(false);
   const queuedByConv = signal<Record<string, QueuedMessage[]>>({});
+
+  /** 待发送的粘贴附件（图片等；随下一条消息发送并清空）。 */
+  const pendingAttachments = signal<PendingAttachment[]>([]);
+
+  /** 粘贴 / 发送反馈临时提示条（4.5s 自动消失，可手动关闭）。 */
+  const pasteNotice = signal<string | null>(null);
+  let pasteNoticeTimer: ReturnType<typeof setTimeout> | null = null;
+  const showPasteNotice = (msg: string) => {
+    pasteNotice.set(msg);
+    if (pasteNoticeTimer !== null) clearTimeout(pasteNoticeTimer);
+    pasteNoticeTimer = setTimeout(() => {
+      pasteNoticeTimer = null;
+      pasteNotice.set(null);
+    }, 4500);
+  };
+  const clearPasteNotice = () => {
+    if (pasteNoticeTimer !== null) {
+      clearTimeout(pasteNoticeTimer);
+      pasteNoticeTimer = null;
+    }
+    pasteNotice.set(null);
+  };
 
   const DRAFT_STORAGE_KEY = "composer_drafts_v1";
   const MAX_STORED_DRAFTS = 32;
@@ -315,6 +364,9 @@ export function createConversationStore() {
     setIfChanged(conversationId, nextId);
     if (switched) {
       draft.set(draftsByConv[nextId] ?? "");
+      // 切换会话时丢弃上一个会话的待发附件（暂不按会话分别保存附件，超出本轮范围）。
+      clearAttachments();
+      clearPasteNotice();
     }
     setIfChanged(title, conv.title || "");
     setIfChanged(branch, conv.branch || "main");
@@ -611,11 +663,19 @@ export function createConversationStore() {
     }
   };
 
-  const dispatchText = async (rawText: string, mode: "send" | "steer" = "send") => {
+  const dispatchText = async (
+    rawText: string,
+    mode: "send" | "steer" = "send",
+    explicitAttachments?: PendingAttachment[],
+    onFailureRestore?: () => void,
+  ) => {
     const raw = rawText.trim();
-    if (!raw) return;
+    // 显式附件由排队项派发传入，直接跟随本条文本发送；否则使用当前草稿附件。
+    const fromDraft = !explicitAttachments;
+    const atts = explicitAttachments ?? pendingAttachments();
+    if (!raw && atts.length === 0) return;
     if (raw === "/clear") {
-      await agent.setActive({ conversationId: null });
+      await agent.setActive({ conversationId: null, scope });
       return;
     }
     if (raw === "/mode") {
@@ -625,13 +685,22 @@ export function createConversationStore() {
     const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
     const botTag = tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
     const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
-    if (!text.trim()) return;
+    if (!text.trim() && atts.length === 0) return;
 
     sending.set(true);
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
     try {
+      const attachments: AgentAttachmentInput[] | undefined =
+        atts.length > 0
+          ? atts.map((a) => ({ name: a.name, mimeType: a.mimeType, data: a.data }))
+          : undefined;
+      // 提前清空草稿附件以防连点重复发送；失败时在下方恢复。
+      if (fromDraft && atts.length > 0) {
+        pendingAttachments.set([]);
+      }
       const payload = {
+        scope,
         conversationId: conversationId(),
         projectId: selectedProjectId() || undefined,
         machineId: selectedMachineId() || undefined,
@@ -641,22 +710,55 @@ export function createConversationStore() {
         model: selectedModel() || undefined,
         effort: selectedEffort() || undefined,
         text,
+        attachments,
       };
       const res = mode === "steer" ? await agent.steer(payload) : await agent.send(payload);
       if (res?.conversation) applyAgentState(res);
       scrollToBottom(false);
+    } catch (err) {
+      // 发送期间可能已切换会话：仅在仍在原会话时才恢复附件/弹提示；
+      // 排队项的放回无条件执行（保原会话队列不丢项），弹窗受会话校验约束。
+      const stillOnSameConv = conversationId() === payload.conversationId;
+      if (fromDraft) {
+        if (!stillOnSameConv) {
+          // 附件属新会话的输入框，不能把旧会话失败附件带过去；静默丢弃。
+          return;
+        }
+        // 恢复本次发送的附件到待发列表头部，保留发送期间新贴的图。
+        if (atts.length > 0) {
+          pendingAttachments.update((prev) => [...atts, ...prev]);
+          showPasteNotice("发送失败，附件已保留，请重试");
+        } else {
+          showPasteNotice("发送失败，请重试");
+        }
+      } else if (onFailureRestore) {
+        // 排队项派发失败：放回对应会话队列头部，不静默丢弃。
+        onFailureRestore();
+        if (stillOnSameConv) {
+          showPasteNotice("排队消息发送失败，已放回队列");
+        }
+      } else if (stillOnSameConv) {
+        // 非草稿、非排队的直接发送（如决策卡 sendDirectMessage）：只提示，不动附件。
+        showPasteNotice("发送失败，请重试");
+      }
     } finally {
       sending.set(false);
       syncWaitingFlag(messages(), turnState(), activeTurnId(), false);
     }
   };
 
-  const steerWithText = async (rawText: string) => {
+  const steerWithText = async (
+    rawText: string,
+    explicitAttachments?: PendingAttachment[],
+    onFailureRestore?: () => void,
+  ) => {
     const text = rawText.trim();
-    if (!text) return;
+    const atts = explicitAttachments ?? pendingAttachments();
+    // 纯图无文字的 Steer 同样放行，仅当文本与附件都为空时才提前返回。
+    if (!text && atts.length === 0) return;
     steering = true;
     try {
-      await dispatchText(text, "steer");
+      await dispatchText(text, "steer", explicitAttachments, onFailureRestore);
     } finally {
       steering = false;
     }
@@ -667,42 +769,110 @@ export function createConversationStore() {
     if (list.length === 0) return;
     const [head, ...rest] = list;
     queuedByConv.update((prev) => ({ ...prev, [convId]: rest }));
-    void dispatchText(head.text);
+    // 附件直接跟随排队项派发，不覆写当前草稿的 pendingAttachments。
+    void dispatchText(head.text, "send", head.attachments, () => {
+      queuedByConv.update((prev) => ({
+        ...prev,
+        [convId]: [head, ...(prev[convId] ?? [])],
+      }));
+    });
   };
 
   const submitMessage = async () => {
     const raw = draft().trim();
-    if (!raw) return;
+    const atts = pendingAttachments();
+    if (!raw && atts.length === 0) return;
     setDraftText("", true);
     if (isRunning()) {
+      // 运行中纯图（或图文）也能 Steer；不传 explicitAttachments，
+      // 让草稿提交统一走 fromDraft 路径（发前清空防连点，失败恢复到头部）。
       await steerWithText(raw);
     } else {
       await dispatchText(raw);
     }
+  };
+
+  /** `addPastedFiles` 的处理结果，供 UI 合并成一条粘贴反馈提示。 */
+  const addPastedFiles = (files: PastedFileInput[]): PastedFilesResult => {
+    const result: PastedFilesResult = {
+      accepted: 0,
+      rejectedOversize: [],
+      rejectedLimit: 0,
+      rejectedEmpty: 0,
+    };
+    if (!files || files.length === 0) return result;
+    const current = pendingAttachments();
+    const accepted: PendingAttachment[] = [];
+    for (const file of files) {
+      if (current.length + accepted.length >= MAX_PENDING_ATTACHMENTS) {
+        result.rejectedLimit += 1;
+        continue;
+      }
+      const data = file.data;
+      if (!data) {
+        result.rejectedEmpty += 1;
+        continue;
+      }
+      const isImage = (file.mimeType || "").startsWith("image/");
+      // 首轮只收图片；其余类型由 composer 提示，避免误传大文件。
+      if (!isImage) continue;
+      if (file.size > MAX_ATTACHMENT_BYTES) {
+        result.rejectedOversize.push(file.name || "图片");
+        continue;
+      }
+      attachmentSeq += 1;
+      accepted.push({
+        id: `att-${attachmentSeq}`,
+        name: file.name || `pasted-image-${attachmentSeq}.png`,
+        mimeType: file.mimeType || "image/png",
+        data,
+        size: file.size,
+        isImage,
+      });
+    }
+    result.accepted = accepted.length;
+    if (accepted.length > 0) {
+      pendingAttachments.set([...current, ...accepted]);
+    }
+    return result;
+  };
+
+  const removeAttachment = (id: string) => {
+    pendingAttachments.update((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const clearAttachments = () => {
+    pendingAttachments.set([]);
   };
 
   const sendDirectMessage = async (rawText: string) => {
     const raw = rawText.trim();
     if (!raw) return;
+    // 决策卡直接提交：显式传空附件，不夹带用户正在输入框准备的粘贴图片。
     if (isRunning()) {
-      await steerWithText(raw);
+      await steerWithText(raw, []);
     } else {
-      await dispatchText(raw);
+      await dispatchText(raw, "send", []);
     }
   };
 
   const queueMessage = async () => {
     const raw = draft().trim();
-    if (!raw) return;
+    if (!raw && pendingAttachments().length === 0) return;
     setDraftText("", true);
     if (!isRunning()) {
       await dispatchText(raw);
       return;
     }
     const cid = conversationId();
+    // 附件随本条文本一起入队并从 pendingAttachments 清空，
+    // 确保 drainNextQueued/sendQueuedNow 派发时附件只跟随对应消息，不串到其它消息。
+    const queuedAtts = pendingAttachments();
+    pendingAttachments.set([]);
     const item: QueuedMessage = {
       id: `q-${Date.now()}-${nextQueueSeq++}`,
       text: raw,
+      attachments: queuedAtts,
     };
     queuedByConv.update((prev) => ({
       ...prev,
@@ -727,7 +897,13 @@ export function createConversationStore() {
       ...prev,
       [cid]: (prev[cid] ?? []).filter((item) => item.id !== id),
     }));
-    await steerWithText(target.text);
+    // 附件直接跟随排队项派发，不覆写当前草稿的 pendingAttachments。
+    await steerWithText(target.text, target.attachments, () => {
+      queuedByConv.update((prev) => ({
+        ...prev,
+        [cid]: [target, ...(prev[cid] ?? [])],
+      }));
+    });
   };
 
   const approve = async (requestId: string, allow: boolean) => {
@@ -783,7 +959,7 @@ export function createConversationStore() {
       }
       await host.call("v1.task.checkpoint.dismiss", { taskId });
       taskCheckpoints.update((list) => list.filter((it) => it.checkpoint.taskId !== taskId));
-      await dispatchText(prompt, "send");
+      await dispatchText(prompt, "send", []);
     } finally {
       resumingTaskId.set(null);
     }
@@ -847,6 +1023,9 @@ export function createConversationStore() {
     sending,
     isRunning,
     queuedMessages,
+    pasteNotice,
+    showPasteNotice,
+    clearPasteNotice,
     attachThreadScroll,
     handleThreadScroll,
     refresh,
@@ -864,7 +1043,38 @@ export function createConversationStore() {
     approve,
     cancelTurn,
     saveProjectInstructions,
+    pendingAttachments,
+    addPastedFiles,
+    removeAttachment,
+    clearAttachments,
   };
 }
 
 export type ConversationStore = ReturnType<typeof createConversationStore>;
+
+/** `onPaste` 事件中的文件输入（字节已转 base64）。 */
+export type PastedFileInput = {
+  name: string;
+  mimeType: string;
+  size: number;
+  data: string;
+};
+
+/** nsh `onPaste` 事件中的 `File`（DOM File 形态，字节经 `arrayBuffer()` 读取）。 */
+export type PastedJsFile = {
+  name?: string;
+  type?: string;
+  size?: number;
+  arrayBuffer?: () => ArrayBuffer | Promise<ArrayBuffer>;
+};
+
+/** `addPastedFiles` 的处理结果，供 composer 合并成一条粘贴反馈提示。 */
+export type PastedFilesResult = {
+  accepted: number;
+  /** 超过单附件大小上限被跳过的文件名。 */
+  rejectedOversize: string[];
+  /** 因达到附件数量上限被跳过的文件数。 */
+  rejectedLimit: number;
+  /** 读取结果为空被跳过的文件数。 */
+  rejectedEmpty: number;
+};

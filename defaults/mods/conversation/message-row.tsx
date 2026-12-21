@@ -64,12 +64,37 @@ export function MessageRow(props: MessageRowProps) {
               </Text>
             </View>
           </If>
-          <Text
-            class="text-sm"
-            style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
-          >
-            {props.msg().content}
-          </Text>
+          <If when={(props.msg().attachments ?? []).length > 0}>
+            <View
+              testID="message-attachments"
+              class="flex-row flex-wrap gap-1.5"
+            >
+              <Each of={props.msg().attachments ?? []} key={(a) => a.path}>
+                {(att) => (
+                  <View
+                    class="flex-row items-center gap-1.5 rounded-lg border px-2 py-1"
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                    }}
+                  >
+                    <Icon name="fileText" size={12} color={colors.accent} />
+                    <Text class="text-xs" style={{ color: colors.muted }}>
+                      {att().name || att().path.split("/").pop() || "attachment"}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
+          <If when={props.msg().content.length > 0}>
+            <Text
+              class="text-sm"
+              style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
+            >
+              {props.msg().content}
+            </Text>
+          </If>
         </View>
       </View>
     );

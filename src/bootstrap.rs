@@ -634,7 +634,8 @@ impl AppContext {
                 Arc::clone(&active_agent_streams),
                 Arc::clone(&notify),
             )
-            .with_memory(Arc::clone(&memory)),
+            .with_memory(Arc::clone(&memory))
+            .with_attachments_root(state_dir.join("attachments")),
         );
         {
             let conn_for_tasks = Arc::clone(&connection);

@@ -32,7 +32,7 @@ function ConversationMod() {
   const isStudio = params.variant === "studio";
   const rightStackId =
     typeof params.rightStackId === "string" ? params.rightStackId : "toolbox";
-  const store = createConversationStore();
+  const store = createConversationStore({ studio: isStudio });
 
   store.refresh();
 

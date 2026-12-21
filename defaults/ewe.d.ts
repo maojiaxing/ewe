@@ -66,6 +66,31 @@ declare module "ewe" {
 
   export type AgentMessageRole = "user" | "assistant" | "system";
 
+  /** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
+  export type SessionScope = "chat" | "studio";
+
+  /**
+   * 判断会话是否归属 Studio 工作台：显式 `scope` 优先；存量无 `scope` 时按
+   * `parent_conversation_id` / `subagent_origin` / `role_label` / ewe 系 `active_bot_tag`
+   * 兜底，并沿 `allSessions` 中的父链向上追溯（防环上限 16 层）。
+   */
+  export function isStudioSession(
+    conv: Conversation | null | undefined,
+    allSessions?: readonly Conversation[],
+  ): boolean;
+
+  /** 返回会话的有效工作台归属（判定逻辑与后端 `effective_scope` 完全对齐）。 */
+  export function sessionScopeOf(
+    conv: Conversation | null | undefined,
+    allSessions?: readonly Conversation[],
+  ): SessionScope;
+
+  /** 按工作台归属过滤会话列表（显式 `scope` 优先，其余按存量标记兜底判定）。 */
+  export function filterSessionsByScope(
+    sessions: readonly Conversation[],
+    scope: SessionScope,
+  ): Conversation[];
+
   export type SystemNoticeLevel = "info" | "warning" | "error";
 
   export type AgentTurnState =
@@ -119,6 +144,16 @@ declare module "ewe" {
     bot_tag?: string | null;
     turn_id?: string | null;
     steps?: ToolStep[];
+    /** 随消息附带的文件附件（宿主已落盘的路径引用）。
+     */
+    attachments?: ChatAttachment[];
+  }
+
+  export interface ChatAttachment {
+    path: string;
+    mime_type?: string | null;
+    name?: string | null;
+    size?: number;
   }
 
   export interface PendingPermission {
@@ -147,6 +182,8 @@ declare module "ewe" {
     title?: string;
     updated_at?: number;
     project_id?: string | null;
+    /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
+    scope?: SessionScope | null;
     active_bot_tag?: string | null;
     model?: string | null;
     available_models?: AgentModelOption[];
@@ -202,6 +239,20 @@ declare module "ewe" {
   export interface AgentSetActiveParams {
     conversationId?: string | null;
     projectId?: string | null;
+    /** 新建空白会话时的工作台归属；切到已存在会话时不覆写其已有归属。 */
+    scope?: SessionScope;
+  }
+
+  export interface AgentAttachmentInput {
+    /** 原始文件名（如 `shot.png`）。
+     */
+    name?: string;
+    /** MIME 类型（如 `image/png`）。
+     */
+    mimeType?: string;
+    /** 文件字节：标准 base64 或 data URL（`data:image/png;base64,…`）。
+     */
+    data: string;
   }
 
   export interface AgentSendParams {
@@ -215,6 +266,11 @@ declare module "ewe" {
     model?: string;
     effort?: string;
     delivery?: "steer" | "queue";
+    /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
+    scope?: SessionScope;
+    /** 随消息附带的文件（宿主写盘后经 `local_file` prompt 块透传给 harness）。
+     */
+    attachments?: AgentAttachmentInput[];
   }
 
   export interface AgentSendResult {
@@ -237,6 +293,8 @@ declare module "ewe" {
     parentConversationId?: string | null;
     roleLabel?: string | null;
     concluded?: boolean;
+    /** 显式设置会话工作台归属。 */
+    scope?: SessionScope | null;
   }
 
   export interface AgentUpdateResult {
@@ -577,6 +635,31 @@ declare module "ewe/theme" {
 declare module "ewe/agent" {
   export type AgentMessageRole = "user" | "assistant" | "system";
 
+  /** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
+  export type SessionScope = "chat" | "studio";
+
+  /**
+   * 判断会话是否归属 Studio 工作台：显式 `scope` 优先；存量无 `scope` 时按
+   * `parent_conversation_id` / `subagent_origin` / `role_label` / ewe 系 `active_bot_tag`
+   * 兜底，并沿 `allSessions` 中的父链向上追溯（防环上限 16 层）。
+   */
+  export function isStudioSession(
+    conv: Conversation | null | undefined,
+    allSessions?: readonly Conversation[],
+  ): boolean;
+
+  /** 返回会话的有效工作台归属（判定逻辑与后端 `effective_scope` 完全对齐）。 */
+  export function sessionScopeOf(
+    conv: Conversation | null | undefined,
+    allSessions?: readonly Conversation[],
+  ): SessionScope;
+
+  /** 按工作台归属过滤会话列表（显式 `scope` 优先，其余按存量标记兜底判定）。 */
+  export function filterSessionsByScope(
+    sessions: readonly Conversation[],
+    scope: SessionScope,
+  ): Conversation[];
+
   export type SystemNoticeLevel = "info" | "warning" | "error";
 
   export type AgentTurnState =
@@ -630,6 +713,16 @@ declare module "ewe/agent" {
     bot_tag?: string | null;
     turn_id?: string | null;
     steps?: ToolStep[];
+    /** 随消息附带的文件附件（宿主已落盘的路径引用）。
+     */
+    attachments?: ChatAttachment[];
+  }
+
+  export interface ChatAttachment {
+    path: string;
+    mime_type?: string | null;
+    name?: string | null;
+    size?: number;
   }
 
   export interface PendingPermission {
@@ -658,6 +751,8 @@ declare module "ewe/agent" {
     title?: string;
     updated_at?: number;
     project_id?: string | null;
+    /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
+    scope?: SessionScope | null;
     active_bot_tag?: string | null;
     model?: string | null;
     available_models?: AgentModelOption[];
@@ -713,6 +808,20 @@ declare module "ewe/agent" {
   export interface AgentSetActiveParams {
     conversationId?: string | null;
     projectId?: string | null;
+    /** 新建空白会话时的工作台归属；切到已存在会话时不覆写其已有归属。 */
+    scope?: SessionScope;
+  }
+
+  export interface AgentAttachmentInput {
+    /** 原始文件名（如 `shot.png`）。
+     */
+    name?: string;
+    /** MIME 类型（如 `image/png`）。
+     */
+    mimeType?: string;
+    /** 文件字节：标准 base64 或 data URL（`data:image/png;base64,…`）。
+     */
+    data: string;
   }
 
   export interface AgentSendParams {
@@ -726,6 +835,11 @@ declare module "ewe/agent" {
     model?: string;
     effort?: string;
     delivery?: "steer" | "queue";
+    /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
+    scope?: SessionScope;
+    /** 随消息附带的文件（宿主写盘后经 `local_file` prompt 块透传给 harness）。
+     */
+    attachments?: AgentAttachmentInput[];
   }
 
   export interface AgentSendResult {
@@ -748,6 +862,8 @@ declare module "ewe/agent" {
     parentConversationId?: string | null;
     roleLabel?: string | null;
     concluded?: boolean;
+    /** 显式设置会话工作台归属。 */
+    scope?: SessionScope | null;
   }
 
   export interface AgentUpdateResult {
