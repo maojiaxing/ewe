@@ -5,7 +5,8 @@
 //! - `_run-holder`：使用 `HolderDaemonOptions::for_runtime_dir`（`managed = true`）
 
 use anyhow::{Context, Result, anyhow, bail};
-use sheepcote_core::config::WorkerConfig;
+use sheepcote_core::config::{AgentProfileConfig, WorkerConfig};
+use sheepcote_runtime::harness::acp::presets::{discover_acp_profiles, gui_extra_search_dirs};
 use sheepcote_runtime::{
     EmbeddedHolderEnsurer, HolderDaemonOptions, HolderEnsurer, WorkerDaemonOptions,
     register_sheepcote_holder_on_embedded, run_holder_daemon_with_options,
@@ -19,10 +20,14 @@ use sheepcote_supervisor::process::{
     verify_record_matches_os,
 };
 use sheepcote_supervisor::service::{ServiceLifecycle, ServiceSpec};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::watch;
+
+/// 嵌入式 Worker 默认放行的会话级动态 MCP 名称（对应上游 R6 `allowed_session_mcp_names`）。
+const EMBEDDED_SESSION_MCP_NAMES: &[&str] = &["ewe-devtools", "ewe-subagent"];
 
 pub fn parse_connection_mode(raw: &str) -> Result<ConnectionMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -165,7 +170,8 @@ pub async fn run_embedded_worker_cli(
         .collect();
 
     ensure_private_dir(&runtime_dir)?;
-    let config = load_embedded_worker_config(config_path.as_deref(), &state_dir, &extra_roots)?;
+    let mut config = load_embedded_worker_config(config_path.as_deref(), &state_dir, &extra_roots)?;
+    populate_embedded_agent_profiles(&mut config).await;
     let machine_id = match opt_arg(args, "--machine-id").filter(|s| !s.trim().is_empty()) {
         Some(id) => id,
         None => load_or_create_machine_id(&config.state_dir)?,
@@ -281,6 +287,57 @@ fn load_embedded_worker_config(
         }
     }
     Ok(cfg)
+}
+
+/// 为嵌入式 Worker 的 Agent Profile 补齐 `ewe-devtools` / `ewe-subagent` 动态 MCP 名称白名单，
+/// 避免自动发现生成的空 `allowed_session_mcp_names` 被上游 Sheepcote R6 校验拒绝。
+fn ensure_embedded_session_mcp_allowlist(profile: &mut AgentProfileConfig) {
+    for &name in EMBEDDED_SESSION_MCP_NAMES {
+        let already = profile.mcp_refs.iter().any(|r| r == name)
+            || profile.allowed_session_mcp_names.iter().any(|r| r == name);
+        if !already {
+            profile.allowed_session_mcp_names.push(name.to_string());
+        }
+    }
+}
+
+/// 将 `discover_acp_profiles` 产出的 `AgentProfileConfig` 规范化为可通过 `WorkerConfig::validate()`
+/// 且放行 `ewe-devtools` / `ewe-subagent` 的配置。
+///
+/// 上游 `sheepcote-core` `AgentProfileConfig::validate` 目前的已知 `preset` 白名单不含
+/// `"claude"` / `"codex"`，但自动发现已解析出绝对 `binary` 与 `args`，将未知 preset 归一为
+/// `"acp"` 既保留全部启动参数又保证 `validate()` 通过。
+fn normalize_discovered_profile_for_config(mut cfg: AgentProfileConfig) -> AgentProfileConfig {
+    ensure_embedded_session_mcp_allowlist(&mut cfg);
+    if cfg.kind == "acp" {
+        let valid_preset = matches!(
+            cfg.preset.as_deref(),
+            None | Some("pi" | "acp" | "gemini" | "opencode" | "cursor" | "kiro")
+        );
+        if !valid_preset && cfg.binary.as_deref().is_some_and(|b| !b.trim().is_empty()) {
+            cfg.preset = Some("acp".to_string());
+        }
+    }
+    cfg
+}
+
+/// 预注册本机已安装的 ACP Agent 到嵌入式 `WorkerConfig.agent_profiles`，确保 `ewe-devtools`
+/// 与 `ewe-subagent` 会话级动态 MCP 通过上游 Sheepcote R6 校验。
+async fn populate_embedded_agent_profiles(cfg: &mut WorkerConfig) {
+    for profile in cfg.agent_profiles.values_mut() {
+        ensure_embedded_session_mcp_allowlist(profile);
+    }
+    let configured_ids: HashSet<String> = cfg.agent_profiles.keys().cloned().collect();
+    let extra_dirs = gui_extra_search_dirs();
+    let discovered = discover_acp_profiles(&configured_ids, None, &extra_dirs).await;
+    for (id, profile_cfg, _) in discovered {
+        let normalized = normalize_discovered_profile_for_config(profile_cfg);
+        if let Err(err) = normalized.validate(&id) {
+            log::warn!("[worker] 跳过校验失败的预注册 ACP profile `{id}`: {err}");
+            continue;
+        }
+        cfg.agent_profiles.insert(id, normalized);
+    }
 }
 
 fn default_shell_exec_prefixes() -> Vec<Vec<String>> {
@@ -432,6 +489,77 @@ mod tests {
         let parsed = load_embedded_worker_config(Some(&cfg_path), &state, &[]).unwrap();
         assert_eq!(parsed.state_dir, state);
         assert_eq!(parsed.allowed_exec_prefixes, vec![vec!["echo".to_string()]]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn embedded_worker_profile_allows_ewe_session_mcps_through_sheepcote_r6() {
+        use sheepcote_proto::methods::McpServerSpec;
+        use sheepcote_runtime::{HarnessManager, WorkerLocalSandbox};
+        use std::collections::BTreeMap;
+        use std::sync::RwLock;
+
+        let dir = std::env::temp_dir().join(format!("ewe-r6-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("sheepcote");
+        let mut cfg = load_embedded_worker_config(None, &state, &[dir.clone()]).unwrap();
+
+        let pi_profile = normalize_discovered_profile_for_config(AgentProfileConfig {
+            kind: "acp".to_string(),
+            preset: Some("pi".to_string()),
+            binary: Some("/usr/local/bin/pi".to_string()),
+            args: vec!["--mode".into(), "rpc".into(), "--acp".into()],
+            ..Default::default()
+        });
+        let claude_profile = normalize_discovered_profile_for_config(AgentProfileConfig {
+            kind: "acp".to_string(),
+            preset: Some("claude".to_string()),
+            binary: Some("/usr/local/bin/claude-code-acp".to_string()),
+            ..Default::default()
+        });
+        assert_eq!(claude_profile.preset.as_deref(), Some("acp"));
+        cfg.agent_profiles.insert("pi".to_string(), pi_profile);
+        cfg.agent_profiles
+            .insert("claude".to_string(), claude_profile);
+        cfg.validate().expect("embedded worker config must validate");
+
+        let sb = Arc::new(RwLock::new(WorkerLocalSandbox::new(
+            cfg.machine_allowed_roots.clone(),
+            cfg.allowed_exec_prefixes.clone(),
+            cfg.strip_env_prefixes.clone(),
+        )));
+        let harness = HarnessManager::new("m_test".to_string(), &cfg, sb);
+
+        let exe = std::env::current_exe()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let specs = vec![
+            McpServerSpec::Stdio {
+                name: "ewe-subagent".to_string(),
+                command: exe.clone(),
+                args: vec!["subagent".into(), "mcp".into()],
+                env: BTreeMap::from([(
+                    "EWE_SUBAGENT_CONTEXT".to_string(),
+                    "/tmp/session-2.json".to_string(),
+                )]),
+            },
+            McpServerSpec::Stdio {
+                name: "ewe-devtools".to_string(),
+                command: exe,
+                args: vec!["dev".into(), "mcp".into()],
+                env: BTreeMap::new(),
+            },
+        ];
+
+        harness
+            .bind_session_mcp_servers("pi", "as_test_1", specs.clone())
+            .expect("pi profile must allow ewe-subagent and ewe-devtools session MCPs");
+        harness
+            .bind_session_mcp_servers("claude", "as_test_2", specs)
+            .expect("claude profile must allow ewe-subagent and ewe-devtools session MCPs");
+        assert_eq!(harness.get_session_mcp_servers("as_test_1").len(), 2);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

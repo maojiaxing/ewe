@@ -11,7 +11,10 @@ use crate::desktop::bridge::{self, SlotObserver};
 use crate::desktop::mod_registry::DesktopModRegistry;
 use ewe_core::copy_store::CopyId;
 use ewe_shell::devtools::{Observations, Slot, State};
-use ewe_shell::mods::{builder::BuiltMod, pool::ModInstancePool};
+use ewe_shell::mods::{
+    builder::BuiltMod,
+    pool::{ModInstancePool, ModViewBuild},
+};
 use nsh_engine::{HostChannel, verify_package};
 use nsh_package::TrustStore;
 use nsh_platform_macos::{
@@ -42,6 +45,12 @@ pub struct MacModView {
     pub build_number: u64,
     pub revision: Option<String>,
     pub load_id: u64,
+}
+
+impl ModViewBuild for MacModView {
+    fn build_number(&self) -> u64 {
+        self.build_number
+    }
 }
 
 /// 主线程共享的 Mod 槽位运行时上下文。
@@ -262,6 +271,9 @@ struct MacModSlot {
     mod_name: Option<String>,
     mod_build: u64,
     props: Value,
+    // 已挂载实例的身份三元组：props 变化时的重挂判定以池中实例 `matches()` 为准，
+    // 因为桌面端子 Mod 的布局 props 仅在首帧启动时经 `apply_mod_launch_params` 注入，
+    // 无法对已挂载实例原地更新（与 Web 宿主结构变化重建对齐）。
     mounted_key: Option<(String, String, u64)>,
     mounted_load_id: u64,
     mounted_revision: Option<String>,
@@ -308,14 +320,19 @@ impl MacModSlot {
             .build_number(&mod_name)
             .max(self.mod_build);
         let target_key = (instance_id.clone(), mod_name.clone(), latest_build);
-        if self.mounted_key.as_ref() == Some(&target_key) {
+        // 布局切换时 renderer 会重建整个布局树：旧 Slot 被 Drop（仅 detach，池化实例保留），
+        // 新 Slot 从零初始化（mounted_key=None）。因此复用判定必须以池中实例状态为准，
+        // 池中实例的 mod 名、构建号或布局 props 任一不匹配都需走候选先建后换；
+        // 布局 props 仅在子 Mod 首帧启动时注入，无法对已挂载实例原地更新。
+        let pool_mismatch = self
+            .runtime
+            .pool
+            .get(&instance_id)
+            .is_some_and(|inst| !inst.matches(&mod_name, latest_build, &self.props));
+        if !pool_mismatch && self.mounted_key.as_ref() == Some(&target_key) {
             return;
         }
-
-        // 同槽位热重编或切换为不同 Mod（如正式启用/回退）均走候选先建后换，不复用旧池化实例。
-        let needs_replace = self.runtime.pool.get(&instance_id).is_some_and(|inst| {
-            inst.mod_name != mod_name || inst.view.build_number != latest_build
-        });
+        let needs_replace = pool_mismatch;
         let candidate_revision = self
             .runtime
             .mods
@@ -529,7 +546,13 @@ impl NativeComponent for MacModSlot {
                 if let Some(raw) = value.and_then(|v| v.as_str())
                     && let Ok(parsed) = serde_json::from_str::<Value>(raw)
                 {
+                    let changed = self.props != parsed;
                     self.props = parsed;
+                    // 布局 props 仅在子 Mod 首帧启动时注入；值变化（含首次收到与布局切换）
+                    // 都交由 ensure_mounted 幂等判定：未挂载或池实例不匹配时才重挂。
+                    if changed {
+                        self.ensure_mounted();
+                    }
                 }
             }
             _ => {}

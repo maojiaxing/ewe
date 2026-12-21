@@ -71,6 +71,7 @@ struct ServerState {
     context_path: PathBuf,
     rpc: Arc<dyn SubagentRpcClient>,
     latest_turns: Mutex<HashMap<String, String>>,
+    child_turn_access: Mutex<HashMap<String, String>>,
 }
 
 impl ServerState {
@@ -79,6 +80,7 @@ impl ServerState {
             context_path,
             rpc,
             latest_turns: Mutex::new(HashMap::new()),
+            child_turn_access: Mutex::new(HashMap::new()),
         }
     }
 
@@ -117,6 +119,21 @@ impl ServerState {
             .get(child_session_id)
             .cloned()
     }
+
+    fn remember_turn_access(&self, child_session_id: &str, access: &str) {
+        self.child_turn_access
+            .lock()
+            .unwrap()
+            .insert(child_session_id.to_string(), access.to_string());
+    }
+
+    fn known_turn_access(&self, child_session_id: &str) -> Option<String> {
+        self.child_turn_access
+            .lock()
+            .unwrap()
+            .get(child_session_id)
+            .cloned()
+    }
 }
 
 fn tools_list() -> Value {
@@ -129,12 +146,12 @@ fn tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "prompt": { "type": "string", "description": "Initial task instructions for the subagent." },
-                        "bot_tag": { "type": "string", "description": "Optional host-vetted Bot tag (e.g. 'coordinator') to launch a specialized orchestrator session." },
+                        "bot_tag": { "type": "string", "description": "Optional host-vetted Bot tag (e.g. 'coordinator') to launch a specialized read-only orchestrator session." },
                         "title": { "type": "string", "description": "Optional concise task title shown on the sidebar card (especially when spawning 'coordinator')." },
                         "role_label": { "type": "string", "description": "Short role badge displayed in the sidebar (e.g. Explorer, Planner, Designer, Developer, Reviewer)." },
                         "profile_id": { "type": "string", "description": "Optional agent profile override; defaults to the parent session profile." },
                         "cwd": { "type": "string", "description": "Optional working directory inside the parent workspace." },
-                        "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional access ceiling (cannot exceed parent session access unless launching a host-vetted workspace bot)." },
+                        "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional turn access level. Read-only orchestrators (e.g. 'coordinator') always execute their own turns in read_only mode, while delegating workspace turns to execution subagents within the host-issued child_max_access ceiling." },
                         "model": { "type": "string", "description": "Optional model override." },
                         "effort": { "type": "string", "description": "Optional reasoning effort override." },
                         "tool_call_id": { "type": "string", "description": "Optional parent tool call ID for explicit UI step linking." }
@@ -222,6 +239,119 @@ fn access_rank(access: &str) -> Option<u8> {
         "workspace" => Some(1),
         _ => None,
     }
+}
+
+fn sanitize_session_filename(session_id: &str) -> String {
+    let safe: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() {
+        "session".to_string()
+    } else {
+        safe
+    }
+}
+
+fn child_turn_access_path(runtime_dir: &Path, child_session_id: &str) -> PathBuf {
+    let safe = sanitize_session_filename(child_session_id);
+    runtime_dir
+        .join("ewe-subagent-ctx")
+        .join(format!("turn-access-{safe}.json"))
+}
+
+fn persist_child_turn_access(
+    runtime_dir: &Path,
+    child_session_id: &str,
+    access: &str,
+) -> Result<()> {
+    let path = child_turn_access_path(runtime_dir, child_session_id);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let seq = SPAWN_CTX_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
+    let bytes = serde_json::to_vec(&json!({ "turn_access": access }))?;
+    std::fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn load_persisted_child_turn_access(runtime_dir: &Path, child_session_id: &str) -> Option<String> {
+    let path = child_turn_access_path(runtime_dir, child_session_id);
+    let raw = std::fs::read_to_string(path).ok()?;
+    let val: Value = serde_json::from_str(&raw).ok()?;
+    let acc = val.get("turn_access")?.as_str()?.trim();
+    access_rank(acc).map(|_| acc.to_string())
+}
+
+fn preset_forces_readonly(preset: &SubagentBotPreset) -> bool {
+    preset.disallowed_tools.iter().any(|t| {
+        let norm = t.trim();
+        norm.eq_ignore_ascii_case("write") || norm.eq_ignore_ascii_case("edit")
+    })
+}
+
+fn parse_bot_tag_from_role_label(role_label: &str) -> Option<String> {
+    let trimmed = role_label.trim();
+    let rest = trimmed.strip_prefix('@')?;
+    let tag_part = if let Some((l, _)) = rest.split_once(" · ") {
+        l.trim()
+    } else if let Some((l, _)) = rest.split_once(": ") {
+        l.trim()
+    } else {
+        rest.trim()
+    };
+    let tag = tag_part.trim_start_matches('@').trim();
+    (!tag.is_empty()).then(|| tag.to_string())
+}
+
+fn resolve_message_turn_access(
+    state: &ServerState,
+    ctx: &SubagentMcpContext,
+    child_session_id: &str,
+    sess_rec: &Value,
+) -> Option<String> {
+    if let Some(acc) = state.known_turn_access(child_session_id) {
+        return Some(acc);
+    }
+    if let Some(acc) = load_persisted_child_turn_access(&ctx.runtime_dir, child_session_id) {
+        state.remember_turn_access(child_session_id, &acc);
+        return Some(acc);
+    }
+    if let Some(tag) = sess_rec
+        .get("role_label")
+        .and_then(Value::as_str)
+        .and_then(parse_bot_tag_from_role_label)
+    {
+        let matched_readonly = ctx.allowed_bots.iter().any(|b| {
+            b.tag.trim_start_matches('@').eq_ignore_ascii_case(&tag) && preset_forces_readonly(b)
+        });
+        if matched_readonly {
+            state.remember_turn_access(child_session_id, "read_only");
+            return Some("read_only".to_string());
+        }
+    }
+    if ctx.access.as_deref() == Some("read_only") {
+        return Some("read_only".to_string());
+    }
+    None
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -418,18 +548,23 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         None
     };
 
-    // 权限上限裁定：默认不得突破父会话 `ctx.access`；仅当派发宿主白名单中允许工作区写的 Bot（如 `@coordinator`）
-    // 且宿主显式签发了 `child_max_access` 时，才允许按该上限启动；禁写 Bot 始终封顶 `read_only`。
-    let bot_forces_readonly = resolved_bot.is_some_and(|b| {
-        b.disallowed_tools
-            .iter()
-            .any(|t| matches!(t.as_str(), "write" | "edit"))
-    });
-    let access_ceiling: Option<&str> = if bot_forces_readonly {
+    // 回合权限与会话权限分离裁定：
+    // - `effective_turn_access` 决定子会话自身执行回合时的 `agent.turn_start` / `agent.turn_steer` 权限；
+    // - `effective_session_access` 决定 `agent.session_open` 的会话级上限（允许只读编排者 `@coordinator`
+    //   打开 `workspace` 级会话以向下派发可写执行子会话而不触发 Sheepcote `-32003`，但自身回合永远锁定 `read_only`）。
+    let bot_forces_readonly = resolved_bot.is_some_and(preset_forces_readonly);
+    let child_is_orchestrator =
+        resolved_bot.is_some_and(|b| b.can_spawn_subagents) && next_depth < max_depth;
+    let coordinator_leaf_delegation =
+        resolved_bot.is_none() && ctx.depth > 0 && ctx.allowed_bots.is_empty();
+
+    let turn_access_ceiling: Option<&str> = if bot_forces_readonly {
         Some("read_only")
     } else if resolved_bot.is_some_and(|b| b.allow_workspace_access)
         && ctx.child_max_access.is_some()
     {
+        ctx.child_max_access.as_deref()
+    } else if coordinator_leaf_delegation && ctx.child_max_access.is_some() {
         ctx.child_max_access.as_deref()
     } else {
         ctx.access.as_deref()
@@ -439,29 +574,37 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         let Some(req_rank) = access_rank(req_acc) else {
             return tool_err("invalid_params", "`access` must be `read_only` or `workspace`");
         };
-        if let Some(ceil_rank) = access_ceiling.and_then(access_rank)
-            && req_rank > ceil_rank
-        {
+        let ceil_rank = turn_access_ceiling.and_then(access_rank).unwrap_or(0);
+        if req_rank > ceil_rank {
             return tool_err(
                 "permission_denied",
                 format!(
                     "requested access `{req_acc}` exceeds allowed access ceiling `{}`",
-                    access_ceiling.unwrap_or("read_only")
+                    turn_access_ceiling.unwrap_or("read_only")
                 ),
             );
         }
     }
 
-    let effective_access: Option<String> = if let Some(acc) = access_override {
+    let effective_turn_access: Option<String> = if let Some(acc) = access_override {
         Some(acc)
     } else if bot_forces_readonly {
         Some("read_only".to_string())
-    } else if resolved_bot.is_some_and(|b| b.allow_workspace_access)
-        && access_ceiling == Some("workspace")
+    } else if turn_access_ceiling == Some("workspace")
+        && (resolved_bot.is_some_and(|b| b.allow_workspace_access) || coordinator_leaf_delegation)
     {
         Some("workspace".to_string())
     } else {
         ctx.access.clone()
+    };
+
+    let effective_session_access: Option<String> = if child_is_orchestrator
+        && (ctx.child_max_access.as_deref() == Some("workspace")
+            || ctx.access.as_deref() == Some("workspace"))
+    {
+        Some("workspace".to_string())
+    } else {
+        effective_turn_access.clone()
     };
 
     let resolved_cwd = match resolve_child_cwd(ctx.default_cwd.as_deref(), cwd_override.as_deref()) {
@@ -485,9 +628,7 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     // 1) 仅当目标 Bot 允许继续编排且未达深度上限（如 `@coordinator` at depth=1 < 2）时，注入子级 `ewe-subagent` MCP；
     // 2) 若父会话持有已授权的 `ewe-devtools` MCP，将其透传给子会话以便预览/诊断/截图验收。
     let mut child_mcp_servers: Vec<Value> = Vec::new();
-    let child_subagent_ctx_info = if resolved_bot.is_some_and(|b| b.can_spawn_subagents)
-        && next_depth < max_depth
-    {
+    let child_subagent_ctx_info = if child_is_orchestrator {
         let seq = SPAWN_CTX_SEQ.fetch_add(1, Ordering::Relaxed);
         let ctx_id = format!("spawn-{}-{seq}", std::process::id());
         let child_ctx_path = subagent_mcp_context_path(&ctx.runtime_dir, &ctx_id);
@@ -498,10 +639,14 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
             parent_turn_id: None,
             default_profile_id: Some(profile_id.clone()),
             default_cwd: resolved_cwd.clone().or_else(|| ctx.default_cwd.clone()),
-            access: effective_access.clone(),
+            access: effective_turn_access.clone(),
             depth: next_depth,
             max_depth,
-            child_max_access: None,
+            child_max_access: if effective_session_access.as_deref() == Some("workspace") {
+                Some("workspace".to_string())
+            } else {
+                None
+            },
             allowed_bots: Vec::new(),
             dev_mcp_spec: ctx.dev_mcp_spec.clone(),
             dev_prompt_section: ctx.dev_prompt_section.clone(),
@@ -543,7 +688,7 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     if let Some(ref cwd) = resolved_cwd {
         open_params["cwd"] = json!(cwd);
     }
-    if let Some(ref acc) = effective_access {
+    if let Some(ref acc) = effective_session_access {
         open_params["access"] = json!(acc);
     }
     if let Some(ref m) = model {
@@ -559,16 +704,24 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
             .await
         {
             Ok(v) => v,
-            Err(_) => match state
-                .rpc
-                .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
-                .await
-            {
-                Ok(v) => v,
-                Err(err) => {
-                    return tool_err("spawn_failed", format!("agent.session_open failed: {err}"));
+            Err(mcp_err) => {
+                eprintln!(
+                    "[ewe-subagent-mcp] agent.session_open with mcp_servers failed, falling back without MCP: {mcp_err}"
+                );
+                match state
+                    .rpc
+                    .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
+                    .await
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        return tool_err(
+                            "spawn_failed",
+                            format!("agent.session_open failed: {err}"),
+                        );
+                    }
                 }
-            },
+            }
         }
     } else {
         match state
@@ -587,6 +740,11 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     else {
         return tool_err("spawn_failed", "agent.session_open response missing session_id");
     };
+
+    if let Some(ref acc) = effective_turn_access {
+        state.remember_turn_access(&child_session_id, acc);
+        let _ = persist_child_turn_access(&ctx.runtime_dir, &child_session_id, acc);
+    }
 
     if let Some((ref child_ctx_path, ref child_ctx)) = child_subagent_ctx_info {
         let mut updated = child_ctx.clone();
@@ -613,6 +771,9 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         "session_id": child_session_id,
         "prompt": [{ "type": "text", "text": final_prompt }],
     });
+    if let Some(ref acc) = effective_turn_access {
+        start_params["access"] = json!(acc);
+    }
     if let Some(ref m) = model {
         start_params["model"] = json!(m);
     }
@@ -821,11 +982,12 @@ async fn handle_message(state: &ServerState, args: &Map<String, Value>) -> Value
         Ok(id) => id,
         Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
     };
-    if let Err(err) = verify_child_ownership(state, &ctx, &parent_session_id, child_session_id).await {
-        return tool_err("permission_denied", err.to_string());
-    }
+    let sess_rec = match verify_child_ownership(state, &ctx, &parent_session_id, child_session_id).await {
+        Ok(rec) => rec,
+        Err(err) => return tool_err("permission_denied", err.to_string()),
+    };
 
-    let (method, params) = if steer {
+    let (method, mut params) = if steer {
         (
             "agent.turn_steer",
             json!({
@@ -843,6 +1005,9 @@ async fn handle_message(state: &ServerState, args: &Map<String, Value>) -> Value
             }),
         )
     };
+    if let Some(acc) = resolve_message_turn_access(state, &ctx, child_session_id, &sess_rec) {
+        params["access"] = json!(acc);
+    }
 
     let val = match state.rpc.call_rpc(&ctx.runtime_dir, method, params).await {
         Ok(v) => v,
@@ -1117,6 +1282,7 @@ mod tests {
         calls: Mutex<Vec<(String, Value)>>,
         children: Mutex<Vec<Value>>,
         turn_states: Mutex<HashMap<String, Vec<Value>>>,
+        fail_next_turn_start: Mutex<bool>,
     }
 
     impl MockRpc {
@@ -1125,6 +1291,7 @@ mod tests {
                 calls: Mutex::new(Vec::new()),
                 children: Mutex::new(Vec::new()),
                 turn_states: Mutex::new(HashMap::new()),
+                fail_next_turn_start: Mutex::new(false),
             }
         }
     }
@@ -1145,11 +1312,18 @@ mod tests {
                         self.children.lock().unwrap().push(json!({
                             "session_id": sid,
                             "parent_session_id": params["parent_session_id"],
+                            "role_label": params.get("role_label").cloned().unwrap_or(Value::Null),
                             "active_turn_id": Value::Null,
                         }));
                         Ok(json!({ "session_id": sid }))
                     }
                     "agent.turn_start" => {
+                        let mut fail_once = self.fail_next_turn_start.lock().unwrap();
+                        if *fail_once {
+                            *fail_once = false;
+                            bail!("simulated first turn_start failure");
+                        }
+                        drop(fail_once);
                         let sid = params["session_id"].as_str().unwrap_or_default().to_string();
                         let tid = format!("turn_for_{sid}");
                         if let Some(rec) = self
@@ -1408,9 +1582,9 @@ mod tests {
                     tag: "coordinator".into(),
                     name: "coordinator".into(),
                     system_prompt: "You coordinate one feature.".into(),
-                    disallowed_tools: Vec::new(),
+                    disallowed_tools: vec!["write".into(), "edit".into()],
                     can_spawn_subagents: true,
-                    allow_workspace_access: true,
+                    allow_workspace_access: false,
                 }],
                 dev_mcp_spec: Some(dev_spec.clone()),
                 dev_prompt_section: Some("[DevTools Session]\nTarget: inst-1".into()),
@@ -1421,11 +1595,13 @@ mod tests {
         let rpc = Arc::new(MockRpc::new());
         let root_state = ServerState::new(root_ctx_path, rpc.clone());
 
-        // 1) @ewe cannot escalate a generic non-bot worker to workspace, nor spawn unknown bot
+        // 1) @ewe cannot escalate a generic non-bot worker to workspace, cannot escalate read-only
+        //    @coordinator's own turn to workspace, nor spawn an unknown bot.
         let reqs_root = [
             json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"bypass","access":"workspace"}}}),
             json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"bad","bot_tag":"ghost"}}}),
-            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Implement search bar","bot_tag":"coordinator","title":"Search bar"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"escalate coord","bot_tag":"coordinator","access":"workspace"}}}),
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Implement search bar","bot_tag":"coordinator","title":"Search bar"}}}),
         ]
         .iter()
         .map(Value::to_string)
@@ -1438,11 +1614,13 @@ mod tests {
         let (p2, e2) = parse_tool_payload(&replies[1]);
         assert!(e2 && p2["error"]["kind"] == "invalid_params");
         let (p3, e3) = parse_tool_payload(&replies[2]);
-        assert!(!e3);
-        assert_eq!(p3["bot_tag"], "coordinator");
-        assert_eq!(p3["role_label"], "@coordinator · Search bar");
-        assert_eq!(p3["depth"], 1);
-        let coord_sid = p3["child_session_id"].as_str().unwrap().to_string();
+        assert!(e3 && p3["error"]["kind"] == "permission_denied");
+        let (p4, e4) = parse_tool_payload(&replies[3]);
+        assert!(!e4);
+        assert_eq!(p4["bot_tag"], "coordinator");
+        assert_eq!(p4["role_label"], "@coordinator · Search bar");
+        assert_eq!(p4["depth"], 1);
+        let coord_sid = p4["child_session_id"].as_str().unwrap().to_string();
 
         let coord_ctx_path = {
             let calls = rpc.calls.lock().unwrap();
@@ -1453,6 +1631,7 @@ mod tests {
             let sub_spec = mcps.iter().find(|s| s["name"] == "ewe-subagent").unwrap();
             assert!(mcps.iter().any(|s| s["name"] == "ewe-devtools"));
             let (_, start_params) = calls.iter().find(|(m, _)| m == "agent.turn_start").unwrap();
+            assert_eq!(start_params["access"], "read_only");
             let prompt_text = start_params["prompt"][0]["text"].as_str().unwrap();
             assert!(prompt_text.contains("[Bot: @coordinator]"));
             assert!(prompt_text.contains("[DevTools Session]"));
@@ -1460,13 +1639,56 @@ mod tests {
             PathBuf::from(sub_spec["env"]["EWE_SUBAGENT_CONTEXT"].as_str().unwrap())
         };
 
-        // 2) Coordinator (depth=1) spawns leaf Developer (depth=2) & Explorer (read_only),
-        //    inheriting ewe-devtools but NEVER receiving ewe-subagent; nested coordinator is rejected.
+        // Verify persisted child context for @coordinator carries read_only turn access + workspace child_max_access
+        let coord_ctx: SubagentMcpContext =
+            serde_json::from_str(&std::fs::read_to_string(&coord_ctx_path).unwrap()).unwrap();
+        assert_eq!(coord_ctx.depth, 1);
+        assert_eq!(coord_ctx.access.as_deref(), Some("read_only"));
+        assert_eq!(coord_ctx.child_max_access.as_deref(), Some("workspace"));
+        assert!(coord_ctx.allowed_bots.is_empty());
+
+        // Follow-up subagent_message to @coordinator (both steer=false and steer=true) must
+        // explicitly attach access="read_only" instead of falling back to session.access="workspace".
+        let reqs_msg = [
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":coord_sid,"prompt":"narrow scope","steer":false}}}),
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":coord_sid,"prompt":"check edge cases","steer":true}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let msg_replies = exchange(&reqs_msg, &root_state).await;
+        let (_, me5) = parse_tool_payload(&msg_replies[0]);
+        let (_, me6) = parse_tool_payload(&msg_replies[1]);
+        assert!(!me5 && !me6);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let follow_start = calls
+                .iter()
+                .rev()
+                .find(|(m, p)| m == "agent.turn_start" && p["session_id"] == coord_sid)
+                .map(|(_, p)| p)
+                .unwrap();
+            assert_eq!(follow_start["access"], "read_only");
+            let follow_steer = calls
+                .iter()
+                .rev()
+                .find(|(m, p)| m == "agent.turn_steer" && p["session_id"] == coord_sid)
+                .map(|(_, p)| p)
+                .unwrap();
+            assert_eq!(follow_steer["access"], "read_only");
+        }
+
+        // 2) Coordinator (depth=1) spawns leaf Explorer (read_only), Developer (default workspace),
+        //    and Designer (explicit workspace), inheriting ewe-devtools but NEVER receiving ewe-subagent;
+        //    nested coordinator is rejected.
         let coord_state = ServerState::new(coord_ctx_path, rpc.clone());
         let reqs_coord = [
             json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"recurse","bot_tag":"coordinator"}}}),
             json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Inspect search","role_label":"Explorer","access":"read_only"}}}),
             json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Code search UI","role_label":"Developer"}}}),
+            json!({"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Polish search bar","role_label":"Designer","access":"workspace"}}}),
         ]
         .iter()
         .map(Value::to_string)
@@ -1480,6 +1702,12 @@ mod tests {
         assert!(!ce11 && c11["depth"] == 2);
         let (c12, ce12) = parse_tool_payload(&coord_replies[2]);
         assert!(!ce12 && c12["depth"] == 2);
+        let (c13, ce13) = parse_tool_payload(&coord_replies[3]);
+        assert!(!ce13 && c13["depth"] == 2);
+
+        let exp_sid = c11["child_session_id"].as_str().unwrap();
+        let dev_sid = c12["child_session_id"].as_str().unwrap();
+        let des_sid = c13["child_session_id"].as_str().unwrap();
 
         let calls = rpc.calls.lock().unwrap();
         let leaf_opens: Vec<&Value> = calls
@@ -1487,9 +1715,10 @@ mod tests {
             .filter(|(m, p)| m == "agent.session_open" && p["parent_session_id"] == coord_sid)
             .map(|(_, p)| p)
             .collect();
-        assert_eq!(leaf_opens.len(), 2);
+        assert_eq!(leaf_opens.len(), 3);
         assert_eq!(leaf_opens[0]["access"], "read_only");
         assert_eq!(leaf_opens[1]["access"], "workspace");
+        assert_eq!(leaf_opens[2]["access"], "workspace");
         for leaf in leaf_opens {
             let mcps = leaf["mcp_servers"].as_array().unwrap();
             assert!(
@@ -1501,5 +1730,255 @@ mod tests {
                 "leaf inherits ewe-devtools MCP"
             );
         }
+        let turn_access_for = |sid: &str| {
+            calls
+                .iter()
+                .find(|(m, p)| m == "agent.turn_start" && p["session_id"] == sid)
+                .map(|(_, p)| p["access"].clone())
+                .unwrap()
+        };
+        assert_eq!(turn_access_for(exp_sid), "read_only");
+        assert_eq!(turn_access_for(dev_sid), "workspace");
+        assert_eq!(turn_access_for(des_sid), "workspace");
+    }
+
+    #[tokio::test]
+    async fn subagent_message_preserves_readonly_after_restart_and_failed_first_turn() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let root_ctx_path = tmp.path().join("root-ctx.json");
+        write_subagent_mcp_context(
+            &root_ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-ewe".into(),
+                parent_session_id: Some("sess_ewe".into()),
+                parent_turn_id: Some("turn_ewe".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: Some(ws.to_string_lossy().into_owned()),
+                access: Some("read_only".into()),
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: Some("workspace".into()),
+                allowed_bots: vec![SubagentBotPreset {
+                    tag: "coordinator".into(),
+                    name: "coordinator".into(),
+                    system_prompt: "You coordinate one feature.".into(),
+                    disallowed_tools: vec!["Write".into(), "EDIT".into()],
+                    can_spawn_subagents: true,
+                    allow_workspace_access: false,
+                }],
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        let state = ServerState::new(root_ctx_path.clone(), rpc.clone());
+
+        // 1) Spawn @coordinator normally, verify persisted turn-access file is created
+        let spawn_req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "prompt": "Coordinate feature",
+                    "bot_tag": "coordinator",
+                    "title": "Feature A"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let spawn_replies = exchange(&spawn_req, &state).await;
+        let (p_spawn, err_spawn) = parse_tool_payload(&spawn_replies[0]);
+        assert!(!err_spawn);
+        let coord_sid = p_spawn["child_session_id"].as_str().unwrap().to_string();
+
+        let persisted_path = child_turn_access_path(tmp.path(), &coord_sid);
+        assert!(persisted_path.exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&persisted_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        // 2) Simulate MCP process restart with brand-new ServerState (empty in-memory child_turn_access)
+        let restarted_state = ServerState::new(root_ctx_path.clone(), rpc.clone());
+        assert!(restarted_state.known_turn_access(&coord_sid).is_none());
+        let restart_msgs = [
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":coord_sid,"prompt":"after restart start","steer":false}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":coord_sid,"prompt":"after restart steer","steer":true}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let restart_replies = exchange(&restart_msgs, &restarted_state).await;
+        assert!(!parse_tool_payload(&restart_replies[0]).1);
+        assert!(!parse_tool_payload(&restart_replies[1]).1);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let last_start = calls
+                .iter()
+                .rev()
+                .find(|(m, p)| m == "agent.turn_start" && p["session_id"] == coord_sid)
+                .map(|(_, p)| p)
+                .unwrap();
+            assert_eq!(last_start["access"], "read_only");
+            let last_steer = calls
+                .iter()
+                .rev()
+                .find(|(m, p)| m == "agent.turn_steer" && p["session_id"] == coord_sid)
+                .map(|(_, p)| p)
+                .unwrap();
+            assert_eq!(last_steer["access"], "read_only");
+        }
+
+        // Even if the persisted file is absent, role_label / fail-closed parent access still enforces read_only
+        let _ = std::fs::remove_file(&persisted_path);
+        let cold_state = ServerState::new(root_ctx_path.clone(), rpc.clone());
+        let cold_msg = json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":coord_sid,"prompt":"cold fallback","steer":false}}}).to_string() + "\n";
+        let cold_replies = exchange(&cold_msg, &cold_state).await;
+        assert!(!parse_tool_payload(&cold_replies[0]).1);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let last_start = calls
+                .iter()
+                .rev()
+                .find(|(m, p)| m == "agent.turn_start" && p["session_id"] == coord_sid)
+                .map(|(_, p)| p)
+                .unwrap();
+            assert_eq!(last_start["access"], "read_only");
+        }
+
+        // 3) Simulate session_open succeeding while first turn_start fails; subsequent subagent_message
+        //    must still explicitly pass access="read_only" (both same process and after restart).
+        *rpc.fail_next_turn_start.lock().unwrap() = true;
+        let fail_spawn_req = json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "prompt": "Retry target",
+                    "bot_tag": "coordinator",
+                    "title": "Feature B"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let fail_replies = exchange(&fail_spawn_req, &state).await;
+        let (p_fail, is_err_fail) = parse_tool_payload(&fail_replies[0]);
+        assert!(is_err_fail && p_fail["error"]["kind"] == "turn_start_failed");
+
+        let retry_sid = rpc
+            .children
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(state.known_turn_access(&retry_sid).as_deref(), Some("read_only"));
+        assert!(child_turn_access_path(tmp.path(), &retry_sid).exists());
+
+        let retry_msg = json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":retry_sid,"prompt":"retry turn","steer":false}}}).to_string() + "\n";
+        let retry_replies = exchange(&retry_msg, &state).await;
+        assert!(!parse_tool_payload(&retry_replies[0]).1);
+
+        let retry_restarted = ServerState::new(root_ctx_path, rpc.clone());
+        let retry_steer = json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"subagent_message","arguments":{"child_session_id":retry_sid,"prompt":"retry steer","steer":true}}}).to_string() + "\n";
+        let retry_steer_replies = exchange(&retry_steer, &retry_restarted).await;
+        assert!(!parse_tool_payload(&retry_steer_replies[0]).1);
+
+        let calls = rpc.calls.lock().unwrap();
+        let retry_start_call = calls
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "agent.turn_start" && p["session_id"] == retry_sid)
+            .map(|(_, p)| p)
+            .unwrap();
+        assert_eq!(retry_start_call["access"], "read_only");
+        let retry_steer_call = calls
+            .iter()
+            .rev()
+            .find(|(m, p)| m == "agent.turn_steer" && p["session_id"] == retry_sid)
+            .map(|(_, p)| p)
+            .unwrap();
+        assert_eq!(retry_steer_call["access"], "read_only");
+    }
+
+    #[tokio::test]
+    async fn subagent_spawn_fail_closes_none_ceiling_and_readonly_orchestrator_child_max_access() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx_path = tmp.path().join("none-ceiling-ctx.json");
+        write_subagent_mcp_context(
+            &ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-none".into(),
+                parent_session_id: Some("sess_none".into()),
+                parent_turn_id: Some("turn_none".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: None,
+                access: None,
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: None,
+                allowed_bots: vec![SubagentBotPreset {
+                    tag: "coordinator".into(),
+                    name: "coordinator".into(),
+                    system_prompt: "Read-only coord".into(),
+                    disallowed_tools: vec!["Write".into()],
+                    can_spawn_subagents: true,
+                    allow_workspace_access: false,
+                }],
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        let state = ServerState::new(ctx_path, rpc.clone());
+        let reqs = [
+            // turn_access_ceiling is None -> fail-closed rank 0 rejects workspace
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"escalate","access":"workspace"}}}),
+            // coordinator spawned without workspace parent or child_max_access gets read_only session & child_max_access = None
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"coord","bot_tag":"coordinator"}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let replies = exchange(&reqs, &state).await;
+        let (p1, e1) = parse_tool_payload(&replies[0]);
+        assert!(e1 && p1["error"]["kind"] == "permission_denied");
+        let (_, e2) = parse_tool_payload(&replies[1]);
+        assert!(!e2);
+
+        let coord_ctx_path = {
+            let calls = rpc.calls.lock().unwrap();
+            let (_, open_params) = calls.iter().find(|(m, _)| m == "agent.session_open").unwrap();
+            assert_eq!(open_params["access"], "read_only");
+            let mcps = open_params["mcp_servers"].as_array().unwrap();
+            let sub_spec = mcps.iter().find(|s| s["name"] == "ewe-subagent").unwrap();
+            PathBuf::from(sub_spec["env"]["EWE_SUBAGENT_CONTEXT"].as_str().unwrap())
+        };
+        let coord_ctx: SubagentMcpContext =
+            serde_json::from_str(&std::fs::read_to_string(&coord_ctx_path).unwrap()).unwrap();
+        assert_eq!(coord_ctx.access.as_deref(), Some("read_only"));
+        assert!(coord_ctx.child_max_access.is_none());
     }
 }

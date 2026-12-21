@@ -503,9 +503,11 @@ mod tests {
         assert_eq!(coord.tag, "coordinator");
         assert_eq!(coord.name, "coordinator");
         assert!(coord.system_prompt.contains("@coordinator"));
-        assert!(coord.metadata.get("disallowedTools").is_none());
+        assert_eq!(coord.metadata["disallowedTools"], json!(["write", "edit"]));
         assert_eq!(coord.metadata["canSpawnSubagents"], json!(true));
         assert!(bot_can_spawn_subagents(&coord));
+        assert!(!coord.system_prompt.contains("自己直接改"));
+        assert!(!coord.system_prompt.contains("自己收口修复"));
         assert_eq!(coord.metadata["source"], json!("builtin"));
         assert!(store.resolve_tag("@coordinator").is_some());
     }

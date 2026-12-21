@@ -42,7 +42,7 @@ skills:
 - `prompt`: 完整自包含的任务交接（子会话没有本对话历史），必须写清：
   1. **用户原始目标与预期体验**；
   2. **需求路由与 ewe 红线**（属于轻量配置 / 默认工作台 / 宿主核心 / 独立扩展；严禁碰 XDG / `ewe.d.ts` / 配对凭据）；
-  3. **体量建议**：极小且明确改动提示 `@coordinator` 可直接改完验证；中大功能或开放问题提示其先做只读侦察并输出评估 + `ewe-decision` 决策卡，待用户确认后再派发 `Designer` / `Developer` / `Reviewer` 执行；
+  3. **体量建议**：极小且明确改动提示 `@coordinator` 可跳过评估卡、直接派发 `Developer` 改完并验收（`@coordinator` 同样是硬只读协调者，绝不亲自改代码）；中大功能或开放问题提示其先做只读侦察并输出评估 + `ewe-decision` 决策卡，待用户确认后再派发 `Designer` / `Developer` / `Reviewer` 执行；
   4. **必读文档与 Skill 路径**（如 `AGENTS.md`、`defaults/AGENTS.md`、`.agents/skills/ui-spec/SKILL.md`、`ui-inspect/SKILL.md`、`mod-authoring/SKILL.md`、`mod-evolution/SKILL.md`）以及你已查明的事实。
 
 **关键协作纪律**：

@@ -21,6 +21,22 @@ pub struct ModInstance<V> {
     pub view: V,
 }
 
+impl<V: ModViewBuild> ModInstance<V> {
+    /// 池化实例是否可直接复用：mod 名、构建号与布局 props 均需一致。
+    /// 布局切换时桌面 renderer 重建布局树、新建 Slot，而池中实例仍持有旧 props；
+    /// 布局 props 仅在子 Mod 首帧启动时注入，props 不匹配必须走候选先建后换重挂。
+    pub fn matches(&self, mod_name: &str, build_number: u64, props: &Value) -> bool {
+        self.mod_name == mod_name
+            && self.view.build_number() >= build_number
+            && &self.props == props
+    }
+}
+
+/// 池化视图需能上报自身构建号，供复用判定使用。
+pub trait ModViewBuild {
+    fn build_number(&self) -> u64;
+}
+
 pub struct ModInstancePool<V> {
     data_dir: PathBuf,
     items: Mutex<HashMap<String, Arc<ModInstance<V>>>>,
@@ -164,6 +180,44 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    // 测试视图：模拟真实桌面 AppView/WebView 的构建号上报。
+    struct TestView(u64);
+
+    impl ModViewBuild for TestView {
+        fn build_number(&self) -> u64 {
+            self.0
+        }
+    }
+
+    #[test]
+    fn matches_requires_same_mod_build_and_props() {
+        let inst = ModInstance::<TestView> {
+            copy_id: next_copy_id(),
+            instance_id: "navigator".into(),
+            mod_name: "navigator".into(),
+            props: json!({}),
+            storage: Arc::new(Mutex::new(
+                CopyStorage::open(&std::env::temp_dir(), "navigator", &json!({})).unwrap(),
+            )),
+            view: TestView(3),
+        };
+
+        // 完全一致：可复用
+        assert!(inst.matches("navigator", 3, &json!({})));
+        // 槽位上报构建号更低（池实例更新）：仍可复用
+        assert!(inst.matches("navigator", 2, &json!({})));
+        // mod 名不同：不可复用
+        assert!(!inst.matches("toolbox", 3, &json!({})));
+        // 池实例构建号低于最新构建（热重编后）：不可复用
+        assert!(!inst.matches("navigator", 4, &json!({})));
+        // 布局 props 不同（main -> studio 切换）：不可复用
+        assert!(!inst.matches(
+            "navigator",
+            3,
+            &json!({ "variant": "studio", "surfaceStackId": "studio-surface" })
+        ));
+    }
+
     #[test]
     fn replace_keeps_previous_instance_when_candidate_fails() {
         let dir = std::env::temp_dir().join(format!("ewe-pool-test-{}", std::process::id()));
@@ -178,14 +232,9 @@ mod tests {
         assert_eq!(v1.view, "v1");
 
         // 候选失败时必须保留原实例，且不销毁原 copy_id
-        let err = pool.replace(
-            "toolbox",
-            "stats",
-            json!({}),
-            &snaps,
-            &router,
-            |_, _| anyhow::bail!("verify failed"),
-        );
+        let err = pool.replace("toolbox", "stats", json!({}), &snaps, &router, |_, _| {
+            anyhow::bail!("verify failed")
+        });
         assert!(err.is_err());
         let still_v1 = pool
             .get_or_spawn("toolbox", "stats", json!({}), |_, _| Ok("unexpected"))
@@ -196,18 +245,11 @@ mod tests {
         // 候选成功时原子替换并返回旧实例供调用方安全停止；
         // 且 spawn 回调内读取 snapshots/router 不会与 replace 发生同线程自死锁。
         let (v2, prev) = pool
-            .replace(
-                "toolbox",
-                "stats",
-                json!({}),
-                &snaps,
-                &router,
-                |_, _| {
-                    let _ = snaps.lock().unwrap().get("tasks");
-                    drop(router.lock().unwrap());
-                    Ok("v2")
-                },
-            )
+            .replace("toolbox", "stats", json!({}), &snaps, &router, |_, _| {
+                let _ = snaps.lock().unwrap().get("tasks");
+                drop(router.lock().unwrap());
+                Ok("v2")
+            })
             .unwrap();
         assert_eq!(v2.view, "v2");
         assert_eq!(prev.unwrap().copy_id, v1.copy_id);
@@ -215,14 +257,9 @@ mod tests {
         // 同槽位切换到不同 Mod（如正式启用/回退）时可通过 get 检测并原子替换
         assert_eq!(pool.get("toolbox").unwrap().mod_name, "stats");
         let (v3, prev2) = pool
-            .replace(
-                "toolbox",
-                "toolbox",
-                json!({}),
-                &snaps,
-                &router,
-                |_, _| Ok("placeholder"),
-            )
+            .replace("toolbox", "toolbox", json!({}), &snaps, &router, |_, _| {
+                Ok("placeholder")
+            })
             .unwrap();
         assert_eq!(v3.mod_name, "toolbox");
         assert_eq!(prev2.unwrap().mod_name, "stats");

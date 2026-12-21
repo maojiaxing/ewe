@@ -51,6 +51,39 @@ fn next_session_id() -> String {
     format!("session-{}", SESSION_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
+/// 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SessionScope {
+    Chat,
+    Studio,
+}
+
+impl SessionScope {
+    /// 从原始字符串解析（忽略大小写与前导 `@`），未匹配时返回 `None`。
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().trim_start_matches('@').to_ascii_lowercase().as_str() {
+            "chat" => Some(SessionScope::Chat),
+            "studio" => Some(SessionScope::Studio),
+            _ => None,
+        }
+    }
+}
+
+/// 存量无显式 `scope` 会话的 Studio 兜底判定：忽略大小写与前导 `@` 后是否为 ewe 系 Bot 标签。
+fn is_studio_bot_tag(tag: Option<&str>) -> bool {
+    tag.map(str::trim)
+        .map(|t| t.trim_start_matches('@'))
+        .is_some_and(|t| t.eq_ignore_ascii_case("ewe") || t.eq_ignore_ascii_case("coordinator"))
+}
+
+/// `is_child_of_ewe` 专用：仅匹配 `ewe` 标签（不含 `coordinator`）。
+fn is_studio_bot_tag_strict_ewe(tag: Option<&str>) -> bool {
+    tag.map(str::trim)
+        .map(|t| t.trim_start_matches('@'))
+        .is_some_and(|t| t.eq_ignore_ascii_case("ewe"))
+}
+
 fn derive_title(text: &str) -> String {
     let first_line = text
         .lines()
@@ -152,6 +185,13 @@ pub enum SubagentOrigin {
     EmbeddedReadOnly {
         parent_turn_id: String,
         parent_tool_call_id: String,
+        /// 是否为异步后台子代理（如 Pi 内置 `Agent` 的 `run_in_background: true`）：
+        /// 启动工具调用立即返回不代表子代理已完成，父回合结束时也不应强制标 `Completed`。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        background: bool,
+        /// 后台子代理在后端的短标识（如 Pi 输出的 `"e9b0719b"`），用于从 `ListAgents`/`TaskStop` 同步真实状态。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        background_agent_id: Option<String>,
     },
     /// Sheepcote 托管独立子 Session（支持独立 steer / cancel / 追问）
     Hosted {
@@ -188,8 +228,193 @@ fn default_permission_mode() -> String {
 fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
     messages
         .iter()
-        .map(|m| ((m.content.chars().count() as u64) / 3).max(1))
+        .map(|m| {
+            let text = m.content.chars().count() as u64 + m.estimate_attachments_chars();
+            (text / 3).max(1)
+        })
         .sum()
+}
+
+/// 用户随消息粘贴/附带的文件附件（已由宿主写盘的文件型引用）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct MessageAttachment {
+    /// 宿主侧落盘的绝对路径（Worker 沙箱须可读取）。
+    pub path: String,
+    /// MIME 类型（如 `image/png`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
+    /// 原始文件名（展示用）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// 字节大小。
+    #[serde(default)]
+    pub size: u64,
+}
+
+impl MessageAttachment {
+    /// 估算 token 用一个粗略字符数（与 estimate_tokens 同一量级）。
+    fn estimate_chars(&self) -> u64 {
+        (self.path.len() as u64 + self.size / 1024).max(16)
+    }
+}
+
+/// v1.agent.send 载荷中的入站附件（base64 字节，尚未落盘）。
+struct IncomingAttachment {
+    name: String,
+    mime: String,
+    data: Vec<u8>,
+    size: u64,
+}
+
+/// 单附件字节上限：64 MiB（协议层 harness 默认图片读盘上限为 10 MiB，
+/// 超出时 harness 自动降级为路径文本，因此这里只拦明显异常的载荷）。
+const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
+
+/// 单次消息附件数量上限。
+const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+
+/// 清洗附件文件名：保留可读字符，防路径逃逸。
+fn sanitize_attachment_name(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' ') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // 折叠连续点号，消除 ".." 路径逃逸形态。
+    let mut collapsed = String::with_capacity(cleaned.len());
+    let mut last_dot = false;
+    for c in cleaned.chars() {
+        if c == '.' {
+            if last_dot {
+                continue;
+            }
+            last_dot = true;
+        } else {
+            last_dot = false;
+        }
+        collapsed.push(c);
+    }
+    let trimmed = collapsed.trim().trim_matches('.').trim();
+    if trimmed.is_empty() {
+        "attachment".to_string()
+    } else {
+        trimmed.chars().take(120).collect()
+    }
+}
+
+/// MIME 到常见扩展名的窄映射（仅用于缺名附件的默认文件名）。
+fn mime_ext(mime: &str) -> String {
+    match mime {
+        "image/png" => "png",
+        "image/jpeg" | "image/jpg" => "jpg",
+        "image/gif" => "gif",
+        "image/webp" => "webp",
+        "image/svg+xml" => "svg",
+        "application/pdf" => "pdf",
+        "text/plain" => "txt",
+        "application/json" => "json",
+        _ => "bin",
+    }
+    .to_string()
+}
+
+/// 解码附件载荷：支持标准 base64 与 data URL（`data:image/png;base64,…`）。
+fn decode_attachment_data(raw: &str) -> Option<Vec<u8>> {
+    let payload = raw.trim();
+    let b64 = if let Some(rest) = payload.strip_prefix("data:") {
+        let idx = rest.find("base64,")?;
+        rest[idx + "base64,".len()..].trim()
+    } else {
+        payload
+    };
+    base64_decode(b64)
+}
+
+/// 无依赖的宽松 base64 解码（容忍空白与缺失 padding）。
+fn base64_decode(input: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let filtered: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    if filtered.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(filtered.len() / 4 * 3 + 3);
+    for chunk in filtered.chunks(4) {
+        let mut buf = [0u8; 4];
+        for (i, &c) in chunk.iter().enumerate() {
+            buf[i] = val(c)?;
+        }
+        let n = chunk.len();
+        let mut acc = (buf[0] as u32) << 18 | (buf[1] as u32) << 12;
+        out.push((acc >> 16) as u8);
+        if n > 2 {
+            acc |= (buf[2] as u32) << 6;
+            out.push(((acc >> 8) & 0xFF) as u8);
+            if n > 3 {
+                acc |= buf[3] as u32;
+                out.push((acc & 0xFF) as u8);
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 附件无文本时的兜底正文。
+fn describe_attachments(atts: &[IncomingAttachment]) -> &'static str {
+    let _ = atts;
+    "（随消息附带了文件附件，见下方附件列表）"
+}
+
+/// 将入站附件写入宿主 attachments 目录，返回消息元数据。
+fn write_attachments(
+    dir: &Path,
+    incoming: &[IncomingAttachment],
+) -> anyhow::Result<Vec<MessageAttachment>> {
+    if incoming.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        anyhow::bail!(
+            "单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件（收到 {} 个）",
+            incoming.len()
+        );
+    }
+    if incoming.is_empty() {
+        return Ok(Vec::new());
+    }
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    std::fs::create_dir_all(dir)
+        .with_context(|| format!("创建附件目录失败: {}", dir.display()))?;
+    let mut out = Vec::with_capacity(incoming.len());
+    for (idx, att) in incoming.iter().enumerate() {
+        let file_name = format!("{stamp}-{idx}-{}", att.name);
+        let path = dir.join(&file_name);
+        std::fs::write(&path, &att.data)
+            .with_context(|| format!("写入附件失败: {}", path.display()))?;
+        out.push(MessageAttachment {
+            path: path.to_string_lossy().into_owned(),
+            mime_type: Some(att.mime.clone()),
+            name: Some(att.name.clone()),
+            size: att.size,
+        });
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -209,6 +434,16 @@ pub struct ChatMessage {
     pub turn_id: Option<String>,
     #[serde(default)]
     pub steps: Vec<ToolStep>,
+    /// 随消息附带的文件附件（粘贴图片等；落盘路径引用，不内联字节）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MessageAttachment>,
+}
+
+impl ChatMessage {
+    /// 粗略估算附件元数据的 token 字符量。
+    pub fn estimate_attachments_chars(&self) -> u64 {
+        self.attachments.iter().map(|a| a.estimate_chars()).sum()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,6 +515,8 @@ pub struct Conversation {
     #[serde(default)]
     pub diff_removed: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_conversation_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subagent_origin: Option<SubagentOrigin>,
@@ -334,6 +571,7 @@ impl Conversation {
             tokens_per_sec: None,
             diff_added: 0,
             diff_removed: 0,
+            scope: None,
             parent_conversation_id: None,
             subagent_origin: None,
             role_label: None,
@@ -350,6 +588,20 @@ impl Conversation {
             messages: Vec::new(),
             pending_permissions: Vec::new(),
         }
+    }
+
+    /// 存量无显式 `scope` 会话的 Studio 标记兜底判定（带 `parent_conversation_id` / 子代理来源 /
+    /// 非空 `role_label` / ewe 系 `active_bot_tag` 任一即视为 Studio）。
+    pub fn has_legacy_studio_marker(&self) -> bool {
+        self.parent_conversation_id
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || self.subagent_origin.is_some()
+            || self
+                .role_label
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty())
+            || is_studio_bot_tag(self.active_bot_tag.as_deref())
     }
 }
 
@@ -512,6 +764,19 @@ pub fn subagent_mcp_server_spec(context_path: &Path) -> Option<Value> {
     }))
 }
 
+fn default_bot_policies() -> HashMap<String, (Vec<String>, bool)> {
+    let mut map = HashMap::new();
+    map.insert(
+        "ewe".to_string(),
+        (vec!["write".to_string(), "edit".to_string()], true),
+    );
+    map.insert(
+        "coordinator".to_string(),
+        (vec!["write".to_string(), "edit".to_string()], true),
+    );
+    map
+}
+
 #[derive(Debug)]
 pub struct AgentManager {
     conversations: BTreeMap<String, Conversation>,
@@ -523,10 +788,15 @@ pub struct AgentManager {
     session_access: HashMap<String, String>,
     /// 内存记录每个会话当前后端 session 绑定时的 DevTools MCP 句柄路径，授权/撤销后触发重开。
     session_mcp_handle: HashMap<String, Option<PathBuf>>,
+    /// 内存记录每个会话当前后端 session 绑定时的 `ewe-subagent` MCP 上下文路径，变更时触发重开。
+    session_subagent_mcp: HashMap<String, Option<PathBuf>>,
     /// 内存记录每个根会话绑定的子代理编排 MCP 上下文文件路径（删除会话时清理）。
     subagent_mcp_ctx_paths: HashMap<String, PathBuf>,
     /// 内存记录每个会话当前激活 Bot 声明的 `disallowedTools`，供审批流兜底硬拦截。
     disallowed_tools: HashMap<String, Vec<String>>,
+    /// 内存缓存已解析的 Bot 策略（key = 小写 bot tag，value = `(disallowed_tools, can_spawn_subagents)`），
+    /// 供托管子会话建卡时即时写入只读硬拦截与会话访问级别。
+    bot_policies: HashMap<String, (Vec<String>, bool)>,
 }
 
 impl Default for AgentManager {
@@ -538,8 +808,10 @@ impl Default for AgentManager {
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
             session_mcp_handle: HashMap::new(),
+            session_subagent_mcp: HashMap::new(),
             subagent_mcp_ctx_paths: HashMap::new(),
             disallowed_tools: HashMap::new(),
+            bot_policies: default_bot_policies(),
         }
     }
 }
@@ -559,8 +831,10 @@ impl AgentManager {
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
             session_mcp_handle: HashMap::new(),
+            session_subagent_mcp: HashMap::new(),
             subagent_mcp_ctx_paths: HashMap::new(),
             disallowed_tools: HashMap::new(),
+            bot_policies: default_bot_policies(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Vec<Conversation>>(&raw) {
@@ -647,27 +921,59 @@ impl AgentManager {
         }
     }
 
+    /// 更新单个 Bot 的内存策略缓存，供托管子会话建卡时即时生效。
+    pub fn cache_bot_policy(&mut self, bot: &crate::bot::Bot) {
+        let key = bot.tag.trim().trim_start_matches('@').to_ascii_lowercase();
+        if !key.is_empty() {
+            self.bot_policies.insert(
+                key,
+                (
+                    bot_disallowed_tools(bot),
+                    crate::bot::bot_can_spawn_subagents(bot),
+                ),
+            );
+        }
+    }
+
     /// 启动恢复或 BotStore 更新后，按持久化的 `active_bot_tag` 重建所有会话的只读硬拦截策略，
-    /// 避免 ewe 重启后通过 `turn_attach` 续接 `@ewe` 回合时丢失 `disallowedTools` 防护。
+    /// 避免 ewe 重启后通过 `turn_attach` 续接 `@ewe` / `@coordinator` 回合时丢失 `disallowedTools` 防护，
+    /// 并保持 `session_access` 与 `AGENT_SEND` 的编排者会话访问级别一致。
     pub fn sync_bot_policies(&mut self, bots: &BotStore) {
-        let pairs: Vec<(String, Option<String>)> = self
+        let mut policies = default_bot_policies();
+        for bot in bots.list() {
+            let key = bot.tag.trim().trim_start_matches('@').to_ascii_lowercase();
+            if !key.is_empty() {
+                policies.insert(
+                    key,
+                    (
+                        bot_disallowed_tools(&bot),
+                        crate::bot::bot_can_spawn_subagents(&bot),
+                    ),
+                );
+            }
+        }
+        self.bot_policies = policies;
+
+        let entries: Vec<(String, Option<String>, bool, u8)> = self
             .conversations
             .iter()
-            .map(|(id, c)| (id.clone(), c.active_bot_tag.clone()))
+            .map(|(id, c)| {
+                (
+                    id.clone(),
+                    c.active_bot_tag.clone(),
+                    matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. })),
+                    self.conversation_depth(id),
+                )
+            })
             .collect();
-        for (conv_id, tag) in pairs {
-            let disallowed = tag
-                .as_deref()
-                .and_then(|t| bots.resolve_tag(t))
-                .map(|b| bot_disallowed_tools(&b))
-                .unwrap_or_default();
-            let access = if requires_read_only_access(&disallowed) {
-                "read_only"
-            } else {
-                "workspace"
-            };
+        for (conv_id, tag, is_hosted, conv_depth) in entries {
+            let resolved = tag.as_deref().and_then(|t| bots.resolve_tag(t));
+            let (disallowed, _turn_access, session_access, _allows_spawn) =
+                compute_bot_access_policy(resolved.as_ref(), conv_depth);
             self.set_disallowed_tools(conv_id.clone(), disallowed);
-            self.set_session_access(conv_id, access);
+            if !(tag.is_none() && is_hosted) {
+                self.set_session_access(conv_id, session_access);
+            }
         }
     }
 
@@ -692,6 +998,19 @@ impl AgentManager {
     ) {
         self.session_mcp_handle
             .insert(conversation_id.into(), handle);
+    }
+
+    pub fn session_subagent_mcp_entry(&self, conversation_id: &str) -> Option<&Option<PathBuf>> {
+        self.session_subagent_mcp.get(conversation_id)
+    }
+
+    pub fn set_session_subagent_mcp(
+        &mut self,
+        conversation_id: impl Into<String>,
+        path: Option<PathBuf>,
+    ) {
+        self.session_subagent_mcp
+            .insert(conversation_id.into(), path);
     }
 
     pub fn prepare_disk_snapshot(&self) -> Option<(PathBuf, Vec<Conversation>)> {
@@ -879,6 +1198,7 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: vec![step],
+            attachments: Vec::new(),
         });
     }
 
@@ -990,15 +1310,29 @@ impl AgentManager {
         let child_turn_id = format!("{parent_turn_id}:{tool_call_id}");
         let now = next_update_seq();
 
+        let inherited_scope = self.inherit_parent_scope(Some(parent_id));
         let conv = self
             .conversations
             .entry(child_id.clone())
             .or_insert_with(|| Conversation::new(child_id.clone()));
         conv.updated_at = now;
         conv.parent_conversation_id = Some(parent_id.to_string());
+        if conv.scope.is_none() {
+            conv.scope = Some(inherited_scope);
+        }
+        let (prev_background, prev_bg_agent_id) = match &conv.subagent_origin {
+            Some(SubagentOrigin::EmbeddedReadOnly {
+                background,
+                background_agent_id,
+                ..
+            }) => (*background, background_agent_id.clone()),
+            _ => (false, None),
+        };
         conv.subagent_origin = Some(SubagentOrigin::EmbeddedReadOnly {
             parent_turn_id: parent_turn_id.to_string(),
             parent_tool_call_id: tool_call_id.to_string(),
+            background: prev_background,
+            background_agent_id: prev_bg_agent_id,
         });
         conv.active_turn_id = Some(child_turn_id.clone());
 
@@ -1049,6 +1383,7 @@ impl AgentManager {
                         bot_tag: None,
                         turn_id: Some(child_turn_id),
                         steps: Vec::new(),
+                        attachments: Vec::new(),
                     },
                 );
             }
@@ -1088,6 +1423,8 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
+
+        attachments: Vec::new(),
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
     }
@@ -1116,10 +1453,122 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
+
+        attachments: Vec::new(),
         });
     }
 
-    /// 父回合结束时，将仍处于非终态的内生（B 类）子会话收敛为终态，防止侧栏永久卡在 working。
+    /// 标记内生子会话为异步后台子代理（如 Pi `Agent` `run_in_background: true`），
+    /// 并记录后台短 ID 以便后续通过 `ListAgents`/`TaskStop` 同步终态。
+    pub fn mark_embedded_subagent_background(
+        &mut self,
+        child_id: &str,
+        background_agent_id: Option<String>,
+    ) {
+        let Some(conv) = self.conversations.get_mut(child_id) else {
+            return;
+        };
+        if let Some(SubagentOrigin::EmbeddedReadOnly {
+            ref mut background,
+            background_agent_id: ref mut existing_id,
+            ..
+        }) = conv.subagent_origin
+        {
+            *background = true;
+            if background_agent_id.is_some() {
+                *existing_id = background_agent_id;
+            }
+        }
+        conv.turn_state = Some(AgentTurnState::Running);
+        conv.updated_at = next_update_seq();
+    }
+
+    /// 根据父会话中 `ListAgents` / `TaskStop` 等工具输出，同步内生后台子代理的真实状态。
+    pub fn sync_embedded_background_subagents_from_tool(
+        &mut self,
+        parent_id: &str,
+        title: &str,
+        input_summary: Option<&str>,
+        output: Option<&str>,
+    ) -> bool {
+        let tl = title.trim().to_ascii_lowercase();
+        let mut updates: Vec<(String, AgentTurnState)> = Vec::new();
+
+        if tl == "listagents" || tl.ends_with(":listagents") || tl.contains("list_agents") {
+            if let Some(out) = output {
+                updates.extend(parse_list_agents_statuses(out));
+            }
+        } else if tl == "taskstop" || tl.ends_with(":taskstop") || tl.contains("task_stop") {
+            if let Some(id) = extract_task_stop_agent_id(input_summary, output) {
+                updates.push((id, AgentTurnState::Cancelled));
+            }
+        }
+
+        if updates.is_empty() {
+            return false;
+        }
+
+        let now = next_update_seq();
+        let mut step_updates: Vec<(String, &'static str)> = Vec::new();
+        let mut changed = false;
+
+        for child in self.conversations.values_mut() {
+            if child.parent_conversation_id.as_deref() != Some(parent_id) {
+                continue;
+            }
+            let Some(SubagentOrigin::EmbeddedReadOnly {
+                ref parent_tool_call_id,
+                ref mut background,
+                ref mut background_agent_id,
+                ..
+            }) = child.subagent_origin
+            else {
+                continue;
+            };
+            let matched = updates.iter().find(|(aid, _)| {
+                if background_agent_id.as_deref() == Some(aid.as_str()) {
+                    return true;
+                }
+                // 兼容从旧 conversations.json 恢复的后台子会话（尚未落盘 background_agent_id）
+                let paren = format!("({aid})");
+                let quoted = format!("\"{aid}\"");
+                child.messages.iter().any(|m| {
+                    m.role == MessageRole::Assistant
+                        && (m.content.contains(&paren) || m.content.contains(&quoted))
+                })
+            });
+            let Some((aid, next_state)) = matched else {
+                continue;
+            };
+            *background = true;
+            if background_agent_id.is_none() {
+                *background_agent_id = Some(aid.clone());
+            }
+            if child.turn_state != Some(*next_state) {
+                child.turn_state = Some(*next_state);
+                if *next_state != AgentTurnState::WaitingPermission {
+                    child.pending_permissions.clear();
+                }
+                child.updated_at = now;
+                let step_status = match next_state {
+                    AgentTurnState::Running | AgentTurnState::Unknown => "running",
+                    AgentTurnState::WaitingPermission => "blocked",
+                    AgentTurnState::Completed => "done",
+                    AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
+                };
+                step_updates.push((parent_tool_call_id.clone(), step_status));
+                changed = true;
+            }
+        }
+
+        for (tc_id, step_status) in step_updates {
+            self.set_latest_tool_step_status(parent_id, &tc_id, step_status);
+        }
+        changed
+    }
+
+    /// 父回合结束时，将仍处于非终态的同步内生（B 类）子会话收敛为终态，防止侧栏永久卡在 working；
+    /// 异步后台子代理（`background: true`）独立于父回合生命周期，不得在父回合结束时提前标 `done`。
     pub fn converge_embedded_subagents(
         &mut self,
         parent_id: &str,
@@ -1131,14 +1580,15 @@ impl AgentManager {
             if child.parent_conversation_id.as_deref() != Some(parent_id) {
                 continue;
             }
-            let same_turn = matches!(
-                child.subagent_origin,
+            let (same_turn, is_background) = match child.subagent_origin {
                 Some(SubagentOrigin::EmbeddedReadOnly {
                     parent_turn_id: ref ptid,
+                    background,
                     ..
-                }) if ptid == parent_turn_id
-            );
-            if !same_turn {
+                }) => (ptid == parent_turn_id, background),
+                _ => (false, false),
+            };
+            if !same_turn || is_background {
                 continue;
             }
             if matches!(
@@ -1181,12 +1631,16 @@ impl AgentManager {
         let (parsed_bot_tag, parsed_role_label, parsed_task_title) =
             parse_hosted_role_and_bot(role_label);
         let now = next_update_seq();
+        let inherited_scope = self.inherit_parent_scope(Some(parent_id));
         let conv = self
             .conversations
             .entry(child_id.clone())
             .or_insert_with(|| Conversation::new(child_id.clone()));
         conv.updated_at = now;
         conv.parent_conversation_id = Some(parent_id.to_string());
+        if conv.scope.is_none() {
+            conv.scope = Some(inherited_scope);
+        }
         conv.backend_session_id = Some(child_session_id.to_string());
         let preserved_tc = match &conv.subagent_origin {
             Some(SubagentOrigin::Hosted {
@@ -1258,8 +1712,30 @@ impl AgentManager {
                 conv.turn_state = Some(AgentTurnState::Running);
             }
         }
+        let resolved_active_bot_tag = conv.active_bot_tag.clone();
         if let Some(dev_ctx) = parent_dev_ctx {
+            let inherited_handle = dev_ctx.handle_path.clone();
             self.dev_sessions.entry(child_id.clone()).or_insert(dev_ctx);
+            self.session_mcp_handle
+                .entry(child_id.clone())
+                .or_insert(inherited_handle);
+        }
+        let mut hosted_has_subagent_mcp = false;
+        if let Some(tag) = resolved_active_bot_tag {
+            let key = tag.trim().trim_start_matches('@').to_ascii_lowercase();
+            if let Some((disallowed, bot_allows_spawn)) = self.bot_policies.get(&key).cloned() {
+                let conv_depth = self.conversation_depth(&child_id);
+                let (disallowed, _turn_access, session_access, allows_spawn) =
+                    compute_bot_access_policy_from_parts(disallowed, bot_allows_spawn, conv_depth);
+                self.set_disallowed_tools(child_id.clone(), disallowed);
+                self.set_session_access(child_id.clone(), session_access);
+                hosted_has_subagent_mcp = allows_spawn && conv_depth < MAX_SUBAGENT_DEPTH;
+            }
+        }
+        if !hosted_has_subagent_mcp {
+            self.session_subagent_mcp
+                .entry(child_id.clone())
+                .or_insert(None);
         }
         if let Some(tc_id) = parent_tool_call_id {
             self.link_latest_tool_step_child(parent_id, tc_id, &child_id);
@@ -1423,25 +1899,89 @@ impl AgentManager {
         depth
     }
 
-    /// 判断会话是否由常驻 `@ewe` 直接派发（用于延续 `ewe` 作用域记忆等上下文）。
+    /// 判断是否存在 `@ewe` 祖先（最多追溯 16 层），含 coordinator 派发的孙代执行代理。
     pub fn is_child_of_ewe(&self, conversation_id: &str) -> bool {
-        self.conversations
-            .get(conversation_id)
-            .and_then(|c| c.parent_conversation_id.as_deref())
-            .and_then(|pid| self.conversations.get(pid))
-            .and_then(|p| p.active_bot_tag.as_deref())
-            .is_some_and(|tag| tag.trim().trim_start_matches('@').eq_ignore_ascii_case("ewe"))
+        let mut current = conversation_id;
+        for _ in 0..16 {
+            let Some(parent_id) = self
+                .conversations
+                .get(current)
+                .and_then(|c| c.parent_conversation_id.as_deref())
+            else {
+                break;
+            };
+            if parent_id == current || parent_id == conversation_id {
+                break;
+            }
+            let Some(parent) = self.conversations.get(parent_id) else {
+                break;
+            };
+            if is_studio_bot_tag_strict_ewe(parent.active_bot_tag.as_deref()) {
+                return true;
+            }
+            current = parent_id;
+        }
+        false
     }
 
-    /// 返回按最近更新倒序排列的所有已产生消息或正在托管的子代理会话（用于侧边栏列表）。
+    /// 集中归属判定：显式 `scope` 优先；存量无 `scope` 时用 Studio 标记兜底，
+    /// 再沿 `parent_conversation_id` 向上追溯（防环上限 16 层），任一祖先为 Studio 即 Studio。
+    pub fn effective_scope(&self, conv: &Conversation) -> SessionScope {
+        if let Some(explicit) = conv.scope {
+            return explicit;
+        }
+        if conv.has_legacy_studio_marker() {
+            return SessionScope::Studio;
+        }
+        let mut current = conv.id.as_str();
+        for _ in 0..16 {
+            let Some(parent_id) = self
+                .conversations
+                .get(current)
+                .and_then(|c| c.parent_conversation_id.as_deref())
+            else {
+                break;
+            };
+            if parent_id == current {
+                break;
+            }
+            match self.conversations.get(parent_id) {
+                Some(parent) => {
+                    if parent.scope == Some(SessionScope::Studio)
+                        || (parent.scope.is_none() && parent.has_legacy_studio_marker())
+                    {
+                        return SessionScope::Studio;
+                    }
+                    current = parent_id;
+                }
+                None => break,
+            }
+        }
+        SessionScope::Chat
+    }
+
+    /// 判断指定会话是否归属 Studio 工作台。
+    pub fn is_studio_session(&self, conversation_id: &str) -> bool {
+        self.conversations
+            .get(conversation_id)
+            .map(|conv| self.effective_scope(conv) == SessionScope::Studio)
+            .unwrap_or(false)
+    }
+
+    /// 子代理继承父会话归属：无父会话记录时兜底 Studio（子代理天然归属 Studio 编排）。
+    fn inherit_parent_scope(&self, parent_id: Option<&str>) -> SessionScope {
+        parent_id
+            .and_then(|pid| self.conversations.get(pid))
+            .map(|p| self.effective_scope(p))
+            .unwrap_or(SessionScope::Studio)
+    }
+
+    /// 返回按最近更新倒序排列的所有已产生消息或子代理会话（用于侧边栏列表）。
     pub fn sessions(&self) -> Vec<Conversation> {
         let mut list: Vec<Conversation> = self
             .conversations
             .values()
-            .filter(|c| {
-                !c.messages.is_empty()
-                    || matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
-            })
+            .filter(|c| !c.messages.is_empty() || c.subagent_origin.is_some())
             .cloned()
             .collect();
         list.sort_by(|a, b| {
@@ -1464,10 +2004,24 @@ impl AgentManager {
 
     /// 创建并切换到一个新的空白会话（触发 Conversation 回到欢迎输入界面）。
     pub fn create_new_session(&mut self, project_id: Option<String>) -> Conversation {
+        self.create_new_session_with_scope(project_id, None)
+    }
+
+    /// 同 `create_new_session`，同时为新空白会话显式打标工作台归属。
+    pub fn create_new_session_with_scope(
+        &mut self,
+        project_id: Option<String>,
+        scope: Option<SessionScope>,
+    ) -> Conversation {
         let id = next_session_id();
         self.active_conversation_id = id.clone();
         let mut conv = Conversation::new(&id);
         conv.project_id = project_id;
+        conv.scope = scope;
+        // 空白草稿会话也写入内存映射，保证 `active_conversation()` / `active_state_json()`
+        // 返回已设置的 `scope` 与 `project_id`；`prepare_disk_snapshot` 与 `sessions()`
+        // 会过滤无消息、无子代理来源、无后端绑定的空会话，不会落盘或出现在列表中。
+        self.conversations.insert(id.clone(), conv.clone());
         conv
     }
 
@@ -1477,12 +2031,24 @@ impl AgentManager {
         conversation_id: Option<&str>,
         project_id: Option<String>,
     ) -> Conversation {
+        self.select_session_with_scope(conversation_id, project_id, None)
+    }
+
+    /// 同 `select_session`，新建空白会话时可显式打标 `scope`；
+    /// 切到已存在会话时不覆写其已有 `scope`。
+    pub fn select_session_with_scope(
+        &mut self,
+        conversation_id: Option<&str>,
+        project_id: Option<String>,
+        scope: Option<SessionScope>,
+    ) -> Conversation {
         match conversation_id
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != "new")
         {
             Some(id) => {
                 self.active_conversation_id = id.to_string();
+                let exists = self.conversations.contains_key(id);
                 let mut conv = self
                     .conversations
                     .get(id)
@@ -1491,9 +2057,14 @@ impl AgentManager {
                 if conv.project_id.is_none() && project_id.is_some() {
                     conv.project_id = project_id;
                 }
+                // scope 参数只影响新记录，不能重新归类已有的存量或显式会话。
+                if !exists {
+                    conv.scope = scope;
+                }
+                self.conversations.insert(id.to_string(), conv.clone());
                 conv
             }
-            None => self.create_new_session(project_id),
+            None => self.create_new_session_with_scope(project_id, scope),
         }
     }
 
@@ -1523,7 +2094,9 @@ impl AgentManager {
             }
             self.dev_sessions.remove(id);
             self.disallowed_tools.remove(id);
+            self.session_access.remove(id);
             self.session_mcp_handle.remove(id);
+            self.session_subagent_mcp.remove(id);
             if let Some(ctx_path) = self.subagent_mcp_ctx_paths.remove(id) {
                 let _ = std::fs::remove_file(ctx_path);
             }
@@ -1554,6 +2127,26 @@ impl AgentManager {
         bot_tag: Option<String>,
         model: Option<String>,
         text: String,
+    ) -> (String, Conversation) {
+        self.record_user_turn_full(
+            conversation_id,
+            project_id,
+            bot_tag,
+            model,
+            text,
+            Vec::new(),
+        )
+    }
+
+    /// 记录一条带附件的用户消息（附件路径已由宿主写盘，不在此校验内容）。
+    pub fn record_user_turn_full(
+        &mut self,
+        conversation_id: &str,
+        project_id: Option<String>,
+        bot_tag: Option<String>,
+        model: Option<String>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
     ) -> (String, Conversation) {
         let turn_id = format!("turn-{}", TURN_SEQ.fetch_add(1, Ordering::Relaxed));
         self.active_conversation_id = conversation_id.to_string();
@@ -1588,6 +2181,7 @@ impl AgentManager {
             bot_tag,
             turn_id: Some(turn_id.clone()),
             steps: Vec::new(),
+            attachments,
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
         (turn_id, conv.clone())
@@ -1612,6 +2206,8 @@ impl AgentManager {
             bot_tag: None,
             turn_id: turn_id.map(str::to_string),
             steps: Vec::new(),
+
+        attachments: Vec::new(),
         });
     }
 
@@ -1649,6 +2245,7 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps,
+            attachments: Vec::new(),
         });
         let added = ((delta.chars().count() as u64) / 3).max(1);
         conv.context_tokens = conv.context_tokens.saturating_add(added);
@@ -1689,6 +2286,8 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
+
+        attachments: Vec::new(),
         });
     }
 
@@ -1826,6 +2425,20 @@ impl AgentManager {
         cloned
     }
 
+    /// 显式设置/清除会话归属（不覆写语义由调用方判断，这里直接落盘）。
+    pub fn set_session_scope(
+        &mut self,
+        conversation_id: &str,
+        scope: Option<SessionScope>,
+    ) -> Conversation {
+        let conv = self.get_or_create(conversation_id);
+        conv.scope = scope;
+        conv.updated_at = next_update_seq();
+        let cloned = conv.clone();
+        self.save_to_disk();
+        cloned
+    }
+
     pub fn update_studio_fields(
         &mut self,
         conversation_id: &str,
@@ -1833,9 +2446,18 @@ impl AgentManager {
         role_label: Option<Option<String>>,
         concluded: Option<bool>,
     ) -> Conversation {
+        let inherited_scope = parent_conversation_id
+            .as_ref()
+            .and_then(|pid| pid.as_deref())
+            .map(|pid| self.inherit_parent_scope(Some(pid)));
         let conv = self.get_or_create(conversation_id);
         if let Some(pid) = parent_conversation_id {
             conv.parent_conversation_id = pid;
+            if conv.scope.is_none()
+                && (conv.parent_conversation_id.is_some() || conv.subagent_origin.is_some())
+            {
+                conv.scope = Some(inherited_scope.unwrap_or(SessionScope::Studio));
+            }
         }
         if let Some(role) = role_label {
             conv.role_label = role;
@@ -1855,9 +2477,15 @@ impl AgentManager {
         filter: Option<&str>,
         since_ms: Option<u64>,
         limit: usize,
+        scope: Option<SessionScope>,
     ) -> Vec<ActivityRecord> {
         let mut items = Vec::new();
         for conv in self.conversations.values() {
+            if let Some(target) = scope {
+                if self.effective_scope(conv) != target {
+                    continue;
+                }
+            }
             let ts = conv.updated_at;
             if let Some(since) = since_ms {
                 if ts > 0 && ts < since {
@@ -2442,6 +3070,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 bot_tag: None,
                 turn_id: Some("turn-demo-1".into()),
                 steps: vec![],
+                attachments: Vec::new(),
             },
             ChatMessage {
                 id: "msg-a-2".into(),
@@ -2456,6 +3085,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 bot_tag: None,
                 turn_id: Some("turn-demo-1".into()),
                 steps: turn1_steps,
+                attachments: Vec::new(),
             },
             ChatMessage {
                 id: "msg-u-3".into(),
@@ -2467,6 +3097,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 bot_tag: None,
                 turn_id: Some("turn-demo-2".into()),
                 steps: vec![],
+                attachments: Vec::new(),
             },
             ChatMessage {
                 id: "msg-a-4".into(),
@@ -2478,6 +3109,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 bot_tag: None,
                 turn_id: Some("turn-demo-2".into()),
                 steps: turn2_steps,
+                attachments: Vec::new(),
             },
         ];
 
@@ -2503,6 +3135,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             tokens_per_sec: None,
             diff_added: 11_543,
             diff_removed: 408,
+            scope: None,
             parent_conversation_id: None,
             subagent_origin: None,
             role_label: None,
@@ -2564,7 +3197,26 @@ fn embedded_subagent_conversation_id(parent_id: &str, tool_call_id: &str) -> Str
     format!("sub:{parent_id}:{tool_call_id}")
 }
 
+fn is_hosted_subagent_mcp_tool(title: &str) -> bool {
+    let tl = title.trim().to_ascii_lowercase();
+    let tail = tl
+        .rsplit([':', '/', '.'])
+        .next()
+        .unwrap_or(&tl)
+        .trim();
+    let tail = tail.strip_prefix("mcp__ewe_subagent__").unwrap_or(tail);
+    matches!(
+        tail,
+        "subagent_spawn" | "subagent_wait" | "subagent_message" | "subagent_cancel"
+    )
+}
+
 fn is_subagent_tool_call(kind: &str, title: &str, input_summary: Option<&str>) -> bool {
+    // A 类托管子代理编排 MCP 工具由 Sheepcote `AgentSessionChanged` / `subagent_linked` 建会话，
+    // 绝不能再走 B 类 `EmbeddedReadOnly` 路径制造重复卡片。
+    if is_hosted_subagent_mcp_tool(title) {
+        return false;
+    }
     if kind == "subagent" {
         return true;
     }
@@ -2580,9 +3232,148 @@ fn is_subagent_tool_call(kind: &str, title: &str, input_summary: Option<&str>) -
             {
                 return true;
             }
+            if tl == "agent" && (obj.contains_key("prompt") || obj.contains_key("description")) {
+                return true;
+            }
         }
     }
     false
+}
+
+/// 判断内生子代理工具输出是否表明子代理只是异步启动并在后台继续运行（例如 Pi `Agent` 默认 `run_in_background: true`）。
+fn is_background_subagent_output(output: Option<&str>) -> bool {
+    let Some(raw) = output.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("running in the background")
+        || lower.contains("started in the background")
+        || lower.contains("launched in the background")
+    {
+        return true;
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        let details_status = val
+            .pointer("/details/status")
+            .or_else(|| val.get("status"))
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase());
+        if matches!(details_status.as_deref(), Some("running" | "in_progress")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 从后台子代理启动输出中提取短 ID，例如：
+/// - `Agent "coordinator" (e9b0719b) is running in the background. ... Address it as "e9b0719b"`
+/// - `{"details": {"agentId": "dd570b2c", "status": "running"}}`
+fn extract_background_agent_id(output: Option<&str>) -> Option<String> {
+    let raw = output.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(val) = serde_json::from_str::<Value>(raw) {
+        if let Some(id) = val
+            .pointer("/details/agentId")
+            .or_else(|| val.pointer("/details/agent_id"))
+            .or_else(|| val.get("agentId"))
+            .or_else(|| val.get("agent_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(id.to_string());
+        }
+    }
+    if let Some(idx) = raw.find("Address it as \"") {
+        let rest = &raw[idx + "Address it as \"".len()..];
+        if let Some(end) = rest.find('"') {
+            let candidate = rest[..end].trim();
+            if !candidate.is_empty() && candidate.len() <= 64 {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    if let Some(bg_idx) = raw.to_ascii_lowercase().find("is running in the background") {
+        let prefix = raw[..bg_idx].trim_end();
+        if let Some(stripped) = prefix.strip_suffix(')')
+            && let Some(open_idx) = stripped.rfind('(')
+        {
+            let candidate = stripped[open_idx + 1..].trim();
+            if !candidate.is_empty()
+                && candidate.len() <= 64
+                && !candidate.chars().any(char::is_whitespace)
+            {
+                return Some(candidate.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 解析 Pi `ListAgents` 输出中的各后台子代理状态，例如：
+/// `coordinator (be2a3d16) · coordinator · stopped · 修复 Studio 侧栏切换`
+fn parse_list_agents_statuses(output: &str) -> Vec<(String, AgentTurnState)> {
+    let mut out = Vec::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(open) = line.find('(') else {
+            continue;
+        };
+        let Some(close_rel) = line[open + 1..].find(')') else {
+            continue;
+        };
+        let agent_id = line[open + 1..open + 1 + close_rel].trim();
+        if agent_id.is_empty() || agent_id.chars().any(char::is_whitespace) {
+            continue;
+        }
+        let rest = &line[open + 1 + close_rel + 1..];
+        let mut found_state = None;
+        for part in rest.split('·').map(str::trim) {
+            match part.to_ascii_lowercase().as_str() {
+                "running" | "in_progress" | "working" => {
+                    found_state = Some(AgentTurnState::Running);
+                    break;
+                }
+                "stopped" | "completed" | "done" | "finished" => {
+                    found_state = Some(AgentTurnState::Completed);
+                    break;
+                }
+                "failed" | "error" => {
+                    found_state = Some(AgentTurnState::Failed);
+                    break;
+                }
+                "cancelled" | "canceled" | "aborted" => {
+                    found_state = Some(AgentTurnState::Cancelled);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        if let Some(st) = found_state {
+            out.push((agent_id.to_string(), st));
+        }
+    }
+    out
+}
+
+fn extract_task_stop_agent_id(input_summary: Option<&str>, output: Option<&str>) -> Option<String> {
+    if let Some(raw) = input_summary.map(str::trim).filter(|s| !s.is_empty())
+        && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(raw)
+    {
+        for key in ["agent_id", "agentId", "id", "task_id", "taskId", "target"] {
+            if let Some(v) = obj
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(v.to_string());
+            }
+        }
+    }
+    extract_background_agent_id(output)
 }
 
 fn parse_subagent_input(
@@ -3082,7 +3873,7 @@ pub fn spawn_turn_stream_consumer(
                                     .and_then(Value::as_str)
                                     .unwrap_or("Tool call")
                                     .to_string();
-                                let status = normalize_tool_status(
+                                let mut status = normalize_tool_status(
                                     event
                                         .get("status")
                                         .and_then(Value::as_str)
@@ -3110,6 +3901,12 @@ pub fn spawn_turn_stream_consumer(
                                     && is_subagent_tool_call(&kind, &title, command.as_deref())
                                 {
                                     kind = "subagent".into();
+                                    let is_bg_launch =
+                                        is_background_subagent_output(output.as_deref());
+                                    if is_bg_launch && status == "done" {
+                                        // 后台子代理启动工具返回不等于任务完成：保持 running 避免侧栏提前标 done。
+                                        status = "running".into();
+                                    }
                                     if let Some(ref tc_id) = tool_id {
                                         let child_id = guard.ensure_embedded_subagent_conversation(
                                             &conversation_id,
@@ -3119,6 +3916,12 @@ pub fn spawn_turn_stream_consumer(
                                             command.as_deref(),
                                             Some(&status),
                                         );
+                                        if is_bg_launch {
+                                            guard.mark_embedded_subagent_background(
+                                                &child_id,
+                                                extract_background_agent_id(output.as_deref()),
+                                            );
+                                        }
                                         if let Some(ref out) = output {
                                             if !out.trim().is_empty()
                                                 && !scoped_text_seen.contains(tc_id)
@@ -3133,6 +3936,13 @@ pub fn spawn_turn_stream_consumer(
                                         }
                                         child_conversation_id = Some(child_id);
                                     }
+                                } else if scope_tc_id.is_none() && status == "done" {
+                                    let _ = guard.sync_embedded_background_subagents_from_tool(
+                                        &conversation_id,
+                                        &title,
+                                        command.as_deref(),
+                                        output.as_deref(),
+                                    );
                                 }
 
                                 guard.upsert_tool_step(
@@ -3727,6 +4537,7 @@ pub fn handle_hosted_domain_event(
                 Some(machine_id.as_str()),
                 Some(profile_id.as_str()),
             );
+            guard.save_to_disk();
             guard.sync_snapshot(&mut snapshots.lock().unwrap());
             drop(guard);
             on_changed();
@@ -3814,6 +4625,9 @@ pub fn handle_hosted_domain_event(
                             | AgentTurnState::Failed
                             | AgentTurnState::Cancelled
                     );
+                if term_catchup {
+                    guard.save_to_disk();
+                }
                 (target_conv, is_hosted, wake_perm, term_catchup)
             };
             on_changed();
@@ -3873,6 +4687,8 @@ pub struct AgentModule {
     active_streams: ActiveStreamMap,
     memory: Option<Arc<crate::memory::MemoryStore>>,
     on_changed: Arc<dyn Fn() + Send + Sync>,
+    /// 用户附件落盘根目录（默认 `<state_dir>/attachments`，测试可覆盖）。
+    attachments_root: Option<PathBuf>,
 }
 
 impl AgentModule {
@@ -3913,11 +4729,18 @@ impl AgentModule {
             active_streams,
             memory: None,
             on_changed,
+            attachments_root: None,
         }
     }
 
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryStore>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    /// 覆盖用户附件落盘根目录（默认 `<state_dir>/attachments`）。
+    pub fn with_attachments_root(mut self, root: PathBuf) -> Self {
+        self.attachments_root = Some(root);
         self
     }
 }
@@ -3982,9 +4805,13 @@ impl HostModule for AgentModule {
                     Box::pin(async move {
                         let conversation_id = payload["conversationId"].as_str();
                         let project_id = payload["projectId"].as_str().map(str::to_string);
+                        let scope = payload
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .and_then(SessionScope::parse);
                         let (state, lazy_target) = {
                             let mut guard = manager.lock().unwrap();
-                            guard.select_session(conversation_id, project_id);
+                            guard.select_session_with_scope(conversation_id, project_id, scope);
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             let active_id = guard.active_conversation_id().to_string();
                             // 点击未挂载的 A 类托管子会话时按需触发懒挂载。
@@ -4107,6 +4934,13 @@ impl HostModule for AgentModule {
                                 .map(str::to_string)
                         });
                         let concluded = payload.get("concluded").and_then(|v| v.as_bool());
+                        let scope = payload.get("scope").and_then(|v| {
+                            if v.is_null() {
+                                Some(None)
+                            } else {
+                                v.as_str().and_then(SessionScope::parse).map(Some)
+                            }
+                        });
 
                         let (conv, state) = {
                             let mut guard = manager.lock().unwrap();
@@ -4133,6 +4967,9 @@ impl HostModule for AgentModule {
                                     role_label,
                                     concluded,
                                 );
+                            }
+                            if let Some(s) = scope {
+                                conv = guard.set_session_scope(&conversation_id, s);
                             }
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             (conv, guard.active_state_json())
@@ -4174,10 +5011,14 @@ impl HostModule for AgentModule {
                             .into_iter()
                             .map(|p| (p.id, p.name))
                             .collect();
+                        let scope = payload
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .and_then(SessionScope::parse);
                         let items = manager
                             .lock()
                             .unwrap()
-                            .list_activity(&proj_map, filter, since_ms, limit);
+                            .list_activity(&proj_map, filter, since_ms, limit, scope);
                         Ok(json!({ "items": items }))
                     })
                 }),
@@ -4264,6 +5105,7 @@ impl HostModule for AgentModule {
             let active_streams = Arc::clone(&self.active_streams);
             let memory = self.memory.clone();
             let on_changed = Arc::clone(&self.on_changed);
+            let attachments_root = self.attachments_root.clone();
             reg.register_method(
                 method_name,
                 Arc::new(move |payload| {
@@ -4275,15 +5117,63 @@ impl HostModule for AgentModule {
                     let active_streams = Arc::clone(&active_streams);
                     let memory = memory.clone();
                     let on_changed = Arc::clone(&on_changed);
+                    let attachments_root = attachments_root.clone();
                     Box::pin(async move {
-                        let text = payload["text"]
+                        let mut text = payload["text"]
                             .as_str()
-                            .context("缺少 payload.text")?
-                            .trim()
+                            .map(str::trim)
+                            .unwrap_or("")
                             .to_string();
-                        if text.is_empty() {
+                        // 解析附件：文件型（data + name + mimeType）由宿主写盘到 attachments 目录；
+                        // 文本与图片必须有附件或正文之一，否则拒绝。
+                        let mut pending_attachments: Vec<IncomingAttachment> = Vec::new();
+                        if let Some(arr) = payload["attachments"].as_array() {
+                            for (idx, item) in arr.iter().enumerate() {
+                                let mime = item
+                                    .get("mimeType")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or("application/octet-stream")
+                                    .to_string();
+                                let name = item
+                                    .get("name")
+                                    .and_then(Value::as_str)
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(sanitize_attachment_name)
+                                    .unwrap_or_else(|| {
+                                        let ext = mime_ext(&mime);
+                                        format!("attachment-{idx}.{ext}")
+                                    });
+                                let data_b64 = item
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .context("附件缺少 data 字段")?;
+                                let data = decode_attachment_data(data_b64)
+                                    .context(format!("附件 {name} base64 解码失败"))?;
+                                if data.is_empty() {
+                                    bail!("附件 {name} 内容为空");
+                                }
+                                let size = data.len() as u64;
+                                if size > MAX_ATTACHMENT_BYTES {
+                                    bail!("附件 {name} 超过单文件上限（{size} > {MAX_ATTACHMENT_BYTES} 字节）");
+                                }
+                                pending_attachments.push(IncomingAttachment {
+                                    name,
+                                    mime,
+                                    data,
+                                    size,
+                                });
+                            }
+                        }
+                        if text.is_empty() && pending_attachments.is_empty() {
                             bail!("消息内容不能为空");
                         }
+                        if text.is_empty() {
+                            text.push_str(describe_attachments(&pending_attachments));
+                        }
+                        // 附件写盘：先解析会话（拿到稳定 id）再落盘到宿主 attachments 目录。
                         let delivery = payload["delivery"]
                             .as_str()
                             .map(str::trim)
@@ -4298,6 +5188,10 @@ impl HostModule for AgentModule {
                             .unwrap_or_else(|| {
                                 manager.lock().unwrap().active_conversation_id().to_string()
                             });
+                        let attachments_dir = attachments_root
+                            .unwrap_or_else(|| std::env::temp_dir().join("ewe-attachments"))
+                            .join(&conversation_id);
+                        let attachments = write_attachments(&attachments_dir, &pending_attachments)?;
                         if manager
                             .lock()
                             .unwrap()
@@ -4347,15 +5241,33 @@ impl HostModule for AgentModule {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let requested_scope = payload
+                            .get("scope")
+                            .and_then(|v| v.as_str())
+                            .and_then(SessionScope::parse);
 
                         let (mut turn_id, mut conv) = {
                             let mut guard = manager.lock().unwrap();
-                            let out = guard.record_user_turn_with_model(
+                            // 归属固化：仅当会话尚未有显式 `scope` 时写入，已有则不覆写。
+                            if guard.get(&conversation_id).is_none_or(|c| c.scope.is_none()) {
+                                let scope = requested_scope.unwrap_or_else(|| {
+                                    if guard.is_studio_session(&conversation_id)
+                                        || is_studio_bot_tag(bot_tag.as_deref())
+                                    {
+                                        SessionScope::Studio
+                                    } else {
+                                        SessionScope::Chat
+                                    }
+                                });
+                                guard.get_or_create(&conversation_id).scope = Some(scope);
+                            }
+                            let out = guard.record_user_turn_full(
                                 &conversation_id,
                                 project_id.clone(),
                                 bot_tag.clone(),
                                 model.clone(),
                                 text.clone(),
+                                attachments.clone(),
                             );
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             out
@@ -4432,23 +5344,15 @@ impl HostModule for AgentModule {
                                 }));
                             };
 
-                            // 2) 解析当前 Bot 的禁用工具策略与所需的后端访问级别（只读协调者强制 read_only）
-                            let disallowed = bot
-                                .as_ref()
-                                .map(bot_disallowed_tools)
-                                .unwrap_or_default();
-                            let desired_access = if requires_read_only_access(&disallowed) {
-                                "read_only"
-                            } else {
-                                "workspace"
-                            };
-                            {
-                                let mut guard = manager.lock().unwrap();
-                                guard.set_disallowed_tools(&conversation_id, disallowed.clone());
-                            }
+                            // 2) 解析当前 Bot 的禁用工具策略与所需的后端访问级别：
+                            //    - 只读编排者（如 depth=0 `@ewe` / depth=1 `@coordinator`）解耦 session_access="workspace"
+                            //      与 turn_access="read_only"：既满足 Sheepcote 子会话链校验（允许派发 workspace 执行者），
+                            //      又在自身每次 turn_start / turn_steer 经 Worker Layer 1 沙箱硬禁写；
+                            //    - 不可编排的普通只读 Bot 仍保持 session_access 与 turn_access 均为 "read_only"。
                             let (
                                 current_access,
                                 current_mcp_handle,
+                                current_subagent_mcp,
                                 desired_mcp_spec,
                                 desired_mcp_handle,
                                 dev_prompt_section,
@@ -4459,23 +5363,40 @@ impl HostModule for AgentModule {
                                 (
                                     guard.session_access(&conversation_id).map(str::to_string),
                                     guard.session_mcp_handle(&conversation_id).cloned(),
+                                    guard
+                                        .session_subagent_mcp_entry(&conversation_id)
+                                        .cloned(),
                                     dev_ctx.and_then(DevSessionPromptContext::mcp_server_spec),
                                     dev_ctx.and_then(|c| c.handle_path.clone()),
                                     dev_ctx.map(DevSessionPromptContext::format_prompt_section),
                                     guard.conversation_depth(&conversation_id),
                                 )
                             };
+                            let (
+                                disallowed,
+                                desired_turn_access,
+                                desired_session_access,
+                                bot_allows_spawn,
+                            ) = compute_bot_access_policy(bot.as_ref(), conv_depth);
+                            {
+                                let mut guard = manager.lock().unwrap();
+                                if let Some(ref b) = bot {
+                                    guard.cache_bot_policy(b);
+                                }
+                                guard.set_disallowed_tools(&conversation_id, disallowed.clone());
+                            }
 
-                            // 向根会话（depth=0）或显式声明允许编排的协调者子会话（depth=1，如 `@coordinator`）
-                            // 注入受控子代理编排 MCP；叶子子会话（depth >= 2 或普通子角色）绝不注入，防递归派发。
-                            let bot_allows_spawn = bot
-                                .as_ref()
-                                .is_some_and(crate::bot::bot_can_spawn_subagents);
-                            let allow_subagent_mcp = conv_depth == 0
+                            // 向根会话（depth=0，排除显式禁写的非编排只读 Bot）或显式声明允许编排的协调者子会话
+                            // （depth=1，如 `@coordinator`）注入受控子代理编排 MCP；叶子子会话绝不注入，防递归派发。
+                            let readonly_non_orchestrator = bot.is_some()
+                                && desired_turn_access == "read_only"
+                                && !bot_allows_spawn;
+                            let allow_subagent_mcp = (conv_depth == 0
+                                && !readonly_non_orchestrator)
                                 || (conv_depth < MAX_SUBAGENT_DEPTH && bot_allows_spawn);
                             let subagent_ctx_info = if allow_subagent_mcp {
-                                let child_max_access = if conv_depth == 0
-                                    && desired_access == "read_only"
+                                let child_max_access = if conv_depth < MAX_SUBAGENT_DEPTH
+                                    && desired_turn_access == "read_only"
                                     && bot_allows_spawn
                                 {
                                     Some("workspace".to_string())
@@ -4516,7 +5437,7 @@ impl HostModule for AgentModule {
                                         parent_turn_id: Some(turn_id.clone()),
                                         default_profile_id: Some(profile_id.clone()),
                                         default_cwd: target_cwd.clone(),
-                                        access: Some(desired_access.to_string()),
+                                        access: Some(desired_turn_access.to_string()),
                                         depth: conv_depth,
                                         max_depth: MAX_SUBAGENT_DEPTH,
                                         child_max_access,
@@ -4545,17 +5466,32 @@ impl HostModule for AgentModule {
                                 None
                             };
 
-                            // 若尚未绑定后端 session，或 profile / cwd / machine / access / mcp 句柄发生变化，调用 agent.session_open
+                            let desired_subagent_mcp =
+                                subagent_ctx_info.as_ref().map(|(p, _)| p.clone());
+
+                            let is_hosted_child =
+                                matches!(conv.subagent_origin, Some(SubagentOrigin::Hosted { .. }));
+                            let subagent_mcp_changed = match current_subagent_mcp.as_ref() {
+                                Some(bound) => bound != &desired_subagent_mcp,
+                                // 托管编排者子会话（如 `@coordinator`）在 `subagent_mcp::handle_spawn` 建会话时
+                                // 已注入 `ewe-subagent` MCP；由宿主续发且仍需该 MCP 时复用现有后端 session，
+                                // 避免丢弃审批确认前的上下文。
+                                None if is_hosted_child && desired_subagent_mcp.is_some() => false,
+                                None => true,
+                            };
+
+                            // 若尚未绑定后端 session，或 profile / cwd / machine / access / DevTools MCP / subagent MCP 发生变化，调用 agent.session_open
                             let need_open = conv.backend_session_id.is_none()
                                 || conv.profile_id.as_deref() != Some(profile_id.as_str())
                                 || (target_cwd.is_some() && conv.cwd != target_cwd)
                                 || (target_machine.is_some() && conv.machine_id != target_machine)
-                                || current_access.as_deref() != Some(desired_access)
-                                || current_mcp_handle != desired_mcp_handle;
+                                || current_access.as_deref() != Some(desired_session_access)
+                                || current_mcp_handle != desired_mcp_handle
+                                || subagent_mcp_changed;
                             let backend_session_id = if need_open {
                                 let mut open_params = json!({
                                     "profile_id": profile_id,
-                                    "access": desired_access,
+                                    "access": desired_session_access,
                                 });
                                 if let Some(ref m) = discovered_machine {
                                     open_params["machine"] = json!(m);
@@ -4582,16 +5518,23 @@ impl HostModule for AgentModule {
                                 } else {
                                     false
                                 };
-                                let open_res = match br.rpc("agent.session_open", open_params_with_mcp).await {
-                                    Ok(val) => Ok(val),
+                                let (open_res, mcp_fallback_err) = match br
+                                    .rpc("agent.session_open", open_params_with_mcp)
+                                    .await
+                                {
+                                    Ok(val) => (Ok(val), None),
                                     Err(err) if attached_mcp => {
-                                        // 向后兼容尚未支持 session_open.mcp_servers 的旧版 Sheepcote Worker
+                                        // 向后兼容尚未支持 session_open.mcp_servers 或未配置 R6 白名单的 Sheepcote Worker
+                                        let reason = err.to_string();
                                         log::warn!(
-                                            "[agent] agent.session_open 附带 mcp_servers 失败，降级为无 MCP 注入重试: {err}"
+                                            "[agent] agent.session_open 附带 mcp_servers 失败，降级为无 MCP 注入重试: {reason}"
                                         );
-                                        br.rpc("agent.session_open", open_params).await
+                                        (
+                                            br.rpc("agent.session_open", open_params).await,
+                                            Some(reason),
+                                        )
                                     }
-                                    Err(err) => Err(err),
+                                    Err(err) => (Err(err), None),
                                 };
                                 match open_res {
                                     Ok(sess_val) => {
@@ -4629,11 +5572,28 @@ impl HostModule for AgentModule {
                                             Some(profile_id.clone()),
                                             target_cwd.clone(),
                                         );
-                                        guard.set_session_access(&conversation_id, desired_access);
+                                        guard.set_session_access(
+                                            &conversation_id,
+                                            desired_session_access,
+                                        );
                                         guard.set_session_mcp_handle(
                                             &conversation_id,
                                             desired_mcp_handle.clone(),
                                         );
+                                        guard.set_session_subagent_mcp(
+                                            &conversation_id,
+                                            desired_subagent_mcp.clone(),
+                                        );
+                                        if let Some(ref reason) = mcp_fallback_err {
+                                            guard.push_system_notice(
+                                                &conversation_id,
+                                                Some(&turn_id),
+                                                SystemNoticeLevel::Warning,
+                                                &format!(
+                                                    "会话动态 MCP（ewe-subagent / ewe-devtools）注入失败，已降级为无 MCP 会话（若刚升级 ewe，请重启嵌入式 Worker 或检查 worker.toml 的 allowed_session_mcp_names）: {reason}"
+                                                ),
+                                            );
+                                        }
                                         guard.sync_snapshot(&mut snapshots.lock().unwrap());
                                         conv = guard
                                             .get(&conversation_id)
@@ -4715,6 +5675,17 @@ impl HostModule for AgentModule {
                             }
                             prompt_sections.push(text.clone());
                             let prompt_text = prompt_sections.join("\n\n");
+                            // 附件走 LocalFile 块（harness 按能力转 ACP image block 或路径文本）。
+                            let mut prompt_blocks: Vec<Value> = Vec::with_capacity(attachments.len() + 1);
+                            for att in &attachments {
+                                prompt_blocks.push(json!({
+                                    "type": "local_file",
+                                    "path": att.path,
+                                    "mime_type": att.mime_type,
+                                    "name": att.name,
+                                }));
+                            }
+                            prompt_blocks.push(json!({ "type": "text", "text": prompt_text }));
                             let approval_mode = if conv.permission_mode == "auto" {
                                 "policy"
                             } else {
@@ -4722,8 +5693,8 @@ impl HostModule for AgentModule {
                             };
                             let mut start_params = json!({
                                 "session_id": backend_session_id,
-                                "prompt": [{ "type": "text", "text": prompt_text }],
-                                "access": desired_access,
+                                "prompt": prompt_blocks,
+                                "access": desired_turn_access,
                                 "approval_mode": approval_mode,
                             });
                             if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
@@ -4984,6 +5955,7 @@ impl HostModule for AgentModule {
                                         Some(SubagentOrigin::EmbeddedReadOnly {
                                             parent_turn_id,
                                             parent_tool_call_id,
+                                            ..
                                         }),
                                     ) => Some((
                                         pid.clone(),
@@ -5209,9 +6181,49 @@ fn bot_disallowed_tools(bot: &crate::bot::Bot) -> Vec<String> {
 }
 
 fn requires_read_only_access(disallowed: &[String]) -> bool {
-    disallowed
-        .iter()
-        .any(|t| matches!(t.as_str(), "write" | "edit"))
+    disallowed.iter().any(|t| {
+        let norm = t.trim();
+        norm.eq_ignore_ascii_case("write") || norm.eq_ignore_ascii_case("edit")
+    })
+}
+
+/// 根据已解析的禁用工具列表、是否允许编排子代理与会话嵌套深度统一计算：
+/// `(disallowed_tools, desired_turn_access, desired_session_access, bot_allows_spawn)`。
+/// 仅对允许编排子代理的只读 Bot（`depth < MAX_SUBAGENT_DEPTH`）将 `session_access` 解耦为 `"workspace"`，
+/// 其自身回合 `turn_access` 仍严格为 `"read_only"`；非编排只读 Bot 的 session 与 turn 均为 `"read_only"`。
+fn compute_bot_access_policy_from_parts(
+    disallowed: Vec<String>,
+    bot_allows_spawn: bool,
+    conv_depth: u8,
+) -> (Vec<String>, &'static str, &'static str, bool) {
+    let desired_turn_access = if requires_read_only_access(&disallowed) {
+        "read_only"
+    } else {
+        "workspace"
+    };
+    let desired_session_access = if desired_turn_access == "read_only"
+        && bot_allows_spawn
+        && conv_depth < MAX_SUBAGENT_DEPTH
+    {
+        "workspace"
+    } else {
+        desired_turn_access
+    };
+    (
+        disallowed,
+        desired_turn_access,
+        desired_session_access,
+        bot_allows_spawn,
+    )
+}
+
+fn compute_bot_access_policy(
+    bot: Option<&crate::bot::Bot>,
+    conv_depth: u8,
+) -> (Vec<String>, &'static str, &'static str, bool) {
+    let disallowed = bot.map(bot_disallowed_tools).unwrap_or_default();
+    let bot_allows_spawn = bot.is_some_and(crate::bot::bot_can_spawn_subagents);
+    compute_bot_access_policy_from_parts(disallowed, bot_allows_spawn, conv_depth)
 }
 
 fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, title: &str) -> bool {
@@ -6531,6 +7543,7 @@ mod tests {
     #[tokio::test]
     async fn readonly_bot_enforces_read_only_access_and_denies_write_permission() {
         struct PolicyBridge {
+            runtime_dir: PathBuf,
             calls: Arc<Mutex<Vec<(String, Value)>>>,
             decisions: Arc<Mutex<Vec<TurnControlDecision>>>,
         }
@@ -6543,6 +7556,9 @@ mod tests {
             }
             fn endpoint(&self) -> String {
                 "local".into()
+            }
+            fn local_runtime_dir(&self) -> Option<PathBuf> {
+                Some(self.runtime_dir.clone())
             }
             fn rpc(
                 &self,
@@ -6625,9 +7641,29 @@ mod tests {
         let manager = Arc::new(Mutex::new(AgentManager::new()));
         let bots = Arc::new(Mutex::new(BotStore::new()));
         bots.lock().unwrap().load_builtin_ewe().unwrap();
+        bots.lock().unwrap().upsert(crate::bot::Bot {
+            id: "bot-auditor".into(),
+            tag: "auditor".into(),
+            name: "Auditor".into(),
+            description: "Non-orchestrating read-only bot".into(),
+            system_prompt: "Audit only".into(),
+            model: None,
+            tools: vec![],
+            metadata: json!({
+                "disallowedTools": ["write", "edit"],
+                "canSpawnSubagents": false,
+            }),
+        });
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ewe-policy-bridge-{}-{}",
+            std::process::id(),
+            next_update_seq()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let decisions = Arc::new(Mutex::new(Vec::new()));
         let bridge: Arc<dyn Bridge> = Arc::new(PolicyBridge {
+            runtime_dir: tmp_dir.clone(),
             calls: Arc::clone(&calls),
             decisions: Arc::clone(&decisions),
         });
@@ -6643,6 +7679,9 @@ mod tests {
         let mut registry = HostRegistry::new();
         registry.register_module(&module);
 
+        // 1) Read-only orchestrator (@ewe at depth=0): session_open uses "workspace" so it can
+        //    spawn workspace children without Sheepcote -32003, while turn_start strictly enforces
+        //    "read_only" AND disallowed_tools still auto-denies edit permissions.
         registry
             .call(
                 host_methods::AGENT_SEND,
@@ -6666,8 +7705,15 @@ mod tests {
             .unwrap()
             .1
             .clone();
-        assert_eq!(open["access"], "read_only");
+        assert_eq!(open["access"], "workspace");
         assert_eq!(start["access"], "read_only");
+        assert!(
+            open["mcp_servers"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["name"] == "ewe-subagent")),
+            "read-only orchestrator @ewe should receive ewe-subagent MCP"
+        );
+        drop(calls_guard);
 
         let decs = decisions.lock().unwrap();
         assert!(matches!(
@@ -6678,11 +7724,46 @@ mod tests {
                 ..
             }) if request_id == "req-edit-1"
         ));
+        drop(decs);
         let conv = manager.lock().unwrap().get("conv-ewe").unwrap();
         assert!(conv.pending_permissions.is_empty());
         assert!(conv.messages.iter().any(|m| {
             m.role == MessageRole::System && m.content.contains("自动拒绝权限请求")
         }));
+
+        // 2) Non-orchestrating read-only bot (@auditor, canSpawnSubagents=false) keeps BOTH
+        //    session_open and turn_start at "read_only".
+        calls.lock().unwrap().clear();
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "conv-auditor", "botTag": "auditor", "text": "inspect" }),
+            )
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+        let calls_guard = calls.lock().unwrap();
+        let audit_open = calls_guard
+            .iter()
+            .find(|(m, _)| m == "agent.session_open")
+            .unwrap()
+            .1
+            .clone();
+        let audit_start = calls_guard
+            .iter()
+            .find(|(m, _)| m == "agent.turn_start")
+            .unwrap()
+            .1
+            .clone();
+        assert_eq!(audit_open["access"], "read_only");
+        assert_eq!(audit_start["access"], "read_only");
+        assert!(
+            audit_open.get("mcp_servers").is_none(),
+            "non-orchestrating read-only bot @auditor must not receive ewe-subagent MCP"
+        );
+        drop(calls_guard);
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -6699,21 +7780,60 @@ mod tests {
         let mut mgr = AgentManager::load_or_new(&path);
         mgr.record_user_turn("c-ro", None, Some("ewe".into()), "evaluate".into());
         mgr.mark_history_incomplete("c-ro", true);
+        mgr.ensure_hosted_subagent_conversation(
+            "c-ro",
+            "c-coord",
+            Some("turn-coord"),
+            None,
+            Some("@coordinator · Task"),
+            None,
+            None,
+        );
+        mgr.ensure_hosted_subagent_conversation(
+            "c-coord",
+            "c-exp",
+            Some("turn-exp"),
+            None,
+            Some("Explorer"),
+            None,
+            None,
+        );
+        mgr.record_user_turn("c-audit", None, Some("auditor".into()), "audit".into());
+        mgr.save_to_disk();
 
         let mut restored = AgentManager::load_or_new(&path);
         assert!(restored.get("c-ro").unwrap().history_incomplete);
         assert!(restored.disallowed_tools("c-ro").is_empty());
+        assert!(restored.disallowed_tools("c-coord").is_empty());
+        assert!(restored.disallowed_tools("c-audit").is_empty());
 
         let mut bots = BotStore::new();
         bots.load_builtin_ewe().unwrap();
+        bots.load_builtin_coordinator().unwrap();
+        bots.upsert(crate::bot::Bot {
+            id: "bot-auditor".into(),
+            tag: "auditor".into(),
+            name: "Auditor".into(),
+            description: "Non-orchestrating read-only bot".into(),
+            system_prompt: "Audit only".into(),
+            model: None,
+            tools: vec![],
+            metadata: json!({
+                "disallowedTools": ["write", "edit"],
+                "canSpawnSubagents": false,
+            }),
+        });
         restored.sync_bot_policies(&bots);
+        assert_eq!(restored.disallowed_tools("c-ro"), &["write", "edit"]);
+        assert_eq!(restored.session_access("c-ro"), Some("workspace"));
+        assert_eq!(restored.disallowed_tools("c-coord"), &["write", "edit"]);
+        assert_eq!(restored.session_access("c-coord"), Some("workspace"));
+        assert_eq!(restored.disallowed_tools("c-audit"), &["write", "edit"]);
+        assert_eq!(restored.session_access("c-audit"), Some("read_only"));
         assert!(
-            restored
-                .disallowed_tools("c-ro")
-                .iter()
-                .any(|t| t == "write")
+            restored.session_access("c-exp").is_none(),
+            "untagged hosted leaf subagent must not have session_access overwritten to workspace"
         );
-        assert_eq!(restored.session_access("c-ro"), Some("read_only"));
 
         let ctx = DevSessionPromptContext {
             instance_id: "01ARZ3NDEKTSV4RRFFQ69G5FAV".into(),
@@ -7676,6 +8796,7 @@ mod tests {
         struct LocalDirBridge {
             runtime_dir: PathBuf,
             open_calls: Arc<Mutex<Vec<Value>>>,
+            start_calls: Arc<Mutex<Vec<Value>>>,
             events_tx: tokio::sync::broadcast::Sender<crate::bridge::DomainEvent>,
         }
         impl Bridge for LocalDirBridge {
@@ -7696,6 +8817,8 @@ mod tests {
                 let m = method.to_string();
                 if m == "agent.session_open" {
                     self.open_calls.lock().unwrap().push(params);
+                } else if m == "agent.turn_start" {
+                    self.start_calls.lock().unwrap().push(params);
                 }
                 Box::pin(async move {
                     match m.as_str() {
@@ -7752,10 +8875,12 @@ mod tests {
         ));
         std::fs::create_dir_all(&tmp_dir).unwrap();
         let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let start_calls = Arc::new(Mutex::new(Vec::new()));
         let (events_tx, _) = tokio::sync::broadcast::channel(8);
         let bridge: Arc<dyn Bridge> = Arc::new(LocalDirBridge {
             runtime_dir: tmp_dir.clone(),
             open_calls: Arc::clone(&open_calls),
+            start_calls: Arc::clone(&start_calls),
             events_tx,
         });
 
@@ -7794,7 +8919,11 @@ mod tests {
             .unwrap();
 
         let calls = open_calls.lock().unwrap().clone();
+        let starts = start_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 1);
+        assert_eq!(starts.len(), 1);
+        assert_eq!(calls[0]["access"], "workspace");
+        assert_eq!(starts[0]["access"], "read_only");
         let mcp_servers = calls[0]["mcp_servers"].as_array().expect("mcp_servers injected");
         let subagent_spec = mcp_servers
             .iter()
@@ -7821,7 +8950,8 @@ mod tests {
             .find(|b| b.tag == "coordinator")
             .expect("coordinator preset exposed to @ewe");
         assert!(coord_preset.can_spawn_subagents);
-        assert!(coord_preset.allow_workspace_access);
+        assert!(!coord_preset.allow_workspace_access);
+        assert_eq!(coord_preset.disallowed_tools, vec!["write", "edit"]);
         assert!(
             !saved.allowed_bots.iter().any(|b| b.tag == "ewe"),
             "@ewe must never be self-spawnable"
@@ -7862,7 +8992,9 @@ mod tests {
         );
 
         // 3) Coordinator child (depth=1) spawned by @ewe parses bot tag/title, appears in sessions(),
-        //    and receives ewe-subagent MCP at depth=1 (with empty allowed_bots); its leaf child (depth=2) does NOT.
+        //    opens session at workspace while executing its own turn in read_only, and receives
+        //    ewe-subagent MCP at depth=1 (access=read_only, child_max_access=workspace, empty allowed_bots);
+        //    its leaf child (depth=2) does NOT receive ewe-subagent MCP.
         {
             let mut guard = manager.lock().unwrap();
             let coord_id = guard.ensure_hosted_subagent_conversation(
@@ -7901,7 +9033,11 @@ mod tests {
             .await
             .unwrap();
         let calls = open_calls.lock().unwrap().clone();
+        let starts = start_calls.lock().unwrap().clone();
         assert_eq!(calls.len(), 3);
+        assert_eq!(starts.len(), 3);
+        assert_eq!(calls[2]["access"], "workspace");
+        assert_eq!(starts[2]["access"], "read_only");
         let coord_mcp = calls[2]["mcp_servers"]
             .as_array()
             .expect("coordinator child gets ewe-subagent MCP");
@@ -7917,7 +9053,8 @@ mod tests {
         let coord_saved: SubagentMcpContext =
             serde_json::from_str(&std::fs::read_to_string(&coord_ctx_path).unwrap()).unwrap();
         assert_eq!(coord_saved.depth, 1);
-        assert_eq!(coord_saved.access.as_deref(), Some("workspace"));
+        assert_eq!(coord_saved.access.as_deref(), Some("read_only"));
+        assert_eq!(coord_saved.child_max_access.as_deref(), Some("workspace"));
         assert!(coord_saved.allowed_bots.is_empty());
 
         // Leaf grandchild (depth=2) under coordinator must NEVER receive ewe-subagent MCP
@@ -7965,4 +9102,1039 @@ mod tests {
         assert!(manager.lock().unwrap().get("sess_leaf_dev").is_none());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
+
+    #[tokio::test]
+    async fn need_open_reopens_when_subagent_mcp_changes_and_warns_on_fallback() {
+        struct ToggleMcpBridge {
+            runtime_dir: PathBuf,
+            reject_mcp: Arc<std::sync::atomic::AtomicBool>,
+            open_calls: Arc<Mutex<Vec<Value>>>,
+            events_tx: tokio::sync::broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+
+        impl Bridge for ToggleMcpBridge {
+            fn name(&self) -> &'static str {
+                "toggle-mcp"
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn local_runtime_dir(&self) -> Option<PathBuf> {
+                Some(self.runtime_dir.clone())
+            }
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                let has_mcp = params.get("mcp_servers").is_some();
+                if m == "agent.session_open" {
+                    self.open_calls.lock().unwrap().push(params);
+                }
+                let call_idx = self.open_calls.lock().unwrap().len();
+                let reject = self.reject_mcp.load(std::sync::atomic::Ordering::Relaxed);
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "machine_id": "m_local",
+                            "items": [{ "profile_id": "pi", "available": true, "auth_status": "ready" }]
+                        })),
+                        "agent.session_open" => {
+                            if has_mcp && reject {
+                                bail!("Forbidden: session-scoped MCP `ewe-subagent` is not declared in worker profile `pi` allowed_session_mcp_names");
+                            }
+                            Ok(json!({
+                                "session_id": format!("as_{call_idx}"),
+                                "machine_id": "m_local"
+                            }))
+                        }
+                        "agent.turn_start" => Ok(json!({ "turn_id": "turn_1" })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _: &str,
+                _: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ewe-subagent-reopen-test-{}",
+            next_update_seq()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let reject_mcp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _) = tokio::sync::broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(ToggleMcpBridge {
+            runtime_dir: tmp_dir.clone(),
+            reject_mcp: Arc::clone(&reject_mcp),
+            open_calls: Arc::clone(&open_calls),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let mut registry = HostRegistry::new();
+        AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(Arc::clone(&bridge)),
+            Arc::clone(&active_streams),
+            Arc::clone(&on_changed),
+        )
+        .register(&mut registry);
+
+        // 1) Pre-bound session that was previously opened WITHOUT subagent MCP (`Some(None)`)
+        //    must trigger `need_open = true` once `ewe-subagent` MCP is desired.
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.set_backend_binding(
+                "conv-prebound",
+                "as_old".into(),
+                Some("m_local".into()),
+                Some("pi".into()),
+                None,
+            );
+            guard.set_session_access("conv-prebound", "workspace");
+            guard.set_session_mcp_handle("conv-prebound", None);
+            guard.set_session_subagent_mcp("conv-prebound", None);
+        }
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "conv-prebound",
+                    "botTag": "@ewe",
+                    "text": "Check subagent MCP reopen"
+                }),
+            )
+            .await
+            .unwrap();
+        {
+            let calls = open_calls.lock().unwrap();
+            assert_eq!(
+                calls.len(),
+                1,
+                "changing subagent MCP from None -> Some must trigger agent.session_open"
+            );
+            assert!(calls[0].get("mcp_servers").is_some());
+        }
+
+        // 2) When worker rejects mcp_servers, fallback succeeds AND records a visible Warning notice
+        reject_mcp.store(true, std::sync::atomic::Ordering::Relaxed);
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "conv-fallback",
+                    "botTag": "@ewe",
+                    "text": "Test fallback warning"
+                }),
+            )
+            .await
+            .unwrap();
+        {
+            let calls = open_calls.lock().unwrap();
+            // 1 from conv-prebound + 2 from conv-fallback (with MCP rejected, then fallback without MCP)
+            assert_eq!(calls.len(), 3);
+            assert!(calls[1].get("mcp_servers").is_some());
+            assert!(calls[2].get("mcp_servers").is_none());
+        }
+        let conv = manager.lock().unwrap().get("conv-fallback").unwrap();
+        assert!(
+            conv.messages.iter().any(|m| {
+                m.role == MessageRole::System
+                    && m.level == Some(SystemNoticeLevel::Warning)
+                    && m.content.contains("allowed_session_mcp_names")
+            }),
+            "MCP fallback must emit a visible warning notice instead of degrading silently"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn background_embedded_subagent_stays_running_and_syncs_from_list_agents() {
+        let mut mgr = AgentManager::new();
+        let (ptid, _) = mgr.record_user_turn("session-2", None, Some("ewe".into()), "fix bug".into());
+
+        // 1) Launch a background Pi Agent tool call that returns immediately with "running in the background"
+        let bg_output = "Agent \"coordinator\" (e9b0719b) is running in the background. Its result arrives as a message when it finishes; do not poll or guess it, and do not launch a replacement for it. Address it as \"e9b0719b\" in SendMessage or TaskStop.";
+        assert!(is_background_subagent_output(Some(bg_output)));
+        assert_eq!(
+            extract_background_agent_id(Some(bg_output)).as_deref(),
+            Some("e9b0719b")
+        );
+
+        let bg_child_id = mgr.ensure_embedded_subagent_conversation(
+            "session-2",
+            &ptid,
+            "tc_bg_1",
+            "Agent",
+            Some(r#"{"description":"排查 IN FLIGHT 状态","subagent_type":"coordinator","prompt":"check"}"#),
+            Some("running"),
+        );
+        mgr.mark_embedded_subagent_background(&bg_child_id, Some("e9b0719b".into()));
+        mgr.replace_assistant_text(&bg_child_id, &format!("{ptid}:tc_bg_1"), bg_output);
+        mgr.upsert_tool_step(
+            "session-2",
+            &ptid,
+            ToolStep {
+                id: Some("tc_bg_1".into()),
+                kind: "subagent".into(),
+                label: "Agent".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_child_id.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Also create a synchronous embedded subagent in the same turn (no messages yet)
+        let sync_child_id = mgr.ensure_embedded_subagent_conversation(
+            "session-2",
+            &ptid,
+            "tc_sync_1",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        // Even with empty messages, EmbeddedReadOnly child must appear in sessions()
+        assert!(
+            mgr.sessions().iter().any(|s| s.id == sync_child_id),
+            "newly spawned embedded subagent with empty messages must appear in sessions()"
+        );
+
+        // 2) Parent turn ends: synchronous child converges to Completed, background child stays Running
+        mgr.converge_embedded_subagents("session-2", &ptid, AgentTurnState::Completed);
+        assert_eq!(
+            mgr.get(&sync_child_id).unwrap().turn_state,
+            Some(AgentTurnState::Completed)
+        );
+        assert_eq!(
+            mgr.get(&bg_child_id).unwrap().turn_state,
+            Some(AgentTurnState::Running),
+            "background embedded subagent must NOT be prematurely marked Completed on parent turn end"
+        );
+
+        // 3) ListAgents reports `e9b0719b` still running -> remains Running
+        let changed = mgr.sync_embedded_background_subagents_from_tool(
+            "session-2",
+            "ListAgents",
+            Some("{}"),
+            Some("coordinator (e9b0719b) · coordinator · running · 排查 IN FLIGHT 状态"),
+        );
+        assert!(!changed);
+        assert_eq!(
+            mgr.get(&bg_child_id).unwrap().turn_state,
+            Some(AgentTurnState::Running)
+        );
+
+        // 4) ListAgents later reports `e9b0719b` stopped -> transitions to Completed and updates parent step
+        let changed = mgr.sync_embedded_background_subagents_from_tool(
+            "session-2",
+            "ListAgents",
+            Some("{}"),
+            Some("coordinator (e9b0719b) · coordinator · stopped · 排查 IN FLIGHT 状态"),
+        );
+        assert!(changed);
+        assert_eq!(
+            mgr.get(&bg_child_id).unwrap().turn_state,
+            Some(AgentTurnState::Completed)
+        );
+        let parent = mgr.get("session-2").unwrap();
+        let bg_step = parent
+            .messages
+            .iter()
+            .flat_map(|m| &m.steps)
+            .find(|s| s.id.as_deref() == Some("tc_bg_1"))
+            .unwrap();
+        assert_eq!(bg_step.status, "done");
+
+        // 5) TaskStop marks a running background subagent as Cancelled
+        let bg2_id = mgr.ensure_embedded_subagent_conversation(
+            "session-2",
+            &ptid,
+            "tc_bg_2",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        mgr.mark_embedded_subagent_background(&bg2_id, Some("deadbeef".into()));
+        let stopped = mgr.sync_embedded_background_subagents_from_tool(
+            "session-2",
+            "TaskStop",
+            Some(r#"{"agent_id":"deadbeef"}"#),
+            Some("Stopped"),
+        );
+        assert!(stopped);
+        assert_eq!(
+            mgr.get(&bg2_id).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+    }
+
+    #[test]
+    fn hosted_subagent_mcp_tools_do_not_trigger_embedded_subagent_classification() {
+        assert!(!is_subagent_tool_call("other", "subagent_spawn", None));
+        assert!(!is_subagent_tool_call("subagent", "subagent_spawn", None));
+        assert!(!is_subagent_tool_call("other", "subagent_wait", None));
+        assert!(!is_subagent_tool_call("other", "subagent_message", None));
+        assert!(!is_subagent_tool_call("other", "subagent_cancel", None));
+        assert!(!is_subagent_tool_call(
+            "other",
+            "mcp__ewe_subagent__subagent_spawn",
+            None
+        ));
+        assert!(!is_subagent_tool_call(
+            "other",
+            "ewe-subagent:subagent_spawn",
+            None
+        ));
+
+        // Legitimate embedded subagent calls remain recognized
+        assert!(is_subagent_tool_call("subagent", "Run task", None));
+        assert!(is_subagent_tool_call(
+            "other",
+            "Agent",
+            Some(r#"{"subagent_type":"coordinator","prompt":"hi"}"#)
+        ));
+        assert!(is_subagent_tool_call("other", "Agent", Some(r#"{"description":"explore","prompt":"hi"}"#)));
+    }
+
+    #[test]
+    fn base64_decode_handles_standard_padded_and_whitespace_input() {
+        assert_eq!(base64_decode("aGVsbG8="), Some(b"hello".to_vec()));
+        assert_eq!(base64_decode("aGVs bG8=\n"), Some(b"hello".to_vec()));
+        // Missing padding tolerated
+        assert_eq!(base64_decode("aGVsbG8"), Some(b"hello".to_vec()));
+        // data URL form
+        assert_eq!(
+            decode_attachment_data("data:image/png;base64,aGVsbG8="),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(base64_decode("!!!!"), None);
+        assert_eq!(base64_decode("a"), None);
+    }
+
+    #[test]
+    fn sanitize_attachment_name_blocks_traversal_and_weird_chars() {
+        let out = sanitize_attachment_name("../../etc/passwd");
+        assert!(!out.contains(".."), "不得包含 .. 路径逃逸: {out}");
+        assert!(!out.contains('/'), "不得包含路径分隔符: {out}");
+        assert_eq!(sanitize_attachment_name("  .. "), "attachment");
+        assert_eq!(sanitize_attachment_name("屏幕截图 2025.png"), "屏幕截图 2025.png");
+    }
+
+    #[test]
+    fn write_attachments_persists_files_and_returns_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-att-test-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let incoming = vec![IncomingAttachment {
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+            data: b"pngbytes".to_vec(),
+            size: 8,
+        }];
+        let meta = write_attachments(&dir, &incoming).unwrap();
+        assert_eq!(meta.len(), 1);
+        assert!(meta[0].path.ends_with("shot.png"));
+        assert_eq!(meta[0].mime_type.as_deref(), Some("image/png"));
+        let bytes = std::fs::read(&meta[0].path).unwrap();
+        assert_eq!(bytes, b"pngbytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_send_records_attachments_and_builds_local_file_prompt_blocks() {
+        use crate::bridge::{
+            BoxFuture, Bridge, BridgeStream, BridgeStreamOutgoing, DomainEvent, TurnControlDecision,
+        };
+        use tokio::sync::{broadcast, mpsc};
+
+        struct CaptureBridge {
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+            events_tx: broadcast::Sender<DomainEvent>,
+        }
+
+        impl Bridge for CaptureBridge {
+            fn name(&self) -> &'static str {
+                "capture"
+            }
+            fn endpoint(&self) -> String {
+                "local://m_cap".into()
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                self.calls.lock().unwrap().push((method.to_string(), params));
+                let m = method.to_string();
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.profile_list" => Ok(json!({
+                            "machine_id": "m_cap",
+                            "items": [{
+                                "profile_id": "claude",
+                                "available": true,
+                                "auth_status": "ready"
+                            }]
+                        })),
+                        "agent.session_open" => Ok(json!({
+                            "session_id": "as_cap",
+                            "machine_id": "m_cap",
+                            "profile_id": "claude"
+                        })),
+                        "agent.turn_start" => Ok(json!({
+                            "turn_id": "at_cap",
+                            "session_id": "as_cap",
+                            "state": "running"
+                        })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                self.calls.lock().unwrap().push((method.to_string(), params));
+                let (out_tx2, _out_rx2) = mpsc::unbounded_channel();
+                let (_in_tx, in_rx) = mpsc::unbounded_channel();
+                let _ = in_rx;
+                Box::pin(async move { Ok(BridgeStream::new(9, out_tx2, in_rx)) })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                mpsc::unbounded_channel().1
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let (events_tx, _) = broadcast::channel(16);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mock = Arc::new(CaptureBridge {
+            calls: Arc::clone(&calls),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let att_dir = std::env::temp_dir().join(format!(
+            "ewe-att-conv-{}",
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos()
+        ));
+
+        let mut reg = HostRegistry::new();
+        reg.register_module(
+            &AgentModule::new(
+                Arc::clone(&manager),
+                Arc::clone(&projects),
+                Arc::clone(&bots),
+                Arc::clone(&snapshots),
+                Some(mock as Arc<dyn Bridge>),
+                notify,
+            )
+            .with_attachments_root(att_dir.clone()),
+        );
+
+        let png = base64_decode("aGVsbG8=").unwrap();
+        let b64: String = {
+            const TABLE: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in png.chunks(3) {
+                let b = [
+                    chunk[0],
+                    chunk.get(1).copied().unwrap_or(0),
+                    chunk.get(2).copied().unwrap_or(0),
+                ];
+                let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+                out.push(TABLE[(n >> 18) as usize & 63] as char);
+                out.push(TABLE[(n >> 12) as usize & 63] as char);
+                out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+            }
+            out
+        };
+
+        let sent = reg
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "c_att",
+                    "text": "看这张图",
+                    "attachments": [{
+                        "name": "shot.png",
+                        "mimeType": "image/png",
+                        "data": b64,
+                    }]
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["turnId"], "at_cap");
+
+        // 消息投影携带附件元数据
+        let conv = manager.lock().unwrap().get("c_att").unwrap();
+        let user_msg = conv
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User)
+            .unwrap();
+        assert_eq!(user_msg.attachments.len(), 1);
+        assert_eq!(user_msg.attachments[0].mime_type.as_deref(), Some("image/png"));
+        assert!(Path::new(&user_msg.attachments[0].path)
+            .starts_with(att_dir.join("c_att")));
+        // 附件确实写盘
+        assert!(Path::new(&user_msg.attachments[0].path).exists());
+
+        // turn_start prompt 首块是 local_file，末块是 text
+        let recorded = calls.lock().unwrap();
+        let start = recorded
+            .iter()
+            .find(|(m, _)| m == "agent.turn_start")
+            .unwrap();
+        let blocks = start.1["prompt"].as_array().unwrap();
+        assert_eq!(blocks[0]["type"], "local_file");
+        assert_eq!(blocks[0]["mime_type"], "image/png");
+        assert_eq!(blocks.last().unwrap()["type"], "text");
+        assert_eq!(blocks.last().unwrap()["text"], "看这张图");
+
+        let _ = std::fs::remove_dir_all(&att_dir);
+    }
+
+    #[tokio::test]
+    async fn agent_send_rejects_attachment_only_when_no_text_and_no_files() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+        let mut reg = HostRegistry::new();
+        reg.register_module(&AgentModule::new(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            None,
+            notify,
+        ));
+        let err = reg
+            .call(host_methods::AGENT_SEND, json!({ "conversationId": "c_x", "text": "  " }))
+            .await;
+        assert!(err.is_err(), "空文本且无附件应拒绝");
+    }
+
+    #[tokio::test]
+    async fn hosted_coordinator_immediately_applies_disallowed_tools_and_auto_denies_edit() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.record_user_turn("conv-ewe-root", None, Some("ewe".into()), "coordinate".into());
+            let coord_id = guard.ensure_hosted_subagent_conversation(
+                "conv-ewe-root",
+                "sess_coord_fresh",
+                Some("turn_coord_fresh"),
+                None,
+                Some("@coordinator · Audit task"),
+                None,
+                Some("pi"),
+            );
+            assert_eq!(coord_id, "sess_coord_fresh");
+            assert_eq!(guard.disallowed_tools("sess_coord_fresh"), &["write", "edit"]);
+            assert_eq!(guard.session_access("sess_coord_fresh"), Some("workspace"));
+        }
+
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        spawn_turn_stream_consumer(
+            "sess_coord_fresh".into(),
+            "turn_coord_fresh".into(),
+            BridgeStream::new(11, out_tx, in_rx),
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&streams),
+            Arc::new(|| {}),
+        );
+
+        let decisions = Arc::new(Mutex::new(Vec::new()));
+        let decisions_bg = Arc::clone(&decisions);
+        let collector = tokio::spawn(async move {
+            while let Some(msg) = out_rx.recv().await {
+                if let BridgeStreamOutgoing::TurnDecision(d) = msg {
+                    decisions_bg.lock().unwrap().push(d);
+                }
+            }
+        });
+
+        in_tx
+            .send(frame(json!({
+                "seq": 1,
+                "event": {
+                    "type": "permission_requested",
+                    "request_id": "req-coord-edit-1",
+                    "kind": "edit",
+                    "title": "edit: crates/ewe-core/src/agent.rs"
+                }
+            })))
+            .unwrap();
+        in_tx
+            .send(frame(json!({
+                "seq": 2,
+                "event": { "type": "turn_completed" }
+            })))
+            .unwrap();
+        in_tx.send(BridgeStreamFrame::Closed).unwrap();
+        in_tx.closed().await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(200), collector).await;
+
+        let decs = decisions.lock().unwrap();
+        assert!(matches!(
+            decs.first(),
+            Some(TurnControlDecision::PermissionResponse {
+                request_id,
+                allow: false,
+                ..
+            }) if request_id == "req-coord-edit-1"
+        ));
+        let conv = manager.lock().unwrap().get("sess_coord_fresh").unwrap();
+        assert!(conv.pending_permissions.is_empty());
+        assert!(conv.messages.iter().any(|m| {
+            m.role == MessageRole::System && m.content.contains("自动拒绝权限请求")
+        }));
+    }
+
+    #[tokio::test]
+    async fn hosted_coordinator_followup_reuses_backend_session_with_dev_ctx_and_readonly_turn() {
+        struct ReuseBridge {
+            runtime_dir: PathBuf,
+            open_calls: Arc<Mutex<Vec<Value>>>,
+            start_calls: Arc<Mutex<Vec<Value>>>,
+            events_tx: tokio::sync::broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+        impl Bridge for ReuseBridge {
+            fn name(&self) -> &'static str {
+                "reuse-bridge"
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn endpoint(&self) -> String {
+                "local".into()
+            }
+            fn local_runtime_dir(&self) -> Option<PathBuf> {
+                Some(self.runtime_dir.clone())
+            }
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                let m = method.to_string();
+                if m == "agent.session_open" {
+                    self.open_calls.lock().unwrap().push(params);
+                } else if m == "agent.turn_start" {
+                    self.start_calls.lock().unwrap().push(params);
+                }
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": "sess_unexpected_reopen" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "turn_confirm_2" })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(12, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _: u32,
+                _: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async move { Ok(()) })
+            }
+            fn attach_stream(&self, _: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async move { Ok(json!({})) })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ewe-coord-reuse-{}-{}",
+            std::process::id(),
+            next_update_seq()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let handle_path = tmp_dir.join("dev-session.handle");
+        let open_calls = Arc::new(Mutex::new(Vec::new()));
+        let start_calls = Arc::new(Mutex::new(Vec::new()));
+        let (events_tx, _) = tokio::sync::broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(ReuseBridge {
+            runtime_dir: tmp_dir.clone(),
+            open_calls: Arc::clone(&open_calls),
+            start_calls: Arc::clone(&start_calls),
+            events_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.record_user_turn("conv-ewe-dev", None, Some("ewe".into()), "start".into());
+            guard.set_backend_binding(
+                "conv-ewe-dev",
+                "sess_ewe_dev".into(),
+                None,
+                Some("pi".into()),
+                Some(tmp_dir.to_string_lossy().into_owned()),
+            );
+            guard.set_dev_session_context(
+                "conv-ewe-dev",
+                DevSessionPromptContext {
+                    instance_id: "inst-1".into(),
+                    view_id: "view-1".into(),
+                    block_id: "chat".into(),
+                    scope: "inspect,preview".into(),
+                    sdk_path: tmp_dir.join("ewe.d.ts"),
+                    skill_path: tmp_dir.join("SKILL.md"),
+                    handle_path: Some(handle_path.clone()),
+                },
+            );
+            guard.ensure_hosted_subagent_conversation(
+                "conv-ewe-dev",
+                "sess_coord_existing",
+                Some("turn_coord_1"),
+                None,
+                Some("@coordinator · Confirm plan"),
+                None,
+                Some("pi"),
+            );
+            assert_eq!(
+                guard.session_mcp_handle("sess_coord_existing"),
+                Some(&handle_path)
+            );
+            assert_eq!(guard.session_access("sess_coord_existing"), Some("workspace"));
+            assert_eq!(
+                guard.disallowed_tools("sess_coord_existing"),
+                &["write", "edit"]
+            );
+        }
+
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "sess_coord_existing",
+                    "text": "Approved: proceed with option A"
+                }),
+            )
+            .await
+            .unwrap();
+
+        let opens = open_calls.lock().unwrap().clone();
+        let starts = start_calls.lock().unwrap().clone();
+        assert!(
+            opens.is_empty(),
+            "follow-up confirmation in hosted @coordinator must reuse existing backend_session_id without calling agent.session_open, got: {opens:?}"
+        );
+        assert_eq!(starts.len(), 1);
+        assert_eq!(starts[0]["session_id"], "sess_coord_existing");
+        assert_eq!(starts[0]["access"], "read_only");
+        assert_eq!(
+            manager
+                .lock()
+                .unwrap()
+                .get("sess_coord_existing")
+                .unwrap()
+                .backend_session_id
+                .as_deref(),
+            Some("sess_coord_existing")
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn session_scope_parse_and_serde_roundtrip() {
+        assert_eq!(SessionScope::parse("chat"), Some(SessionScope::Chat));
+        assert_eq!(SessionScope::parse(" Studio "), Some(SessionScope::Studio));
+        assert_eq!(SessionScope::parse("@STUDIO"), Some(SessionScope::Studio));
+        assert_eq!(SessionScope::parse("other"), None);
+        for scope in [SessionScope::Chat, SessionScope::Studio] {
+            let mut conv = Conversation::new("scope-roundtrip");
+            conv.scope = Some(scope);
+            let raw = serde_json::to_value(&conv).unwrap();
+            assert_eq!(raw["scope"], if scope == SessionScope::Chat { "chat" } else { "studio" });
+            let back: Conversation = serde_json::from_value(raw).unwrap();
+            assert_eq!(back.scope, Some(scope));
+        }
+        let legacy: Conversation = serde_json::from_value(json!({ "id": "old" })).unwrap();
+        assert_eq!(legacy.scope, None);
+        assert!(serde_json::to_value(&legacy).unwrap().get("scope").is_none());
+    }
+
+    #[test]
+    fn effective_scope_legacy_markers_and_explicit_override() {
+        let mut mgr = AgentManager::new();
+        let plain = Conversation::new("plain");
+        assert_eq!(mgr.effective_scope(&plain), SessionScope::Chat);
+        for tag in ["ewe", "@EWE", "coordinator", "@Coordinator"] {
+            let mut conv = Conversation::new(tag);
+            conv.active_bot_tag = Some(tag.into());
+            assert_eq!(mgr.effective_scope(&conv), SessionScope::Studio);
+            conv.scope = Some(SessionScope::Chat);
+            assert_eq!(mgr.effective_scope(&conv), SessionScope::Chat);
+        }
+        for parent_id in ["", "  ", "\t\n"] {
+            let mut blank_parent = Conversation::new("blank-parent");
+            blank_parent.parent_conversation_id = Some(parent_id.into());
+            assert!(!blank_parent.has_legacy_studio_marker());
+            assert_eq!(mgr.effective_scope(&blank_parent), SessionScope::Chat);
+            blank_parent.active_bot_tag = Some("ewe".into());
+            assert_eq!(mgr.effective_scope(&blank_parent), SessionScope::Studio);
+            blank_parent.scope = Some(SessionScope::Chat);
+            assert_eq!(mgr.effective_scope(&blank_parent), SessionScope::Chat);
+        }
+        let mut child = Conversation::new("child");
+        child.parent_conversation_id = Some("missing".into());
+        assert_eq!(mgr.effective_scope(&child), SessionScope::Studio);
+        let mut role = Conversation::new("role");
+        role.role_label = Some(" Developer ".into());
+        assert_eq!(mgr.effective_scope(&role), SessionScope::Studio);
+        role.role_label = Some("  ".into());
+        assert_eq!(mgr.effective_scope(&role), SessionScope::Chat);
+        role.subagent_origin = Some(SubagentOrigin::Hosted { parent_tool_call_id: None });
+        assert_eq!(mgr.effective_scope(&role), SessionScope::Studio);
+        let mut studio = Conversation::new("explicit");
+        studio.scope = Some(SessionScope::Studio);
+        assert_eq!(mgr.effective_scope(&studio), SessionScope::Studio);
+        mgr.conversations.insert(child.id.clone(), child);
+        assert!(mgr.is_studio_session("child"));
+        assert!(!mgr.is_studio_session("missing"));
+    }
+
+    #[test]
+    fn is_child_of_ewe_recognizes_grandchildren_and_bounds_cycles() {
+        let mut mgr = AgentManager::new();
+        mgr.get_or_create("root").active_bot_tag = Some("@EwE".into());
+        mgr.get_or_create("coordinator").parent_conversation_id = Some("root".into());
+        mgr.get_or_create("coordinator").active_bot_tag = Some("coordinator".into());
+        mgr.get_or_create("developer").parent_conversation_id = Some("coordinator".into());
+        assert!(mgr.is_child_of_ewe("developer"));
+        assert!(mgr.is_child_of_ewe("coordinator"));
+        assert_eq!(mgr.effective_scope(&mgr.get("developer").unwrap()), SessionScope::Studio);
+        mgr.get_or_create("a").parent_conversation_id = Some("b".into());
+        mgr.get_or_create("b").parent_conversation_id = Some("a".into());
+        assert!(!mgr.is_child_of_ewe("a"));
+        assert!(!mgr.is_child_of_ewe("absent"));
+        assert!(!mgr.is_child_of_ewe("root"));
+    }
+
+    #[test]
+    fn scoped_draft_retains_metadata_without_polluting_sessions_or_disk() {
+        let dir = std::env::temp_dir().join(format!("ewe-scoped-draft-{}-{}", std::process::id(), next_update_seq()));
+        let path = dir.join("conversations.json");
+        let mut mgr = AgentManager::load_or_new(&path);
+        let draft = mgr.create_new_session_with_scope(Some("project-a".into()), Some(SessionScope::Studio));
+        assert_eq!(mgr.active_conversation().scope, Some(SessionScope::Studio));
+        assert_eq!(mgr.active_conversation().project_id.as_deref(), Some("project-a"));
+        assert_eq!(mgr.active_state_json()["conversation"]["scope"], "studio");
+        assert!(mgr.sessions().is_empty());
+        assert!(mgr.prepare_disk_snapshot().unwrap().1.is_empty());
+        mgr.record_user_turn(&draft.id, None, None, "hello".into());
+        mgr.save_to_disk();
+        let chat = mgr.create_new_session_with_scope(None, Some(SessionScope::Chat));
+        mgr.record_user_turn(&chat.id, None, None, "chat persisted".into());
+        mgr.save_to_disk();
+        let reloaded = AgentManager::load_or_new(&path);
+        assert_eq!(reloaded.get(&chat.id).unwrap().scope, Some(SessionScope::Chat));
+        assert_eq!(reloaded.get(&draft.id).unwrap().scope, Some(SessionScope::Studio));
+        assert_eq!(reloaded.get(&draft.id).unwrap().project_id.as_deref(), Some("project-a"));
+        mgr.select_session_with_scope(Some(&draft.id), None, Some(SessionScope::Chat));
+        assert_eq!(mgr.active_conversation().scope, Some(SessionScope::Studio));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn subagents_inherit_explicit_parent_scope_and_missing_parent_defaults_studio() {
+        let mut mgr = AgentManager::new();
+        for scope in [SessionScope::Chat, SessionScope::Studio] {
+            let parent = format!("parent-{scope:?}");
+            mgr.get_or_create(&parent).scope = Some(scope);
+            let embedded = mgr.ensure_embedded_subagent_conversation(&parent, "turn", "tool", "task", None, None);
+            assert_eq!(mgr.get(&embedded).unwrap().scope, Some(scope));
+            let hosted_id = format!("hosted-{scope:?}");
+            let hosted = mgr.ensure_hosted_subagent_conversation(&parent, &hosted_id, None, None, None, None, None);
+            assert_eq!(mgr.get(&hosted).unwrap().scope, Some(scope));
+            let updated = mgr.update_studio_fields(&format!("update-{scope:?}"), Some(Some(parent)), None, None);
+            assert_eq!(updated.scope, Some(scope));
+        }
+        let orphan = mgr.ensure_hosted_subagent_conversation("missing", "orphan", None, None, None, None, None);
+        assert_eq!(mgr.get(&orphan).unwrap().scope, Some(SessionScope::Studio));
+    }
+
+    #[tokio::test]
+    async fn scoped_active_set_and_activity_list_rpc() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-scope-rpc-{}-{}", std::process::id(), next_update_seq()
+        ));
+        let path = dir.join("conversations.json");
+        let manager = Arc::new(Mutex::new(AgentManager::load_or_new(&path)));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::new(Mutex::new(LiveSnapshotStore::new())),
+            None,
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+        let draft = registry.call(host_methods::AGENT_ACTIVE_SET,
+            json!({ "conversationId": null, "projectId": "p", "scope": "studio" })).await.unwrap();
+        assert_eq!(draft["conversation"]["scope"], "studio");
+        assert_eq!(draft["conversation"]["project_id"], "p");
+        assert!(draft["sessions"].as_array().unwrap().is_empty());
+        assert!(manager.lock().unwrap().prepare_disk_snapshot().unwrap().1.is_empty());
+        let legacy = registry.call(host_methods::AGENT_UPDATE,
+            json!({ "conversationId": "legacy", "botTag": "ewe" })).await.unwrap();
+        assert!(legacy["conversation"].get("scope").is_none());
+        let legacy_switch = registry.call(host_methods::AGENT_ACTIVE_SET,
+            json!({ "conversationId": "legacy", "scope": "chat" })).await.unwrap();
+        assert!(legacy_switch["conversation"].get("scope").is_none());
+        manager.lock().unwrap().delete_session("legacy");
+        let id = draft["activeConversationId"].as_str().unwrap().to_string();
+        let sent = registry.call(host_methods::AGENT_SEND,
+            json!({ "conversationId": id, "text": "studio task", "scope": "chat" })).await.unwrap();
+        assert_eq!(sent["conversation"]["scope"], "studio");
+        assert_eq!(AgentManager::load_or_new(&path).get(&id).unwrap().scope, Some(SessionScope::Studio));
+        let switched = registry.call(host_methods::AGENT_ACTIVE_SET,
+            json!({ "conversationId": id, "scope": "chat" })).await.unwrap();
+        assert_eq!(switched["conversation"]["scope"], "studio");
+        {
+            let mut mgr = manager.lock().unwrap();
+            mgr.get_or_create("chat").scope = Some(SessionScope::Chat);
+            mgr.record_user_turn("chat", None, None, "normal chat".into());
+        }
+        for (scope, expected) in [("chat", "chat"), ("studio", id.as_str())] {
+            let feed = registry.call(host_methods::ACTIVITY_LIST, json!({ "scope": scope })).await.unwrap();
+            let items = feed["items"].as_array().unwrap();
+            assert!(!items.is_empty());
+            assert!(items.iter().all(|i| i["conversationId"] == expected));
+        }
+        let all = registry.call(host_methods::ACTIVITY_LIST, json!({})).await.unwrap();
+        assert_eq!(all["items"].as_array().unwrap().len(), 2);
+
+        // 首次发送无需预先 active.set；传入 scope 优先于 Bot 标签。
+        for (cid, payload, expected) in [
+            ("send-studio", json!({"scope":"studio"}), "studio"),
+            ("send-chat", json!({}), "chat"),
+            ("send-ewe", json!({"botTag":"@EWE"}), "studio"),
+            ("send-coordinator", json!({"botTag":"Coordinator"}), "studio"),
+            ("send-explicit", json!({"scope":"chat", "botTag":"ewe"}), "chat"),
+        ] {
+            let mut payload = payload;
+            payload["conversationId"] = json!(cid);
+            payload["text"] = json!("hello");
+            let sent = registry.call(host_methods::AGENT_SEND, payload).await.unwrap();
+            assert_eq!(sent["conversation"]["scope"], expected);
+        }
+        let updated = registry.call(host_methods::AGENT_UPDATE,
+            json!({"conversationId":"send-chat", "scope":"studio"})).await.unwrap();
+        assert_eq!(updated["conversation"]["scope"], "studio");
+        let cleared = registry.call(host_methods::AGENT_UPDATE,
+            json!({"conversationId":"send-chat", "scope":null})).await.unwrap();
+        assert!(cleared["conversation"].get("scope").is_none());
+        let steered = registry.call(host_methods::AGENT_STEER,
+            json!({"conversationId":"send-chat", "scope":"studio", "text":"continue"})).await.unwrap();
+        assert_eq!(steered["conversation"]["scope"], "studio");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
 }
