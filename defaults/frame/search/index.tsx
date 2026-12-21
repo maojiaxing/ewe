@@ -1,5 +1,11 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
-import { agent, theme, type Conversation } from "ewe";
+import {
+  agent,
+  filterSessionsByScope,
+  theme,
+  type Conversation,
+  type SessionScope,
+} from "ewe";
 import { Button, Icon, Input, View } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
@@ -27,10 +33,20 @@ function SearchFrameMod() {
   const activeTab = signal<SearchTab>("All");
   const sessions = signal<Conversation[]>([]);
   const projects = signal<ProjectItem[]>([]);
+  const activeLayout = signal<string>("main");
+
+  // scope 隔离：studio 布局下只检索 studio 会话，其余（含未知布局）按 chat 处理
+  const currentScope = (): SessionScope => (activeLayout() === "studio" ? "studio" : "chat");
 
   const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
 
   const refresh = async () => {
+    try {
+      const shellState = await host.call<any>("v1.state.get", {});
+      if (typeof shellState?.active_layout === "string") {
+        activeLayout.set(shellState.active_layout);
+      }
+    } catch {}
     try {
       const state = await agent.getActive();
       if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
@@ -47,6 +63,9 @@ function SearchFrameMod() {
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
+  host.on("v1.state.changed", (s: any) => {
+    if (typeof s?.active_layout === "string") activeLayout.set(s.active_layout);
+  });
 
   const results = (): SearchResult[] => {
     const q = query().trim().toLowerCase();
@@ -54,7 +73,7 @@ function SearchFrameMod() {
     const items: SearchResult[] = [];
 
     if (tab === "All" || tab === "Sessions") {
-      for (const s of sessions()) {
+      for (const s of filterSessionsByScope(sessions(), currentScope())) {
         const title = s.title || s.id;
         const preview = s.messages?.[s.messages.length - 1]?.content || "";
         const haystack = `${title} ${preview}`.toLowerCase();
@@ -84,7 +103,12 @@ function SearchFrameMod() {
             title: p.name,
             subtitle,
             onSelect: async () => {
-              await agent.setActive({ conversationId: null, projectId: p.id });
+              const params: {
+                conversationId: null;
+                projectId: string;
+                scope: SessionScope;
+              } = { conversationId: null, projectId: p.id, scope: currentScope() };
+              await agent.setActive(params);
               await close();
             },
           });
@@ -96,7 +120,11 @@ function SearchFrameMod() {
   };
 
   const composeNew = async () => {
-    await agent.setActive({ conversationId: null });
+    const params: { conversationId: null; scope: SessionScope } = {
+      conversationId: null,
+      scope: currentScope(),
+    };
+    await agent.setActive(params);
     await close();
   };
 

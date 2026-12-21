@@ -1,5 +1,5 @@
 import { host, Scroll, signal, Text } from "nsh";
-import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
+import { agent, filterSessionsByScope, isStudioSession, theme, themeMeta, type AgentState, type Conversation } from "ewe";
 import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 import {
   formatRelativeTime,
@@ -47,7 +47,7 @@ export function registerSidebarTopContributor(
 interface SubagentRowItem {
   id: string;
   label: string;
-  status: "running" | "waiting" | "done" | "failed";
+  status: "running" | "waiting" | "done" | "failed" | "idle";
   conversationId?: string;
 }
 
@@ -107,10 +107,11 @@ function hashTagColor(label: string): string {
 }
 
 function shortId(id: string): string {
-  const m = id.match(/(\d+)$/);
-  if (m) return `#${m[1]}`;
-  const stripped = id.replace(/^session[-_]?/i, "");
-  return `#${(stripped || id).slice(0, 10)}`;
+  const sessionMatch = id.match(/^session[-_]?(\d+)$/i);
+  if (sessionMatch) return `#${sessionMatch[1]}`;
+  const cleaned = id.replace(/^(?:as_|sub:[^:]+:)/i, "").replace(/[^a-zA-Z0-9]/g, "");
+  if (cleaned.length > 6) return `#${cleaned.slice(-6)}`;
+  return `#${cleaned || id.slice(0, 6)}`;
 }
 
 function formatStudioAgo(updatedAt?: number): string {
@@ -142,18 +143,26 @@ function extractSubagentRows(
       const role =
         typeof child.role_label === "string" && child.role_label.trim()
           ? child.role_label.trim()
-          : sessionDisplayTitle(child);
+          : "";
+      const title = sessionDisplayTitle(child);
+      const label =
+        role && title && title.toLowerCase() !== role.toLowerCase() && title !== "New chat"
+          ? `${role} · ${title}`
+          : `${role || title} ${shortId(child.id)}`;
+      const status: SubagentRowItem["status"] =
+        st === "running"
+          ? "running"
+          : st === "waiting_permission"
+            ? "waiting"
+            : st === "failed" || child.turn_state === "cancelled"
+              ? "failed"
+              : child.turn_state === "completed"
+                ? "done"
+                : "idle";
       return {
         id: child.id,
-        label: `${role} ${shortId(child.id)}`,
-        status:
-          st === "running"
-            ? "running"
-            : st === "waiting_permission"
-              ? "waiting"
-              : st === "failed"
-                ? "failed"
-                : "done",
+        label,
+        status,
         conversationId: child.id,
       };
     });
@@ -166,18 +175,20 @@ function extractSubagentRows(
     for (let j = steps.length - 1; j >= 0 && out.length < 5; j--) {
       const st = steps[j];
       if ((st.kind || "").toLowerCase() !== "subagent") continue;
-      const statusLower = (st.status || "done").toLowerCase();
+      const statusLower = (st.status || "running").toLowerCase();
       out.push({
         id: st.id || `${msgs[i].id}-${j}`,
         label: st.target ? `${st.label} ${st.target}` : st.label,
         status:
-          statusLower === "running"
+          statusLower === "running" || statusLower === "in_progress"
             ? "running"
-            : statusLower === "waiting" || statusLower === "waiting_permission"
+            : statusLower === "waiting" || statusLower === "waiting_permission" || statusLower === "blocked"
               ? "waiting"
-              : statusLower === "failed" || statusLower === "error" || statusLower === "blocked"
+              : statusLower === "failed" || statusLower === "error" || statusLower === "cancelled"
                 ? "failed"
-                : "done",
+                : statusLower === "done" || statusLower === "completed"
+                  ? "done"
+                  : "idle",
         conversationId: st.child_conversation_id ?? undefined,
       });
     }
@@ -251,6 +262,11 @@ export function StudioSidebar() {
   const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
   const activeConversation = signal<Conversation | null>(null);
+  const activeLayout = signal<string>("");
+  const studioSessions = () => filterSessionsByScope(sessions(), "studio");
+  let agentStateReady = false;
+  let scopeSwitchInFlight = false;
+  let lastScopeAttempt = "";
   const activeSurface = signal<string>("surface-agent");
   const projects = signal<NavigatorProjectItem[]>([]);
   const pendingCandidates = signal<PendingCandidateItem[]>([]);
@@ -270,11 +286,37 @@ export function StudioSidebar() {
   const isEweTag = (tag?: string | null): boolean =>
     (tag || "").trim().replace(/^@/, "").toLowerCase() === "ewe";
 
+  const enforceStudioScope = () => {
+    if (!agentStateReady || activeLayout() !== "studio") return;
+    const conv = activeConversation();
+    if (!conv || isStudioSession(conv, sessions())) {
+      lastScopeAttempt = "";
+      return;
+    }
+    const key = `${activeLayout()}|${conv.id}`;
+    if (scopeSwitchInFlight || lastScopeAttempt === key) return;
+    lastScopeAttempt = key;
+    scopeSwitchInFlight = true;
+    const next = inFlightSessions()[0]?.id ?? standingSession()?.id ?? studioSessions()[0]?.id;
+    void agent.setActive({ conversationId: next ?? null, scope: "studio" })
+      .then(applyAgentState)
+      .catch(() => {})
+      .finally(() => {
+        scopeSwitchInFlight = false;
+        enforceStudioScope();
+      });
+  };
+
   const applyShellState = (state: any) => {
+    if (typeof state?.active_layout === "string") {
+      if (activeLayout() !== state.active_layout) lastScopeAttempt = "";
+      activeLayout.set(state.active_layout);
+    }
     const cur = state?.active_stacks?.[surfaceStackId];
     if (typeof cur === "string" && cur) {
       activeSurface.set(cur);
     }
+    enforceStudioScope();
   };
 
   const applyAgentState = (payload: AgentState) => {
@@ -291,6 +333,8 @@ export function StudioSidebar() {
         ? payload.sessions.find((s) => s.id === payload.activeConversationId) ?? null
         : null);
     activeConversation.set(nextConv);
+    agentStateReady = true;
+    enforceStudioScope();
   };
 
   const refreshMemoryCandidates = async (projectList: NavigatorProjectItem[] = projects()) => {
@@ -371,12 +415,18 @@ export function StudioSidebar() {
     return map;
   };
 
-  const standingSession = (): Conversation | null =>
-    sessions().find((s) => isEweTag(s.active_bot_tag)) ?? null;
+  const standingSession = (): Conversation | null => {
+    const all = studioSessions();
+    return (
+      all.find((s) => !s.parent_conversation_id && isEweTag(s.active_bot_tag)) ??
+      all.find((s) => isEweTag(s.active_bot_tag)) ??
+      null
+    );
+  };
 
   const childrenByParent = () => {
     const map: Record<string, Conversation[]> = {};
-    for (const s of sessions()) {
+    for (const s of studioSessions()) {
       const pid = s.parent_conversation_id;
       if (typeof pid === "string" && pid) {
         if (!map[pid]) map[pid] = [];
@@ -387,13 +437,15 @@ export function StudioSidebar() {
   };
 
   const topLevelSessions = () => {
+    const all = studioSessions();
     const standingId = standingSession()?.id;
-    return sessions().filter((s) => {
+    const idSet = new Set(all.map((s) => s.id));
+    return all.filter((s) => {
       if (s.id === standingId) return false;
       const pid = s.parent_conversation_id;
       if (!pid) return true;
-      // 常驻 `@ewe` 直接派发的任务会话提升为 `IN FLIGHT` 一级卡片，其下子 Agent 缩进挂载。
-      return Boolean(standingId && pid === standingId);
+      // 常驻 `@ewe` 直接派发的任务会话或父会话不在列表中的孤儿子会话，提升为 `IN FLIGHT` 一级卡片，其下子 Agent 缩进挂载。
+      return Boolean((standingId && pid === standingId) || !idSet.has(pid));
     });
   };
 
@@ -401,6 +453,15 @@ export function StudioSidebar() {
     if (s.concluded === true) return true;
     const st = sessionStatus(s);
     if (st !== "idle") return false;
+    const children = childrenByParent()[s.id] ?? [];
+    if (
+      children.some((c) => {
+        const cst = sessionStatus(c);
+        return cst === "running" || cst === "waiting_permission";
+      })
+    ) {
+      return false;
+    }
     const cutoff = Date.now() - 3 * 86_400_000;
     return Boolean(s.updated_at && s.updated_at >= MIN_EPOCH_MS && s.updated_at < cutoff);
   };
@@ -420,7 +481,7 @@ export function StudioSidebar() {
       if (oldestMs === undefined || ts < oldestMs) oldestMs = ts;
     };
 
-    for (const s of sessions()) {
+    for (const s of studioSessions()) {
       const perms = Array.isArray(s.pending_permissions) ? s.pending_permissions : [];
       if (perms.length > 0) {
         count += perms.length;
@@ -480,7 +541,7 @@ export function StudioSidebar() {
     menuSessionId.set(null);
     confirmDeleteId.set(null);
     ensureAgentSurface();
-    const st = await agent.setActive({ conversationId: null });
+    const st = await agent.setActive({ conversationId: null, scope: "studio" });
     applyAgentState(st);
   };
 
@@ -491,13 +552,14 @@ export function StudioSidebar() {
       await openSession(existing.id);
       return;
     }
-    const st = await agent.setActive({ conversationId: null });
+    const st = await agent.setActive({ conversationId: null, scope: "studio" });
     applyAgentState(st);
     if (st?.activeConversationId) {
       try {
         const upd = await agent.update({
           conversationId: st.activeConversationId,
           botTag: "ewe",
+          scope: "studio",
           title: "EWE Coordinator",
         });
         if (upd?.sessions) sessions.set(upd.sessions);
@@ -602,6 +664,9 @@ export function StudioSidebar() {
     }
     if (st === "failed") {
       return { label: "failed", color: colors.blocked, dot: colors.blocked };
+    }
+    if (item.turn_state === "cancelled") {
+      return { label: "cancelled", color: colors.dim, dot: colors.dim };
     }
     if (item.turn_state === "completed") {
       return { label: "done", color: colors.done, dot: colors.done };
@@ -1166,7 +1231,9 @@ export function StudioSidebar() {
                                         ? colors.ansi3
                                         : sub().status === "failed"
                                           ? colors.blocked
-                                          : colors.done;
+                                          : sub().status === "done"
+                                            ? colors.done
+                                            : colors.dim;
                                   const subIcon = (): IconName =>
                                     sub().status === "running"
                                       ? "spark"
@@ -1174,7 +1241,9 @@ export function StudioSidebar() {
                                         ? "alertCircle"
                                         : sub().status === "failed"
                                           ? "xCircle"
-                                          : "checkCircle";
+                                          : sub().status === "done"
+                                            ? "checkCircle"
+                                            : "pause";
                                   const subWord = () =>
                                     sub().status === "running"
                                       ? "working"
@@ -1182,7 +1251,9 @@ export function StudioSidebar() {
                                         ? "waits on you"
                                         : sub().status === "failed"
                                           ? "failed"
-                                          : "done";
+                                          : sub().status === "done"
+                                            ? "done"
+                                            : "idle";
 
                                   return (
                                     <Button

@@ -1,5 +1,13 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
-import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
+import {
+  agent,
+  filterSessionsByScope,
+  theme,
+  themeMeta,
+  type AgentState,
+  type Conversation,
+  type SessionScope,
+} from "ewe";
 import { Button, Icon, type IconName, View } from "ewe/ui";
 
 type ActivityFilter = "all" | "landed" | "branches" | "problems";
@@ -112,6 +120,10 @@ function ActivityMod() {
   const projects = signal<Record<string, string>>({});
   const checkpoints = signal<any[]>([]);
   const nowMs = signal<number>(Date.now());
+  const activeLayout = signal<string>("main");
+
+  // scope 隔离：studio 布局下只展示 studio 活动，其余（含未知布局）按 chat 处理
+  const currentScope = (): SessionScope => (activeLayout() === "studio" ? "studio" : "chat");
 
   const selectStackTab = (blockId: string) => {
     void host.call("v1.command.run", {
@@ -142,10 +154,35 @@ function ActivityMod() {
     }
   };
 
+  // activity.list 请求代际：布局切换后丢弃旧 scope 的在途响应，防止旧请求返回覆盖新布局数据（跨 scope 暂时泄漏）
+  let activityReqGen = 0;
+  let layoutRevision = 0;
+
+  const applyLayout = (layout: unknown) => {
+    if (typeof layout !== "string" || layout === activeLayout()) return;
+    layoutRevision++;
+    activeLayout.set(layout);
+    serverEntries.set(null);
+  };
+
   const refresh = async () => {
+    const reqGen = ++activityReqGen;
+    const revisionAtRequest = layoutRevision;
     nowMs.set(Date.now());
     try {
-      const feed = await host.call<any>("v1.activity.list", { limit: 200 });
+      const shellState = await host.call<any>("v1.state.get", {});
+      if (reqGen === activityReqGen && revisionAtRequest === layoutRevision) {
+        applyLayout(shellState?.active_layout);
+      }
+    } catch {}
+    if (reqGen !== activityReqGen) return;
+    const scopeAtRequest = currentScope();
+    try {
+      const feed = await host.call<any>("v1.activity.list", {
+        limit: 200,
+        scope: scopeAtRequest,
+      });
+      if (reqGen !== activityReqGen || currentScope() !== scopeAtRequest) return;
       if (Array.isArray(feed?.items)) {
         serverEntries.set(
           feed.items.map((it: any) => ({
@@ -165,12 +202,13 @@ function ActivityMod() {
         );
       }
     } catch {
+      if (reqGen !== activityReqGen || currentScope() !== scopeAtRequest) return;
       serverEntries.set(null);
     }
 
     try {
       const st = await agent.getActive();
-      applyAgentState(st);
+      if (reqGen === activityReqGen) applyAgentState(st);
     } catch {}
 
     try {
@@ -194,6 +232,13 @@ function ActivityMod() {
   host.on("v1.activity.changed", () => {
     void refresh();
   });
+  // 布局切换后重新拉取，刷新到新 scope 的数据
+  host.on("v1.state.changed", (s: any) => {
+    if (typeof s?.active_layout === "string" && s.active_layout !== activeLayout()) {
+      applyLayout(s.active_layout);
+      void refresh();
+    }
+  });
   host.on("v1.tasks.changed", (payload: any) => {
     if (Array.isArray(payload?.items)) checkpoints.set(payload.items);
   });
@@ -215,8 +260,10 @@ function ActivityMod() {
 
     const projMap = projects();
     const out: ActivityEntry[] = [];
+    const scopedSessions = filterSessionsByScope(sessions(), currentScope());
+    const scopedIds = new Set(scopedSessions.map((s) => s.id));
 
-    for (const s of sessions()) {
+    for (const s of scopedSessions) {
       const tag = deriveSessionTag(s, projMap);
       const ts = s.updated_at && s.updated_at > 1_000_000_000_000 ? s.updated_at : Date.now();
       const title = s.title?.trim() || shortConvId(s.id);
@@ -263,6 +310,8 @@ function ActivityMod() {
       const cp = entry?.checkpoint;
       const audit = entry?.audit;
       if (!cp?.taskId) continue;
+      // 未知归属的 checkpoint 不跨工作台展示；历史会话同样使用 SDK 的派生归属。
+      if (!scopedIds.has(cp.conversationId)) continue;
       const needsAttention =
         audit?.requiresHumanConfirmation ||
         audit?.suggestedState === "unknown_outcome" ||

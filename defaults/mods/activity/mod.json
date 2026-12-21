@@ -7,6 +7,7 @@
   "capabilities": {
     "host": [
       "v1.theme.get",
+      "v1.state.get",
       "v1.command.run",
       "v1.agent.active.get",
       "v1.agent.active.set",

@@ -1,5 +1,5 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
-import { agent, theme, themeMeta, type AgentState, type Conversation } from "ewe";
+import { agent, filterSessionsByScope, isStudioSession, theme, themeMeta, type AgentState, type Conversation } from "ewe";
 import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 import { SessionRail, type NavigatorProjectItem } from "./session-rail";
 import { StudioSidebar } from "./studio-sidebar";
@@ -15,14 +15,48 @@ function NavigatorMod() {
   const colors = theme();
   const mode = signal<"chat" | "code">("chat");
   const activeNav = signal<NavSection>("chat");
-  const activeLayout = signal<string>("main");
+  const activeLayout = signal<string>("");
   const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
+  const activeConversation = signal<Conversation | null>(null);
+  const chatSessions = () =>
+    filterSessionsByScope(sessions(), "chat").filter((s) => !s.parent_conversation_id);
+  let agentStateReady = false;
+  let scopeSwitchInFlight = false;
+  let lastScopeAttempt = "";
   const projects = signal<NavigatorProjectItem[]>([]);
   const newProjectName = signal("");
 
   const run = (name: string, args: Record<string, unknown> = {}) =>
     host.call("v1.command.run", { name, args });
+
+  // 仅已知布局与当前 AgentState 都就绪后纠偏；相同失败状态不重试，避免重入循环。
+  const enforceChatScope = () => {
+    if (!agentStateReady || !activeLayout() || activeLayout() === "studio") return;
+    const conv = activeConversation();
+    if (!conv || !isStudioSession(conv, sessions())) {
+      lastScopeAttempt = "";
+      return;
+    }
+    const key = `${activeLayout()}|${conv.id}`;
+    if (scopeSwitchInFlight || lastScopeAttempt === key) return;
+    lastScopeAttempt = key;
+    scopeSwitchInFlight = true;
+    void agent.setActive({ conversationId: chatSessions()[0]?.id ?? null, scope: "chat" })
+      .then(applyAgentState)
+      .catch(() => {})
+      .finally(() => {
+        scopeSwitchInFlight = false;
+        enforceChatScope();
+      });
+  };
+
+  const applyShellState = (state: any) => {
+    if (typeof state?.active_layout !== "string") return;
+    if (activeLayout() !== state.active_layout) lastScopeAttempt = "";
+    activeLayout.set(state.active_layout);
+    enforceChatScope();
+  };
 
   const applyAgentState = (payload: AgentState) => {
     if (!payload) return;
@@ -32,6 +66,14 @@ function NavigatorMod() {
     if (Array.isArray(payload.sessions)) {
       sessions.set(payload.sessions);
     }
+    const nextConv =
+      payload.conversation ??
+      (Array.isArray(payload.sessions)
+        ? payload.sessions.find((s) => s.id === payload.activeConversationId) ?? null
+        : null);
+    activeConversation.set(nextConv);
+    agentStateReady = true;
+    enforceChatScope();
   };
 
   const refresh = async () => {
@@ -41,9 +83,7 @@ function NavigatorMod() {
     } catch {}
     try {
       const shellState = await host.call<any>("v1.state.get", {});
-      if (typeof shellState?.active_layout === "string") {
-        activeLayout.set(shellState.active_layout);
-      }
+      applyShellState(shellState);
     } catch {}
     try {
       const list = await host.call<NavigatorProjectItem[]>("v1.projects.list", {});
@@ -52,18 +92,14 @@ function NavigatorMod() {
   };
 
   agent.onChange(applyAgentState);
-  host.on("v1.state.changed", (s: any) => {
-    if (typeof s?.active_layout === "string") {
-      activeLayout.set(s.active_layout);
-    }
-  });
+  host.on("v1.state.changed", applyShellState);
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
 
   const startNewSession = async () => {
     activeNav.set("chat");
-    const state = await agent.setActive({ conversationId: null });
+    const state = await agent.setActive({ conversationId: null, scope: "chat" });
     applyAgentState(state);
   };
 
@@ -263,7 +299,7 @@ function NavigatorMod() {
       {/* Session rail */}
       <Scroll class="flex-1">
         <SessionRail
-          sessions={sessions}
+          sessions={chatSessions}
           activeConversationId={activeConversationId}
           mode={mode}
           projects={projects}
