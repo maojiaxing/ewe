@@ -400,8 +400,32 @@ impl DevSessionPromptContext {
     }
 }
 
+/// 受控子代理编排最大嵌套深度：0=根会话（如 `@ewe` / 普通会话），1=`@coordinator`，2=叶子执行者（绝不再注入编排 MCP）。
+pub const MAX_SUBAGENT_DEPTH: u8 = 2;
+
+fn default_max_subagent_depth() -> u8 {
+    MAX_SUBAGENT_DEPTH
+}
+
+/// 允许父会话通过 `subagent_spawn(bot_tag: ...)` 派发的受控 Bot 预设（由宿主从 `BotStore` 权威解析）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentBotPreset {
+    pub tag: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub system_prompt: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disallowed_tools: Vec<String>,
+    /// 该 Bot 作为子会话启动时，是否允许继续向下派发子代理（受 `depth + 1 < max_depth` 约束）
+    #[serde(default)]
+    pub can_spawn_subagents: bool,
+    /// 该 Bot 自身未禁写时，允许在只读总控（如 `@ewe`）委派下以 `workspace` 权限启动
+    #[serde(default)]
+    pub allow_workspace_access: bool,
+}
+
 /// 受控子代理编排 MCP（`ewe subagent mcp`）运行时上下文文件载荷。
-/// 仅保存本机 Worker IPC 目录与当前父会话/回合拓扑，不包含任何凭据；文件权限固定为 0600。
+/// 仅保存本机 Worker IPC 目录、当前父会话/回合拓扑与宿主裁定的受控预设，不包含任何凭据；文件权限固定为 0600。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubagentMcpContext {
     pub runtime_dir: PathBuf,
@@ -416,6 +440,18 @@ pub struct SubagentMcpContext {
     pub default_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access: Option<String>,
+    #[serde(default)]
+    pub depth: u8,
+    #[serde(default = "default_max_subagent_depth")]
+    pub max_depth: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_max_access: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_bots: Vec<SubagentBotPreset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_mcp_spec: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dev_prompt_section: Option<String>,
 }
 
 /// 生成受控子代理编排上下文文件路径（落在 Worker `runtime_dir/ewe-subagent-ctx/` 下）。
@@ -1141,6 +1177,9 @@ impl AgentManager {
                 p.permission_mode.clone(),
             )
         });
+        let parent_dev_ctx = self.dev_sessions.get(parent_id).cloned();
+        let (parsed_bot_tag, parsed_role_label, parsed_task_title) =
+            parse_hosted_role_and_bot(role_label);
         let now = next_update_seq();
         let conv = self
             .conversations
@@ -1185,13 +1224,27 @@ impl AgentManager {
                 conv.profile_id = profile_id.map(str::to_string);
             }
         }
-        if let Some(rl) = role_label.map(str::trim).filter(|s| !s.is_empty()) {
-            if conv.role_label.is_none() {
-                conv.role_label = Some(rl.to_string());
+        if let Some(tag) = parsed_bot_tag
+            && conv.active_bot_tag.is_none()
+        {
+            conv.active_bot_tag = Some(tag);
+        }
+        if let Some(ref rl) = parsed_role_label
+            && conv.role_label.is_none()
+        {
+            conv.role_label = Some(rl.clone());
+        }
+        if let Some(task_title) = parsed_task_title {
+            if conv.title.is_empty()
+                || conv.title.eq_ignore_ascii_case("subagent")
+                || conv.title.eq_ignore_ascii_case("coordinator")
+            {
+                conv.title = task_title;
             }
-            if conv.title.is_empty() {
-                conv.title = rl.to_string();
-            }
+        } else if let Some(ref rl) = parsed_role_label
+            && conv.title.is_empty()
+        {
+            conv.title = rl.clone();
         }
         if conv.title.is_empty() {
             conv.title = "Subagent".to_string();
@@ -1204,6 +1257,9 @@ impl AgentManager {
             if conv.turn_state.is_none() {
                 conv.turn_state = Some(AgentTurnState::Running);
             }
+        }
+        if let Some(dev_ctx) = parent_dev_ctx {
+            self.dev_sessions.entry(child_id.clone()).or_insert(dev_ctx);
         }
         if let Some(tc_id) = parent_tool_call_id {
             self.link_latest_tool_step_child(parent_id, tc_id, &child_id);
@@ -1346,12 +1402,46 @@ impl AgentManager {
         self.conversations.get(conversation_id).cloned()
     }
 
-    /// 返回按最近更新倒序排列的所有已产生消息的会话（用于侧边栏 Recents 列表）。
+    /// 计算会话在父子拓扑中的嵌套深度（根会话为 `0`，带防环上限）。
+    pub fn conversation_depth(&self, conversation_id: &str) -> u8 {
+        let mut depth: u8 = 0;
+        let mut current = conversation_id;
+        while depth < 16 {
+            let Some(parent) = self
+                .conversations
+                .get(current)
+                .and_then(|c| c.parent_conversation_id.as_deref())
+            else {
+                break;
+            };
+            if parent == current {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            current = parent;
+        }
+        depth
+    }
+
+    /// 判断会话是否由常驻 `@ewe` 直接派发（用于延续 `ewe` 作用域记忆等上下文）。
+    pub fn is_child_of_ewe(&self, conversation_id: &str) -> bool {
+        self.conversations
+            .get(conversation_id)
+            .and_then(|c| c.parent_conversation_id.as_deref())
+            .and_then(|pid| self.conversations.get(pid))
+            .and_then(|p| p.active_bot_tag.as_deref())
+            .is_some_and(|tag| tag.trim().trim_start_matches('@').eq_ignore_ascii_case("ewe"))
+    }
+
+    /// 返回按最近更新倒序排列的所有已产生消息或正在托管的子代理会话（用于侧边栏列表）。
     pub fn sessions(&self) -> Vec<Conversation> {
         let mut list: Vec<Conversation> = self
             .conversations
             .values()
-            .filter(|c| !c.messages.is_empty())
+            .filter(|c| {
+                !c.messages.is_empty()
+                    || matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+            })
             .cloned()
             .collect();
         list.sort_by(|a, b| {
@@ -4356,7 +4446,14 @@ impl HostModule for AgentModule {
                                 let mut guard = manager.lock().unwrap();
                                 guard.set_disallowed_tools(&conversation_id, disallowed.clone());
                             }
-                            let (current_access, current_mcp_handle, desired_mcp_spec, desired_mcp_handle) = {
+                            let (
+                                current_access,
+                                current_mcp_handle,
+                                desired_mcp_spec,
+                                desired_mcp_handle,
+                                dev_prompt_section,
+                                conv_depth,
+                            ) = {
                                 let guard = manager.lock().unwrap();
                                 let dev_ctx = guard.dev_session_context(&conversation_id);
                                 (
@@ -4364,11 +4461,51 @@ impl HostModule for AgentModule {
                                     guard.session_mcp_handle(&conversation_id).cloned(),
                                     dev_ctx.and_then(DevSessionPromptContext::mcp_server_spec),
                                     dev_ctx.and_then(|c| c.handle_path.clone()),
+                                    dev_ctx.map(DevSessionPromptContext::format_prompt_section),
+                                    guard.conversation_depth(&conversation_id),
                                 )
                             };
 
-                            // 仅向根会话注入受控子代理编排 MCP（子会话绝不注入，防递归派发）
-                            let subagent_ctx_info = if conv.parent_conversation_id.is_none() {
+                            // 向根会话（depth=0）或显式声明允许编排的协调者子会话（depth=1，如 `@coordinator`）
+                            // 注入受控子代理编排 MCP；叶子子会话（depth >= 2 或普通子角色）绝不注入，防递归派发。
+                            let bot_allows_spawn = bot
+                                .as_ref()
+                                .is_some_and(crate::bot::bot_can_spawn_subagents);
+                            let allow_subagent_mcp = conv_depth == 0
+                                || (conv_depth < MAX_SUBAGENT_DEPTH && bot_allows_spawn);
+                            let subagent_ctx_info = if allow_subagent_mcp {
+                                let child_max_access = if conv_depth == 0
+                                    && desired_access == "read_only"
+                                    && bot_allows_spawn
+                                {
+                                    Some("workspace".to_string())
+                                } else {
+                                    None
+                                };
+                                let allowed_bots = if conv_depth == 0 {
+                                    bots.lock()
+                                        .unwrap()
+                                        .list()
+                                        .into_iter()
+                                        .filter(|b| !b.tag.eq_ignore_ascii_case("ewe"))
+                                        .map(|b| {
+                                            let b_disallowed = bot_disallowed_tools(&b);
+                                            let can_spawn = crate::bot::bot_can_spawn_subagents(&b)
+                                                && conv_depth.saturating_add(1) < MAX_SUBAGENT_DEPTH;
+                                            let allow_ws = !requires_read_only_access(&b_disallowed);
+                                            SubagentBotPreset {
+                                                tag: b.tag,
+                                                name: b.name,
+                                                system_prompt: b.system_prompt,
+                                                disallowed_tools: b_disallowed,
+                                                can_spawn_subagents: can_spawn,
+                                                allow_workspace_access: allow_ws,
+                                            }
+                                        })
+                                        .collect()
+                                } else {
+                                    Vec::new()
+                                };
                                 br.local_runtime_dir().and_then(|runtime_dir| {
                                     let ctx_path =
                                         subagent_mcp_context_path(&runtime_dir, &conversation_id);
@@ -4380,6 +4517,12 @@ impl HostModule for AgentModule {
                                         default_profile_id: Some(profile_id.clone()),
                                         default_cwd: target_cwd.clone(),
                                         access: Some(desired_access.to_string()),
+                                        depth: conv_depth,
+                                        max_depth: MAX_SUBAGENT_DEPTH,
+                                        child_max_access,
+                                        allowed_bots,
+                                        dev_mcp_spec: desired_mcp_spec.clone(),
+                                        dev_prompt_section: dev_prompt_section.clone(),
                                     };
                                     match write_subagent_mcp_context(&ctx_path, &ctx) {
                                         Ok(()) => {
@@ -4543,12 +4686,13 @@ impl HostModule for AgentModule {
                             }
                             let bound_project_id =
                                 project_id.as_deref().or(conv.project_id.as_deref());
-                            let is_ewe_bot = bot
+                            let is_ewe_scope = bot
                                 .as_ref()
-                                .is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"));
+                                .is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"))
+                                || manager.lock().unwrap().is_child_of_ewe(&conversation_id);
                             if let Some(mem) = memory.as_ref()
                                 && let Some(index_block) =
-                                    mem.format_prompt_index_for_scopes(bound_project_id, is_ewe_bot)
+                                    mem.format_prompt_index_for_scopes(bound_project_id, is_ewe_scope)
                             {
                                 prompt_sections.push(index_block);
                             }
@@ -5016,6 +5160,38 @@ impl HostModule for AgentModule {
             );
         }
     }
+}
+
+/// 解析托管子代理的 `role_label`（如 `"@coordinator · 搜索筛选栏"` 或 `"Explorer"`），
+/// 提取 `(bot_tag, role_badge, task_title)`，不依赖 Sheepcote 新增协议字段。
+fn parse_hosted_role_and_bot(
+    raw: Option<&str>,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return (None, None, None);
+    };
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        let (tag_part, title_part) = if let Some((l, r)) = rest.split_once(" · ") {
+            (l.trim(), Some(r.trim()))
+        } else if let Some((l, r)) = rest.split_once(": ") {
+            (l.trim(), Some(r.trim()))
+        } else {
+            (rest.trim(), None)
+        };
+        let tag = tag_part
+            .trim_start_matches('@')
+            .to_ascii_lowercase();
+        if !tag.is_empty() {
+            let mut chars = tag.chars();
+            let role_badge = match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => tag.clone(),
+            };
+            let title = title_part.filter(|t| !t.is_empty()).map(str::to_string);
+            return (Some(tag), Some(role_badge), title);
+        }
+    }
+    (None, Some(trimmed.to_string()), None)
 }
 
 fn bot_disallowed_tools(bot: &crate::bot::Bot) -> Vec<String> {
@@ -7587,6 +7763,7 @@ mod tests {
         let projects = Arc::new(Mutex::new(ProjectStore::new()));
         let bots = Arc::new(Mutex::new(BotStore::new()));
         bots.lock().unwrap().load_builtin_ewe().unwrap();
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
         let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
@@ -7635,8 +7812,22 @@ mod tests {
         assert_eq!(saved.parent_session_id.as_deref(), Some("sess_root_42"));
         assert_eq!(saved.parent_turn_id.as_deref(), Some("turn_root_99"));
         assert_eq!(saved.access.as_deref(), Some("read_only"));
+        assert_eq!(saved.depth, 0);
+        assert_eq!(saved.max_depth, MAX_SUBAGENT_DEPTH);
+        assert_eq!(saved.child_max_access.as_deref(), Some("workspace"));
+        let coord_preset = saved
+            .allowed_bots
+            .iter()
+            .find(|b| b.tag == "coordinator")
+            .expect("coordinator preset exposed to @ewe");
+        assert!(coord_preset.can_spawn_subagents);
+        assert!(coord_preset.allow_workspace_access);
+        assert!(
+            !saved.allowed_bots.iter().any(|b| b.tag == "ewe"),
+            "@ewe must never be self-spawnable"
+        );
 
-        // 2) Child hosted session must NOT receive ewe-subagent MCP on follow-up send
+        // 2) Non-coordinator child hosted session (Explorer) must NOT receive ewe-subagent MCP
         {
             let mut guard = manager.lock().unwrap();
             guard.ensure_hosted_subagent_conversation(
@@ -7667,12 +7858,111 @@ mod tests {
         assert_eq!(calls.len(), 2);
         assert!(
             calls[1].get("mcp_servers").is_none(),
-            "child session must never get orchestration MCP"
+            "non-coordinator child session must never get orchestration MCP"
         );
 
-        // 3) Deleting root conversation cleans up context file
+        // 3) Coordinator child (depth=1) spawned by @ewe parses bot tag/title, appears in sessions(),
+        //    and receives ewe-subagent MCP at depth=1 (with empty allowed_bots); its leaf child (depth=2) does NOT.
+        {
+            let mut guard = manager.lock().unwrap();
+            let coord_id = guard.ensure_hosted_subagent_conversation(
+                "conv-root-ewe",
+                "sess_coord_1",
+                Some("turn_coord_1"),
+                None,
+                Some("@coordinator · Search filter"),
+                None,
+                None,
+            );
+            assert_eq!(coord_id, "sess_coord_1");
+            let coord_conv = guard.get("sess_coord_1").unwrap();
+            assert_eq!(coord_conv.active_bot_tag.as_deref(), Some("coordinator"));
+            assert_eq!(coord_conv.role_label.as_deref(), Some("Coordinator"));
+            assert_eq!(coord_conv.title, "Search filter");
+            assert_eq!(guard.conversation_depth("sess_coord_1"), 1);
+            assert!(guard.is_child_of_ewe("sess_coord_1"));
+            assert!(
+                guard.sessions().iter().any(|s| s.id == "sess_coord_1"),
+                "newly spawned hosted coordinator must appear in sessions() before first delta"
+            );
+            // Force session_open on follow-up user turn in coordinator
+            if let Some(c) = guard.conversations.get_mut("sess_coord_1") {
+                c.backend_session_id = None;
+            }
+        }
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "sess_coord_1",
+                    "text": "Proceed with option A"
+                }),
+            )
+            .await
+            .unwrap();
+        let calls = open_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 3);
+        let coord_mcp = calls[2]["mcp_servers"]
+            .as_array()
+            .expect("coordinator child gets ewe-subagent MCP");
+        let coord_sub = coord_mcp
+            .iter()
+            .find(|s| s["name"] == "ewe-subagent")
+            .expect("ewe-subagent spec present on coordinator");
+        let coord_ctx_path = PathBuf::from(
+            coord_sub["env"]["EWE_SUBAGENT_CONTEXT"]
+                .as_str()
+                .unwrap(),
+        );
+        let coord_saved: SubagentMcpContext =
+            serde_json::from_str(&std::fs::read_to_string(&coord_ctx_path).unwrap()).unwrap();
+        assert_eq!(coord_saved.depth, 1);
+        assert_eq!(coord_saved.access.as_deref(), Some("workspace"));
+        assert!(coord_saved.allowed_bots.is_empty());
+
+        // Leaf grandchild (depth=2) under coordinator must NEVER receive ewe-subagent MCP
+        {
+            let mut guard = manager.lock().unwrap();
+            guard.ensure_hosted_subagent_conversation(
+                "sess_coord_1",
+                "sess_leaf_dev",
+                Some("turn_leaf_1"),
+                None,
+                Some("Developer"),
+                None,
+                None,
+            );
+            assert_eq!(guard.conversation_depth("sess_leaf_dev"), 2);
+            // Recursive active_hosted_children includes grandchild too
+            let active = guard.active_hosted_children("conv-root-ewe");
+            assert!(active.iter().any(|(id, _, _)| id == "sess_leaf_dev"));
+            if let Some(c) = guard.conversations.get_mut("sess_leaf_dev") {
+                c.backend_session_id = None;
+            }
+        }
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({
+                    "conversationId": "sess_leaf_dev",
+                    "text": "follow up on leaf"
+                }),
+            )
+            .await
+            .unwrap();
+        let calls = open_calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 4);
+        assert!(
+            calls[3].get("mcp_servers").is_none(),
+            "depth=2 leaf subagent must never get orchestration MCP"
+        );
+
+        // 4) Deleting root conversation cascades to all descendants and cleans up context files
         assert!(manager.lock().unwrap().delete_session("conv-root-ewe"));
         assert!(!ctx_path.exists());
+        assert!(!coord_ctx_path.exists());
+        assert!(manager.lock().unwrap().get("sess_coord_1").is_none());
+        assert!(manager.lock().unwrap().get("sess_leaf_dev").is_none());
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

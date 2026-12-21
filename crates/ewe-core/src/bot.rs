@@ -16,6 +16,15 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 const BUILTIN_EWE_BOT_MD: &str = include_str!("../../../.agents/bots/ewe.md");
+const BUILTIN_COORDINATOR_BOT_MD: &str = include_str!("../../../.agents/bots/coordinator.md");
+
+/// 判断 Bot 元数据是否显式声明允许向下派发子代理（例如 `@ewe`、`@coordinator`）。
+pub fn bot_can_spawn_subagents(bot: &Bot) -> bool {
+    bot.metadata
+        .get("canSpawnSubagents")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
@@ -107,6 +116,12 @@ impl BotStore {
     /// 加载编译期内嵌的默认 `@ewe` Bot。
     pub fn load_builtin_ewe(&mut self) -> anyhow::Result<Bot> {
         let bot = parse_bot_markdown("ewe", BUILTIN_EWE_BOT_MD, "builtin")?;
+        Ok(self.upsert(bot))
+    }
+
+    /// 加载编译期内嵌的默认 `@coordinator` Bot（面向任意项目的单任务协调者）。
+    pub fn load_builtin_coordinator(&mut self) -> anyhow::Result<Bot> {
+        let bot = parse_bot_markdown("coordinator", BUILTIN_COORDINATOR_BOT_MD, "builtin")?;
         Ok(self.upsert(bot))
     }
 
@@ -220,6 +235,13 @@ pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyho
         .or_else(|| fields.scalars.get("thinking"))
     {
         metadata.insert("effort".to_string(), json!(effort));
+    }
+    if let Some(raw_spawn) = fields.scalars.get("canSpawnSubagents") {
+        if raw_spawn.eq_ignore_ascii_case("true") {
+            metadata.insert("canSpawnSubagents".to_string(), json!(true));
+        } else if raw_spawn.eq_ignore_ascii_case("false") {
+            metadata.insert("canSpawnSubagents".to_string(), json!(false));
+        }
     }
 
     Ok(Bot {
@@ -468,8 +490,24 @@ mod tests {
         assert_eq!(ewe.name, "ewe");
         assert!(ewe.system_prompt.contains("@ewe"));
         assert_eq!(ewe.metadata["disallowedTools"], json!(["write", "edit"]));
+        assert_eq!(ewe.metadata["canSpawnSubagents"], json!(true));
+        assert!(bot_can_spawn_subagents(&ewe));
         assert_eq!(ewe.metadata["source"], json!("builtin"));
         assert!(store.resolve_tag("@ewe").is_some());
+    }
+
+    #[test]
+    fn loads_builtin_coordinator_bot_with_orchestration_metadata() {
+        let mut store = BotStore::new();
+        let coord = store.load_builtin_coordinator().unwrap();
+        assert_eq!(coord.tag, "coordinator");
+        assert_eq!(coord.name, "coordinator");
+        assert!(coord.system_prompt.contains("@coordinator"));
+        assert!(coord.metadata.get("disallowedTools").is_none());
+        assert_eq!(coord.metadata["canSpawnSubagents"], json!(true));
+        assert!(bot_can_spawn_subagents(&coord));
+        assert_eq!(coord.metadata["source"], json!("builtin"));
+        assert!(store.resolve_tag("@coordinator").is_some());
     }
 
     #[test]

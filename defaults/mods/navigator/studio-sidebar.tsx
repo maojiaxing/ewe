@@ -188,9 +188,17 @@ export function StudioSidebar() {
   const run = (name: string, args: Record<string, unknown> = {}) =>
     host.call("v1.command.run", { name, args });
 
+  const isEweTag = (tag?: string | null): boolean =>
+    (tag || "").trim().replace(/^@/, "").toLowerCase() === "ewe";
+
   const deriveMemoryScope = (conv: Conversation | null): string => {
     if (conv?.project_id?.trim()) return conv.project_id.trim();
-    if (conv?.active_bot_tag?.trim().toLowerCase() === "ewe") return "ewe";
+    if (isEweTag(conv?.active_bot_tag)) return "ewe";
+    const pid = (conv as any)?.parent_conversation_id;
+    const standingId = standingSession()?.id;
+    if (typeof pid === "string" && pid && standingId && pid === standingId) {
+      return "ewe";
+    }
     return "global";
   };
 
@@ -277,7 +285,7 @@ export function StudioSidebar() {
   };
 
   const standingSession = (): Conversation | null =>
-    sessions().find((s) => (s.active_bot_tag || "").toLowerCase() === "ewe") ?? null;
+    sessions().find((s) => isEweTag(s.active_bot_tag)) ?? null;
 
   const childrenByParent = () => {
     const map: Record<string, Conversation[]> = {};
@@ -296,7 +304,10 @@ export function StudioSidebar() {
     return sessions().filter((s) => {
       if (s.id === standingId) return false;
       const pid = (s as any).parent_conversation_id;
-      return !pid;
+      if (!pid) return true;
+      // 常驻 `@ewe` 直接派发的任务会话（如 `@coordinator`）提升为 `IN FLIGHT` 一级卡片，
+      // 其下再派发的设计/开发/审查子 Agent 通过 `childrenByParent` 缩进挂在该卡片下方。
+      return Boolean(standingId && pid === standingId);
     });
   };
 

@@ -5,15 +5,21 @@
 //! - 不初始化 UI、AppContext 或 Worker，直接复用本机 Sheepcote Worker LocalIpc。
 
 use anyhow::{Context, Result, anyhow, bail};
-use ewe_core::agent::SubagentMcpContext;
+use ewe_core::agent::{
+    MAX_SUBAGENT_DEPTH, SubagentBotPreset, SubagentMcpContext, subagent_mcp_context_path,
+    subagent_mcp_server_spec, write_subagent_mcp_context,
+};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+
+static SPAWN_CTX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 const MAX_LINE: usize = 256 * 1024;
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
@@ -83,7 +89,18 @@ impl ServerState {
                 self.context_path.display()
             )
         })?;
-        serde_json::from_str(&raw).context("解析子代理编排上下文 JSON 失败")
+        let ctx: SubagentMcpContext =
+            serde_json::from_str(&raw).context("解析子代理编排上下文 JSON 失败")?;
+        if let Some(ref sid) = ctx.parent_session_id {
+            let canonical = subagent_mcp_context_path(&ctx.runtime_dir, sid);
+            if canonical != self.context_path
+                && let Ok(canon_raw) = std::fs::read_to_string(&canonical)
+                && let Ok(canon_ctx) = serde_json::from_str::<SubagentMcpContext>(&canon_raw)
+            {
+                return Ok(canon_ctx);
+            }
+        }
+        Ok(ctx)
     }
 
     fn remember_turn(&self, child_session_id: &str, turn_id: &str) {
@@ -112,10 +129,12 @@ fn tools_list() -> Value {
                     "type": "object",
                     "properties": {
                         "prompt": { "type": "string", "description": "Initial task instructions for the subagent." },
-                        "role_label": { "type": "string", "description": "Short role badge displayed in the sidebar (e.g. Explorer, Planner, Generalist)." },
+                        "bot_tag": { "type": "string", "description": "Optional host-vetted Bot tag (e.g. 'coordinator') to launch a specialized orchestrator session." },
+                        "title": { "type": "string", "description": "Optional concise task title shown on the sidebar card (especially when spawning 'coordinator')." },
+                        "role_label": { "type": "string", "description": "Short role badge displayed in the sidebar (e.g. Explorer, Planner, Designer, Developer, Reviewer)." },
                         "profile_id": { "type": "string", "description": "Optional agent profile override; defaults to the parent session profile." },
                         "cwd": { "type": "string", "description": "Optional working directory inside the parent workspace." },
-                        "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional access ceiling (cannot exceed parent session access)." },
+                        "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional access ceiling (cannot exceed parent session access unless launching a host-vetted workspace bot)." },
                         "model": { "type": "string", "description": "Optional model override." },
                         "effort": { "type": "string", "description": "Optional reasoning effort override." },
                         "tool_call_id": { "type": "string", "description": "Optional parent tool call ID for explicit UI step linking." }
@@ -286,6 +305,8 @@ async fn verify_child_ownership(
 async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     let allowed = [
         "prompt",
+        "bot_tag",
+        "title",
         "role_label",
         "profile_id",
         "cwd",
@@ -314,6 +335,14 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
             }
             Some(_) => Err(tool_err("invalid_params", format!("`{key}` must be a string"))),
         }
+    };
+    let bot_tag_raw = match opt_str("bot_tag") {
+        Ok(v) => v,
+        Err(e) => return e,
+    };
+    let title = match opt_str("title") {
+        Ok(v) => v,
+        Err(e) => return e,
     };
     let role_label = match opt_str("role_label") {
         Ok(v) => v,
@@ -353,22 +382,87 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         Err(err) => return tool_err("parent_session_not_ready", err.to_string()),
     };
 
+    let max_depth = if ctx.max_depth == 0 {
+        MAX_SUBAGENT_DEPTH
+    } else {
+        ctx.max_depth
+    };
+    if ctx.depth >= max_depth {
+        return tool_err(
+            "permission_denied",
+            format!("maximum subagent nesting depth ({max_depth}) reached"),
+        );
+    }
+    let next_depth = ctx.depth.saturating_add(1);
+
+    let resolved_bot: Option<&SubagentBotPreset> = if let Some(ref raw_tag) = bot_tag_raw {
+        let needle = raw_tag.trim().trim_start_matches('@');
+        let Some(preset) = ctx
+            .allowed_bots
+            .iter()
+            .find(|b| b.tag.trim_start_matches('@').eq_ignore_ascii_case(needle))
+        else {
+            return tool_err(
+                "invalid_params",
+                format!("bot_tag `{raw_tag}` is not available for this session at depth {}", ctx.depth),
+            );
+        };
+        if preset.can_spawn_subagents && next_depth >= max_depth {
+            return tool_err(
+                "permission_denied",
+                format!("cannot nest orchestrator `@{}` beyond max depth {max_depth}", preset.tag),
+            );
+        }
+        Some(preset)
+    } else {
+        None
+    };
+
+    // 权限上限裁定：默认不得突破父会话 `ctx.access`；仅当派发宿主白名单中允许工作区写的 Bot（如 `@coordinator`）
+    // 且宿主显式签发了 `child_max_access` 时，才允许按该上限启动；禁写 Bot 始终封顶 `read_only`。
+    let bot_forces_readonly = resolved_bot.is_some_and(|b| {
+        b.disallowed_tools
+            .iter()
+            .any(|t| matches!(t.as_str(), "write" | "edit"))
+    });
+    let access_ceiling: Option<&str> = if bot_forces_readonly {
+        Some("read_only")
+    } else if resolved_bot.is_some_and(|b| b.allow_workspace_access)
+        && ctx.child_max_access.is_some()
+    {
+        ctx.child_max_access.as_deref()
+    } else {
+        ctx.access.as_deref()
+    };
+
     if let Some(ref req_acc) = access_override {
         let Some(req_rank) = access_rank(req_acc) else {
             return tool_err("invalid_params", "`access` must be `read_only` or `workspace`");
         };
-        if let Some(parent_rank) = ctx.access.as_deref().and_then(access_rank)
-            && req_rank > parent_rank
+        if let Some(ceil_rank) = access_ceiling.and_then(access_rank)
+            && req_rank > ceil_rank
         {
             return tool_err(
                 "permission_denied",
                 format!(
-                    "requested access `{req_acc}` exceeds parent session access `{}`",
-                    ctx.access.as_deref().unwrap_or("read_only")
+                    "requested access `{req_acc}` exceeds allowed access ceiling `{}`",
+                    access_ceiling.unwrap_or("read_only")
                 ),
             );
         }
     }
+
+    let effective_access: Option<String> = if let Some(acc) = access_override {
+        Some(acc)
+    } else if bot_forces_readonly {
+        Some("read_only".to_string())
+    } else if resolved_bot.is_some_and(|b| b.allow_workspace_access)
+        && access_ceiling == Some("workspace")
+    {
+        Some("workspace".to_string())
+    } else {
+        ctx.access.clone()
+    };
 
     let resolved_cwd = match resolve_child_cwd(ctx.default_cwd.as_deref(), cwd_override.as_deref()) {
         Ok(v) => v,
@@ -377,6 +471,61 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     let Some(profile_id) = profile_override.or_else(|| ctx.default_profile_id.clone()) else {
         return tool_err("invalid_params", "missing `profile_id` and parent has no default profile");
     };
+
+    let encoded_role_label: Option<String> = if let Some(bot) = resolved_bot {
+        match title.as_deref() {
+            Some(t) => Some(format!("@{} · {}", bot.tag, t)),
+            None => Some(format!("@{}", bot.tag)),
+        }
+    } else {
+        role_label.clone().or(title.clone())
+    };
+
+    // 按需为子会话构造受控 MCP 列表：
+    // 1) 仅当目标 Bot 允许继续编排且未达深度上限（如 `@coordinator` at depth=1 < 2）时，注入子级 `ewe-subagent` MCP；
+    // 2) 若父会话持有已授权的 `ewe-devtools` MCP，将其透传给子会话以便预览/诊断/截图验收。
+    let mut child_mcp_servers: Vec<Value> = Vec::new();
+    let child_subagent_ctx_info = if resolved_bot.is_some_and(|b| b.can_spawn_subagents)
+        && next_depth < max_depth
+    {
+        let seq = SPAWN_CTX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let ctx_id = format!("spawn-{}-{seq}", std::process::id());
+        let child_ctx_path = subagent_mcp_context_path(&ctx.runtime_dir, &ctx_id);
+        let child_ctx = SubagentMcpContext {
+            runtime_dir: ctx.runtime_dir.clone(),
+            parent_conversation_id: ctx_id,
+            parent_session_id: None,
+            parent_turn_id: None,
+            default_profile_id: Some(profile_id.clone()),
+            default_cwd: resolved_cwd.clone().or_else(|| ctx.default_cwd.clone()),
+            access: effective_access.clone(),
+            depth: next_depth,
+            max_depth,
+            child_max_access: None,
+            allowed_bots: Vec::new(),
+            dev_mcp_spec: ctx.dev_mcp_spec.clone(),
+            dev_prompt_section: ctx.dev_prompt_section.clone(),
+        };
+        match write_subagent_mcp_context(&child_ctx_path, &child_ctx) {
+            Ok(()) => {
+                if let Some(spec) = subagent_mcp_server_spec(&child_ctx_path) {
+                    child_mcp_servers.push(spec);
+                }
+                Some((child_ctx_path, child_ctx))
+            }
+            Err(err) => {
+                return tool_err(
+                    "spawn_failed",
+                    format!("failed to write child subagent context: {err}"),
+                );
+            }
+        }
+    } else {
+        None
+    };
+    if let Some(ref dev_spec) = ctx.dev_mcp_spec {
+        child_mcp_servers.push(dev_spec.clone());
+    }
 
     let mut open_params = json!({
         "profile_id": profile_id,
@@ -388,26 +537,48 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     if let Some(ref ptc) = tool_call_id {
         open_params["parent_tool_call_id"] = json!(ptc);
     }
-    if let Some(ref role) = role_label {
+    if let Some(ref role) = encoded_role_label {
         open_params["role_label"] = json!(role);
     }
     if let Some(ref cwd) = resolved_cwd {
         open_params["cwd"] = json!(cwd);
     }
-    if let Some(ref acc) = access_override.or_else(|| ctx.access.clone()) {
+    if let Some(ref acc) = effective_access {
         open_params["access"] = json!(acc);
     }
     if let Some(ref m) = model {
         open_params["model"] = json!(m);
     }
 
-    let open_val = match state
-        .rpc
-        .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
-        .await
-    {
-        Ok(v) => v,
-        Err(err) => return tool_err("spawn_failed", format!("agent.session_open failed: {err}")),
+    let open_val = if !child_mcp_servers.is_empty() {
+        let mut with_mcp = open_params.clone();
+        with_mcp["mcp_servers"] = json!(child_mcp_servers);
+        match state
+            .rpc
+            .call_rpc(&ctx.runtime_dir, "agent.session_open", with_mcp)
+            .await
+        {
+            Ok(v) => v,
+            Err(_) => match state
+                .rpc
+                .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => {
+                    return tool_err("spawn_failed", format!("agent.session_open failed: {err}"));
+                }
+            },
+        }
+    } else {
+        match state
+            .rpc
+            .call_rpc(&ctx.runtime_dir, "agent.session_open", open_params)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => return tool_err("spawn_failed", format!("agent.session_open failed: {err}")),
+        }
     };
     let Some(child_session_id) = open_val
         .get("session_id")
@@ -417,9 +588,30 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         return tool_err("spawn_failed", "agent.session_open response missing session_id");
     };
 
+    if let Some((ref child_ctx_path, ref child_ctx)) = child_subagent_ctx_info {
+        let mut updated = child_ctx.clone();
+        updated.parent_conversation_id = child_session_id.clone();
+        updated.parent_session_id = Some(child_session_id.clone());
+        let _ = write_subagent_mcp_context(child_ctx_path, &updated);
+    }
+
+    let mut prompt_sections: Vec<String> = Vec::new();
+    if let Some(bot) = resolved_bot
+        && !bot.system_prompt.trim().is_empty()
+    {
+        prompt_sections.push(format!("[Bot: @{}]\n{}", bot.tag, bot.system_prompt.trim()));
+    }
+    if let Some(ref dev_section) = ctx.dev_prompt_section
+        && !dev_section.trim().is_empty()
+    {
+        prompt_sections.push(dev_section.trim().to_string());
+    }
+    prompt_sections.push(prompt.to_string());
+    let final_prompt = prompt_sections.join("\n\n");
+
     let mut start_params = json!({
         "session_id": child_session_id,
-        "prompt": [{ "type": "text", "text": prompt }],
+        "prompt": [{ "type": "text", "text": final_prompt }],
     });
     if let Some(ref m) = model {
         start_params["model"] = json!(m);
@@ -450,11 +642,21 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     };
     state.remember_turn(&child_session_id, &child_turn_id);
 
+    if let Some((ref child_ctx_path, ref child_ctx)) = child_subagent_ctx_info {
+        let mut updated = child_ctx.clone();
+        updated.parent_conversation_id = child_session_id.clone();
+        updated.parent_session_id = Some(child_session_id.clone());
+        updated.parent_turn_id = Some(child_turn_id.clone());
+        let _ = write_subagent_mcp_context(child_ctx_path, &updated);
+    }
+
     tool_result(
         json!({
             "child_session_id": child_session_id,
             "child_turn_id": child_turn_id,
-            "role_label": role_label,
+            "role_label": encoded_role_label,
+            "bot_tag": resolved_bot.map(|b| b.tag.as_str()),
+            "depth": next_depth,
             "state": "running",
         }),
         false,
@@ -1030,6 +1232,12 @@ mod tests {
                 default_profile_id: Some("pi".into()),
                 default_cwd: Some(ws.to_string_lossy().into_owned()),
                 access: Some("read_only".into()),
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: None,
+                allowed_bots: Vec::new(),
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
             },
         )
         .unwrap();
@@ -1141,6 +1349,12 @@ mod tests {
                 default_profile_id: Some("pi".into()),
                 default_cwd: None,
                 access: Some("workspace".into()),
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: None,
+                allowed_bots: Vec::new(),
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
             },
         )
         .unwrap();
@@ -1163,5 +1377,129 @@ mod tests {
         assert_eq!(payload["state"], "waiting_permission");
         assert_eq!(payload["waiting_permission"], true);
         assert_eq!(payload["timed_out"], false);
+    }
+
+    #[tokio::test]
+    async fn subagent_mcp_three_tier_coordinator_and_depth_guard() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("repo");
+        std::fs::create_dir_all(&ws).unwrap();
+        let root_ctx_path = tmp.path().join("root-ctx.json");
+        let dev_spec = json!({
+            "transport": "stdio",
+            "name": "ewe-devtools",
+            "command": "ewe",
+            "args": ["dev", "mcp"],
+        });
+        write_subagent_mcp_context(
+            &root_ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-ewe".into(),
+                parent_session_id: Some("sess_ewe".into()),
+                parent_turn_id: Some("turn_ewe".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: Some(ws.to_string_lossy().into_owned()),
+                access: Some("read_only".into()),
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: Some("workspace".into()),
+                allowed_bots: vec![SubagentBotPreset {
+                    tag: "coordinator".into(),
+                    name: "coordinator".into(),
+                    system_prompt: "You coordinate one feature.".into(),
+                    disallowed_tools: Vec::new(),
+                    can_spawn_subagents: true,
+                    allow_workspace_access: true,
+                }],
+                dev_mcp_spec: Some(dev_spec.clone()),
+                dev_prompt_section: Some("[DevTools Session]\nTarget: inst-1".into()),
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        let root_state = ServerState::new(root_ctx_path, rpc.clone());
+
+        // 1) @ewe cannot escalate a generic non-bot worker to workspace, nor spawn unknown bot
+        let reqs_root = [
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"bypass","access":"workspace"}}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"bad","bot_tag":"ghost"}}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Implement search bar","bot_tag":"coordinator","title":"Search bar"}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let replies = exchange(&reqs_root, &root_state).await;
+        let (p1, e1) = parse_tool_payload(&replies[0]);
+        assert!(e1 && p1["error"]["kind"] == "permission_denied");
+        let (p2, e2) = parse_tool_payload(&replies[1]);
+        assert!(e2 && p2["error"]["kind"] == "invalid_params");
+        let (p3, e3) = parse_tool_payload(&replies[2]);
+        assert!(!e3);
+        assert_eq!(p3["bot_tag"], "coordinator");
+        assert_eq!(p3["role_label"], "@coordinator · Search bar");
+        assert_eq!(p3["depth"], 1);
+        let coord_sid = p3["child_session_id"].as_str().unwrap().to_string();
+
+        let coord_ctx_path = {
+            let calls = rpc.calls.lock().unwrap();
+            let (_, open_params) = calls.iter().find(|(m, _)| m == "agent.session_open").unwrap();
+            assert_eq!(open_params["access"], "workspace");
+            assert_eq!(open_params["role_label"], "@coordinator · Search bar");
+            let mcps = open_params["mcp_servers"].as_array().unwrap();
+            let sub_spec = mcps.iter().find(|s| s["name"] == "ewe-subagent").unwrap();
+            assert!(mcps.iter().any(|s| s["name"] == "ewe-devtools"));
+            let (_, start_params) = calls.iter().find(|(m, _)| m == "agent.turn_start").unwrap();
+            let prompt_text = start_params["prompt"][0]["text"].as_str().unwrap();
+            assert!(prompt_text.contains("[Bot: @coordinator]"));
+            assert!(prompt_text.contains("[DevTools Session]"));
+            assert!(prompt_text.contains("Implement search bar"));
+            PathBuf::from(sub_spec["env"]["EWE_SUBAGENT_CONTEXT"].as_str().unwrap())
+        };
+
+        // 2) Coordinator (depth=1) spawns leaf Developer (depth=2) & Explorer (read_only),
+        //    inheriting ewe-devtools but NEVER receiving ewe-subagent; nested coordinator is rejected.
+        let coord_state = ServerState::new(coord_ctx_path, rpc.clone());
+        let reqs_coord = [
+            json!({"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"recurse","bot_tag":"coordinator"}}}),
+            json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Inspect search","role_label":"Explorer","access":"read_only"}}}),
+            json!({"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"subagent_spawn","arguments":{"prompt":"Code search UI","role_label":"Developer"}}}),
+        ]
+        .iter()
+        .map(Value::to_string)
+        .collect::<Vec<_>>()
+        .join("\n")
+            + "\n";
+        let coord_replies = exchange(&reqs_coord, &coord_state).await;
+        let (c10, ce10) = parse_tool_payload(&coord_replies[0]);
+        assert!(ce10 && c10["error"]["kind"] == "invalid_params");
+        let (c11, ce11) = parse_tool_payload(&coord_replies[1]);
+        assert!(!ce11 && c11["depth"] == 2);
+        let (c12, ce12) = parse_tool_payload(&coord_replies[2]);
+        assert!(!ce12 && c12["depth"] == 2);
+
+        let calls = rpc.calls.lock().unwrap();
+        let leaf_opens: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, p)| m == "agent.session_open" && p["parent_session_id"] == coord_sid)
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(leaf_opens.len(), 2);
+        assert_eq!(leaf_opens[0]["access"], "read_only");
+        assert_eq!(leaf_opens[1]["access"], "workspace");
+        for leaf in leaf_opens {
+            let mcps = leaf["mcp_servers"].as_array().unwrap();
+            assert!(
+                !mcps.iter().any(|s| s["name"] == "ewe-subagent"),
+                "depth=2 leaf must never receive ewe-subagent MCP"
+            );
+            assert!(
+                mcps.iter().any(|s| s["name"] == "ewe-devtools"),
+                "leaf inherits ewe-devtools MCP"
+            );
+        }
     }
 }

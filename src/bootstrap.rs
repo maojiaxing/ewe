@@ -269,6 +269,9 @@ impl AppContext {
             if let Err(err) = bot_guard.load_builtin_ewe() {
                 log::warn!("[bots] 加载内置 @ewe 定义失败: {err}");
             }
+            if let Err(err) = bot_guard.load_builtin_coordinator() {
+                log::warn!("[bots] 加载内置 @coordinator 定义失败: {err}");
+            }
             if !dev_defaults {
                 bot_guard.load_dir(&config_dir.join("bots"), "user");
             }
