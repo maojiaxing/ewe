@@ -153,6 +153,12 @@ pub fn push_full_state_for_mod(
         .unwrap()
         .get(ewe_core::snapshot::topics::MEMORY)
         .unwrap_or_else(|| json!({ "projects": {} }));
+    let model_families = ctx
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(ewe_core::snapshot::topics::MODEL_FAMILIES)
+        .unwrap_or_else(|| json!({ "items": [] }));
 
     let _ = channel.send(host_events::SETTINGS_CHANGED, json!(settings));
     let _ = channel.send(host_events::KEYS_CHANGED, json!(keys));
@@ -164,6 +170,7 @@ pub fn push_full_state_for_mod(
     let _ = channel.send(host_events::AGENT_PROFILES_CHANGED, agent_profiles);
     let _ = channel.send(host_events::TASKS_CHANGED, tasks);
     let _ = channel.send(host_events::MEMORY_CHANGED, memory);
+    let _ = channel.send(host_events::MODEL_FAMILIES_CHANGED, model_families);
 }
 
 /// 增量精准推送：仅当该副本 `LiveReads` 里读过的主题发生变更时才发送 `v1.topics.changed`。

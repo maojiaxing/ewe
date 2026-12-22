@@ -14,6 +14,7 @@ use anyhow::{Context, Result, bail};
 use ewe_core::{
     copy_store::write_atomic,
     host::CommandInvocation,
+    model_families::{SettingsFileLock, new_settings_file_lock, patch_settings_json_atomic},
     snapshot::{LiveSnapshotStore, topics},
 };
 use serde::{Deserialize, Serialize};
@@ -32,6 +33,8 @@ pub struct ShellStateSnapshot {
     pub available_themes: Vec<String>,
     pub available_frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_frame_params: Option<Value>,
     pub focused_pane_id: Option<String>,
     pub navigator_hidden: bool,
     pub toolbox_hidden: bool,
@@ -52,9 +55,11 @@ pub struct ShellEngine {
     /// 独立于 layout 的框架级界面清单（对应 `frame/*`）
     pub frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
+    pub active_frame_params: Option<Value>,
     pub focused_pane_id: Option<String>,
     pub themes: HashMap<String, ThemeFile>,
     pub settings: SettingsConfig,
+    pub settings_lock: SettingsFileLock,
     pub system_is_dark: bool,
     pub active_layout_name: String,
     pub keys: KeysConfig,
@@ -172,9 +177,11 @@ impl ShellEngine {
             click_states,
             frame_screens,
             active_frame_screen: None,
+            active_frame_params: None,
             focused_pane_id: Some("conversation".into()),
             themes,
             settings,
+            settings_lock: new_settings_file_lock(),
             system_is_dark: false,
             active_layout_name,
             keys,
@@ -395,6 +402,7 @@ impl ShellEngine {
             available_themes: self.available_themes_for_active_layout(),
             available_frame_screens: self.frame_screens.clone(),
             active_frame_screen: self.active_frame_screen.clone(),
+            active_frame_params: self.active_frame_params.clone(),
             focused_pane_id: self.focused_pane_id.clone(),
             navigator_hidden,
             toolbox_hidden,
@@ -448,6 +456,7 @@ impl ShellEngine {
         let frame_val = json!({
             "available": self.frame_screens,
             "active": self.active_frame_screen,
+            "params": self.active_frame_params,
         });
         let mut snap = self.snapshots.lock().unwrap();
         snap.publish(topics::LAYOUT, layout_val);
@@ -478,10 +487,17 @@ impl ShellEngine {
                     bail!("未知 frame screen: {screen}");
                 }
                 self.active_frame_screen = Some(screen.to_string());
+                self.active_frame_params = cmd.args.get("params").cloned().or_else(|| {
+                    cmd.args
+                        .get("tab")
+                        .and_then(Value::as_str)
+                        .map(|tab| json!({ "tab": tab }))
+                });
                 Ok(json!(self.snapshot()))
             }
             "frame.close" | "overlay.close" => {
                 self.active_frame_screen = None;
+                self.active_frame_params = None;
                 Ok(json!(self.snapshot()))
             }
             "pane.focus" => {
@@ -693,13 +709,39 @@ impl ShellEngine {
         Ok(())
     }
 
+    pub fn set_settings_lock(&mut self, lock: SettingsFileLock) {
+        self.settings_lock = lock;
+    }
+
     fn persist_settings(&self) -> Result<()> {
         if self.read_only_config {
             return Ok(());
         }
         let path = self.config_dir.join("settings.json");
-        let body = serde_json::to_vec_pretty(&self.settings)?;
-        write_atomic(&path, &body)?;
+        let serialized = serde_json::to_value(&self.settings)?;
+        patch_settings_json_atomic(&path, &self.settings_lock, |root| {
+            if let Value::Object(map) = serialized {
+                // 仅覆盖 ShellEngine 管理的字段，完整保留磁盘上可能刚被 ModelFamilyStore 写入的 `modelFamilies`/`projects`
+                for key in [
+                    "theme",
+                    "appearance",
+                    "colors",
+                    "font",
+                    "font_size",
+                    "line_height",
+                    "ui_font",
+                    "copy_on_select",
+                    "default_layout",
+                    "layouts",
+                ] {
+                    if let Some(val) = map.get(key) {
+                        root.insert(key.to_string(), val.clone());
+                    } else {
+                        root.remove(key);
+                    }
+                }
+            }
+        })?;
         Ok(())
     }
 }
@@ -973,5 +1015,80 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn persist_settings_preserves_model_families_and_frame_open_forwards_tab() {
+        let config_dir = temp_dir("ewe-engine-mf-cfg");
+        let state_dir = temp_dir("ewe-engine-mf-state");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("defaults");
+        crate::paths::seed_config_from_defaults(&defaults_dir, &config_dir).unwrap();
+
+        // 预先在 settings.json 中写入 modelFamilies 与 projects 字段
+        let settings_path = config_dir.join("settings.json");
+        let mut raw: serde_json::Map<String, Value> =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        raw.insert(
+            "modelFamilies".into(),
+            json!({ "fast": { "model": "/haiku/i", "effort": "low" } }),
+        );
+        raw.insert(
+            "projects".into(),
+            json!({ "/repo/ewe": { "modelFamilies": { "coding": { "effort": "max" } } } }),
+        );
+        fs::write(&settings_path, serde_json::to_vec_pretty(&raw).unwrap()).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let mut engine = ShellEngine::load_from_paths(
+            &config_dir,
+            &state_dir,
+            &defaults_dir.join("frame"),
+            snapshots,
+        )
+        .unwrap();
+
+        // 修改字体大小并落盘：绝不能抹掉 modelFamilies 与 projects
+        engine.update_setting("font_size", json!(16.0)).unwrap();
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(after["font_size"], 16.0);
+        assert_eq!(after["modelFamilies"]["fast"]["model"], "/haiku/i");
+        assert_eq!(
+            after["projects"]["/repo/ewe"]["modelFamilies"]["coding"]["effort"],
+            "max"
+        );
+
+        // frame.open 携带 tab 参数应同步写入 active_frame_params，frame.close 清空
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "frame.open".into(),
+                args: json!({ "screen": "settings", "tab": "model-families" }),
+            })
+            .unwrap();
+        assert_eq!(
+            engine.snapshot().active_frame_screen.as_deref(),
+            Some("settings")
+        );
+        assert_eq!(
+            engine
+                .snapshot()
+                .active_frame_params
+                .as_ref()
+                .and_then(|v| v["tab"].as_str()),
+            Some("model-families")
+        );
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "frame.close".into(),
+                args: json!({}),
+            })
+            .unwrap();
+        assert!(engine.snapshot().active_frame_params.is_none());
+
+        let _ = fs::remove_dir_all(&config_dir);
+        let _ = fs::remove_dir_all(&state_dir);
     }
 }

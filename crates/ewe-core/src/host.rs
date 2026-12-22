@@ -78,6 +78,12 @@ pub mod host_methods {
     pub const MEMORY_CANDIDATE_APPLY: &str = "v1.memory.candidate.apply";
     pub const MEMORY_CANDIDATE_DISCARD: &str = "v1.memory.candidate.discard";
 
+    // Model Families（模型家族别名映射）
+    pub const MODEL_FAMILIES_LIST: &str = "v1.model_families.list";
+    pub const MODEL_FAMILIES_UPSERT: &str = "v1.model_families.upsert";
+    pub const MODEL_FAMILIES_RESET: &str = "v1.model_families.reset";
+    pub const MODEL_FAMILIES_DELETE: &str = "v1.model_families.delete";
+
     // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
     pub const CLOUD_RPC: &str = "v1.cloud.rpc";
     pub const CLOUD_STREAM_SEND: &str = "v1.cloud.stream.send";
@@ -101,6 +107,7 @@ pub mod host_events {
     pub const BOTS_CHANGED: &str = "v1.bots.changed";
     pub const TASKS_CHANGED: &str = "v1.tasks.changed";
     pub const MEMORY_CHANGED: &str = "v1.memory.changed";
+    pub const MODEL_FAMILIES_CHANGED: &str = "v1.model_families.changed";
     pub const ACTIVITY_CHANGED: &str = "v1.activity.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
@@ -259,6 +266,7 @@ pub fn authorize_snapshot_topic(
         topics::CONNECTION => Some(host_methods::CONNECTION_GET),
         topics::TASKS => Some(host_methods::TASK_CHECKPOINT_LIST),
         topics::MEMORY => Some(host_methods::MEMORY_INDEX),
+        topics::MODEL_FAMILIES => Some(host_methods::MODEL_FAMILIES_LIST),
         _ => Some(host_methods::STATE_GET),
     };
     if let Some(method) = required

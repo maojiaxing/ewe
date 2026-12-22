@@ -6,7 +6,10 @@ export type {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  ConversationFamilyOption,
+  ModelFamilySpec,
   PendingPermission,
+  ResolvedModelProvenance,
   SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";
@@ -99,6 +102,7 @@ export type BotItem = {
   name: string;
   description?: string;
   model?: string | null;
+  model_family?: string | null;
   tools?: string[];
   metadata?: Record<string, unknown> | null;
 };

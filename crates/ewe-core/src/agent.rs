@@ -437,6 +437,9 @@ pub struct ChatMessage {
     /// 随消息附带的文件附件（粘贴图片等；落盘路径引用，不内联字节）。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+    /// 本轮模型家族路由溯源（仅记录在助手消息上，供 Inspector 与调试观测）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provenance: Option<crate::model_families::ResolvedModelProvenance>,
 }
 
 impl ChatMessage {
@@ -484,6 +487,18 @@ pub struct Conversation {
     pub project_id: Option<String>,
     #[serde(default)]
     pub active_bot_tag: Option<String>,
+    /// 用户显式选中的模型家族 ID（如 `fast`、`coding`）；与运行态 `model` 解耦，绝不从 `current_model_id` 反推。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    /// 用户显式 Pin 的裸模型 ID（逃生舱）；存量历史会话该字段为 `None`，避免被误判为 Pinned。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model: Option<String>,
+    /// 用户在本会话中临时微调的 Effort 覆写（高于家族默认 Effort）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_override: Option<String>,
+    /// 最近一轮发消息的模型路由溯源（供右侧 Inspector 展示）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_model_provenance: Option<crate::model_families::ResolvedModelProvenance>,
     #[serde(default)]
     pub model: Option<String>,
     #[serde(default)]
@@ -556,6 +571,10 @@ impl Conversation {
             updated_at: 0,
             project_id: None,
             active_bot_tag: None,
+            model_family: None,
+            pinned_model: None,
+            effort_override: None,
+            last_model_provenance: None,
             model: None,
             available_models: Vec::new(),
             effort: None,
@@ -674,6 +693,15 @@ pub struct SubagentBotPreset {
     /// 该 Bot 自身未禁写时，允许在只读总控（如 `@ewe`）委派下以 `workspace` 权限启动
     #[serde(default)]
     pub allow_workspace_access: bool,
+    /// Bot frontmatter 声明的 `model_family` / `family`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
+    /// Bot frontmatter 显式固定的裸模型 `model`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pinned_model: Option<String>,
+    /// Bot frontmatter 声明的默认 `effort` / `thinking`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 /// 受控子代理编排 MCP（`ewe subagent mcp`）运行时上下文文件载荷。
@@ -704,6 +732,12 @@ pub struct SubagentMcpContext {
     pub dev_mcp_spec: Option<Value>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dev_prompt_section: Option<String>,
+    /// 宿主预解析的全部模型家族快照（离线兜底，并透传给 depth-1 `@coordinator`）。
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub resolved_families: BTreeMap<String, crate::model_families::ResolvedModelProvenance>,
+    /// 指向宿主热更新的共享家族解析快照文件路径（depth-0 与 depth-1 共同读取，热重载即时生效）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub families_snapshot_path: Option<PathBuf>,
 }
 
 /// 生成受控子代理编排上下文文件路径（落在 Worker `runtime_dir/ewe-subagent-ctx/` 下）。
@@ -777,6 +811,15 @@ fn default_bot_policies() -> HashMap<String, (Vec<String>, bool)> {
     map
 }
 
+#[derive(Debug, Clone)]
+struct SubagentFamilyScope {
+    machine_id: Option<String>,
+    default_profile_id: Option<String>,
+    project_root: Option<PathBuf>,
+    project_key: Option<String>,
+    is_remote: bool,
+}
+
 #[derive(Debug)]
 pub struct AgentManager {
     conversations: BTreeMap<String, Conversation>,
@@ -792,6 +835,10 @@ pub struct AgentManager {
     session_subagent_mcp: HashMap<String, Option<PathBuf>>,
     /// 内存记录每个根会话绑定的子代理编排 MCP 上下文文件路径（删除会话时清理）。
     subagent_mcp_ctx_paths: HashMap<String, PathBuf>,
+    /// 内存记录每个已写出的共享子代理家族快照路径及其作用域，供配置热重载时统一刷新（覆盖 depth-0 与 depth-1）。
+    subagent_family_scopes: HashMap<PathBuf, SubagentFamilyScope>,
+    /// 可选的模型/Effort 两源目录缓存（会话事件自动回填学习）。
+    model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
     /// 内存记录每个会话当前激活 Bot 声明的 `disallowedTools`，供审批流兜底硬拦截。
     disallowed_tools: HashMap<String, Vec<String>>,
     /// 内存缓存已解析的 Bot 策略（key = 小写 bot tag，value = `(disallowed_tools, can_spawn_subagents)`），
@@ -810,6 +857,8 @@ impl Default for AgentManager {
             session_mcp_handle: HashMap::new(),
             session_subagent_mcp: HashMap::new(),
             subagent_mcp_ctx_paths: HashMap::new(),
+            subagent_family_scopes: HashMap::new(),
+            model_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
         }
@@ -819,6 +868,13 @@ impl Default for AgentManager {
 impl AgentManager {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_model_catalog(
+        &mut self,
+        catalog: Arc<Mutex<crate::model_families::ModelCatalogStore>>,
+    ) {
+        self.model_catalog = Some(catalog);
     }
 
     /// 绑定离线本地历史持久化文件（`data_dir/conversations.json`），并恢复已有会话记录。
@@ -833,6 +889,8 @@ impl AgentManager {
             session_mcp_handle: HashMap::new(),
             session_subagent_mcp: HashMap::new(),
             subagent_mcp_ctx_paths: HashMap::new(),
+            subagent_family_scopes: HashMap::new(),
+            model_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
         };
@@ -1199,6 +1257,7 @@ impl AgentManager {
             turn_id: Some(turn_id.to_string()),
             steps: vec![step],
             attachments: Vec::new(),
+            model_provenance: conv.last_model_provenance.clone(),
         });
     }
 
@@ -1384,6 +1443,7 @@ impl AgentManager {
                         turn_id: Some(child_turn_id),
                         steps: Vec::new(),
                         attachments: Vec::new(),
+                        model_provenance: None,
                     },
                 );
             }
@@ -1423,8 +1483,8 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
-
-        attachments: Vec::new(),
+            attachments: Vec::new(),
+            model_provenance: conv.last_model_provenance.clone(),
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
     }
@@ -1453,8 +1513,8 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
-
-        attachments: Vec::new(),
+            attachments: Vec::new(),
+            model_provenance: conv.last_model_provenance.clone(),
         });
     }
 
@@ -2182,6 +2242,7 @@ impl AgentManager {
             turn_id: Some(turn_id.clone()),
             steps: Vec::new(),
             attachments,
+            model_provenance: None,
         });
         conv.context_tokens = estimate_tokens(&conv.messages);
         (turn_id, conv.clone())
@@ -2206,8 +2267,8 @@ impl AgentManager {
             bot_tag: None,
             turn_id: turn_id.map(str::to_string),
             steps: Vec::new(),
-
-        attachments: Vec::new(),
+            attachments: Vec::new(),
+            model_provenance: None,
         });
     }
 
@@ -2246,6 +2307,7 @@ impl AgentManager {
             turn_id: Some(turn_id.to_string()),
             steps,
             attachments: Vec::new(),
+            model_provenance: conv.last_model_provenance.clone(),
         });
         let added = ((delta.chars().count() as u64) / 3).max(1);
         conv.context_tokens = conv.context_tokens.saturating_add(added);
@@ -2286,8 +2348,8 @@ impl AgentManager {
             bot_tag: conv.active_bot_tag.clone(),
             turn_id: Some(turn_id.to_string()),
             steps: Vec::new(),
-
-        attachments: Vec::new(),
+            attachments: Vec::new(),
+            model_provenance: conv.last_model_provenance.clone(),
         });
     }
 
@@ -2312,16 +2374,27 @@ impl AgentManager {
         current_model: Option<String>,
         available_models: Vec<AgentModelOption>,
     ) {
+        let catalog = self.model_catalog.clone();
         let conv = self.get_or_create(conversation_id);
+        let machine_id = conv.machine_id.clone();
+        let profile_id = conv.profile_id.clone();
         if !available_models.is_empty() {
-            conv.available_models = available_models;
+            conv.available_models = available_models.clone();
         }
+        // 仅更新运行态实际生效模型 `conv.model`，绝不覆盖用户意图字段 `model_family` / `pinned_model`
         if let Some(cur) = current_model.filter(|s| !s.trim().is_empty()) {
-            if conv.model.is_none() {
+            if conv.model.is_none() || conv.pinned_model.is_none() {
                 conv.model = Some(cur);
             }
         }
         conv.updated_at = next_update_seq();
+        if let (Some(cat), Some(pid)) = (catalog, profile_id.as_deref())
+            && !available_models.is_empty()
+        {
+            cat.lock()
+                .unwrap()
+                .learn_session_models(machine_id.as_deref(), pid, &available_models);
+        }
         self.save_to_disk();
     }
 
@@ -2331,17 +2404,141 @@ impl AgentManager {
         current_effort: Option<String>,
         available_efforts: Vec<AgentEffortOption>,
     ) {
+        let catalog = self.model_catalog.clone();
         let conv = self.get_or_create(conversation_id);
+        let machine_id = conv.machine_id.clone();
+        let profile_id = conv.profile_id.clone();
         if !available_efforts.is_empty() {
-            conv.available_efforts = available_efforts;
+            conv.available_efforts = available_efforts.clone();
         }
+        // 仅更新运行态实际生效 effort，绝不覆盖用户意图字段 `effort_override`
         if let Some(cur) = current_effort.filter(|s| !s.trim().is_empty()) {
-            if conv.effort.is_none() {
+            if conv.effort.is_none() || conv.effort_override.is_none() {
                 conv.effort = Some(cur);
             }
         }
         conv.updated_at = next_update_seq();
+        if let (Some(cat), Some(pid)) = (catalog, profile_id.as_deref())
+            && !available_efforts.is_empty()
+        {
+            cat.lock()
+                .unwrap()
+                .learn_session_efforts(machine_id.as_deref(), pid, &available_efforts);
+        }
         self.save_to_disk();
+    }
+
+    /// 记录最近一轮路由决策溯源（供 Inspector 与助手消息使用）。
+    pub fn set_turn_provenance(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+        provenance: crate::model_families::ResolvedModelProvenance,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        conv.last_model_provenance = Some(provenance.clone());
+        if let Some(ref mid) = provenance.resolved_model_id {
+            conv.model = Some(mid.clone());
+        }
+        if let Some(ref eff) = provenance.resolved_effort {
+            conv.effort = Some(eff.clone());
+        }
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.turn_id.as_deref() != Some(turn_id) {
+                break;
+            }
+            if msg.role == MessageRole::Assistant && msg.model_provenance.is_none() {
+                msg.model_provenance = Some(provenance.clone());
+                break;
+            }
+        }
+        conv.updated_at = next_update_seq();
+    }
+
+    /// 更新会话模型选择意图字段（`model_family` / `pinned_model` / `effort_override`）。
+    pub fn update_model_selection(
+        &mut self,
+        conversation_id: &str,
+        model_family: Option<Option<String>>,
+        pinned_model: Option<Option<String>>,
+        effort_override: Option<Option<String>>,
+    ) -> Conversation {
+        let conv = self.get_or_create(conversation_id);
+        if let Some(fam) = model_family {
+            conv.model_family = fam
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            if conv.model_family.is_some() {
+                conv.pinned_model = None;
+            }
+        }
+        if let Some(pin) = pinned_model {
+            conv.pinned_model = pin.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if conv.pinned_model.is_some() {
+                conv.model_family = None;
+                conv.model = conv.pinned_model.clone();
+            }
+        }
+        if let Some(eff) = effort_override {
+            conv.effort_override = eff.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if let Some(ref e) = conv.effort_override {
+                conv.effort = Some(e.clone());
+            }
+        }
+        conv.updated_at = next_update_seq();
+        let cloned = conv.clone();
+        self.save_to_disk();
+        cloned
+    }
+
+    /// 登记共享子代理家族快照作用域，供 `settings.json` 热重载时统一重写（覆盖 depth-0 与 depth-1）。
+    pub fn register_subagent_family_scope(
+        &mut self,
+        path: PathBuf,
+        machine_id: Option<String>,
+        default_profile_id: Option<String>,
+        project_root: Option<PathBuf>,
+        project_key: Option<String>,
+        is_remote: bool,
+    ) {
+        self.subagent_family_scopes.insert(
+            path,
+            SubagentFamilyScope {
+                machine_id,
+                default_profile_id,
+                project_root,
+                project_key,
+                is_remote,
+            },
+        );
+    }
+
+    /// 配置变更或目录更新时，原子重写所有活跃的共享子代理家族快照文件。
+    pub fn refresh_subagent_family_snapshots(
+        &self,
+        store: &mut crate::model_families::ModelFamilyStore,
+        catalog: &crate::model_families::ModelCatalogStore,
+        trust: Option<&crate::trust::ProjectTrustStore>,
+    ) {
+        for (path, scope) in &self.subagent_family_scopes {
+            let resolved = store.resolve_all_for_subagent(
+                scope.machine_id.as_deref(),
+                scope.default_profile_id.as_deref(),
+                scope.project_root.as_deref(),
+                scope.project_key.as_deref(),
+                scope.is_remote,
+                trust,
+                catalog,
+            );
+            if let Err(err) =
+                crate::model_families::write_subagent_families_snapshot(path, &resolved)
+            {
+                log::warn!(
+                    "[model-families] 刷新子代理共享快照失败 {}: {err}",
+                    path.display()
+                );
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2689,6 +2886,7 @@ mvn clean install -Palimaven,changsha,cs,gz
                 system_prompt: "Focus on concise root-cause analysis and minimal diffs."
                     .to_string(),
                 model: Some("claude-sonnet".to_string()),
+                model_family: Some("coding".to_string()),
                 tools: vec!["shell".into(), "read".into(), "search".into()],
                 metadata: serde_json::Value::Null,
             });
@@ -2699,6 +2897,7 @@ mvn clean install -Palimaven,changsha,cs,gz
                 description: "Git merge and regression review".to_string(),
                 system_prompt: "Check merge conflicts, edge cases, and test coverage.".to_string(),
                 model: Some("claude-opus".to_string()),
+                model_family: Some("review".to_string()),
                 tools: vec!["read".into(), "search".into()],
                 metadata: serde_json::Value::Null,
             });
@@ -3071,6 +3270,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 turn_id: Some("turn-demo-1".into()),
                 steps: vec![],
                 attachments: Vec::new(),
+                model_provenance: None,
             },
             ChatMessage {
                 id: "msg-a-2".into(),
@@ -3086,6 +3286,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 turn_id: Some("turn-demo-1".into()),
                 steps: turn1_steps,
                 attachments: Vec::new(),
+                model_provenance: None,
             },
             ChatMessage {
                 id: "msg-u-3".into(),
@@ -3098,6 +3299,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 turn_id: Some("turn-demo-2".into()),
                 steps: vec![],
                 attachments: Vec::new(),
+                model_provenance: None,
             },
             ChatMessage {
                 id: "msg-a-4".into(),
@@ -3110,6 +3312,7 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
                 turn_id: Some("turn-demo-2".into()),
                 steps: turn2_steps,
                 attachments: Vec::new(),
+                model_provenance: None,
             },
         ];
 
@@ -3120,6 +3323,10 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             updated_at: next_update_seq(),
             project_id: Some(proj_id),
             active_bot_tag: None,
+            model_family: None,
+            pinned_model: None,
+            effort_override: None,
+            last_model_provenance: None,
             model: None,
             available_models: vec![],
             effort: None,
@@ -4686,6 +4893,9 @@ pub struct AgentModule {
     bridge: Option<Arc<dyn Bridge>>,
     active_streams: ActiveStreamMap,
     memory: Option<Arc<crate::memory::MemoryStore>>,
+    model_families: Option<Arc<Mutex<crate::model_families::ModelFamilyStore>>>,
+    model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+    trust: Option<Arc<Mutex<crate::trust::ProjectTrustStore>>>,
     on_changed: Arc<dyn Fn() + Send + Sync>,
     /// 用户附件落盘根目录（默认 `<state_dir>/attachments`，测试可覆盖）。
     attachments_root: Option<PathBuf>,
@@ -4728,6 +4938,9 @@ impl AgentModule {
             bridge,
             active_streams,
             memory: None,
+            model_families: None,
+            model_catalog: None,
+            trust: None,
             on_changed,
             attachments_root: None,
         }
@@ -4735,6 +4948,18 @@ impl AgentModule {
 
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryStore>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_model_families(
+        mut self,
+        model_families: Arc<Mutex<crate::model_families::ModelFamilyStore>>,
+        model_catalog: Arc<Mutex<crate::model_families::ModelCatalogStore>>,
+        trust: Arc<Mutex<crate::trust::ProjectTrustStore>>,
+    ) -> Self {
+        self.model_families = Some(model_families);
+        self.model_catalog = Some(model_catalog);
+        self.trust = Some(trust);
         self
     }
 
@@ -4849,16 +5074,22 @@ impl HostModule for AgentModule {
             );
         }
 
-        // 3.5 v1.agent.update（重命名会话、切换 Manual/Auto 权限模式、更新绑定项目/分支）
+        // 3.5 v1.agent.update（重命名会话、切换 Manual/Auto 权限模式、更新绑定项目/分支/模型家族）
         {
             let manager = Arc::clone(&self.manager);
+            let projects = Arc::clone(&self.projects);
             let snapshots = Arc::clone(&self.snapshots);
+            let model_families = self.model_families.clone();
+            let trust = self.trust.clone();
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
                 host_methods::AGENT_UPDATE,
                 Arc::new(move |payload| {
                     let manager = Arc::clone(&manager);
+                    let projects = Arc::clone(&projects);
                     let snapshots = Arc::clone(&snapshots);
+                    let model_families = model_families.clone();
+                    let trust = trust.clone();
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let conversation_id = payload["conversationId"]
@@ -4899,6 +5130,23 @@ impl HostModule for AgentModule {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
+                        let mut model_family = payload.get("modelFamily").map(|v| {
+                            v.as_str()
+                                .map(|s| s.trim().to_ascii_lowercase())
+                                .filter(|s| !s.is_empty())
+                        });
+                        let pinned_model = payload.get("pinnedModel").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
+                        let mut effort_override = payload.get("effortOverride").map(|v| {
+                            v.as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        });
                         let branch = payload
                             .get("branch")
                             .and_then(|v| v.as_str())
@@ -4909,7 +5157,7 @@ impl HostModule for AgentModule {
                                 .filter(|s| !s.is_empty())
                                 .map(str::to_string)
                         });
-                        let profile_id = payload.get("profileId").map(|v| {
+                        let mut profile_id = payload.get("profileId").map(|v| {
                             v.as_str()
                                 .map(str::trim)
                                 .filter(|s| !s.is_empty())
@@ -4942,6 +5190,63 @@ impl HostModule for AgentModule {
                             }
                         });
 
+                        // Profile <-> Family 双向联动：
+                        // 1) 选择指定了固定 `spec.profile` 的家族时，同步切换会话 `profile_id` 并清空 `effort_override`；
+                        // 2) 手动切换 `profileId` 时，若当前会话家族绑定了不同的 `spec.profile`，清空 `model_family` 回落到新 profile 的 `default`。
+                        if let Some(ref mf_store) = model_families {
+                            let existing_conv = manager.lock().unwrap().get(&conversation_id);
+                            let eff_pid = project_id
+                                .as_ref()
+                                .and_then(|p| p.clone())
+                                .or_else(|| existing_conv.as_ref().and_then(|c| c.project_id.clone()));
+                            let eff_cwd = cwd
+                                .as_ref()
+                                .and_then(|c| c.clone())
+                                .or_else(|| existing_conv.as_ref().and_then(|c| c.cwd.clone()))
+                                .or_else(|| {
+                                    eff_pid
+                                        .as_deref()
+                                        .and_then(|id| projects.lock().unwrap().get(id))
+                                        .and_then(|p| p.workspace_path)
+                                });
+                            let eff_machine = machine_id
+                                .as_ref()
+                                .and_then(|m| m.clone())
+                                .or_else(|| existing_conv.as_ref().and_then(|c| c.machine_id.clone()));
+                            let is_remote = eff_machine
+                                .as_deref()
+                                .is_some_and(|m| !m.is_empty() && m != "local");
+                            let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
+                            let merged = mf_store.lock().unwrap().merged_families(
+                                eff_cwd.as_deref().map(Path::new),
+                                None,
+                                is_remote,
+                                trust_guard.as_deref(),
+                            );
+                            drop(trust_guard);
+
+                            if let Some(Some(ref fid)) = model_family {
+                                if profile_id.is_none()
+                                    && let Some((spec, _)) = merged.get(fid)
+                                    && let Some(ref target_prof) = spec.profile
+                                {
+                                    profile_id = Some(Some(target_prof.clone()));
+                                }
+                                if effort_override.is_none() {
+                                    effort_override = Some(None);
+                                }
+                            } else if let Some(ref next_prof) = profile_id
+                                && model_family.is_none()
+                                && let Some(ref cur_fid) =
+                                    existing_conv.as_ref().and_then(|c| c.model_family.clone())
+                                && let Some((spec, _)) = merged.get(cur_fid)
+                                && let Some(ref bound_prof) = spec.profile
+                                && next_prof.as_deref() != Some(bound_prof.as_str())
+                            {
+                                model_family = Some(None);
+                            }
+                        }
+
                         let (conv, state) = {
                             let mut guard = manager.lock().unwrap();
                             let mut conv = guard.update_metadata(
@@ -4957,6 +5262,17 @@ impl HostModule for AgentModule {
                                 profile_id,
                                 cwd,
                             );
+                            if model_family.is_some()
+                                || pinned_model.is_some()
+                                || effort_override.is_some()
+                            {
+                                conv = guard.update_model_selection(
+                                    &conversation_id,
+                                    model_family,
+                                    pinned_model,
+                                    effort_override,
+                                );
+                            }
                             if parent_conversation_id.is_some()
                                 || role_label.is_some()
                                 || concluded.is_some()
@@ -5104,6 +5420,9 @@ impl HostModule for AgentModule {
             let bridge = self.bridge.clone();
             let active_streams = Arc::clone(&self.active_streams);
             let memory = self.memory.clone();
+            let model_families = self.model_families.clone();
+            let model_catalog = self.model_catalog.clone();
+            let trust = self.trust.clone();
             let on_changed = Arc::clone(&self.on_changed);
             let attachments_root = self.attachments_root.clone();
             reg.register_method(
@@ -5116,6 +5435,9 @@ impl HostModule for AgentModule {
                     let bridge = bridge.clone();
                     let active_streams = Arc::clone(&active_streams);
                     let memory = memory.clone();
+                    let model_families = model_families.clone();
+                    let model_catalog = model_catalog.clone();
+                    let trust = trust.clone();
                     let on_changed = Arc::clone(&on_changed);
                     let attachments_root = attachments_root.clone();
                     Box::pin(async move {
@@ -5221,6 +5543,10 @@ impl HostModule for AgentModule {
                             .map(str::trim)
                             .filter(|s| !s.is_empty())
                             .map(str::to_string);
+                        let requested_family = payload["modelFamily"]
+                            .as_str()
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
                         let effort = payload["effort"]
                             .as_str()
                             .map(str::trim)
@@ -5291,10 +5617,177 @@ impl HostModule for AgentModule {
                                 .or_else(|| conv.machine_id.clone())
                                 .or_else(|| project.as_ref().and_then(|p| p.machine_id.clone()))
                                 .filter(|m| !m.is_empty() && m != "local");
+                            let is_remote_machine = target_machine.is_some();
+                            let project_key = project.as_ref().and_then(|p| {
+                                if is_remote_machine {
+                                    Some(p.id.clone())
+                                } else {
+                                    p.workspace_path
+                                        .as_deref()
+                                        .map(|w| {
+                                            crate::model_families::normalize_project_root(Path::new(
+                                                w,
+                                            ))
+                                            .to_string_lossy()
+                                            .into_owned()
+                                        })
+                                        .or_else(|| Some(p.id.clone()))
+                                }
+                            });
 
-                            // 1) 解析目标 profile_id（显式指定 > 会话已绑定 > 自动扫描出的首个可用 ACP Agent）
-                            let mut resolved_profile =
-                                requested_profile.or_else(|| conv.profile_id.clone());
+                            // 0.5) Model Families 路由解析（单次覆写 > 会话 Pin > 会话家族 > Bot Pin > Bot 家族 > default）
+                            let bot_effort = bot
+                                .as_ref()
+                                .and_then(|b| b.metadata.get("effort"))
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string);
+                            let user_effort_override =
+                                effort.clone().or_else(|| conv.effort_override.clone());
+                            let mut resolved_provenance: Option<
+                                crate::model_families::ResolvedModelProvenance,
+                            > = None;
+                            let mut family_routed_profile: Option<String> = None;
+                            let resolved_model_for_rpc: Option<String>;
+                            let resolved_effort_for_rpc: Option<String>;
+
+                            if let (Some(mf_store), Some(cat_store)) =
+                                (model_families.as_ref(), model_catalog.as_ref())
+                            {
+                                let explicit_pin =
+                                    model.clone().or_else(|| conv.pinned_model.clone());
+                                let session_family =
+                                    requested_family.clone().or_else(|| conv.model_family.clone());
+                                let bot_pin = bot.as_ref().and_then(|b| b.model.clone());
+                                let bot_family = bot.as_ref().and_then(|b| b.model_family.clone());
+                                let cur_prof_hint = requested_profile
+                                    .as_deref()
+                                    .or(conv.profile_id.as_deref());
+                                let cat_guard = cat_store.lock().unwrap();
+
+                                if let Some(pin) = explicit_pin
+                                    .filter(|m| !crate::model_families::is_regex_pattern(m))
+                                {
+                                    let eff_prof = cur_prof_hint
+                                        .map(str::to_string)
+                                        .or_else(|| cat_guard.pick_ready_profile(target_machine.as_deref()));
+                                    let effs = eff_prof
+                                        .as_deref()
+                                        .and_then(|p| cat_guard.get(target_machine.as_deref(), p))
+                                        .map(|e| e.available_efforts.as_slice())
+                                        .unwrap_or(&[]);
+                                    let clamped = crate::model_families::clamp_effort(
+                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
+                                        effs,
+                                    );
+                                    resolved_model_for_rpc = Some(pin.clone());
+                                    resolved_effort_for_rpc = clamped.clone();
+                                    resolved_provenance = Some(
+                                        crate::model_families::ResolvedModelProvenance {
+                                            family_id: None,
+                                            profile_id: eff_prof,
+                                            resolved_model_id: Some(pin.clone()),
+                                            resolved_model_name: Some(pin),
+                                            resolved_effort: clamped,
+                                            matched_rule: Some("pinned".to_string()),
+                                            fell_back: false,
+                                            available: true,
+                                            error: None,
+                                        },
+                                    );
+                                } else if let Some(fid) = session_family {
+                                    let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
+                                    let prov = mf_store.lock().unwrap().resolve_family_target(
+                                        &fid,
+                                        target_machine.as_deref(),
+                                        cur_prof_hint,
+                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
+                                        target_cwd.as_deref().map(Path::new),
+                                        project_key.as_deref(),
+                                        is_remote_machine,
+                                        trust_guard.as_deref(),
+                                        &cat_guard,
+                                    );
+                                    family_routed_profile = prov.profile_id.clone();
+                                    resolved_model_for_rpc = prov.resolved_model_id.clone();
+                                    resolved_effort_for_rpc = prov.resolved_effort.clone();
+                                    resolved_provenance = Some(prov);
+                                } else if let Some(pin) =
+                                    bot_pin.filter(|m| !crate::model_families::is_regex_pattern(m))
+                                {
+                                    let eff_prof = cur_prof_hint
+                                        .map(str::to_string)
+                                        .or_else(|| cat_guard.pick_ready_profile(target_machine.as_deref()));
+                                    let effs = eff_prof
+                                        .as_deref()
+                                        .and_then(|p| cat_guard.get(target_machine.as_deref(), p))
+                                        .map(|e| e.available_efforts.as_slice())
+                                        .unwrap_or(&[]);
+                                    let clamped = crate::model_families::clamp_effort(
+                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
+                                        effs,
+                                    );
+                                    resolved_model_for_rpc = Some(pin.clone());
+                                    resolved_effort_for_rpc = clamped.clone();
+                                    resolved_provenance = Some(
+                                        crate::model_families::ResolvedModelProvenance {
+                                            family_id: None,
+                                            profile_id: eff_prof,
+                                            resolved_model_id: Some(pin.clone()),
+                                            resolved_model_name: Some(pin),
+                                            resolved_effort: clamped,
+                                            matched_rule: Some("bot-pin".to_string()),
+                                            fell_back: false,
+                                            available: true,
+                                            error: None,
+                                        },
+                                    );
+                                } else {
+                                    let target_fid = bot_family.as_deref().unwrap_or("default");
+                                    let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
+                                    let prov = mf_store.lock().unwrap().resolve_family_target(
+                                        target_fid,
+                                        target_machine.as_deref(),
+                                        cur_prof_hint,
+                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
+                                        target_cwd.as_deref().map(Path::new),
+                                        project_key.as_deref(),
+                                        is_remote_machine,
+                                        trust_guard.as_deref(),
+                                        &cat_guard,
+                                    );
+                                    family_routed_profile = prov.profile_id.clone();
+                                    resolved_model_for_rpc = prov.resolved_model_id.clone();
+                                    resolved_effort_for_rpc = prov.resolved_effort.clone();
+                                    resolved_provenance = Some(prov);
+                                }
+                            } else {
+                                // 未启用 ModelFamilyStore 时的向后兼容路径（同时拦截正则原文）
+                                resolved_model_for_rpc = model
+                                    .clone()
+                                    .or_else(|| conv.pinned_model.clone())
+                                    .or_else(|| conv.model.clone())
+                                    .filter(|m| !crate::model_families::is_regex_pattern(m));
+                                resolved_effort_for_rpc = effort
+                                    .clone()
+                                    .or_else(|| conv.effort_override.clone())
+                                    .or_else(|| conv.effort.clone());
+                            }
+
+                            // 1) 解析目标 profile_id（Steer 运行中会话锁定原 profile；否则 显式指定 > 家族路由 > 会话已绑定 > 自动扫描）
+                            let steer_active_session =
+                                delivery.is_some() && conv.backend_session_id.is_some();
+                            let mut resolved_profile = if steer_active_session {
+                                conv.profile_id
+                                    .clone()
+                                    .or(requested_profile)
+                                    .or(family_routed_profile)
+                            } else {
+                                requested_profile
+                                    .or(family_routed_profile)
+                                    .or_else(|| conv.profile_id.clone())
+                            };
                             let mut discovered_machine = target_machine.clone();
                             if resolved_profile.is_none() {
                                 let mut prof_params = json!({});
@@ -5303,6 +5796,12 @@ impl HostModule for AgentModule {
                                 }
                                 match br.rpc("agent.profile_list", prof_params).await {
                                     Ok(list_val) => {
+                                        if let Some(ref cat_store) = model_catalog {
+                                            cat_store.lock().unwrap().ingest_profile_list(
+                                                discovered_machine.as_deref(),
+                                                &list_val,
+                                            );
+                                        }
                                         if let Some((pid, mid)) = pick_ready_profile(&list_val) {
                                             resolved_profile = Some(pid);
                                             if discovered_machine.is_none() {
@@ -5414,6 +5913,13 @@ impl HostModule for AgentModule {
                                             let can_spawn = crate::bot::bot_can_spawn_subagents(&b)
                                                 && conv_depth.saturating_add(1) < MAX_SUBAGENT_DEPTH;
                                             let allow_ws = !requires_read_only_access(&b_disallowed);
+                                            let b_effort = b
+                                                .metadata
+                                                .get("effort")
+                                                .and_then(Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string);
                                             SubagentBotPreset {
                                                 tag: b.tag,
                                                 name: b.name,
@@ -5421,6 +5927,9 @@ impl HostModule for AgentModule {
                                                 disallowed_tools: b_disallowed,
                                                 can_spawn_subagents: can_spawn,
                                                 allow_workspace_access: allow_ws,
+                                                model_family: b.model_family,
+                                                pinned_model: b.model,
+                                                effort: b_effort,
                                             }
                                         })
                                         .collect()
@@ -5428,6 +5937,63 @@ impl HostModule for AgentModule {
                                     Vec::new()
                                 };
                                 br.local_runtime_dir().and_then(|runtime_dir| {
+                                    let (resolved_families, families_snapshot_path) =
+                                        if let (Some(mf_store), Some(cat_store)) =
+                                            (model_families.as_ref(), model_catalog.as_ref())
+                                        {
+                                            let cat_guard = cat_store.lock().unwrap();
+                                            let trust_guard =
+                                                trust.as_ref().map(|t| t.lock().unwrap());
+                                            let resolved = mf_store
+                                                .lock()
+                                                .unwrap()
+                                                .resolve_all_for_subagent(
+                                                    discovered_machine.as_deref(),
+                                                    Some(profile_id.as_str()),
+                                                    target_cwd.as_deref().map(Path::new),
+                                                    project_key.as_deref(),
+                                                    is_remote_machine,
+                                                    trust_guard.as_deref(),
+                                                    &cat_guard,
+                                                );
+                                            let mkey = cat_guard.normalize_machine_key(
+                                                discovered_machine.as_deref(),
+                                            );
+                                            let snap_path =
+                                                crate::model_families::subagent_families_snapshot_path(
+                                                    &runtime_dir,
+                                                    &mkey,
+                                                    project_key.as_deref(),
+                                                );
+                                            let snap_opt = match crate::model_families::write_subagent_families_snapshot(
+                                                &snap_path,
+                                                &resolved,
+                                            ) {
+                                                Ok(()) => {
+                                                    manager
+                                                        .lock()
+                                                        .unwrap()
+                                                        .register_subagent_family_scope(
+                                                            snap_path.clone(),
+                                                            discovered_machine.clone(),
+                                                            Some(profile_id.clone()),
+                                                            target_cwd.as_deref().map(PathBuf::from),
+                                                            project_key.clone(),
+                                                            is_remote_machine,
+                                                        );
+                                                    Some(snap_path)
+                                                }
+                                                Err(err) => {
+                                                    log::warn!(
+                                                        "[model-families] 写入子代理共享家族快照失败: {err}"
+                                                    );
+                                                    None
+                                                }
+                                            };
+                                            (resolved, snap_opt)
+                                        } else {
+                                            (BTreeMap::new(), None)
+                                        };
                                     let ctx_path =
                                         subagent_mcp_context_path(&runtime_dir, &conversation_id);
                                     let ctx = SubagentMcpContext {
@@ -5444,6 +6010,8 @@ impl HostModule for AgentModule {
                                         allowed_bots,
                                         dev_mcp_spec: desired_mcp_spec.clone(),
                                         dev_prompt_section: dev_prompt_section.clone(),
+                                        resolved_families,
+                                        families_snapshot_path,
                                     };
                                     match write_subagent_mcp_context(&ctx_path, &ctx) {
                                         Ok(()) => {
@@ -5481,13 +6049,15 @@ impl HostModule for AgentModule {
                             };
 
                             // 若尚未绑定后端 session，或 profile / cwd / machine / access / DevTools MCP / subagent MCP 发生变化，调用 agent.session_open
-                            let need_open = conv.backend_session_id.is_none()
-                                || conv.profile_id.as_deref() != Some(profile_id.as_str())
-                                || (target_cwd.is_some() && conv.cwd != target_cwd)
-                                || (target_machine.is_some() && conv.machine_id != target_machine)
-                                || current_access.as_deref() != Some(desired_session_access)
-                                || current_mcp_handle != desired_mcp_handle
-                                || subagent_mcp_changed;
+                            // Steer 运行中回合时绝不触发重开会话
+                            let need_open = !steer_active_session
+                                && (conv.backend_session_id.is_none()
+                                    || conv.profile_id.as_deref() != Some(profile_id.as_str())
+                                    || (target_cwd.is_some() && conv.cwd != target_cwd)
+                                    || (target_machine.is_some() && conv.machine_id != target_machine)
+                                    || current_access.as_deref() != Some(desired_session_access)
+                                    || current_mcp_handle != desired_mcp_handle
+                                    || subagent_mcp_changed);
                             let backend_session_id = if need_open {
                                 let mut open_params = json!({
                                     "profile_id": profile_id,
@@ -5499,7 +6069,7 @@ impl HostModule for AgentModule {
                                 if let Some(ref cwd) = target_cwd {
                                     open_params["cwd"] = json!(cwd);
                                 }
-                                if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
+                                if let Some(ref m) = resolved_model_for_rpc {
                                     open_params["model"] = json!(m);
                                 }
                                 let mut mcp_specs = Vec::new();
@@ -5697,11 +6267,26 @@ impl HostModule for AgentModule {
                                 "access": desired_turn_access,
                                 "approval_mode": approval_mode,
                             });
-                            if let Some(ref m) = model.as_ref().or(conv.model.as_ref()) {
-                                start_params["model"] = json!(m);
+                            let can_apply_model_on_turn = !steer_active_session
+                                || resolved_provenance
+                                    .as_ref()
+                                    .and_then(|p| p.profile_id.as_deref())
+                                    .is_none_or(|p| p == profile_id.as_str());
+                            if can_apply_model_on_turn {
+                                if let Some(ref m) = resolved_model_for_rpc {
+                                    start_params["model"] = json!(m);
+                                }
+                                if let Some(ref e) = resolved_effort_for_rpc {
+                                    start_params["effort"] = json!(e);
+                                }
                             }
-                            if let Some(ref e) = effort.as_ref().or(conv.effort.as_ref()) {
-                                start_params["effort"] = json!(e);
+                            if let Some(mut prov) = resolved_provenance.clone() {
+                                if prov.profile_id.is_none() {
+                                    prov.profile_id = Some(profile_id.clone());
+                                }
+                                let mut guard = manager.lock().unwrap();
+                                guard.set_turn_provenance(&conversation_id, &turn_id, prov);
+                                guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             }
                             let rpc_method = if let Some(ref d) = delivery {
                                 start_params["delivery"] = json!(d);
@@ -7648,6 +8233,7 @@ mod tests {
             description: "Non-orchestrating read-only bot".into(),
             system_prompt: "Audit only".into(),
             model: None,
+            model_family: None,
             tools: vec![],
             metadata: json!({
                 "disallowedTools": ["write", "edit"],
@@ -7817,6 +8403,7 @@ mod tests {
             description: "Non-orchestrating read-only bot".into(),
             system_prompt: "Audit only".into(),
             model: None,
+            model_family: None,
             tools: vec![],
             metadata: json!({
                 "disallowedTools": ["write", "edit"],
@@ -10135,6 +10722,260 @@ mod tests {
             json!({"conversationId":"send-chat", "scope":"studio", "text":"continue"})).await.unwrap();
         assert_eq!(steered["conversation"]["scope"], "studio");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn model_family_resolution_bidirectional_update_steer_guard_and_subagent_snapshot() {
+        use crate::bridge::{BoxFuture, DomainEvent, TurnControlDecision};
+        use crate::model_families::{
+            ModelCatalogStore, ModelFamilyStore, new_settings_file_lock,
+            read_subagent_families_snapshot,
+        };
+        use crate::trust::ProjectTrustStore;
+        use tokio::sync::mpsc;
+
+        struct FamilyCaptureBridge {
+            runtime_dir: PathBuf,
+            calls: Arc<Mutex<Vec<(String, Value)>>>,
+        }
+        impl Bridge for FamilyCaptureBridge {
+            fn name(&self) -> &'static str {
+                "family-capture"
+            }
+            fn endpoint(&self) -> String {
+                "ipc://family-test".into()
+            }
+            fn local_runtime_dir(&self) -> Option<PathBuf> {
+                Some(self.runtime_dir.clone())
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                let method = method.to_string();
+                let calls = Arc::clone(&self.calls);
+                Box::pin(async move {
+                    calls.lock().unwrap().push((method.clone(), params.clone()));
+                    match method.as_str() {
+                        "agent.session_open" => Ok(json!({
+                            "session_id": format!("sess-{}", params["profile_id"].as_str().unwrap_or("x")),
+                        })),
+                        "agent.turn_start" | "agent.turn_steer" => Ok(json!({
+                            "turn_id": "turn-mf-1",
+                        })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                let (tx, _rx) = mpsc::unbounded_channel();
+                let (_ftx, frx) = mpsc::unbounded_channel();
+                Box::pin(async move { Ok(BridgeStream::new(1, tx, frx)) })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                mpsc::unbounded_channel().1
+            }
+            fn subscribe_events(&self) -> tokio::sync::broadcast::Receiver<DomainEvent> {
+                let (_tx, rx) = tokio::sync::broadcast::channel(4);
+                rx
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-mf-agent-test-{}-{}",
+            std::process::id(),
+            next_update_seq()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings_path = dir.join("settings.json");
+        std::fs::write(
+            &settings_path,
+            r#"{
+                "modelFamilies": {
+                    "coding": {
+                        "profile": "codex-acp",
+                        "model": "/codex/i",
+                        "effort": "high"
+                    },
+                    "fast": {
+                        "model": "/haiku|mini/i",
+                        "effort": "low"
+                    }
+                }
+            }"#,
+        )
+        .unwrap();
+
+        let mf_store = Arc::new(Mutex::new(ModelFamilyStore::new(
+            settings_path.clone(),
+            None,
+            new_settings_file_lock(),
+            false,
+        )));
+        let catalog = Arc::new(Mutex::new(ModelCatalogStore::new()));
+        catalog.lock().unwrap().seed_mock_catalog();
+        let trust = Arc::new(Mutex::new(ProjectTrustStore::new()));
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        manager
+            .lock()
+            .unwrap()
+            .set_model_catalog(Arc::clone(&catalog));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let bridge: Arc<dyn Bridge> = Arc::new(FamilyCaptureBridge {
+            runtime_dir: dir.clone(),
+            calls: Arc::clone(&calls),
+        });
+
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Some(bridge),
+            Arc::new(|| {}),
+        )
+        .with_model_families(
+            Arc::clone(&mf_store),
+            Arc::clone(&catalog),
+            Arc::clone(&trust),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        // 1) 选择 coding 家族 -> 双向联动 profile_id = codex-acp
+        let u1 = registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": "conv-mf", "modelFamily": "coding" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(u1["conversation"]["model_family"], "coding");
+        assert_eq!(u1["conversation"]["profile_id"], "codex-acp");
+
+        // 2) 手动切换 profile 到 claude-code-acp -> 自动解除冲突的 coding 家族
+        let u2 = registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": "conv-mf", "profileId": "claude-code-acp" }),
+            )
+            .await
+            .unwrap();
+        assert!(u2["conversation"].get("model_family").is_none());
+        assert_eq!(u2["conversation"]["profile_id"], "claude-code-acp");
+
+        // 3) 切回 coding 家族并发送消息 -> 路由到 codex-acp + gpt-5.3-codex + high，且绝不透传 `/codex/i`
+        registry
+            .call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": "conv-mf", "modelFamily": "coding" }),
+            )
+            .await
+            .unwrap();
+        registry
+            .call(
+                host_methods::AGENT_SEND,
+                json!({ "conversationId": "conv-mf", "text": "implement feature" }),
+            )
+            .await
+            .unwrap();
+
+        {
+            let recorded = calls.lock().unwrap();
+            let open = recorded
+                .iter()
+                .find(|(m, _)| m == "agent.session_open")
+                .unwrap()
+                .1
+                .clone();
+            let start = recorded
+                .iter()
+                .find(|(m, _)| m == "agent.turn_start")
+                .unwrap()
+                .1
+                .clone();
+            assert_eq!(open["profile_id"], "codex-acp");
+            assert_eq!(open["model"], "gpt-5.3-codex");
+            assert_eq!(start["model"], "gpt-5.3-codex");
+            assert_eq!(start["effort"], "high");
+        }
+        let conv = manager.lock().unwrap().get("conv-mf").unwrap();
+        assert_eq!(
+            conv.last_model_provenance
+                .as_ref()
+                .and_then(|p| p.family_id.as_deref()),
+            Some("coding")
+        );
+
+        // 4) 验证共享子代理家族快照已落盘，且热更新 settings.json 后调用 refresh_subagent_family_snapshots 即刻更新
+        let ctx_path = subagent_mcp_context_path(&dir, "conv-mf");
+        let sub_ctx: SubagentMcpContext =
+            serde_json::from_str(&std::fs::read_to_string(&ctx_path).unwrap()).unwrap();
+        let snap_path = sub_ctx.families_snapshot_path.unwrap();
+        let snap1 = read_subagent_families_snapshot(&snap_path).unwrap();
+        assert_eq!(
+            snap1["fast"].resolved_model_id.as_deref(),
+            Some("gpt-5-mini")
+        );
+
+        std::fs::write(
+            &settings_path,
+            r#"{
+                "modelFamilies": {
+                    "fast": { "profile": "claude-code-acp", "model": "/haiku/i", "effort": "low" }
+                }
+            }"#,
+        )
+        .unwrap();
+        mf_store.lock().unwrap().force_reload();
+        manager
+            .lock()
+            .unwrap()
+            .refresh_subagent_family_snapshots(
+                &mut mf_store.lock().unwrap(),
+                &catalog.lock().unwrap(),
+                Some(&trust.lock().unwrap()),
+            );
+        let snap2 = read_subagent_families_snapshot(&snap_path).unwrap();
+        assert_eq!(
+            snap2["fast"].resolved_model_id.as_deref(),
+            Some("claude-haiku-4-5")
+        );
+
+        // 5) Steer 运行中回合绝不触发 session_open 重开
+        calls.lock().unwrap().clear();
+        registry
+            .call(
+                host_methods::AGENT_STEER,
+                json!({ "conversationId": "conv-mf", "text": "adjust plan" }),
+            )
+            .await
+            .unwrap();
+        let steer_calls = calls.lock().unwrap();
+        assert!(
+            !steer_calls.iter().any(|(m, _)| m == "agent.session_open"),
+            "steer on active session must not reopen session"
+        );
+        assert!(steer_calls.iter().any(|(m, _)| m == "agent.turn_steer"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 }

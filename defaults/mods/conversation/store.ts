@@ -9,12 +9,14 @@ import type {
   ChatAttachment,
   ChatMessage,
   Conversation,
+  ConversationFamilyOption,
   DirEntry,
   MachineItem,
   PendingPermission,
   PendingAttachment,
   ProjectItem,
   QueuedMessage,
+  ResolvedModelProvenance,
   TaskCheckpointEntry,
 } from "./types";
 
@@ -121,7 +123,9 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   const diffAdded = signal<number>(0);
   const diffRemoved = signal<number>(0);
   const sessionAvailableModels = signal<AgentModelOption[]>([]);
-  const availableEfforts = signal<AgentEffortOption[]>([]);
+  const sessionAvailableEfforts = signal<AgentEffortOption[]>([]);
+  const catalogEffortsByProfile = signal<Record<string, AgentEffortOption[]>>({});
+  const modelFamilies = signal<ConversationFamilyOption[]>([]);
   const messages = signal<ChatMessage[]>([]);
   const messageCount = signal<number>(0);
   const pendingPermissions = signal<PendingPermission[]>([]);
@@ -147,6 +151,10 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   const selectedCwd = signal<string | null>(null);
   const selectedProjectId = signal<string | null>((host.params?.projectId as string) || null);
   const selectedBotTag = signal<string | null>(null);
+  const selectedModelFamily = signal<string | null>(null);
+  const pinnedModel = signal<string | null>(null);
+  const effortOverride = signal<string | null>(null);
+  const lastModelProvenance = signal<ResolvedModelProvenance | null>(null);
   const selectedModel = signal<string | null>(null);
   const selectedEffort = signal<string | null>(null);
 
@@ -302,6 +310,35 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     const live = sessionAvailableModels();
     return live.length > 0 ? live : resolveProfileModels(agentProfiles(), selectedProfileId());
   };
+  const availableEfforts = (): AgentEffortOption[] => {
+    const live = sessionAvailableEfforts();
+    if (live.length > 0) return live;
+    const byProf = catalogEffortsByProfile();
+    const pid = selectedProfileId();
+    if (pid && Array.isArray(byProf[pid]) && byProf[pid].length > 0) {
+      return byProf[pid];
+    }
+    const readyProf =
+      agentProfiles().find((p) => p.available && p.auth_status === "ready") ??
+      agentProfiles().find((p) => p.available);
+    if (readyProf && Array.isArray(byProf[readyProf.profile_id])) {
+      return byProf[readyProf.profile_id];
+    }
+    const first = Object.values(byProf).find((arr) => arr.length > 0);
+    return first ?? [];
+  };
+  const visibleModelFamilies = () => modelFamilies().filter((f) => !f.hidden);
+  const effectiveFamilyId = (): string | null => {
+    if (pinnedModel()) return null;
+    if (selectedModelFamily()) return selectedModelFamily();
+    const botTag = selectedBotTag();
+    if (botTag) {
+      const matched = bots().find((b) => b.tag.toLowerCase() === botTag.toLowerCase());
+      if (matched?.model) return null;
+      if (matched?.model_family) return matched.model_family;
+    }
+    return "default";
+  };
 
   const scrollToBottom = (animated = false) => {
     if (!stickToBottom) return;
@@ -398,9 +435,9 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     }
     if (
       conv.available_efforts !== undefined &&
-      !sameJson(availableEfforts(), conv.available_efforts)
+      !sameJson(sessionAvailableEfforts(), conv.available_efforts)
     ) {
-      availableEfforts.set(conv.available_efforts);
+      sessionAvailableEfforts.set(conv.available_efforts);
     }
 
     if (conv.project_id !== undefined) setIfChanged(selectedProjectId, conv.project_id || null);
@@ -415,6 +452,21 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     }
     if (conv.profile_id !== undefined) setIfChanged(selectedProfileId, conv.profile_id || null);
     if (conv.cwd !== undefined) setIfChanged(selectedCwd, conv.cwd || null);
+    if (conv.model_family !== undefined) {
+      setIfChanged(selectedModelFamily, conv.model_family || null);
+    }
+    if (conv.pinned_model !== undefined) {
+      setIfChanged(pinnedModel, conv.pinned_model || null);
+    }
+    if (conv.effort_override !== undefined) {
+      setIfChanged(effortOverride, conv.effort_override || null);
+    }
+    if (
+      conv.last_model_provenance !== undefined &&
+      !sameJson(lastModelProvenance(), conv.last_model_provenance ?? null)
+    ) {
+      lastModelProvenance.set(conv.last_model_provenance ?? null);
+    }
     if (conv.model !== undefined) setIfChanged(selectedModel, conv.model || null);
     if (conv.effort !== undefined) setIfChanged(selectedEffort, conv.effort || null);
 
@@ -467,6 +519,35 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     } catch {}
   };
 
+  const loadModelFamilies = async () => {
+    try {
+      const targetMachine =
+        selectedMachineId() && selectedMachineId() !== localMachineId()
+          ? selectedMachineId()
+          : undefined;
+      const res = await host.call<any>("v1.model_families.list", {
+        machineId: targetMachine,
+        profileId: selectedProfileId() || undefined,
+        projectId: selectedProjectId() || undefined,
+        cwd: selectedCwd() || undefined,
+      });
+      if (Array.isArray(res?.items) && !sameJson(modelFamilies(), res.items)) {
+        modelFamilies.set(res.items);
+      }
+      if (Array.isArray(res?.profiles)) {
+        const nextMap: Record<string, AgentEffortOption[]> = {};
+        for (const p of res.profiles) {
+          if (p?.profileId && Array.isArray(p.availableEfforts) && p.availableEfforts.length > 0) {
+            nextMap[p.profileId] = p.availableEfforts;
+          }
+        }
+        if (!sameJson(catalogEffortsByProfile(), nextMap)) {
+          catalogEffortsByProfile.set(nextMap);
+        }
+      }
+    } catch {}
+  };
+
   const loadLocalDirs = async () => {
     try {
       const res = await host.call<any>("v1.fs.list_dirs", {});
@@ -513,12 +594,28 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         taskCheckpoints.set(tasks.items);
       }
     } catch {}
-    await Promise.all([loadMachines(), loadProfiles(selectedMachineId()), loadLocalDirs()]);
+    await Promise.all([
+      loadMachines(),
+      loadProfiles(selectedMachineId()),
+      loadLocalDirs(),
+      loadModelFamilies(),
+    ]);
   };
 
-  agent.onChange(applyAgentState);
+  agent.onChange((st) => {
+    const prevKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}`;
+    applyAgentState(st);
+    const nextKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}`;
+    if (prevKey !== nextKey) {
+      void loadModelFamilies();
+    }
+  });
   agent.onProfilesChange((items) => {
     agentProfiles.set(items);
+    void loadModelFamilies();
+  });
+  host.on("v1.model_families.changed", () => {
+    void loadModelFamilies();
   });
   host.on("v1.connection.changed", (conn: any) => {
     if (conn && typeof conn.worker_update_available === "boolean") {
@@ -561,33 +658,38 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     const next = val || null;
     setIfChanged(selectedMachineId, next);
     sessionAvailableModels.set([]);
+    sessionAvailableEfforts.set([]);
     await agent
       .update({
         conversationId: conversationId(),
         machineId: next,
       })
       .catch(() => {});
-    loadProfiles(next);
+    await loadProfiles(next);
+    await loadModelFamilies();
   };
 
   const selectProfile = async (val: string | null) => {
     const next = val || null;
     setIfChanged(selectedProfileId, next);
     sessionAvailableModels.set([]);
+    sessionAvailableEfforts.set([]);
     const catalog = resolveProfileModels(agentProfiles(), next);
-    const curModel = selectedModel();
-    const shouldClearModel =
-      Boolean(curModel) &&
+    const curPin = pinnedModel();
+    const shouldClearPin =
+      Boolean(curPin) &&
       catalog.length > 0 &&
-      !catalog.some((m) => m.model_id === curModel);
-    if (shouldClearModel) setIfChanged(selectedModel, null);
-    await agent
+      !catalog.some((m) => m.model_id === curPin);
+    if (shouldClearPin) setIfChanged(pinnedModel, null);
+    const res = await agent
       .update({
         conversationId: conversationId(),
         profileId: next,
-        ...(shouldClearModel ? { model: null } : {}),
+        ...(shouldClearPin ? { pinnedModel: null } : {}),
       })
-      .catch(() => {});
+      .catch(() => null);
+    if (res?.conversation) applyAgentState(res);
+    await loadModelFamilies();
   };
 
   const selectBot = async (val: string | null) => {
@@ -612,6 +714,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
           cwd: null,
         })
         .catch(() => {});
+      await loadModelFamilies();
       return;
     }
     if (val.startsWith("project:")) {
@@ -626,6 +729,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
           cwd: proj?.workspace_path || null,
         })
         .catch(() => {});
+      await loadModelFamilies();
     } else if (val.startsWith("dir:")) {
       const dirPath = val.slice("dir:".length);
       setIfChanged(selectedProjectId, null);
@@ -637,29 +741,75 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
           cwd: dirPath,
         })
         .catch(() => {});
+      await loadModelFamilies();
     }
+  };
+
+  const selectModelFamily = async (familyId: string) => {
+    const normalized = familyId.trim().toLowerCase();
+    setIfChanged(selectedModelFamily, normalized);
+    setIfChanged(pinnedModel, null);
+    setIfChanged(effortOverride, null);
+    const res = await agent
+      .update({
+        conversationId: conversationId(),
+        modelFamily: normalized,
+        pinnedModel: null,
+        effortOverride: null,
+      })
+      .catch(() => null);
+    if (res?.conversation) applyAgentState(res);
+    await loadModelFamilies();
+  };
+
+  const selectPinnedModel = async (modelId: string | null) => {
+    const next = modelId ? modelId.trim() || null : null;
+    setIfChanged(pinnedModel, next);
+    if (next) {
+      setIfChanged(selectedModelFamily, null);
+    }
+    const res = await agent
+      .update({
+        conversationId: conversationId(),
+        pinnedModel: next,
+        ...(next ? { modelFamily: null } : {}),
+      })
+      .catch(() => null);
+    if (res?.conversation) applyAgentState(res);
+    await loadModelFamilies();
+  };
+
+  const selectEffortOverride = async (effortVal: string | null) => {
+    const next = effortVal ? effortVal.trim() || null : null;
+    setIfChanged(effortOverride, next);
+    const res = await agent
+      .update({
+        conversationId: conversationId(),
+        effortOverride: next,
+      })
+      .catch(() => null);
+    if (res?.conversation) applyAgentState(res);
+  };
+
+  const openModelFamiliesSettings = () => {
+    void host
+      .call("v1.command.run", {
+        name: "frame.open",
+        args: { screen: "settings", tab: "model-families" },
+      })
+      .catch(() => {});
   };
 
   const selectModelOrEffort = async (val: string | null) => {
     if (!val) return;
-    if (val.startsWith("model:")) {
+    if (val.startsWith("family:")) {
+      await selectModelFamily(val.slice("family:".length));
+    } else if (val.startsWith("model:")) {
       const next = val.slice("model:".length) || null;
-      setIfChanged(selectedModel, next);
-      await agent
-        .update({
-          conversationId: conversationId(),
-          model: next,
-        })
-        .catch(() => {});
+      await selectPinnedModel(next);
     } else if (val.startsWith("effort:")) {
       const next = val.slice("effort:".length) || null;
-      setIfChanged(selectedEffort, next);
-      await agent
-        .update({
-          conversationId: conversationId(),
-          effort: next,
-        })
-        .catch(() => {});
+      await selectEffortOverride(next);
     }
   };
 
@@ -707,8 +857,9 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         profileId: selectedProfileId() || undefined,
         cwd: selectedCwd() || undefined,
         botTag,
-        model: selectedModel() || undefined,
-        effort: selectedEffort() || undefined,
+        model: pinnedModel() || undefined,
+        modelFamily: !pinnedModel() ? selectedModelFamily() || undefined : undefined,
+        effort: effortOverride() || undefined,
         text,
         attachments,
       };
@@ -992,6 +1143,13 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     diffRemoved,
     availableModels,
     availableEfforts,
+    modelFamilies,
+    visibleModelFamilies,
+    effectiveFamilyId,
+    selectedModelFamily,
+    pinnedModel,
+    effortOverride,
+    lastModelProvenance,
     messages,
     messageCount,
     pendingPermissions,
@@ -1034,6 +1192,10 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     selectProfile,
     selectBot,
     selectFolder,
+    selectModelFamily,
+    selectPinnedModel,
+    selectEffortOverride,
+    openModelFamiliesSettings,
     selectModelOrEffort,
     submitMessage,
     sendDirectMessage,

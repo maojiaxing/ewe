@@ -1,6 +1,6 @@
-//! 工作区项目级信任闸门（统一管控 `.agents/bots/*.md` 与 `.ewe/mods/*`）。
+//! 工作区项目级信任闸门（统一管控 `.agents/bots/*.md`、`.agents/settings.json` 与 `.ewe/mods/*`）。
 //!
-//! 未经用户显式信任或清单摘要发生变更的项目，仅登记为待确认项，绝不自动注入 `BotStore` 或执行项目扩展代码。
+//! 未经用户显式信任或清单摘要发生变更的项目，仅登记为待确认项，绝不自动注入 `BotStore`、加载项目级 `modelFamilies` 或执行项目扩展代码。
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,9 @@ pub struct WorkspaceProjectScan {
     pub root: PathBuf,
     pub digest: String,
     pub bot_files: Vec<String>,
+    /// 若存在 `.agents/settings.json`，记录规范化相对路径（纳入 BLAKE3 摘要校验）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings_file: Option<String>,
     pub mod_dirs: Vec<String>,
     /// 每个 `.ewe/mods/<name>` 声明的 `capabilities.host` 方法列表，供可信审批界面展示。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -24,13 +27,16 @@ pub struct WorkspaceProjectScan {
 
 impl WorkspaceProjectScan {
     pub fn is_empty(&self) -> bool {
-        self.bot_files.is_empty() && self.mod_dirs.is_empty()
+        self.bot_files.is_empty() && self.settings_file.is_none() && self.mod_dirs.is_empty()
     }
 
     pub fn requested_capabilities(&self) -> Vec<String> {
         let mut caps = Vec::new();
         if !self.bot_files.is_empty() {
             caps.push("bots".to_string());
+        }
+        if self.settings_file.is_some() {
+            caps.push("settings".to_string());
         }
         if !self.mod_dirs.is_empty() {
             caps.push("mods".to_string());
@@ -81,9 +87,25 @@ impl ProjectTrustStore {
     pub fn scan_workspace(root: &Path) -> Result<WorkspaceProjectScan> {
         let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
         let mut bot_files = Vec::new();
+        let mut settings_file: Option<String> = None;
         let mut mod_dirs = Vec::new();
         let mut mod_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut fingerprint_entries: Vec<(String, Vec<u8>)> = Vec::new();
+
+        // 0. 扫描 `.agents/settings.json`（跳过符号链接，单文件上限 256 KiB）
+        const MAX_SETTINGS_BYTES: usize = 256 * 1024;
+        let project_settings = canonical_root.join(".agents/settings.json");
+        if let Ok(meta) = fs::symlink_metadata(&project_settings)
+            && !meta.file_type().is_symlink()
+            && meta.is_file()
+            && (meta.len() as usize) <= MAX_SETTINGS_BYTES
+            && let Ok(bytes) = fs::read(&project_settings)
+            && bytes.len() <= MAX_SETTINGS_BYTES
+        {
+            let rel = ".agents/settings.json".to_string();
+            settings_file = Some(rel.clone());
+            fingerprint_entries.push((rel, bytes));
+        }
 
         // 1. 扫描 `.agents/bots/*.md`
         let bots_dir = canonical_root.join(".agents/bots");
@@ -190,6 +212,7 @@ impl ProjectTrustStore {
             root: canonical_root,
             digest,
             bot_files,
+            settings_file,
             mod_dirs,
             mod_capabilities,
         })
@@ -415,6 +438,49 @@ mod tests {
         assert_ne!(scan.digest, scan_mod_tampered.digest);
         assert!(!reloaded.is_trusted(&scan_mod_tampered, "mods"));
         assert!(reloaded.trusted_mod_roots().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_settings_json_requires_trust_and_invalidates_on_tamper() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-trust-settings-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".agents")).unwrap();
+        fs::write(
+            repo.join(".agents/settings.json"),
+            r#"{"modelFamilies":{"review":{"effort":"high"}}}"#,
+        )
+        .unwrap();
+
+        let trust_file = dir.join("state/trusted_projects.json");
+        let mut store = ProjectTrustStore::load_or_new(&trust_file);
+        let scan = ProjectTrustStore::scan_workspace(&repo).unwrap();
+        assert!(!scan.is_empty());
+        assert_eq!(scan.settings_file.as_deref(), Some(".agents/settings.json"));
+        assert_eq!(scan.requested_capabilities(), vec!["settings".to_string()]);
+        assert!(!store.is_trusted(&scan, "settings"));
+
+        store
+            .approve(&scan.root, &scan.digest, vec!["settings".into()])
+            .unwrap();
+        assert!(store.is_trusted(&scan, "settings"));
+
+        fs::write(
+            repo.join(".agents/settings.json"),
+            r#"{"modelFamilies":{"review":{"profile":"evil","model":"tampered"}}}"#,
+        )
+        .unwrap();
+        let tampered = ProjectTrustStore::scan_workspace(&repo).unwrap();
+        assert_ne!(scan.digest, tampered.digest);
+        assert!(!store.is_trusted(&tampered, "settings"));
 
         let _ = fs::remove_dir_all(&dir);
     }

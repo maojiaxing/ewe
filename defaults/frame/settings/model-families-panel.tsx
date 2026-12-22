@@ -1,0 +1,739 @@
+import { host, signal, Text } from "nsh";
+import { theme } from "ewe";
+import type { ConversationFamilyOption, FallbackRule, ModelFamilySpec } from "ewe/agent";
+import { Button, Icon, Input, Select, View } from "ewe/ui";
+
+interface ProjectSummary {
+  id: string;
+  name: string;
+  workspace_path?: string | null;
+}
+
+interface CatalogProfileSummary {
+  profileId: string;
+  displayName?: string | null;
+  available?: boolean;
+  authStatus?: string | null;
+  availableModels?: Array<{ model_id: string; name: string }>;
+}
+
+const EFFORT_OPTIONS = [
+  { value: "", title: "Auto (Harness default)" },
+  { value: "low", title: "Low" },
+  { value: "medium", title: "Medium" },
+  { value: "high", title: "High" },
+  { value: "max", title: "Max" },
+];
+
+const SELECT_STRATEGY_OPTIONS = [
+  { value: "first", title: "First (Backend order)" },
+  { value: "latest", title: "Latest (Version + date)" },
+];
+
+function formatFallbacksText(fallbacks?: FallbackRule[]): string {
+  if (!Array.isArray(fallbacks) || fallbacks.length === 0) return "";
+  return fallbacks
+    .map((rule) => {
+      if (typeof rule === "string") return rule;
+      if (rule.profile) {
+        return rule.effort
+          ? `${rule.profile}:${rule.model}@${rule.effort}`
+          : `${rule.profile}:${rule.model}`;
+      }
+      return rule.model;
+    })
+    .join("\n");
+}
+
+function parseFallbacksText(raw: string): FallbackRule[] {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter((l) => l.length > 0);
+  const out: FallbackRule[] = [];
+  for (const line of lines) {
+    // 支持 `profile:model` 或 `profile:model@effort` 跨 profile 简写（避免误拆 `/regex/` 中的冒号）
+    if (!line.startsWith("/") && line.includes(":")) {
+      const idx = line.indexOf(":");
+      const profile = line.slice(0, idx).trim();
+      const rest = line.slice(idx + 1).trim();
+      if (profile && rest) {
+        const atIdx = rest.lastIndexOf("@");
+        if (atIdx > 0 && !rest.endsWith("/i") && !rest.endsWith("/")) {
+          const model = rest.slice(0, atIdx).trim();
+          const effort = rest.slice(atIdx + 1).trim();
+          if (model) {
+            out.push({ profile, model, ...(effort ? { effort } : {}) });
+            continue;
+          }
+        }
+        out.push({ profile, model: rest });
+        continue;
+      }
+    }
+    out.push(line);
+  }
+  return out;
+}
+
+export function ModelFamiliesPanel() {
+  const colors = theme();
+
+  const scope = signal<"user" | "project">("user");
+  const selectedProjectId = signal<string>("");
+  const projects = signal<ProjectSummary[]>([]);
+  const profiles = signal<CatalogProfileSummary[]>([]);
+  const families = signal<ConversationFamilyOption[]>([]);
+  const devDefaults = signal(false);
+  const settingsPath = signal("");
+  const selectedId = signal<string>("default");
+  const statusNotice = signal<string | null>(null);
+  const errorNotice = signal<string | null>(null);
+  const saving = signal(false);
+
+  // 新建自定义家族状态
+  const creatingNew = signal(false);
+  const newFamilyId = signal("");
+
+  // 删除二次确认状态
+  const pendingDeleteId = signal<string | null>(null);
+
+  // 编辑器表单字段
+  const draftProfile = signal<string>("");
+  const draftModel = signal<string>("");
+  const draftEffort = signal<string>("");
+  const draftSelect = signal<"first" | "latest">("first");
+  const draftFallbacks = signal<string>("");
+  const draftDescription = signal<string>("");
+  const draftColor = signal<string>("");
+  const draftHidden = signal<boolean>(false);
+
+  const hydrateDraft = (opt: ConversationFamilyOption | undefined) => {
+    if (!opt) return;
+    draftProfile.set(opt.spec.profile ?? "");
+    draftModel.set(opt.spec.model ?? "");
+    draftEffort.set(opt.spec.effort ?? "");
+    draftSelect.set(opt.spec.select === "latest" ? "latest" : "first");
+    draftFallbacks.set(formatFallbacksText(opt.spec.fallbacks));
+    draftDescription.set(opt.spec.description ?? "");
+    draftColor.set(opt.spec.color ?? "");
+    draftHidden.set(Boolean(opt.spec.hidden));
+    pendingDeleteId.set(null);
+  };
+
+  const loadAll = async (preserveSelection = true) => {
+    try {
+      const projList = await host.call<ProjectSummary[]>("v1.projects.list", {});
+      if (Array.isArray(projList)) {
+        projects.set(projList);
+        if (!selectedProjectId() && projList.length > 0) {
+          selectedProjectId.set(projList[0].id);
+        }
+      }
+    } catch {}
+
+    try {
+      const res = await host.call<any>("v1.model_families.list", {
+        ...(scope() === "project" && selectedProjectId()
+          ? { projectId: selectedProjectId() }
+          : {}),
+      });
+      if (Array.isArray(res?.items)) {
+        families.set(res.items);
+        const cur = preserveSelection
+          ? res.items.find((it: ConversationFamilyOption) => it.familyId === selectedId())
+          : undefined;
+        const picked = cur ?? res.items[0];
+        if (picked) {
+          selectedId.set(picked.familyId);
+          hydrateDraft(picked);
+        }
+      }
+      if (Array.isArray(res?.profiles)) {
+        profiles.set(res.profiles);
+      }
+      devDefaults.set(Boolean(res?.devDefaults));
+      settingsPath.set(typeof res?.settingsPath === "string" ? res.settingsPath : "");
+    } catch (err: any) {
+      errorNotice.set(String(err?.message || err || "Failed to load model families"));
+    }
+  };
+
+  host.on("v1.model_families.changed", () => {
+    void loadAll(true);
+  });
+  void loadAll(false);
+
+  const activeItem = () => families().find((f) => f.familyId === selectedId());
+
+  const profileOptions = () => [
+    { value: "", title: "Follow current session profile" },
+    ...profiles().map((p) => ({
+      value: p.profileId,
+      title: p.displayName ? `${p.displayName} (${p.profileId})` : p.profileId,
+    })),
+  ];
+
+  const projectOptions = () =>
+    projects().map((p) => ({
+      value: p.id,
+      title: p.workspace_path ? `${p.name} (${p.workspace_path})` : p.name,
+    }));
+
+  const candidateModelsForEditor = () => {
+    const targetProf = draftProfile().trim();
+    const list = profiles();
+    const matched = targetProf
+      ? list.find((p) => p.profileId === targetProf)
+      : list.find((p) => p.available) ?? list[0];
+    return Array.isArray(matched?.availableModels) ? matched.availableModels : [];
+  };
+
+  const handleSelectFamily = (opt: ConversationFamilyOption) => {
+    creatingNew.set(false);
+    errorNotice.set(null);
+    statusNotice.set(null);
+    selectedId.set(opt.familyId);
+    hydrateDraft(opt);
+  };
+
+  const handleSave = async () => {
+    const id = creatingNew() ? newFamilyId().trim().toLowerCase() : selectedId();
+    if (!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(id)) {
+      errorNotice.set(
+        "Family ID must match ^[a-z0-9][a-z0-9_-]{0,31}$ (lowercase, digits, - or _).",
+      );
+      return;
+    }
+    if (scope() === "project" && !selectedProjectId()) {
+      errorNotice.set("Please select a project for project-scoped overrides.");
+      return;
+    }
+    saving.set(true);
+    errorNotice.set(null);
+    statusNotice.set(null);
+    try {
+      const spec: ModelFamilySpec = {
+        profile: draftProfile().trim() || null,
+        model: draftModel().trim() || null,
+        effort: draftEffort().trim() || null,
+        select: draftSelect(),
+        fallbacks: parseFallbacksText(draftFallbacks()),
+        hidden: id === "default" ? false : draftHidden(),
+        color: draftColor().trim() || null,
+        description: draftDescription().trim() || null,
+      };
+      await host.call("v1.model_families.upsert", {
+        scope: scope(),
+        ...(scope() === "project" ? { projectId: selectedProjectId() } : {}),
+        familyId: id,
+        spec,
+      });
+      creatingNew.set(false);
+      selectedId.set(id);
+      statusNotice.set(`Saved "${id}" (${scope() === "project" ? "project override" : "global"}).`);
+      await loadAll(true);
+    } catch (err: any) {
+      errorNotice.set(String(err?.message || err || "Failed to save model family"));
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const handleReset = async () => {
+    const id = selectedId();
+    saving.set(true);
+    errorNotice.set(null);
+    statusNotice.set(null);
+    try {
+      await host.call("v1.model_families.reset", {
+        scope: scope(),
+        ...(scope() === "project" ? { projectId: selectedProjectId() } : {}),
+        familyId: id,
+      });
+      statusNotice.set(`Reset "${id}" override.`);
+      await loadAll(true);
+    } catch (err: any) {
+      errorNotice.set(String(err?.message || err || "Failed to reset model family"));
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    const id = pendingDeleteId();
+    if (!id) return;
+    saving.set(true);
+    errorNotice.set(null);
+    statusNotice.set(null);
+    try {
+      const res = await host.call<any>("v1.model_families.delete", {
+        scope: scope(),
+        ...(scope() === "project" ? { projectId: selectedProjectId() } : {}),
+        familyId: id,
+      });
+      pendingDeleteId.set(null);
+      const affected = Array.isArray(res?.affectedBots) ? res.affectedBots : [];
+      statusNotice.set(
+        affected.length > 0
+          ? `Deleted "${id}". Bots (${affected.join(", ")}) will fall back to default.`
+          : `Deleted custom family "${id}".`,
+      );
+      selectedId.set("default");
+      await loadAll(true);
+    } catch (err: any) {
+      errorNotice.set(String(err?.message || err || "Failed to delete model family"));
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  return (
+    <View testID="settings-model-families-panel" class="flex-col gap-5">
+      <View class="flex-row items-center justify-between gap-3">
+        <View class="flex-col gap-0.5">
+          <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
+            Model Families
+          </Text>
+          <Text class="text-xs" style={{ color: colors.dim }}>
+            Map semantic roles (fast, coding, review…) to profile, exact/regex model, and effort.
+          </Text>
+        </View>
+        <Button
+          variant="surface"
+          testID="settings-mf-add-button"
+          class="px-3 py-1.5 rounded-lg border flex-row items-center gap-1.5"
+          style={{ borderColor: colors.border }}
+          onPress={() => {
+            creatingNew.set(true);
+            newFamilyId.set("");
+            draftProfile.set("");
+            draftModel.set("");
+            draftEffort.set("medium");
+            draftSelect.set("first");
+            draftFallbacks.set("");
+            draftDescription.set("");
+            draftColor.set("#3b82f6");
+            draftHidden.set(false);
+            errorNotice.set(null);
+            statusNotice.set(null);
+          }}
+        >
+          <Icon name="plus" size={13} color={colors.foreground} />
+          <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+            Add family
+          </Text>
+        </Button>
+      </View>
+
+      <If when={devDefaults()}>
+        <View
+          testID="settings-mf-dev-banner"
+          class="rounded-lg border px-3 py-2 flex-row items-center gap-2"
+          style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+        >
+          <Icon name="info" size={14} color={colors.accent} />
+          <Text class="text-xs flex-1" style={{ color: colors.muted }}>
+            {`Dev-defaults mode: edits are saved to ${settingsPath() || "state_dir/dev-settings.json"} and never modify repo defaults/settings.json.`}
+          </Text>
+        </View>
+      </If>
+
+      {/* Scope Switcher */}
+      <View class="flex-row flex-wrap items-center gap-2">
+        <Button
+          variant={scope() === "user" ? "raised" : "ghost"}
+          testID="settings-mf-scope-user"
+          label="Global (User)"
+          onPress={() => {
+            scope.set("user");
+            void loadAll(true);
+          }}
+        />
+        <Button
+          variant={scope() === "project" ? "raised" : "ghost"}
+          testID="settings-mf-scope-project"
+          label="Project Override"
+          onPress={() => {
+            scope.set("project");
+            void loadAll(true);
+          }}
+        />
+        <If when={scope() === "project"}>
+          <If
+            when={projectOptions().length > 0}
+            else={
+              <Text class="text-xs" style={{ color: colors.dim }}>
+                No projects registered yet.
+              </Text>
+            }
+          >
+            <Select
+              testID="settings-mf-project-select"
+              items={projectOptions()}
+              value={selectedProjectId()}
+              placeholder="Choose project"
+              onChange={(val) => {
+                if (val) {
+                  selectedProjectId.set(val);
+                  void loadAll(true);
+                }
+              }}
+            />
+          </If>
+        </If>
+      </View>
+
+      {/* Family Chips / Cards Selector */}
+      <View class="flex-col gap-1.5" testID="settings-mf-list">
+        <Each of={families()} key={(f) => f.familyId}>
+          {(item) => {
+            const isSelected = () => !creatingNew() && selectedId() === item().familyId;
+            return (
+              <Button
+                variant="ghost"
+                testID={`settings-mf-row-${item().familyId}`}
+                class="w-full rounded-lg border px-3 py-2 flex-row items-center justify-between gap-2"
+                style={{
+                  backgroundColor: isSelected() ? colors.hover : colors.surface,
+                  borderColor: isSelected() ? colors.accent : colors.border,
+                  opacity: item().hidden ? 0.65 : 1,
+                }}
+                onPress={() => handleSelectFamily(item())}
+              >
+                <View class="flex-1 flex-col gap-0.5" style={{ minWidth: 0 }}>
+                  <View class="flex-row items-center gap-2">
+                    <If when={Boolean(item().color)}>
+                      <View
+                        class="rounded-full"
+                        style={{
+                          width: 8,
+                          height: 8,
+                          backgroundColor: item().color || colors.accent,
+                        }}
+                      />
+                    </If>
+                    <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                      {item().name}
+                    </Text>
+                    <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                      {item().familyId}
+                    </Text>
+                    <Text class="font-mono" style={{ fontSize: 10, color: colors.muted }}>
+                      {`[${item().source}]`}
+                    </Text>
+                    <If when={item().hidden}>
+                      <Text class="font-mono" style={{ fontSize: 10, color: colors.working }}>
+                        hidden
+                      </Text>
+                    </If>
+                  </View>
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: item().error ? colors.blocked : colors.muted,
+                      numberOfLines: 1,
+                    }}
+                  >
+                    {item().error
+                      ? item().error || ""
+                      : [
+                          item().resolvedModelName || item().resolvedModelId || "Harness default",
+                          item().resolvedProfileId || item().profile,
+                          item().effort,
+                          item().usedByBots.length > 0
+                            ? `Bots: ${item().usedByBots.join(", ")}`
+                            : null,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                  </Text>
+                </View>
+                <Icon
+                  name={item().available ? "checkCircle" : "alertTriangle"}
+                  size={14}
+                  color={item().available ? colors.done : colors.blocked}
+                />
+              </Button>
+            );
+          }}
+        </Each>
+      </View>
+
+      {/* Editor Card */}
+      <View
+        testID="settings-mf-editor"
+        class="rounded-xl border p-4 flex-col gap-3.5"
+        style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+      >
+        <View class="flex-row items-center justify-between">
+          <Text class="text-sm font-semibold" style={{ color: colors.foreground }}>
+            {creatingNew() ? "New custom family" : `Edit "${selectedId()}"`}
+          </Text>
+          <If when={!creatingNew() && activeItem() && activeItem()!.usedByBots.length > 0}>
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              {`Used by: ${activeItem()!.usedByBots.join(", ")}`}
+            </Text>
+          </If>
+        </View>
+
+        <If when={creatingNew()}>
+          <View class="flex-col gap-1">
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Family ID (lowercase letters, digits, - or _)
+            </Text>
+            <Input
+              testID="settings-mf-new-id"
+              value={newFamilyId()}
+              placeholder="e.g. deep-think"
+              class="w-full px-3 py-2 rounded-lg border text-sm"
+              style={{
+                backgroundColor: colors.input,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              onChangeText={(t: string) => newFamilyId.set(t)}
+            />
+          </View>
+        </If>
+
+        <View class="flex-row gap-3">
+          <View class="flex-1 flex-col gap-1">
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Target profile
+            </Text>
+            <Select
+              testID="settings-mf-profile-select"
+              items={profileOptions()}
+              value={draftProfile()}
+              onChange={(v) => draftProfile.set(v ?? "")}
+            />
+          </View>
+          <View class="flex-1 flex-col gap-1">
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Effort
+            </Text>
+            <Select
+              testID="settings-mf-effort-select"
+              items={EFFORT_OPTIONS}
+              value={draftEffort()}
+              onChange={(v) => draftEffort.set(v ?? "")}
+            />
+          </View>
+        </View>
+
+        <View class="flex-col gap-1.5">
+          <Text class="text-xs" style={{ color: colors.muted }}>
+            Model (exact model_id or /regex/i)
+          </Text>
+          <Input
+            testID="settings-mf-model-input"
+            value={draftModel()}
+            placeholder="e.g. /claude-sonnet-4|gpt-5/i or gpt-5.3-codex"
+            class="w-full px-3 py-2 rounded-lg border text-sm font-mono"
+            style={{
+              backgroundColor: colors.input,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            onChangeText={(t: string) => draftModel.set(t)}
+          />
+          <If when={candidateModelsForEditor().length > 0}>
+            <View class="flex-row flex-wrap gap-1.5 pt-0.5">
+              {candidateModelsForEditor()
+                .slice(0, 6)
+                .map((m) => (
+                  <Button
+                    variant="ghost"
+                    class="px-2 py-0.5 rounded-md border"
+                    style={{
+                      backgroundColor: colors.background,
+                      borderColor: colors.border,
+                    }}
+                    onPress={() => draftModel.set(m.model_id)}
+                  >
+                    <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>
+                      {m.model_id}
+                    </Text>
+                  </Button>
+                ))}
+            </View>
+          </If>
+        </View>
+
+        <View class="flex-row gap-3">
+          <View class="flex-1 flex-col gap-1">
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Multi-match selection
+            </Text>
+            <Select
+              testID="settings-mf-select-strategy"
+              items={SELECT_STRATEGY_OPTIONS}
+              value={draftSelect()}
+              onChange={(v) => draftSelect.set(v === "latest" ? "latest" : "first")}
+            />
+          </View>
+          <View class="flex-1 flex-col gap-1">
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Badge color (optional hex)
+            </Text>
+            <Input
+              testID="settings-mf-color-input"
+              value={draftColor()}
+              placeholder="#3b82f6"
+              class="w-full px-3 py-1.5 rounded-lg border text-xs font-mono"
+              style={{
+                backgroundColor: colors.input,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              onChangeText={(t: string) => draftColor.set(t)}
+            />
+          </View>
+        </View>
+
+        <View class="flex-col gap-1">
+          <Text class="text-xs" style={{ color: colors.muted }}>
+            Fallbacks (one per line; supports /regex/i or profile:model)
+          </Text>
+          <Input
+            testID="settings-mf-fallbacks-input"
+            multiline
+            value={draftFallbacks()}
+            placeholder={"/sonnet/i\nclaude-code-acp:/sonnet/i"}
+            class="w-full px-3 py-2 rounded-lg border text-xs font-mono min-h-16"
+            style={{
+              backgroundColor: colors.input,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            onChangeText={(t: string) => draftFallbacks.set(t)}
+          />
+        </View>
+
+        <View class="flex-col gap-1">
+          <Text class="text-xs" style={{ color: colors.muted }}>
+            Description (shown as subtitle in conversation picker)
+          </Text>
+          <Input
+            testID="settings-mf-description-input"
+            value={draftDescription()}
+            placeholder="Most efficient for simpler tasks"
+            class="w-full px-3 py-2 rounded-lg border text-xs"
+            style={{
+              backgroundColor: colors.input,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            onChangeText={(t: string) => draftDescription.set(t)}
+          />
+        </View>
+
+        <If when={!creatingNew() && selectedId() !== "default"}>
+          <View class="flex-row items-center justify-between pt-1">
+            <View class="flex-col gap-0.5">
+              <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                Hide from conversation dropdown
+              </Text>
+              <Text class="text-xs" style={{ color: colors.dim }}>
+                Hidden families can still be resolved when referenced by Bots or subagents.
+              </Text>
+            </View>
+            <Button
+              variant={draftHidden() ? "accent" : "raised"}
+              testID="settings-mf-hidden-toggle"
+              label={draftHidden() ? "Hidden" : "Visible"}
+              onPress={() => draftHidden.update((v) => !v)}
+            />
+          </View>
+        </If>
+
+        <If when={Boolean(errorNotice())}>
+          <Text
+            testID="settings-mf-error"
+            class="text-xs"
+            style={{ color: colors.blocked }}
+          >
+            {errorNotice() || ""}
+          </Text>
+        </If>
+
+        <If when={Boolean(statusNotice())}>
+          <Text
+            testID="settings-mf-status"
+            class="text-xs"
+            style={{ color: colors.done }}
+          >
+            {statusNotice() || ""}
+          </Text>
+        </If>
+
+        <If when={Boolean(pendingDeleteId())}>
+          <View
+            testID="settings-mf-delete-confirm"
+            class="rounded-lg border p-3 flex-col gap-2"
+            style={{ backgroundColor: colors.background, borderColor: colors.blocked }}
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+              {activeItem()?.usedByBots?.length
+                ? `Delete "${pendingDeleteId()}"? Bots (${activeItem()!.usedByBots.join(", ")}) still reference it and will fall back to default.`
+                : `Confirm deleting custom family "${pendingDeleteId()}"?`}
+            </Text>
+            <View class="flex-row justify-end gap-2">
+              <Button
+                variant="ghost"
+                label="Cancel"
+                onPress={() => pendingDeleteId.set(null)}
+              />
+              <Button
+                variant="accent"
+                testID="settings-mf-confirm-delete"
+                label="Confirm Delete"
+                onPress={handleConfirmDelete}
+              />
+            </View>
+          </View>
+        </If>
+
+        <View class="flex-row items-center justify-between pt-1">
+          <View class="flex-row items-center gap-2">
+            <If when={!creatingNew()}>
+              <Button
+                variant="ghost"
+                testID="settings-mf-reset"
+                label="Reset layer"
+                disabled={saving()}
+                onPress={handleReset}
+              />
+            </If>
+            <If when={!creatingNew() && activeItem() && !activeItem()!.isBuiltin}>
+              <Button
+                variant="ghost"
+                testID="settings-mf-delete"
+                label="Delete"
+                disabled={saving()}
+                onPress={() => pendingDeleteId.set(selectedId())}
+              />
+            </If>
+          </View>
+          <View class="flex-row items-center gap-2">
+            <If when={creatingNew()}>
+              <Button
+                variant="ghost"
+                label="Cancel"
+                onPress={() => creatingNew.set(false)}
+              />
+            </If>
+            <Button
+              variant="accent"
+              testID="settings-mf-save"
+              label={saving() ? "Saving…" : "Save"}
+              disabled={saving()}
+              onPress={handleSave}
+            />
+          </View>
+        </View>
+      </View>
+    </View>
+  );
+}

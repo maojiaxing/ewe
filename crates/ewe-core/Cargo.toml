@@ -12,3 +12,4 @@ serde_json.workspace = true
 tokio.workspace = true
 log.workspace = true
 blake3.workspace = true
+regex.workspace = true

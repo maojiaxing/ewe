@@ -1,6 +1,7 @@
 import { keymap, signal, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select, View } from "ewe/ui";
+import { ModelFamilyPicker } from "./model-picker";
 import {
   toBase64,
   MAX_PENDING_ATTACHMENTS,
@@ -86,53 +87,6 @@ export function Composer(props: ComposerProps) {
     if (s.selectedProjectId()) return `project:${s.selectedProjectId()}`;
     if (s.selectedCwd()) return `dir:${s.selectedCwd()}`;
     return "";
-  };
-
-  const modelAndEffortOptions = () => {
-    const models = s.availableModels();
-    const efforts = s.availableEfforts();
-    const curModel = s.selectedModel() ?? "";
-    const curEffort = s.selectedEffort() ?? "";
-
-    const modelItems = [
-      {
-        value: "model:",
-        title: `${curModel === "" ? "✓ " : ""}Default model`,
-        group: "Models",
-      },
-      ...models.map((m) => ({
-        value: `model:${m.model_id}`,
-        title: `${curModel === m.model_id ? "✓ " : ""}${m.name || m.model_id}`,
-        group: "Models",
-      })),
-    ];
-    if (curModel && !models.some((m) => m.model_id === curModel)) {
-      modelItems.push({
-        value: `model:${curModel}`,
-        title: `✓ ${curModel}`,
-        group: "Models",
-      });
-    }
-
-    if (efforts.length === 0) return modelItems;
-
-    const effortItems = efforts.map((e) => ({
-      value: `effort:${e.value}`,
-      title: `${curEffort === e.value ? "✓ " : ""}${e.name || e.value}`,
-      group: "Effort",
-    }));
-
-    return [...modelItems, ...effortItems];
-  };
-
-  const modelAndEffortLabel = () => {
-    const curModel = s.selectedModel();
-    const matchedModel = s.availableModels().find((m) => m.model_id === curModel);
-    const modelName = curModel ? matchedModel?.name || curModel : "Default model";
-    const curEffort = s.selectedEffort();
-    const matchedEffort = s.availableEfforts().find((e) => e.value === curEffort);
-    const effortName = curEffort ? matchedEffort?.name || curEffort : "";
-    return effortName ? `${modelName} · ${effortName}` : modelName;
   };
 
   const prependSlash = () => {
@@ -314,40 +268,6 @@ export function Composer(props: ComposerProps) {
         });
     }
     finishIfDone();
-  };
-
-  const modelOnlyOptions = () => {
-    const models = s.availableModels();
-    const curModel = s.selectedModel() ?? "";
-    const items = [
-      { value: "model:", title: `${curModel === "" ? "✓ " : ""}Default model` },
-      ...models.map((m) => ({
-        value: `model:${m.model_id}`,
-        title: `${curModel === m.model_id ? "✓ " : ""}${m.name || m.model_id}`,
-      })),
-    ];
-    if (curModel && !models.some((m) => m.model_id === curModel)) {
-      items.push({ value: `model:${curModel}`, title: `✓ ${curModel}` });
-    }
-    return items;
-  };
-
-  const effortOnlyOptions = () =>
-    s.availableEfforts().map((e) => ({
-      value: `effort:${e.value}`,
-      title: `${s.selectedEffort() === e.value ? "✓ " : ""}${e.name || e.value}`,
-    }));
-
-  const modelOnlyLabel = () => {
-    const curModel = s.selectedModel();
-    const matched = s.availableModels().find((m) => m.model_id === curModel);
-    return curModel ? matched?.name || curModel : "Default model";
-  };
-
-  const effortOnlyLabel = () => {
-    const curEffort = s.selectedEffort();
-    const matched = s.availableEfforts().find((e) => e.value === curEffort);
-    return curEffort ? matched?.name || curEffort : "effort";
   };
 
   const envSummaryLabel = () => {
@@ -549,37 +469,7 @@ export function Composer(props: ComposerProps) {
 
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
-                <Select
-                  items={modelOnlyOptions()}
-                  value={`model:${s.selectedModel() ?? ""}`}
-                  onChange={s.selectModelOrEffort}
-                  trigger={
-                    <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded-md">
-                      <Icon name="cpu" size={12} color={colors.dim} />
-                      <Text class="font-mono" style={{ fontSize: 11.5, color: colors.muted }}>
-                        {modelOnlyLabel()}
-                      </Text>
-                      <Icon name="chevronDown" size={11} color={colors.dim} />
-                    </View>
-                  }
-                />
-
-                <If when={s.availableEfforts().length > 0}>
-                  <Select
-                    items={effortOnlyOptions()}
-                    value={`effort:${s.selectedEffort() ?? ""}`}
-                    onChange={s.selectModelOrEffort}
-                    trigger={
-                      <View class="flex-row items-center gap-1 px-1.5 py-0.5 rounded-md">
-                        <Icon name="sliders" size={12} color={colors.dim} />
-                        <Text class="font-mono" style={{ fontSize: 11.5, color: colors.muted }}>
-                          {effortOnlyLabel()}
-                        </Text>
-                        <Icon name="chevronDown" size={11} color={colors.dim} />
-                      </View>
-                    }
-                  />
-                </If>
+                <ModelFamilyPicker store={s} compact />
 
                 <Button
                   variant="ghost"
@@ -885,27 +775,7 @@ export function Composer(props: ComposerProps) {
             </View>
           </View>
           <View class="flex-row items-center gap-2.5">
-            <Select
-              items={modelAndEffortOptions()}
-              value={`model:${s.selectedModel() ?? ""}`}
-              onChange={s.selectModelOrEffort}
-              trigger={
-                <View class="flex-row items-center gap-1.5 px-2 py-1 rounded-md">
-                  <Text
-                    class="text-xs"
-                    style={{
-                      color:
-                        s.selectedModel() || s.selectedEffort()
-                          ? colors.foreground
-                          : colors.muted,
-                    }}
-                  >
-                    {modelAndEffortLabel()}
-                  </Text>
-                  <Icon name="chevronDown" size={13} color={colors.dim} />
-                </View>
-              }
-            />
+            <ModelFamilyPicker store={s} />
             {props.docked ? (
               <Button
                 variant="ghost"

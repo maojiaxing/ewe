@@ -1638,6 +1638,12 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         .unwrap()
         .get(ewe_core::snapshot::topics::MEMORY)
         .unwrap_or_else(|| json!({ "projects": {} }));
+    let model_families = ctx
+        .snapshots
+        .lock()
+        .unwrap()
+        .get(ewe_core::snapshot::topics::MODEL_FAMILIES)
+        .unwrap_or_else(|| json!({ "items": [] }));
     let events = [
         (
             host_events::LAYOUT_CHANGED,
@@ -1655,6 +1661,7 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         (host_events::AGENT_PROFILES_CHANGED, agent_profiles),
         (host_events::TASKS_CHANGED, tasks),
         (host_events::MEMORY_CHANGED, memory),
+        (host_events::MODEL_FAMILIES_CHANGED, model_families),
     ];
     for (name, payload) in events {
         let frame = json!({

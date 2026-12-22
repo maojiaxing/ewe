@@ -1452,6 +1452,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "log",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

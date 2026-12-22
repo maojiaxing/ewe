@@ -1,9 +1,11 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
 import { theme } from "ewe";
 import { Button, Icon, Input, Select, View } from "ewe/ui";
+import { ModelFamiliesPanel } from "./model-families-panel";
 
 type NavId =
   | "general"
+  | "model-families"
   | "account"
   | "privacy"
   | "billing"
@@ -16,6 +18,7 @@ type NavId =
 
 const PRIMARY_NAV: { id: NavId; label: string }[] = [
   { id: "general", label: "General" },
+  { id: "model-families", label: "Model Families" },
   { id: "account", label: "Account" },
   { id: "privacy", label: "Privacy" },
   { id: "billing", label: "Billing" },
@@ -102,10 +105,21 @@ function SettingsFrameMod() {
   const notifyCompletions = signal(false);
   const notifyEmails = signal(false);
 
+  const applyStateWithParams = (s: any) => {
+    state.set(s);
+    const tab = s?.active_frame_params?.tab;
+    if (
+      typeof tab === "string" &&
+      (PRIMARY_NAV.some((n) => n.id === tab) || DESKTOP_NAV.some((n) => n.id === tab))
+    ) {
+      activeNav.set(tab as NavId);
+    }
+  };
+
   host.on("v1.settings.changed", (s: any) => settings.set(s));
-  host.on("v1.state.changed", (s: any) => state.set(s));
+  host.on("v1.state.changed", applyStateWithParams);
   host.call("v1.settings.get", {}).then((s) => settings.set(s)).catch(() => {});
-  host.call("v1.state.get", {}).then((s) => state.set(s)).catch(() => {});
+  host.call("v1.state.get", {}).then(applyStateWithParams).catch(() => {});
 
   const setGlobal = (key: string, value: unknown) =>
     host.call("v1.settings.set", { key, value });
@@ -528,6 +542,7 @@ function SettingsFrameMod() {
   const renderContent = () => {
     const nav = activeNav();
     if (nav === "general") return renderGeneralSection();
+    if (nav === "model-families") return <ModelFamiliesPanel />;
     if (nav === "desktop-general") return renderDesktopGeneral();
     const info = PLACEHOLDER_SECTIONS[nav] ?? {
       title: "Settings",

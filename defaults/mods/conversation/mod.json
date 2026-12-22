@@ -30,6 +30,7 @@
       "v1.projects.upsert",
       "v1.bots.list",
       "v1.bots.resolve_tag",
+      "v1.model_families.list",
       "v1.task.checkpoint.list",
       "v1.task.checkpoint.audit",
       "v1.task.checkpoint.dismiss"

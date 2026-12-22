@@ -102,6 +102,29 @@ export interface LinkProps {
   [key: string]: any;
 }
 
+export type PopoverPlacement = "top" | "bottom" | "left" | "right";
+export type PopoverAlign = "start" | "center" | "end";
+
+export interface PopoverProps {
+  open?: boolean;
+  defaultOpen?: boolean;
+  placement?: PopoverPlacement;
+  align?: PopoverAlign;
+  offset?: number;
+  margin?: number;
+  closeOnEscape?: boolean;
+  closeOnPressOutside?: boolean;
+  popupClass?: string;
+  popupStyle?: Record<string, any>;
+  trigger?: any;
+  children?: any;
+  onOpenChange?: (open: boolean, reason?: string) => void;
+  onOpen?: () => void;
+  onClose?: () => void;
+  onCancel?: () => void;
+  [key: string]: any;
+}
+
 export interface SelectItem {
   value: string;
   title: string;
@@ -176,6 +199,9 @@ export function Input(props: InputProps): any;
 
 /** Themed hyperlink wrapping `nsh/base` `<Link />`. */
 export function Link(props: LinkProps): any;
+
+/** Themed popover overlay wrapping `nsh/base` `<Popover />`. */
+export function Popover(props: PopoverProps): any;
 
 /** Themed dropdown select wrapping `nsh/base` `<Select />`. */
 export function Select(props: SelectProps): any;

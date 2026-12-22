@@ -152,7 +152,8 @@ fn tools_list() -> Value {
                         "profile_id": { "type": "string", "description": "Optional agent profile override; defaults to the parent session profile." },
                         "cwd": { "type": "string", "description": "Optional working directory inside the parent workspace." },
                         "access": { "type": "string", "enum": ["read_only", "workspace"], "description": "Optional turn access level. Read-only orchestrators (e.g. 'coordinator') always execute their own turns in read_only mode, while delegating workspace turns to execution subagents within the host-issued child_max_access ceiling." },
-                        "model": { "type": "string", "description": "Optional model override." },
+                        "model": { "type": "string", "description": "Optional explicit raw model ID override (highest priority)." },
+                        "model_family": { "type": "string", "description": "Optional model family alias (e.g. 'fast', 'coding', 'design', 'review', 'coordinator') resolved against host settings." },
                         "effort": { "type": "string", "description": "Optional reasoning effort override." },
                         "tool_call_id": { "type": "string", "description": "Optional parent tool call ID for explicit UI step linking." }
                     },
@@ -442,6 +443,7 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         "cwd",
         "access",
         "model",
+        "model_family",
         "effort",
         "tool_call_id",
     ];
@@ -492,6 +494,10 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     };
     let model = match opt_str("model") {
         Ok(v) => v,
+        Err(e) => return e,
+    };
+    let model_family_arg = match opt_str("model_family") {
+        Ok(v) => v.map(|s| s.to_ascii_lowercase()),
         Err(e) => return e,
     };
     let effort = match opt_str("effort") {
@@ -611,7 +617,77 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
         Ok(v) => v,
         Err(err) => return tool_err("permission_denied", err.to_string()),
     };
-    let Some(profile_id) = profile_override.or_else(|| ctx.default_profile_id.clone()) else {
+
+    // 优先读取宿主热更新的共享家族解析快照（使已运行的 depth-1 @coordinator 即时生效最新 settings.json），
+    // 失败时回退至 SubagentMcpContext 内联快照。
+    let live_families = ctx
+        .families_snapshot_path
+        .as_deref()
+        .and_then(|p| ewe_core::model_families::read_subagent_families_snapshot(p).ok())
+        .unwrap_or_else(|| ctx.resolved_families.clone());
+
+    let bot_pin = resolved_bot.and_then(|b| b.pinned_model.clone());
+    let bot_family = resolved_bot.and_then(|b| b.model_family.clone());
+    let bot_effort = resolved_bot.and_then(|b| b.effort.clone());
+
+    let mut family_profile: Option<String> = None;
+    let mut resolved_model: Option<String> = None;
+    let resolved_effort: Option<String>;
+
+    if let Some(m) = model
+        .as_ref()
+        .filter(|s| !ewe_core::model_families::is_regex_pattern(s))
+    {
+        resolved_model = Some(m.clone());
+        resolved_effort = effort.clone().or(bot_effort);
+    } else if let Some(ref fid) = model_family_arg {
+        let entry = live_families
+            .get(fid)
+            .or_else(|| live_families.get("default"));
+        if let Some(prov) = entry {
+            family_profile = prov.profile_id.clone();
+            resolved_model = prov
+                .resolved_model_id
+                .clone()
+                .filter(|s| !ewe_core::model_families::is_regex_pattern(s));
+            resolved_effort = effort
+                .clone()
+                .or(bot_effort)
+                .or_else(|| prov.resolved_effort.clone());
+        } else {
+            resolved_effort = effort.clone().or(bot_effort);
+        }
+    } else if let Some(pin) = bot_pin
+        .as_ref()
+        .filter(|s| !ewe_core::model_families::is_regex_pattern(s))
+    {
+        resolved_model = Some(pin.clone());
+        resolved_effort = effort.clone().or(bot_effort);
+    } else if let Some(ref fid) = bot_family {
+        let entry = live_families
+            .get(fid)
+            .or_else(|| live_families.get("default"));
+        if let Some(prov) = entry {
+            family_profile = prov.profile_id.clone();
+            resolved_model = prov
+                .resolved_model_id
+                .clone()
+                .filter(|s| !ewe_core::model_families::is_regex_pattern(s));
+            resolved_effort = effort
+                .clone()
+                .or(bot_effort)
+                .or_else(|| prov.resolved_effort.clone());
+        } else {
+            resolved_effort = effort.clone().or(bot_effort);
+        }
+    } else {
+        resolved_effort = effort.clone().or(bot_effort);
+    }
+
+    let Some(profile_id) = profile_override
+        .or(family_profile)
+        .or_else(|| ctx.default_profile_id.clone())
+    else {
         return tool_err("invalid_params", "missing `profile_id` and parent has no default profile");
     };
 
@@ -650,6 +726,8 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
             allowed_bots: Vec::new(),
             dev_mcp_spec: ctx.dev_mcp_spec.clone(),
             dev_prompt_section: ctx.dev_prompt_section.clone(),
+            resolved_families: live_families.clone(),
+            families_snapshot_path: ctx.families_snapshot_path.clone(),
         };
         match write_subagent_mcp_context(&child_ctx_path, &child_ctx) {
             Ok(()) => {
@@ -691,7 +769,7 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     if let Some(ref acc) = effective_session_access {
         open_params["access"] = json!(acc);
     }
-    if let Some(ref m) = model {
+    if let Some(ref m) = resolved_model {
         open_params["model"] = json!(m);
     }
 
@@ -774,10 +852,10 @@ async fn handle_spawn(state: &ServerState, args: &Map<String, Value>) -> Value {
     if let Some(ref acc) = effective_turn_access {
         start_params["access"] = json!(acc);
     }
-    if let Some(ref m) = model {
+    if let Some(ref m) = resolved_model {
         start_params["model"] = json!(m);
     }
-    if let Some(ref e) = effort {
+    if let Some(ref e) = resolved_effort {
         start_params["effort"] = json!(e);
     }
 
@@ -1412,6 +1490,8 @@ mod tests {
                 allowed_bots: Vec::new(),
                 dev_mcp_spec: None,
                 dev_prompt_section: None,
+                resolved_families: std::collections::BTreeMap::new(),
+                families_snapshot_path: None,
             },
         )
         .unwrap();
@@ -1529,6 +1609,8 @@ mod tests {
                 allowed_bots: Vec::new(),
                 dev_mcp_spec: None,
                 dev_prompt_section: None,
+                resolved_families: std::collections::BTreeMap::new(),
+                families_snapshot_path: None,
             },
         )
         .unwrap();
@@ -1585,9 +1667,14 @@ mod tests {
                     disallowed_tools: vec!["write".into(), "edit".into()],
                     can_spawn_subagents: true,
                     allow_workspace_access: false,
+                    model_family: Some("coordinator".into()),
+                    pinned_model: None,
+                    effort: None,
                 }],
                 dev_mcp_spec: Some(dev_spec.clone()),
                 dev_prompt_section: Some("[DevTools Session]\nTarget: inst-1".into()),
+                resolved_families: std::collections::BTreeMap::new(),
+                families_snapshot_path: None,
             },
         )
         .unwrap();
@@ -1768,9 +1855,14 @@ mod tests {
                     disallowed_tools: vec!["Write".into(), "EDIT".into()],
                     can_spawn_subagents: true,
                     allow_workspace_access: false,
+                    model_family: Some("coordinator".into()),
+                    pinned_model: None,
+                    effort: None,
                 }],
                 dev_mcp_spec: None,
                 dev_prompt_section: None,
+                resolved_families: std::collections::BTreeMap::new(),
+                families_snapshot_path: None,
             },
         )
         .unwrap();
@@ -1942,9 +2034,14 @@ mod tests {
                     disallowed_tools: vec!["Write".into()],
                     can_spawn_subagents: true,
                     allow_workspace_access: false,
+                    model_family: None,
+                    pinned_model: None,
+                    effort: None,
                 }],
                 dev_mcp_spec: None,
                 dev_prompt_section: None,
+                resolved_families: std::collections::BTreeMap::new(),
+                families_snapshot_path: None,
             },
         )
         .unwrap();
@@ -1980,5 +2077,174 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&coord_ctx_path).unwrap()).unwrap();
         assert_eq!(coord_ctx.access.as_deref(), Some("read_only"));
         assert!(coord_ctx.child_max_access.is_none());
+    }
+
+    #[tokio::test]
+    async fn subagent_spawn_propagates_and_hot_reloads_model_families_across_depth() {
+        use ewe_core::model_families::{
+            ResolvedModelProvenance, write_subagent_families_snapshot,
+        };
+        use std::collections::BTreeMap;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let snap_path = tmp.path().join("families-shared.json");
+        let mut initial_families = BTreeMap::new();
+        initial_families.insert(
+            "coordinator".to_string(),
+            ResolvedModelProvenance {
+                family_id: Some("coordinator".into()),
+                profile_id: Some("claude-code-acp".into()),
+                resolved_model_id: Some("claude-opus-4-6".into()),
+                resolved_model_name: Some("Claude Opus 4.6".into()),
+                resolved_effort: Some("high".into()),
+                matched_rule: Some("/opus/i".into()),
+                fell_back: false,
+                available: true,
+                error: None,
+            },
+        );
+        initial_families.insert(
+            "fast".to_string(),
+            ResolvedModelProvenance {
+                family_id: Some("fast".into()),
+                profile_id: Some("claude-code-acp".into()),
+                resolved_model_id: Some("claude-haiku-4-5".into()),
+                resolved_model_name: Some("Claude Haiku 4.5".into()),
+                resolved_effort: Some("low".into()),
+                matched_rule: Some("/haiku/i".into()),
+                fell_back: false,
+                available: true,
+                error: None,
+            },
+        );
+        write_subagent_families_snapshot(&snap_path, &initial_families).unwrap();
+
+        let root_ctx_path = tmp.path().join("root-mf-ctx.json");
+        write_subagent_mcp_context(
+            &root_ctx_path,
+            &SubagentMcpContext {
+                runtime_dir: tmp.path().to_path_buf(),
+                parent_conversation_id: "conv-ewe".into(),
+                parent_session_id: Some("sess_ewe".into()),
+                parent_turn_id: Some("turn_ewe".into()),
+                default_profile_id: Some("pi".into()),
+                default_cwd: None,
+                access: Some("read_only".into()),
+                depth: 0,
+                max_depth: MAX_SUBAGENT_DEPTH,
+                child_max_access: Some("workspace".into()),
+                allowed_bots: vec![SubagentBotPreset {
+                    tag: "coordinator".into(),
+                    name: "coordinator".into(),
+                    system_prompt: "Coordinate".into(),
+                    disallowed_tools: vec!["write".into()],
+                    can_spawn_subagents: true,
+                    allow_workspace_access: false,
+                    model_family: Some("coordinator".into()),
+                    pinned_model: None,
+                    effort: None,
+                }],
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+                resolved_families: initial_families.clone(),
+                families_snapshot_path: Some(snap_path.clone()),
+            },
+        )
+        .unwrap();
+
+        let rpc = Arc::new(MockRpc::new());
+        let root_state = ServerState::new(root_ctx_path, rpc.clone());
+
+        // 1) depth-0 @ewe 派发 @coordinator -> 自动命中 coordinator 家族（claude-code-acp + claude-opus-4-6 + high）
+        let spawn_coord = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "prompt": "Plan model families",
+                    "bot_tag": "coordinator",
+                    "title": "Model Families"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let replies1 = exchange(&spawn_coord, &root_state).await;
+        assert!(!parse_tool_payload(&replies1[0]).1);
+
+        let coord_ctx_path = {
+            let calls = rpc.calls.lock().unwrap();
+            let (_, open_p) = calls.iter().find(|(m, _)| m == "agent.session_open").unwrap();
+            assert_eq!(open_p["profile_id"], "claude-code-acp");
+            assert_eq!(open_p["model"], "claude-opus-4-6");
+            let (_, start_p) = calls.iter().find(|(m, _)| m == "agent.turn_start").unwrap();
+            assert_eq!(start_p["model"], "claude-opus-4-6");
+            assert_eq!(start_p["effort"], "high");
+            let mcps = open_p["mcp_servers"].as_array().unwrap();
+            let sub_spec = mcps.iter().find(|s| s["name"] == "ewe-subagent").unwrap();
+            PathBuf::from(sub_spec["env"]["EWE_SUBAGENT_CONTEXT"].as_str().unwrap())
+        };
+
+        // 2) depth-1 @coordinator 派发 Explorer (model_family: "fast") -> 命中 claude-haiku-4-5 + low
+        let coord_state = ServerState::new(coord_ctx_path, rpc.clone());
+        let spawn_exp1 = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "prompt": "Explore settings",
+                    "role_label": "Explorer",
+                    "access": "read_only",
+                    "model_family": "fast"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let replies2 = exchange(&spawn_exp1, &coord_state).await;
+        assert!(!parse_tool_payload(&replies2[0]).1);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let (_, open_p) = calls.iter().rev().find(|(m, _)| m == "agent.session_open").unwrap();
+            assert_eq!(open_p["model"], "claude-haiku-4-5");
+            let (_, start_p) = calls.iter().rev().find(|(m, _)| m == "agent.turn_start").unwrap();
+            assert_eq!(start_p["effort"], "low");
+        }
+
+        // 3) 运行中途宿主更新共享 families-shared.json -> 已运行的 depth-1 @coordinator 立即生效新模型
+        let mut updated_families = initial_families;
+        updated_families.get_mut("fast").unwrap().profile_id = Some("gemini".into());
+        updated_families.get_mut("fast").unwrap().resolved_model_id =
+            Some("gemini-2.5-flash".into());
+        write_subagent_families_snapshot(&snap_path, &updated_families).unwrap();
+
+        let spawn_exp2 = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "subagent_spawn",
+                "arguments": {
+                    "prompt": "Explore again",
+                    "role_label": "Explorer",
+                    "access": "read_only",
+                    "model_family": "fast"
+                }
+            }
+        })
+        .to_string()
+            + "\n";
+        let replies3 = exchange(&spawn_exp2, &coord_state).await;
+        assert!(!parse_tool_payload(&replies3[0]).1);
+        {
+            let calls = rpc.calls.lock().unwrap();
+            let (_, open_p) = calls.iter().rev().find(|(m, _)| m == "agent.session_open").unwrap();
+            assert_eq!(open_p["profile_id"], "gemini");
+            assert_eq!(open_p["model"], "gemini-2.5-flash");
+        }
     }
 }

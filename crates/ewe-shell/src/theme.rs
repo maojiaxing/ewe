@@ -233,6 +233,9 @@ pub struct SettingsConfig {
     /// 对应 herdr `settings.json` 中的 `layouts.<layout_name>.<option_key>`
     #[serde(default)]
     pub layouts: HashMap<String, HashMap<String, serde_json::Value>>,
+    /// 无损透传 `settings.json` 中由其他模块维护的字段（如 `modelFamilies`、`projects`）。
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for SettingsConfig {
@@ -248,6 +251,7 @@ impl Default for SettingsConfig {
             copy_on_select: true,
             default_layout: None,
             layouts: HashMap::new(),
+            extra: BTreeMap::new(),
         }
     }
 }

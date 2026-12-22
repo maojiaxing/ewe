@@ -27,6 +27,7 @@ pub mod topics {
     pub const CONNECTION: &str = "domain.connection";
     pub const TASKS: &str = "domain.tasks";
     pub const MEMORY: &str = "domain.memory";
+    pub const MODEL_FAMILIES: &str = "domain.model_families";
 }
 
 #[derive(Debug, Default)]

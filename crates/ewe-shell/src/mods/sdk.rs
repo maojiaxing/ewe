@@ -80,6 +80,10 @@ const UI_FILES: &[SdkFile] = &[
         content: include_str!("../../sdk/ui/link.tsx"),
     },
     SdkFile {
+        rel_path: "ui/popover.tsx",
+        content: include_str!("../../sdk/ui/popover.tsx"),
+    },
+    SdkFile {
         rel_path: "ui/select.tsx",
         content: include_str!("../../sdk/ui/select.tsx"),
     },

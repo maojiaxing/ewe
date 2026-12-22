@@ -11,6 +11,9 @@ use ewe_core::{
     copy_store::CopyCommandRouter,
     host::{HostRegistry, host_methods},
     memory::{MemoryModule, MemoryStore, sync_memory_snapshot},
+    model_families::{
+        ModelCatalogStore, ModelFamilyModule, ModelFamilyStore, new_settings_file_lock,
+    },
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
     task::{TaskCheckpointStore, TaskModule, sync_tasks_snapshot},
@@ -51,6 +54,8 @@ pub struct AppContext {
     pub trust: Arc<Mutex<ProjectTrustStore>>,
     pub tasks: Arc<TaskCheckpointStore>,
     pub memory: Arc<MemoryStore>,
+    pub model_families: Arc<Mutex<ModelFamilyStore>>,
+    pub model_catalog: Arc<Mutex<ModelCatalogStore>>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub active_agent_streams: ActiveStreamMap,
@@ -229,6 +234,7 @@ impl AppContext {
         }
 
         // 2. 初始化共享状态存储与跨端 UI 壳层（ewe-shell）
+        let settings_lock = new_settings_file_lock();
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let command_router = Arc::new(Mutex::new(CopyCommandRouter::new()));
         let shell = Arc::new(Mutex::new(ShellEngine::load_from_paths(
@@ -240,6 +246,7 @@ impl AppContext {
         {
             let mut guard = shell.lock().unwrap();
             guard.read_only_config = dev_defaults;
+            guard.set_settings_lock(Arc::clone(&settings_lock));
             let resolved_theme = guard.resolve_theme();
             log::info!(
                 "XDG 目录就绪: config={} · data={} · state={} · cache={}",
@@ -309,6 +316,28 @@ impl AppContext {
             .sync_bot_policies(&bots.lock().unwrap());
         let tasks = Arc::new(TaskCheckpointStore::new(&state_dir));
         let memory = Arc::new(MemoryStore::new(&state_dir));
+        // `--dev-defaults` 下仓库 defaults/settings.json 严格只读，开发态用户编辑落盘至 state_dir/dev-settings.json
+        let (mf_user_path, mf_readonly_base) = if dev_defaults {
+            (
+                state_dir.join("dev-settings.json"),
+                Some(config_dir.join("settings.json")),
+            )
+        } else {
+            (paths.settings_path(), None)
+        };
+        let model_families = Arc::new(Mutex::new(ModelFamilyStore::new(
+            mf_user_path,
+            mf_readonly_base,
+            Arc::clone(&settings_lock),
+            dev_defaults,
+        )));
+        let model_catalog = Arc::new(Mutex::new(ModelCatalogStore::load_or_new(
+            cache_dir.join("model_catalog.json"),
+        )));
+        agents
+            .lock()
+            .unwrap()
+            .set_model_catalog(Arc::clone(&model_catalog));
         let active_agent_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
 
         let (state_tx, _) = broadcast::channel(64);
@@ -390,11 +419,20 @@ impl AppContext {
             },
         };
         let connection = Arc::new(Mutex::new(init_conn.clone()));
-        let agent_profiles = Arc::new(Mutex::new(json!({ "items": [] })));
+        model_catalog
+            .lock()
+            .unwrap()
+            .set_local_machine_id(init_conn.machine_id.clone());
+        let initial_profiles = if bridge.is_none() {
+            model_catalog.lock().unwrap().seed_mock_catalog()
+        } else {
+            json!({ "items": [] })
+        };
+        let agent_profiles = Arc::new(Mutex::new(initial_profiles.clone()));
         {
             let mut snap_guard = snapshots.lock().unwrap();
             snap_guard.publish(topics::CONNECTION, json!(init_conn));
-            snap_guard.publish(topics::AGENT_PROFILES, json!({ "items": [] }));
+            snap_guard.publish(topics::AGENT_PROFILES, initial_profiles);
             sync_tasks_snapshot(&tasks, init_conn.worker_version.as_deref(), &mut snap_guard);
             sync_memory_snapshot(&memory, &mut snap_guard);
         }
@@ -414,6 +452,26 @@ impl AppContext {
             bots.lock().unwrap().sync_snapshot(&mut snap_guard);
             agents.lock().unwrap().sync_snapshot(&mut snap_guard);
         }
+        {
+            let cat = model_catalog.lock().unwrap();
+            let b = bots.lock().unwrap();
+            let t = trust.lock().unwrap();
+            let mut mf = model_families.lock().unwrap();
+            let items = mf.list_options(None, None, None, None, false, Some(&t), &cat, &b);
+            let payload = json!({
+                "items": items,
+                "devDefaults": mf.is_dev_defaults(),
+                "settingsPath": mf.user_settings_path().display().to_string(),
+            });
+            drop(mf);
+            drop(t);
+            drop(b);
+            drop(cat);
+            snapshots
+                .lock()
+                .unwrap()
+                .publish(topics::MODEL_FAMILIES, payload);
+        }
 
         // 5. 将 UI 壳层、连接状态与业务领域模块统一注册到 HostRegistry
         {
@@ -430,6 +488,11 @@ impl AppContext {
             let profiles = Arc::clone(&agent_profiles);
             let br = bridge.clone();
             let snaps = Arc::clone(&snapshots);
+            let catalog_for_list = Arc::clone(&model_catalog);
+            let mf_for_list = Arc::clone(&model_families);
+            let bots_for_list = Arc::clone(&bots);
+            let trust_for_list = Arc::clone(&trust);
+            let agents_for_list = Arc::clone(&agents);
             let on_changed = Arc::clone(&notify);
             registry.register_method(
                 host_methods::AGENT_PROFILES_LIST,
@@ -437,6 +500,11 @@ impl AppContext {
                     let profiles = Arc::clone(&profiles);
                     let br = br.clone();
                     let snaps = Arc::clone(&snaps);
+                    let catalog_for_list = Arc::clone(&catalog_for_list);
+                    let mf_for_list = Arc::clone(&mf_for_list);
+                    let bots_for_list = Arc::clone(&bots_for_list);
+                    let trust_for_list = Arc::clone(&trust_for_list);
+                    let agents_for_list = Arc::clone(&agents_for_list);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let refresh = payload
@@ -456,12 +524,28 @@ impl AppContext {
                                 params["machine"] = json!(m);
                             }
                             if let Ok(val) = br.rpc("agent.profile_list", params).await {
+                                let cat_changed = catalog_for_list
+                                    .lock()
+                                    .unwrap()
+                                    .ingest_profile_list(machine.as_deref(), &val);
                                 if machine.is_none() || machine == br.machine_id() {
                                     *profiles.lock().unwrap() = val.clone();
                                     snaps
                                         .lock()
                                         .unwrap()
                                         .publish(topics::AGENT_PROFILES, val.clone());
+                                }
+                                if cat_changed {
+                                    publish_model_families_and_refresh_subagents(
+                                        &mf_for_list,
+                                        &catalog_for_list,
+                                        &bots_for_list,
+                                        &trust_for_list,
+                                        &agents_for_list,
+                                        &snaps,
+                                    );
+                                }
+                                if cat_changed || machine.is_none() || machine == br.machine_id() {
                                     on_changed();
                                 }
                                 return Ok(val);
@@ -635,8 +719,42 @@ impl AppContext {
                 Arc::clone(&notify),
             )
             .with_memory(Arc::clone(&memory))
+            .with_model_families(
+                Arc::clone(&model_families),
+                Arc::clone(&model_catalog),
+                Arc::clone(&trust),
+            )
             .with_attachments_root(state_dir.join("attachments")),
         );
+        {
+            let mf_cb = Arc::clone(&model_families);
+            let cat_cb = Arc::clone(&model_catalog);
+            let trust_cb = Arc::clone(&trust);
+            let agents_cb = Arc::clone(&agents);
+            let notify_cb = Arc::clone(&notify);
+            let on_mf_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+                let cat = cat_cb.lock().unwrap();
+                let t = trust_cb.lock().unwrap();
+                let mut mf = mf_cb.lock().unwrap();
+                agents_cb
+                    .lock()
+                    .unwrap()
+                    .refresh_subagent_family_snapshots(&mut mf, &cat, Some(&t));
+                drop(mf);
+                drop(t);
+                drop(cat);
+                notify_cb();
+            });
+            registry.register_module(&ModelFamilyModule::new(
+                Arc::clone(&model_families),
+                Arc::clone(&model_catalog),
+                Arc::clone(&bots),
+                Arc::clone(&projects),
+                Arc::clone(&trust),
+                Arc::clone(&snapshots),
+                on_mf_changed,
+            ));
+        }
         {
             let conn_for_tasks = Arc::clone(&connection);
             registry.register_module(&TaskModule::new(
@@ -701,6 +819,8 @@ impl AppContext {
             trust,
             tasks,
             memory,
+            model_families,
+            model_catalog,
             terminals,
             agents,
             active_agent_streams,
@@ -772,6 +892,12 @@ impl AppContext {
         {
             let config_dir = self.config_dir.clone();
             let shell = Arc::clone(&self.shell);
+            let model_families = Arc::clone(&self.model_families);
+            let model_catalog = Arc::clone(&self.model_catalog);
+            let bots = Arc::clone(&self.bots);
+            let trust = Arc::clone(&self.trust);
+            let agents = Arc::clone(&self.agents);
+            let snapshots = Arc::clone(&self.snapshots);
             let state_tx = self.state_tx.clone();
             std::thread::Builder::new()
                 .name("ewe-config-watcher".to_string())
@@ -791,14 +917,30 @@ impl AppContext {
                             paths.extend(more.paths);
                         }
                         let mut changed = false;
+                        let mut settings_touched = false;
                         {
                             let mut guard = shell.lock().unwrap();
-                            for p in paths {
-                                if guard.reload_config_path(&p) {
+                            for p in &paths {
+                                if p.file_name().and_then(|s| s.to_str()) == Some("settings.json") {
+                                    settings_touched = true;
+                                }
+                                if guard.reload_config_path(p) {
                                     log::info!("[config-watcher] 已热重载配置: {}", p.display());
                                     changed = true;
                                 }
                             }
+                        }
+                        if settings_touched {
+                            model_families.lock().unwrap().force_reload();
+                            publish_model_families_and_refresh_subagents(
+                                &model_families,
+                                &model_catalog,
+                                &bots,
+                                &trust,
+                                &agents,
+                                &snapshots,
+                            );
+                            changed = true;
                         }
                         if changed {
                             let _ = state_tx.send(());
@@ -817,6 +959,10 @@ impl AppContext {
             let active_streams = Arc::clone(&self.active_agent_streams);
             let profiles = Arc::clone(&self.agent_profiles);
             let connection = Arc::clone(&self.connection);
+            let model_families_ready = Arc::clone(&self.model_families);
+            let model_catalog_ready = Arc::clone(&self.model_catalog);
+            let bots_ready = Arc::clone(&self.bots);
+            let trust_ready = Arc::clone(&self.trust);
             let snapshots = Arc::clone(&self.snapshots);
             let state_tx = self.state_tx.clone();
             let reconciling_flag = Arc::clone(&reconciling);
@@ -888,11 +1034,24 @@ impl AppContext {
 
                     // 3) 拉取自动发现的本机 ACP Agent 清单
                     if let Ok(prof_res) = sc.rpc_call("agent.profile_list", json!({})).await {
+                        {
+                            let mut cat = model_catalog_ready.lock().unwrap();
+                            cat.set_local_machine_id(sc.machine_id());
+                            cat.ingest_profile_list(None, &prof_res);
+                        }
                         *profiles.lock().unwrap() = prof_res.clone();
                         snapshots
                             .lock()
                             .unwrap()
                             .publish(topics::AGENT_PROFILES, prof_res);
+                        publish_model_families_and_refresh_subagents(
+                            &model_families_ready,
+                            &model_catalog_ready,
+                            &bots_ready,
+                            &trust_ready,
+                            &agents,
+                            &snapshots,
+                        );
                     }
 
                     // turn_attach 是单订阅者接管，只恢复本客户端已知的会话，不抢其他客户端的流。
@@ -1078,6 +1237,10 @@ impl AppContext {
         let active_streams = Arc::clone(&self.active_agent_streams);
         let connection = Arc::clone(&self.connection);
         let profiles = Arc::clone(&self.agent_profiles);
+        let model_families_ev = Arc::clone(&self.model_families);
+        let model_catalog_ev = Arc::clone(&self.model_catalog);
+        let bots_ev = Arc::clone(&self.bots);
+        let trust_ev = Arc::clone(&self.trust);
         let snapshots = Arc::clone(&self.snapshots);
         let state_tx = self.state_tx.clone();
         let notify: Arc<dyn Fn() + Send + Sync> = {
@@ -1172,11 +1335,23 @@ impl AppContext {
                             "machine_id": machine_id,
                             "items": next_profiles,
                         });
+                        model_catalog_ev
+                            .lock()
+                            .unwrap()
+                            .ingest_profile_list(Some(&machine_id), &val);
                         *profiles.lock().unwrap() = val.clone();
                         snapshots
                             .lock()
                             .unwrap()
                             .publish(topics::AGENT_PROFILES, val);
+                        publish_model_families_and_refresh_subagents(
+                            &model_families_ev,
+                            &model_catalog_ev,
+                            &bots_ev,
+                            &trust_ev,
+                            &agents,
+                            &snapshots,
+                        );
                         let _ = state_tx.send(());
                     }
                     DomainEvent::StoreUpdated { key, .. } => {
@@ -1190,6 +1365,38 @@ impl AppContext {
             }
         });
     }
+}
+
+fn publish_model_families_and_refresh_subagents(
+    model_families: &Mutex<ModelFamilyStore>,
+    model_catalog: &Mutex<ModelCatalogStore>,
+    bots: &Mutex<BotStore>,
+    trust: &Mutex<ProjectTrustStore>,
+    agents: &Mutex<AgentManager>,
+    snapshots: &Mutex<LiveSnapshotStore>,
+) {
+    let cat = model_catalog.lock().unwrap();
+    let b = bots.lock().unwrap();
+    let t = trust.lock().unwrap();
+    let mut mf = model_families.lock().unwrap();
+    let items = mf.list_options(None, None, None, None, false, Some(&t), &cat, &b);
+    let payload = json!({
+        "items": items,
+        "devDefaults": mf.is_dev_defaults(),
+        "settingsPath": mf.user_settings_path().display().to_string(),
+    });
+    agents
+        .lock()
+        .unwrap()
+        .refresh_subagent_family_snapshots(&mut mf, &cat, Some(&t));
+    drop(mf);
+    drop(t);
+    drop(b);
+    drop(cat);
+    snapshots
+        .lock()
+        .unwrap()
+        .publish(topics::MODEL_FAMILIES, payload);
 }
 
 fn ensure_outside_defaults_root(root: &Path, path: &Path, label: &str) -> Result<()> {

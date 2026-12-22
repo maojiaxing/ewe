@@ -40,6 +40,52 @@ export function Inspector(props: InspectorProps) {
                 {s.branch()}
               </Text>
             </View>
+            <If when={Boolean(s.lastModelProvenance())}>
+              <View
+                testID="inspector-model-provenance"
+                class="flex-col gap-1 rounded-lg border px-2.5 py-2"
+                style={{
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                }}
+              >
+                <View class="flex-row items-center justify-between gap-1">
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="cpu" size={13} color={colors.muted} />
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      {s.lastModelProvenance()?.familyId
+                        ? `Family · ${s.lastModelProvenance()?.familyId}`
+                        : "Pinned model"}
+                    </Text>
+                  </View>
+                  <If when={Boolean(s.lastModelProvenance()?.fellBack)}>
+                    <Text class="font-mono" style={{ fontSize: 10, color: colors.working }}>
+                      fallback
+                    </Text>
+                  </If>
+                </View>
+                <Text
+                  class="font-mono"
+                  style={{ fontSize: 11, color: colors.muted, numberOfLines: 1 }}
+                >
+                  {[
+                    s.lastModelProvenance()?.profileId,
+                    s.lastModelProvenance()?.resolvedModelId || "harness-default",
+                    s.lastModelProvenance()?.resolvedEffort,
+                  ]
+                    .filter(Boolean)
+                    .join(" · ")}
+                </Text>
+                <If when={Boolean(s.lastModelProvenance()?.matchedRule)}>
+                  <Text
+                    class="font-mono"
+                    style={{ fontSize: 10, color: colors.dim, numberOfLines: 1 }}
+                  >
+                    {`rule: ${s.lastModelProvenance()?.matchedRule}`}
+                  </Text>
+                </If>
+              </View>
+            </If>
             <Button
               variant="ghost"
               class="w-full px-1.5 py-1 rounded-md flex-row items-center justify-between"

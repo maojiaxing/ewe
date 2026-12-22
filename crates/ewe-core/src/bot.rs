@@ -38,6 +38,8 @@ pub struct Bot {
     pub system_prompt: String,
     #[serde(default)]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_family: Option<String>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
@@ -215,6 +217,12 @@ pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyho
         .get("model")
         .cloned()
         .filter(|s| !s.is_empty());
+    let model_family = fields
+        .scalars
+        .get("model_family")
+        .or_else(|| fields.scalars.get("family"))
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     let tools = fields.lists.get("tools").cloned().unwrap_or_default();
 
     let mut metadata = Map::new();
@@ -251,6 +259,7 @@ pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyho
         description,
         system_prompt: body.trim().to_string(),
         model,
+        model_family,
         tools,
         metadata: Value::Object(metadata),
     })
@@ -472,6 +481,7 @@ mod tests {
             description: String::new(),
             system_prompt: "Review PRs".into(),
             model: None,
+            model_family: Some("review".into()),
             tools: vec![],
             metadata: Value::Null,
         });
@@ -493,6 +503,7 @@ mod tests {
         assert_eq!(ewe.metadata["canSpawnSubagents"], json!(true));
         assert!(bot_can_spawn_subagents(&ewe));
         assert_eq!(ewe.metadata["source"], json!("builtin"));
+        assert_eq!(ewe.model_family.as_deref(), Some("default"));
         assert!(store.resolve_tag("@ewe").is_some());
     }
 
@@ -509,6 +520,7 @@ mod tests {
         assert!(!coord.system_prompt.contains("自己直接改"));
         assert!(!coord.system_prompt.contains("自己收口修复"));
         assert_eq!(coord.metadata["source"], json!("builtin"));
+        assert_eq!(coord.model_family.as_deref(), Some("coordinator"));
         assert!(store.resolve_tag("@coordinator").is_some());
     }
 

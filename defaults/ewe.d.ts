@@ -177,6 +177,58 @@ declare module "ewe" {
     description?: string | null;
   }
 
+  export interface ResolvedModelProvenance {
+    familyId?: string | null;
+    profileId?: string | null;
+    resolvedModelId?: string | null;
+    resolvedModelName?: string | null;
+    resolvedEffort?: string | null;
+    matchedRule?: string | null;
+    fellBack?: boolean;
+    available?: boolean;
+    error?: string | null;
+  }
+
+  export type FallbackRule =
+    | string
+    | {
+        profile?: string | null;
+        model: string;
+        effort?: string | null;
+      };
+
+  export interface ModelFamilySpec {
+    profile?: string | null;
+    model?: string | null;
+    effort?: string | null;
+    fallbacks?: FallbackRule[];
+    select?: "first" | "latest" | null;
+    hidden?: boolean;
+    color?: string | null;
+    description?: string | null;
+  }
+
+  export interface ConversationFamilyOption {
+    familyId: string;
+    name: string;
+    description?: string | null;
+    color?: string | null;
+    profile?: string | null;
+    resolvedProfileId?: string | null;
+    resolvedModelId?: string | null;
+    resolvedModelName?: string | null;
+    effort?: string | null;
+    available: boolean;
+    fellBack: boolean;
+    matchedBy?: string | null;
+    error?: string | null;
+    hidden: boolean;
+    source: "builtin" | "user" | "workspace" | "project";
+    isBuiltin: boolean;
+    usedByBots: string[];
+    spec: ModelFamilySpec;
+  }
+
   export interface Conversation {
     id: string;
     title?: string;
@@ -185,6 +237,10 @@ declare module "ewe" {
     /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
     scope?: SessionScope | null;
     active_bot_tag?: string | null;
+    model_family?: string | null;
+    pinned_model?: string | null;
+    effort_override?: string | null;
+    last_model_provenance?: ResolvedModelProvenance | null;
     model?: string | null;
     available_models?: AgentModelOption[];
     effort?: string | null;
@@ -264,6 +320,7 @@ declare module "ewe" {
     cwd?: string;
     botTag?: string;
     model?: string;
+    modelFamily?: string;
     effort?: string;
     delivery?: "steer" | "queue";
     /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
@@ -285,7 +342,10 @@ declare module "ewe" {
     projectId?: string | null;
     botTag?: string | null;
     model?: string | null;
+    modelFamily?: string | null;
+    pinnedModel?: string | null;
     effort?: string | null;
+    effortOverride?: string | null;
     branch?: string;
     machineId?: string | null;
     profileId?: string | null;
@@ -486,6 +546,29 @@ declare module "ewe" {
     [key: string]: any;
   }
 
+  export type PopoverPlacement = "top" | "bottom" | "left" | "right";
+  export type PopoverAlign = "start" | "center" | "end";
+
+  export interface PopoverProps {
+    open?: boolean;
+    defaultOpen?: boolean;
+    placement?: PopoverPlacement;
+    align?: PopoverAlign;
+    offset?: number;
+    margin?: number;
+    closeOnEscape?: boolean;
+    closeOnPressOutside?: boolean;
+    popupClass?: string;
+    popupStyle?: Record<string, any>;
+    trigger?: any;
+    children?: any;
+    onOpenChange?: (open: boolean, reason?: string) => void;
+    onOpen?: () => void;
+    onClose?: () => void;
+    onCancel?: () => void;
+    [key: string]: any;
+  }
+
   export interface SelectItem {
     value: string;
     title: string;
@@ -560,6 +643,9 @@ declare module "ewe" {
 
   /** Themed hyperlink wrapping `nsh/base` `<Link />`. */
   export function Link(props: LinkProps): any;
+
+  /** Themed popover overlay wrapping `nsh/base` `<Popover />`. */
+  export function Popover(props: PopoverProps): any;
 
   /** Themed dropdown select wrapping `nsh/base` `<Select />`. */
   export function Select(props: SelectProps): any;
@@ -746,6 +832,58 @@ declare module "ewe/agent" {
     description?: string | null;
   }
 
+  export interface ResolvedModelProvenance {
+    familyId?: string | null;
+    profileId?: string | null;
+    resolvedModelId?: string | null;
+    resolvedModelName?: string | null;
+    resolvedEffort?: string | null;
+    matchedRule?: string | null;
+    fellBack?: boolean;
+    available?: boolean;
+    error?: string | null;
+  }
+
+  export type FallbackRule =
+    | string
+    | {
+        profile?: string | null;
+        model: string;
+        effort?: string | null;
+      };
+
+  export interface ModelFamilySpec {
+    profile?: string | null;
+    model?: string | null;
+    effort?: string | null;
+    fallbacks?: FallbackRule[];
+    select?: "first" | "latest" | null;
+    hidden?: boolean;
+    color?: string | null;
+    description?: string | null;
+  }
+
+  export interface ConversationFamilyOption {
+    familyId: string;
+    name: string;
+    description?: string | null;
+    color?: string | null;
+    profile?: string | null;
+    resolvedProfileId?: string | null;
+    resolvedModelId?: string | null;
+    resolvedModelName?: string | null;
+    effort?: string | null;
+    available: boolean;
+    fellBack: boolean;
+    matchedBy?: string | null;
+    error?: string | null;
+    hidden: boolean;
+    source: "builtin" | "user" | "workspace" | "project";
+    isBuiltin: boolean;
+    usedByBots: string[];
+    spec: ModelFamilySpec;
+  }
+
   export interface Conversation {
     id: string;
     title?: string;
@@ -754,6 +892,10 @@ declare module "ewe/agent" {
     /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
     scope?: SessionScope | null;
     active_bot_tag?: string | null;
+    model_family?: string | null;
+    pinned_model?: string | null;
+    effort_override?: string | null;
+    last_model_provenance?: ResolvedModelProvenance | null;
     model?: string | null;
     available_models?: AgentModelOption[];
     effort?: string | null;
@@ -833,6 +975,7 @@ declare module "ewe/agent" {
     cwd?: string;
     botTag?: string;
     model?: string;
+    modelFamily?: string;
     effort?: string;
     delivery?: "steer" | "queue";
     /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
@@ -854,7 +997,10 @@ declare module "ewe/agent" {
     projectId?: string | null;
     botTag?: string | null;
     model?: string | null;
+    modelFamily?: string | null;
+    pinnedModel?: string | null;
     effort?: string | null;
+    effortOverride?: string | null;
     branch?: string;
     machineId?: string | null;
     profileId?: string | null;
@@ -1057,6 +1203,29 @@ declare module "ewe/ui" {
     [key: string]: any;
   }
 
+  export type PopoverPlacement = "top" | "bottom" | "left" | "right";
+  export type PopoverAlign = "start" | "center" | "end";
+
+  export interface PopoverProps {
+    open?: boolean;
+    defaultOpen?: boolean;
+    placement?: PopoverPlacement;
+    align?: PopoverAlign;
+    offset?: number;
+    margin?: number;
+    closeOnEscape?: boolean;
+    closeOnPressOutside?: boolean;
+    popupClass?: string;
+    popupStyle?: Record<string, any>;
+    trigger?: any;
+    children?: any;
+    onOpenChange?: (open: boolean, reason?: string) => void;
+    onOpen?: () => void;
+    onClose?: () => void;
+    onCancel?: () => void;
+    [key: string]: any;
+  }
+
   export interface SelectItem {
     value: string;
     title: string;
@@ -1131,6 +1300,9 @@ declare module "ewe/ui" {
 
   /** Themed hyperlink wrapping `nsh/base` `<Link />`. */
   export function Link(props: LinkProps): any;
+
+  /** Themed popover overlay wrapping `nsh/base` `<Popover />`. */
+  export function Popover(props: PopoverProps): any;
 
   /** Themed dropdown select wrapping `nsh/base` `<Select />`. */
   export function Select(props: SelectProps): any;

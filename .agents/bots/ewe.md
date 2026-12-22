@@ -2,6 +2,7 @@
 name: ewe
 tag: ewe
 description: ewe 自身配置、功能规划与扩展协调者（硬只读评估与派发，不直接修改代码）
+model_family: default
 disallowedTools:
   - write
   - edit

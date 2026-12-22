@@ -6,5 +6,11 @@ export {
 } from "./primitives";
 export { Input, type InputProps } from "./input";
 export { Link, type LinkProps } from "./link";
+export {
+  Popover,
+  type PopoverAlign,
+  type PopoverPlacement,
+  type PopoverProps,
+} from "./popover";
 export { Select, type SelectItem, type SelectProps } from "./select";
 export { TextView, type TextViewProps, type TextViewStyles } from "./text-view";
