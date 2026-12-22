@@ -94,11 +94,13 @@ declare module "ewe" {
   export type SystemNoticeLevel = "info" | "warning" | "error";
 
   export type AgentTurnState =
+    | "idle"
     | "running"
     | "waiting_permission"
     | "completed"
     | "cancelled"
-    | "failed";
+    | "failed"
+    | "unknown";
 
   export interface ToolSubstep {
     label: string;
@@ -278,6 +280,7 @@ declare module "ewe" {
     role_label?: string | null;
     concluded?: boolean;
     turn_state?: AgentTurnState | null;
+    awaiting_children_resume?: boolean;
     active_turn_id?: string | null;
     active_channel?: number | null;
     backend_session_id?: string | null;
@@ -768,11 +771,13 @@ declare module "ewe/agent" {
   export type SystemNoticeLevel = "info" | "warning" | "error";
 
   export type AgentTurnState =
+    | "idle"
     | "running"
     | "waiting_permission"
     | "completed"
     | "cancelled"
-    | "failed";
+    | "failed"
+    | "unknown";
 
   export interface ToolSubstep {
     label: string;
@@ -952,6 +957,7 @@ declare module "ewe/agent" {
     role_label?: string | null;
     concluded?: boolean;
     turn_state?: AgentTurnState | null;
+    awaiting_children_resume?: boolean;
     active_turn_id?: string | null;
     active_channel?: number | null;
     backend_session_id?: string | null;

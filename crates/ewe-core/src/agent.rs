@@ -18,7 +18,7 @@ use crate::{
 use anyhow::{Context, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -160,7 +160,7 @@ pub struct ToolStep {
     pub output: Option<String>,
     #[serde(default)]
     pub detail: String,
-    /// 状态："done" | "running" | "failed" | "blocked"
+    /// 状态："done" | "running" | "failed" | "blocked" | "cancelled"
     #[serde(default = "default_step_status")]
     pub status: String,
     /// 开始时间戳（Unix ms）
@@ -511,6 +511,39 @@ pub struct AgentEffortOption {
     pub description: Option<String>,
 }
 
+/// 父会话因被动中断（如单回合超时）转入 `Idle` 等待子任务时，允许自动唤醒的最大次数（防死循环）。
+pub const MAX_AUTO_RESUME_ATTEMPTS: u8 = 1;
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero_u8(v: &u8) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone)]
+pub struct IdleChildSummary {
+    pub conversation_id: String,
+    pub backend_session_id: Option<String>,
+    pub active_turn_id: Option<String>,
+    pub role_label: String,
+    pub title: String,
+    pub state: AgentTurnState,
+    pub text_excerpt: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IdleParentResumePlan {
+    pub parent_conversation_id: String,
+    pub backend_session_id: String,
+    pub turn_access: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub subagent_ctx_path: Option<PathBuf>,
+    pub children: Vec<IdleChildSummary>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: String,
@@ -576,6 +609,12 @@ pub struct Conversation {
     pub concluded: bool,
     #[serde(default)]
     pub turn_state: Option<AgentTurnState>,
+    /// 父回合因被动取消（如超时）而仍有活跃 Hosted 子会话时转入 `Idle` 等待全部子会话完成后自动唤醒。
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub awaiting_children_resume: bool,
+    /// 当前用户交互周期内已触发的自动唤醒次数（用户手动发消息后重置，防无限循环）。
+    #[serde(default, skip_serializing_if = "is_zero_u8")]
+    pub auto_resume_count: u8,
     #[serde(default)]
     pub active_turn_id: Option<String>,
     #[serde(default)]
@@ -635,6 +674,8 @@ impl Conversation {
             role_label: None,
             concluded: false,
             turn_state: None,
+            awaiting_children_resume: false,
+            auto_resume_count: 0,
             active_turn_id: None,
             projected_seq: 0,
             session_projected_seq: 0,
@@ -885,6 +926,9 @@ pub struct AgentManager {
     /// 内存缓存已解析的 Bot 策略（key = 小写 bot tag，value = `(disallowed_tools, can_spawn_subagents)`），
     /// 供托管子会话建卡时即时写入只读硬拦截与会话访问级别。
     bot_policies: HashMap<String, (Vec<String>, bool)>,
+    /// 内存记录经由本机显式取消（`v1.agent.cancel` / `v1.agent.delete`）中止的 `(conversation_id, turn_id)`，
+    /// 用于区分「用户主动取消（严格级联）」与「后端被动取消（如超时，有活跃子会话时父转 Idle）」。
+    explicitly_cancelled_turns: HashSet<(String, String)>,
 }
 
 impl Default for AgentManager {
@@ -902,6 +946,7 @@ impl Default for AgentManager {
             model_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
+            explicitly_cancelled_turns: HashSet::new(),
         }
     }
 }
@@ -934,6 +979,7 @@ impl AgentManager {
             model_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
+            explicitly_cancelled_turns: HashSet::new(),
         };
         if let Ok(raw) = std::fs::read_to_string(&path) {
             match serde_json::from_str::<Vec<Conversation>>(&raw) {
@@ -956,6 +1002,9 @@ impl AgentManager {
                     }
                     if let Some(latest) = mgr.sessions().first() {
                         mgr.active_conversation_id = latest.id.clone();
+                    }
+                    if mgr.heal_stale_embedded_subagents() {
+                        mgr.save_to_disk();
                     }
                 }
                 Err(err) => {
@@ -1181,7 +1230,8 @@ impl AgentManager {
     ) {
         let cleared_turn = if let Some(tid) = turn_id {
             let conv = self.get_or_create(conversation_id);
-            if conv.active_turn_id.as_ref() != Some(&tid) {
+            let turn_changed = conv.active_turn_id.as_ref() != Some(&tid);
+            if turn_changed {
                 conv.projected_seq = 0;
             }
             conv.active_turn_id = Some(tid.clone());
@@ -1189,6 +1239,10 @@ impl AgentManager {
             conv.pending_permissions.clear();
             conv.turn_state = Some(AgentTurnState::Running);
             conv.active_channel = channel;
+            if turn_changed {
+                self.explicitly_cancelled_turns
+                    .retain(|(cid, old_tid)| cid != conversation_id || old_tid == &tid);
+            }
             Some(tid)
         } else {
             let conv = self.get_or_create(conversation_id);
@@ -1848,12 +1902,7 @@ impl AgentManager {
             conv.turn_state = Some(AgentTurnState::Running);
         }
 
-        let parent_step_status = mapped_state.map(|st| match st {
-            AgentTurnState::Running | AgentTurnState::Unknown => "running",
-            AgentTurnState::WaitingPermission => "blocked",
-            AgentTurnState::Completed => "done",
-            AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
-        });
+        let parent_step_status = mapped_state.map(turn_state_to_step_status);
         if let (Some(tc_id), Some(step_status)) = (resolved_tc_id, parent_step_status) {
             self.set_latest_tool_step_status(parent_conv_id, &tc_id, step_status);
         }
@@ -2350,12 +2399,7 @@ impl AgentManager {
                     child.pending_permissions.clear();
                 }
                 child.updated_at = now;
-                let step_status = match next_state {
-                    AgentTurnState::Running | AgentTurnState::Unknown => "running",
-                    AgentTurnState::WaitingPermission => "blocked",
-                    AgentTurnState::Completed => "done",
-                    AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
-                };
+                let step_status = turn_state_to_step_status(*next_state);
                 if let Some(tc_id) = parent_tool_call_id.clone() {
                     step_updates.push((tc_id, step_status));
                 }
@@ -2369,8 +2413,9 @@ impl AgentManager {
         changed
     }
 
-    /// 父回合结束时，将仍处于非终态的同步内生（B 类）子会话（含多层嵌套孙会话）收敛为终态，防止侧栏永久卡在 working；
-    /// 异步后台子代理（`background: true`）独立于父回合生命周期，不得在父回合结束时提前标 `done`。
+    /// 父回合结束时，将仍处于非终态的内生（B 类）子会话（含多层嵌套孙会话）收敛为终态，防止侧栏永久卡在 working：
+    /// - `Completed`：仅收敛同回合的同步子代理，异步后台子代理（`background: true`）独立于父回合生命周期，不得提前标 `done`；
+    /// - 非 `Completed`（`Cancelled` / `Failed` / `Unknown`）：同回合（或 `parent_turn_id` 为空时任意回合）的同步与后台子代理一并收敛。
     pub fn converge_embedded_subagents(
         &mut self,
         parent_id: &str,
@@ -2384,19 +2429,27 @@ impl AgentManager {
             .cloned()
             .collect();
         let now = next_update_seq();
+        let is_completed = final_state == AgentTurnState::Completed;
+        let mut step_updates: Vec<(String, String)> = Vec::new();
         for cid in descendant_ids {
             let Some(child) = self.conversations.get_mut(&cid) else {
                 continue;
             };
-            let (same_turn, is_background) = match child.subagent_origin {
-                Some(SubagentOrigin::EmbeddedReadOnly {
-                    parent_turn_id: ref ptid,
-                    background,
-                    ..
-                }) => (ptid.is_empty() || ptid == parent_turn_id, background),
-                _ => (false, false),
+            let Some(SubagentOrigin::EmbeddedReadOnly {
+                parent_turn_id: ref ptid,
+                ref parent_tool_call_id,
+                background,
+                ..
+            }) = child.subagent_origin
+            else {
+                continue;
             };
-            if !same_turn || is_background {
+            let turn_matches = if is_completed {
+                ptid.is_empty() || ptid == parent_turn_id
+            } else {
+                parent_turn_id.is_empty() || ptid.is_empty() || ptid == parent_turn_id
+            };
+            if !turn_matches || (is_completed && background) {
                 continue;
             }
             if matches!(
@@ -2405,9 +2458,317 @@ impl AgentManager {
             ) {
                 child.turn_state = Some(final_state);
                 child.pending_permissions.clear();
+                child.active_channel = None;
                 child.updated_at = now;
+                if let Some(direct_parent_id) = child.parent_conversation_id.clone()
+                    && let Some(tc_id) = parent_tool_call_id.as_deref().filter(|s| !s.is_empty())
+                {
+                    step_updates.push((direct_parent_id, tc_id.to_string()));
+                }
             }
         }
+        let step_status = turn_state_to_step_status(final_state);
+        for (direct_parent_id, tc_id) in step_updates {
+            self.set_latest_tool_step_status(&direct_parent_id, &tc_id, step_status);
+        }
+    }
+
+    /// 递归收敛指定根会话下所有仍处于活跃态的 B 类内生（`EmbeddedReadOnly`）后代子会话
+    /// （覆盖直接子会话及嵌套在 Hosted 子会话/孙会话下的后代，无论同步还是 `background: true`），
+    /// 并同步更新各自直接父会话中对应的 `ToolStep.status`。
+    pub fn converge_embedded_descendants(
+        &mut self,
+        root_id: &str,
+        final_state: AgentTurnState,
+    ) -> bool {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(root_id.to_string());
+        visited.insert(root_id.to_string());
+
+        let mut targets: Vec<(String, String, Option<String>)> = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            for c in self.conversations.values() {
+                if c.parent_conversation_id.as_deref() != Some(pid.as_str()) {
+                    continue;
+                }
+                if !visited.insert(c.id.clone()) {
+                    continue;
+                }
+                queue.push_back(c.id.clone());
+                if let Some(SubagentOrigin::EmbeddedReadOnly {
+                    parent_tool_call_id,
+                    ..
+                }) = &c.subagent_origin
+                    && matches!(
+                        c.turn_state,
+                        None | Some(AgentTurnState::Running)
+                            | Some(AgentTurnState::WaitingPermission)
+                    )
+                {
+                    targets.push((c.id.clone(), pid.clone(), parent_tool_call_id.clone()));
+                }
+            }
+        }
+
+        if targets.is_empty() {
+            return false;
+        }
+
+        let now = next_update_seq();
+        let step_status = turn_state_to_step_status(final_state);
+        for (child_id, direct_parent_id, tc_id) in targets {
+            if let Some(child) = self.conversations.get_mut(&child_id) {
+                child.turn_state = Some(final_state);
+                child.pending_permissions.clear();
+                child.active_channel = None;
+                child.updated_at = now;
+            }
+            if let Some(tc_id) = tc_id.as_deref().filter(|s| !s.is_empty()) {
+                self.set_latest_tool_step_status(&direct_parent_id, tc_id, step_status);
+            }
+        }
+        true
+    }
+
+    fn heal_latest_tool_step_if_active(
+        &mut self,
+        parent_id: &str,
+        tool_call_id: &str,
+        status: &str,
+    ) -> bool {
+        if tool_call_id.is_empty() {
+            return false;
+        }
+        let Some(conv) = self.conversations.get_mut(parent_id) else {
+            return false;
+        };
+        for msg in conv.messages.iter_mut().rev() {
+            if msg.role == MessageRole::Assistant {
+                if let Some(step) = msg
+                    .steps
+                    .iter_mut()
+                    .find(|s| s.id.as_deref() == Some(tool_call_id))
+                {
+                    if matches!(
+                        step.status.to_ascii_lowercase().as_str(),
+                        "running" | "blocked"
+                    ) {
+                        step.status = status.to_string();
+                        conv.updated_at = next_update_seq();
+                        return true;
+                    }
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// 持久化加载自愈：修复陈旧的活跃 B 类内生子会话，以及终态子会话在父消息中残留的 `running`/`blocked` 步骤状态。
+    pub fn heal_stale_embedded_subagents(&mut self) -> bool {
+        let mut changed = false;
+        let now = next_update_seq();
+        let ids: Vec<String> = self.conversations.keys().cloned().collect();
+
+        let mut embedded_heals: Vec<(String, AgentTurnState)> = Vec::new();
+        for id in &ids {
+            let Some(conv) = self.conversations.get(id) else {
+                continue;
+            };
+            let Some(SubagentOrigin::EmbeddedReadOnly { background, .. }) = conv.subagent_origin
+            else {
+                continue;
+            };
+            let is_active = matches!(
+                conv.turn_state,
+                None | Some(AgentTurnState::Running) | Some(AgentTurnState::WaitingPermission)
+            );
+            if !is_active {
+                continue;
+            }
+            let Some(parent_id) = conv.parent_conversation_id.as_deref() else {
+                embedded_heals.push((id.clone(), AgentTurnState::Cancelled));
+                continue;
+            };
+            let Some(direct_parent) = self.conversations.get(parent_id) else {
+                embedded_heals.push((id.clone(), AgentTurnState::Cancelled));
+                continue;
+            };
+
+            let mut ancestor_terminal: Option<AgentTurnState> = None;
+            let mut visited: HashSet<&str> = HashSet::new();
+            visited.insert(id.as_str());
+            let mut curr: Option<&str> = Some(parent_id);
+            for _ in 0..16 {
+                let Some(aid) = curr else {
+                    break;
+                };
+                if !visited.insert(aid) {
+                    break;
+                }
+                let Some(anc) = self.conversations.get(aid) else {
+                    break;
+                };
+                if let Some(
+                    st @ (AgentTurnState::Cancelled
+                    | AgentTurnState::Failed
+                    | AgentTurnState::Unknown),
+                ) = anc.turn_state
+                {
+                    ancestor_terminal = Some(st);
+                    break;
+                }
+                if anc.turn_state == Some(AgentTurnState::Idle) {
+                    ancestor_terminal = Some(AgentTurnState::Cancelled);
+                    break;
+                }
+                curr = anc.parent_conversation_id.as_deref();
+            }
+
+            if let Some(st) = ancestor_terminal {
+                embedded_heals.push((id.clone(), st));
+            } else if direct_parent.turn_state == Some(AgentTurnState::Completed) && !background {
+                embedded_heals.push((id.clone(), AgentTurnState::Completed));
+            }
+        }
+
+        for (id, final_state) in embedded_heals {
+            if let Some(child) = self.conversations.get_mut(&id) {
+                child.turn_state = Some(final_state);
+                child.pending_permissions.clear();
+                child.active_channel = None;
+                child.updated_at = now;
+                changed = true;
+            }
+        }
+
+        let mut step_heals: Vec<(String, String, &'static str)> = Vec::new();
+        for id in &ids {
+            let Some(conv) = self.conversations.get(id) else {
+                continue;
+            };
+            let Some(
+                state @ (AgentTurnState::Idle
+                | AgentTurnState::Completed
+                | AgentTurnState::Failed
+                | AgentTurnState::Cancelled
+                | AgentTurnState::Unknown),
+            ) = conv.turn_state
+            else {
+                continue;
+            };
+            let Some(pid) = conv.parent_conversation_id.clone() else {
+                continue;
+            };
+            let tc_id = match &conv.subagent_origin {
+                Some(SubagentOrigin::EmbeddedReadOnly {
+                    parent_tool_call_id: Some(tc_id),
+                    ..
+                }) if !tc_id.is_empty() => Some(tc_id.clone()),
+                Some(SubagentOrigin::Hosted {
+                    parent_tool_call_id: Some(tc_id),
+                }) if !tc_id.is_empty() => Some(tc_id.clone()),
+                _ => None,
+            };
+            if let Some(tc_id) = tc_id {
+                step_heals.push((pid, tc_id, turn_state_to_step_status(state)));
+            }
+        }
+
+        for (pid, tc_id, step_status) in step_heals {
+            if self.heal_latest_tool_step_if_active(&pid, &tc_id, step_status) {
+                changed = true;
+            }
+        }
+
+        changed
+    }
+
+    /// 启动对账枚举完后端真实会话列表后，将父会话或最近带 `backend_session_id` 的祖先
+    /// 已不在 `seen_backend_sessions` 中的活跃 B 类内生子会话（含父会话已 `Completed` 的 `background: true`）
+    /// 收敛为 `Unknown`，并同步父消息对应 `ToolStep`。
+    pub fn converge_orphaned_embedded_subagents(
+        &mut self,
+        seen_backend_sessions: &HashSet<String>,
+    ) -> bool {
+        let mut targets: Vec<(String, Option<String>, Option<String>)> = Vec::new();
+        for conv in self.conversations.values() {
+            let Some(SubagentOrigin::EmbeddedReadOnly {
+                parent_tool_call_id,
+                ..
+            }) = &conv.subagent_origin
+            else {
+                continue;
+            };
+            if !matches!(
+                conv.turn_state,
+                Some(AgentTurnState::Running | AgentTurnState::WaitingPermission)
+            ) {
+                continue;
+            }
+
+            let mut orphaned = false;
+            if conv.parent_conversation_id.is_none() {
+                orphaned = true;
+            } else {
+                let mut visited: HashSet<&str> = HashSet::new();
+                visited.insert(conv.id.as_str());
+                let mut curr = conv.parent_conversation_id.as_deref();
+                for _ in 0..16 {
+                    let Some(pid) = curr else {
+                        break;
+                    };
+                    if !visited.insert(pid) {
+                        break;
+                    }
+                    let Some(parent) = self.conversations.get(pid) else {
+                        orphaned = true;
+                        break;
+                    };
+                    if let Some(sid) = parent
+                        .backend_session_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                    {
+                        if !seen_backend_sessions.contains(sid) {
+                            orphaned = true;
+                        }
+                        break;
+                    }
+                    curr = parent.parent_conversation_id.as_deref();
+                }
+            }
+
+            if orphaned {
+                targets.push((
+                    conv.id.clone(),
+                    conv.parent_conversation_id.clone(),
+                    parent_tool_call_id.clone(),
+                ));
+            }
+        }
+
+        if targets.is_empty() {
+            return false;
+        }
+
+        let now = next_update_seq();
+        let step_status = turn_state_to_step_status(AgentTurnState::Unknown);
+        for (child_id, direct_parent_id, tc_id) in targets {
+            if let Some(child) = self.conversations.get_mut(&child_id) {
+                child.turn_state = Some(AgentTurnState::Unknown);
+                child.pending_permissions.clear();
+                child.active_channel = None;
+                child.updated_at = now;
+            }
+            if let Some(pid) = direct_parent_id
+                && let Some(tc_id) = tc_id.as_deref().filter(|s| !s.is_empty())
+            {
+                self.set_latest_tool_step_status(&pid, tc_id, step_status);
+            }
+        }
+        true
     }
 
     /// 按 `backend_session_id == child_session_id` 幂等创建或更新 A 类（Sheepcote 托管）子会话。
@@ -2665,6 +3026,290 @@ impl AgentManager {
         out
     }
 
+    /// 标记某个会话（及对应回合）由用户/宿主显式取消，避免异步到达的 `Cancelled` 事件误判为被动超时并转入 `Idle`。
+    pub fn mark_explicit_cancel(&mut self, conversation_id: &str, turn_id: Option<&str>) {
+        if let Some(conv) = self.conversations.get_mut(conversation_id) {
+            conv.awaiting_children_resume = false;
+        }
+        let key_tid = turn_id.unwrap_or("").to_string();
+        self.explicitly_cancelled_turns
+            .insert((conversation_id.to_string(), key_tid));
+    }
+
+    pub fn is_explicitly_cancelled(&self, conversation_id: &str, turn_id: &str) -> bool {
+        self.explicitly_cancelled_turns
+            .contains(&(conversation_id.to_string(), turn_id.to_string()))
+            || self
+                .explicitly_cancelled_turns
+                .contains(&(conversation_id.to_string(), String::new()))
+    }
+
+    pub fn clear_explicit_cancel(&mut self, conversation_id: &str) {
+        self.explicitly_cancelled_turns
+            .retain(|(cid, _)| cid != conversation_id);
+    }
+
+    /// 显式取消根会话时，递归解除所有后代会话的「待命等待自动唤醒」状态；
+    /// 已处于 `Idle` 等待子任务的后代一并收敛为 `Cancelled`，避免子会话取消回报时误唤醒已被取消的中间父会话。
+    pub fn disarm_awaiting_resume_descendants(&mut self, root_id: &str) {
+        let mut queue = VecDeque::new();
+        let mut visited = HashSet::new();
+        queue.push_back(root_id.to_string());
+        visited.insert(root_id.to_string());
+        let mut idle_to_cancel: Vec<String> = Vec::new();
+        while let Some(pid) = queue.pop_front() {
+            for c in self.conversations.values() {
+                if c.parent_conversation_id.as_deref() != Some(pid.as_str()) {
+                    continue;
+                }
+                if !visited.insert(c.id.clone()) {
+                    continue;
+                }
+                queue.push_back(c.id.clone());
+                if c.awaiting_children_resume || c.turn_state == Some(AgentTurnState::Idle) {
+                    idle_to_cancel.push(c.id.clone());
+                }
+            }
+        }
+        if let Some(root) = self.conversations.get_mut(root_id) {
+            root.awaiting_children_resume = false;
+        }
+        for cid in idle_to_cancel {
+            if let Some(c) = self.conversations.get_mut(&cid) {
+                c.awaiting_children_resume = false;
+                if c.turn_state == Some(AgentTurnState::Idle) {
+                    c.turn_state = Some(AgentTurnState::Cancelled);
+                    c.pending_permissions.clear();
+                    c.active_channel = None;
+                    c.updated_at = next_update_seq();
+                }
+            }
+            if let Some((pid, ptc)) = self.hosted_parent_link(&cid) {
+                self.set_latest_tool_step_status(
+                    &pid,
+                    &ptc,
+                    turn_state_to_step_status(AgentTurnState::Cancelled),
+                );
+            }
+        }
+    }
+
+    /// 统一解析回合收到 `Cancelled` 时的最终状态：
+    /// - B 类内生子代理附属于父回合进程，一律递归收敛为 `Cancelled`；
+    /// - 若为显式取消，或无活跃 A 类 Hosted 子会话（且此前未处于待命等待态），返回 `AgentTurnState::Cancelled`；
+    /// - 若为被动取消（例如 1800s 单回合超时）且仍有活跃 Hosted 子会话，保留子会话继续运行，
+    ///   将父会话转为 `AgentTurnState::Idle` 并标记 `awaiting_children_resume = true`，写入去重提示。
+    pub fn resolve_turn_cancelled_state(
+        &mut self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> AgentTurnState {
+        self.converge_embedded_descendants(conversation_id, AgentTurnState::Cancelled);
+        let explicit = self.is_explicitly_cancelled(conversation_id, turn_id);
+        if explicit {
+            if let Some(conv) = self.conversations.get_mut(conversation_id) {
+                conv.awaiting_children_resume = false;
+            }
+            return AgentTurnState::Cancelled;
+        }
+        let active_children = self.active_hosted_children(conversation_id);
+        let already_awaiting = self
+            .conversations
+            .get(conversation_id)
+            .is_some_and(|c| c.awaiting_children_resume);
+        if active_children.is_empty() && !already_awaiting {
+            if let Some(conv) = self.conversations.get_mut(conversation_id) {
+                conv.awaiting_children_resume = false;
+            }
+            return AgentTurnState::Cancelled;
+        }
+        let can_auto_resume = self
+            .conversations
+            .get(conversation_id)
+            .is_some_and(|c| c.auto_resume_count < MAX_AUTO_RESUME_ATTEMPTS);
+        let has_notice_for_turn = self.conversations.get(conversation_id).is_some_and(|c| {
+            c.messages.iter().any(|m| {
+                m.role == MessageRole::System
+                    && m.turn_id.as_deref() == Some(turn_id)
+                    && m.content.contains("已转为待命（idle）")
+            })
+        });
+        if let Some(conv) = self.conversations.get_mut(conversation_id) {
+            conv.awaiting_children_resume = true;
+        }
+        if !already_awaiting && !has_notice_for_turn && !active_children.is_empty() {
+            let count = active_children.len();
+            let notice = if can_auto_resume {
+                format!(
+                    "当前回合已被动中断（可能触发单回合超时），仍有 {count} 个子任务在后台运行；已转为待命（idle），待子任务全部结束后将自动唤醒继续验收。"
+                )
+            } else {
+                format!(
+                    "当前回合已被动中断（可能触发单回合超时），仍有 {count} 个子任务在后台运行；已转为待命（idle），待子任务结束后请发送消息继续验收。"
+                )
+            };
+            self.push_system_notice(
+                conversation_id,
+                Some(turn_id),
+                SystemNoticeLevel::Warning,
+                &notice,
+            );
+        }
+        AgentTurnState::Idle
+    }
+
+    /// 当某个托管子会话进入终态时，检查其直接父会话是否正处于 `Idle` 待命等待子任务状态；
+    /// 若父会话下所有 Hosted 子孙会话均已终态，则原子认领自动唤醒计划（含防死循环计数守卫）。
+    /// 返回 `(Option<IdleParentResumePlan>, state_changed)`。
+    pub fn claim_idle_parent_auto_resume(
+        &mut self,
+        finished_child_id: &str,
+    ) -> (Option<IdleParentResumePlan>, bool) {
+        let Some(parent_id) = self
+            .conversations
+            .get(finished_child_id)
+            .and_then(|c| c.parent_conversation_id.clone())
+        else {
+            return (None, false);
+        };
+        self.claim_idle_parent_auto_resume_for_parent(&parent_id)
+    }
+
+    /// 检查指定父会话是否满足自动唤醒条件，满足时原子认领并返回 `IdleParentResumePlan`。
+    pub fn claim_idle_parent_auto_resume_for_parent(
+        &mut self,
+        parent_id: &str,
+    ) -> (Option<IdleParentResumePlan>, bool) {
+        let (is_idle_awaiting, active_channel, auto_resume_count, backend_session_id, model, effort, active_bot_tag) = {
+            let Some(parent) = self.conversations.get(parent_id) else {
+                return (None, false);
+            };
+            (
+                parent.turn_state == Some(AgentTurnState::Idle) && parent.awaiting_children_resume,
+                parent.active_channel,
+                parent.auto_resume_count,
+                parent.backend_session_id.clone(),
+                parent.model.clone(),
+                parent.effort.clone(),
+                parent.active_bot_tag.clone(),
+            )
+        };
+        if !is_idle_awaiting || active_channel.is_some() {
+            return (None, false);
+        }
+        if !self.active_hosted_children(parent_id).is_empty() {
+            return (None, false);
+        }
+        if auto_resume_count >= MAX_AUTO_RESUME_ATTEMPTS {
+            if let Some(parent) = self.conversations.get_mut(parent_id) {
+                parent.awaiting_children_resume = false;
+                parent.updated_at = next_update_seq();
+            }
+            self.push_system_notice(
+                parent_id,
+                None,
+                SystemNoticeLevel::Info,
+                "后台子任务已全部结束（已达自动唤醒上限），请发送消息继续验收或汇总。",
+            );
+            self.save_to_disk();
+            return (None, true);
+        }
+        let Some(backend_session_id) = backend_session_id.filter(|s| !s.trim().is_empty()) else {
+            if let Some(parent) = self.conversations.get_mut(parent_id) {
+                parent.awaiting_children_resume = false;
+                parent.updated_at = next_update_seq();
+            }
+            self.push_system_notice(
+                parent_id,
+                None,
+                SystemNoticeLevel::Info,
+                "后台子任务已全部结束，请发送消息继续验收或汇总。",
+            );
+            self.save_to_disk();
+            return (None, true);
+        };
+
+        let mut children: Vec<IdleChildSummary> = self
+            .conversations
+            .values()
+            .filter(|c| {
+                c.parent_conversation_id.as_deref() == Some(parent_id)
+                    && matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+            })
+            .map(|c| {
+                let text_excerpt = c
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == MessageRole::Assistant && !m.content.trim().is_empty())
+                    .map(|m| truncate_resume_excerpt(&m.content, 500));
+                IdleChildSummary {
+                    conversation_id: c.id.clone(),
+                    backend_session_id: c.backend_session_id.clone(),
+                    active_turn_id: c.active_turn_id.clone(),
+                    role_label: c
+                        .role_label
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| "Subagent".to_string()),
+                    title: if c.title.trim().is_empty() {
+                        c.id.clone()
+                    } else {
+                        c.title.clone()
+                    },
+                    state: c.turn_state.unwrap_or(AgentTurnState::Unknown),
+                    text_excerpt,
+                }
+            })
+            .collect();
+        children.sort_by(|a, b| a.conversation_id.cmp(&b.conversation_id));
+
+        let mut disallowed = self.disallowed_tools(parent_id).to_vec();
+        if disallowed.is_empty()
+            && let Some(tag) = active_bot_tag.as_deref()
+        {
+            let key = tag.trim().trim_start_matches('@').to_ascii_lowercase();
+            if let Some((policy_disallowed, _)) = self.bot_policies.get(&key) {
+                disallowed = policy_disallowed.clone();
+            }
+        }
+        let turn_access = if requires_read_only_access(&disallowed) {
+            Some("read_only".to_string())
+        } else {
+            None
+        };
+        let subagent_ctx_path = self.subagent_mcp_ctx_paths.get(parent_id).cloned();
+
+        if let Some(parent) = self.conversations.get_mut(parent_id) {
+            parent.awaiting_children_resume = false;
+            parent.auto_resume_count = parent.auto_resume_count.saturating_add(1);
+            parent.turn_state = Some(AgentTurnState::Running);
+            parent.pending_permissions.clear();
+            parent.updated_at = next_update_seq();
+        }
+        self.clear_explicit_cancel(parent_id);
+        self.push_system_notice(
+            parent_id,
+            None,
+            SystemNoticeLevel::Info,
+            "后台子任务已全部结束，正在自动唤醒继续验收…",
+        );
+        self.save_to_disk();
+
+        (
+            Some(IdleParentResumePlan {
+                parent_conversation_id: parent_id.to_string(),
+                backend_session_id,
+                turn_access,
+                model,
+                effort,
+                subagent_ctx_path,
+                children,
+            }),
+            true,
+        )
+    }
+
     pub fn active_conversation_id(&self) -> &str {
         &self.active_conversation_id
     }
@@ -2905,6 +3550,7 @@ impl AgentManager {
             self.session_access.remove(id);
             self.session_mcp_handle.remove(id);
             self.session_subagent_mcp.remove(id);
+            self.clear_explicit_cancel(id);
             if let Some(ctx_path) = self.subagent_mcp_ctx_paths.remove(id) {
                 let _ = std::fs::remove_file(ctx_path);
             }
@@ -2973,12 +3619,16 @@ impl AgentManager {
             conv.model = model;
         }
         // 排队或 steer 尚未返回新 Turn 时，保留已挂载流的游标和审批状态。
+        conv.awaiting_children_resume = false;
+        conv.auto_resume_count = 0;
         if conv.active_channel.is_none() {
             conv.turn_state = Some(AgentTurnState::Running);
             conv.active_turn_id = Some(turn_id.clone());
             conv.projected_seq = 0;
             conv.pending_permissions.clear();
         }
+        self.clear_explicit_cancel(conversation_id);
+        let conv = self.conversations.get_mut(conversation_id).unwrap();
         conv.messages.push(ChatMessage {
             id: format!("msg-u-{}", conv.messages.len() + 1),
             role: MessageRole::User,
@@ -3541,7 +4191,8 @@ impl AgentManager {
         conv.turn_state = Some(state);
         if matches!(
             state,
-            AgentTurnState::Completed
+            AgentTurnState::Idle
+                | AgentTurnState::Completed
                 | AgentTurnState::Cancelled
                 | AgentTurnState::Failed
                 | AgentTurnState::Unknown
@@ -4104,6 +4755,8 @@ a4e6ba7d5 | parents: 16b8ac747 338ed392f | 毛佳兴 | 2026-11-20 09:06:02 +0000
             role_label: None,
             concluded: false,
             turn_state: Some(AgentTurnState::Completed),
+            awaiting_children_resume: false,
+            auto_resume_count: 0,
             active_turn_id: Some("turn-demo-2".into()),
             projected_seq: 0,
             session_projected_seq: 0,
@@ -4305,9 +4958,30 @@ fn normalize_tool_kind(raw: Option<&str>) -> String {
     }
 }
 
+fn turn_state_to_step_status(state: AgentTurnState) -> &'static str {
+    match state {
+        AgentTurnState::Idle => "idle",
+        AgentTurnState::Running => "running",
+        AgentTurnState::WaitingPermission => "blocked",
+        AgentTurnState::Completed => "done",
+        AgentTurnState::Cancelled => "cancelled",
+        AgentTurnState::Failed | AgentTurnState::Unknown => "failed",
+    }
+}
+
+fn truncate_resume_excerpt(text: &str, max_chars: usize) -> String {
+    let trimmed = text.trim();
+    if trimmed.chars().count() <= max_chars {
+        return trimmed.to_string();
+    }
+    let head: String = trimmed.chars().take(max_chars).collect();
+    format!("{head}…")
+}
+
 fn normalize_tool_status(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         "completed" | "done" | "ok" | "succeeded" => "done".into(),
+        "cancelled" | "canceled" | "aborted" => "cancelled".into(),
         "failed" | "error" => "failed".into(),
         "blocked" | "waiting" | "waiting_permission" => "blocked".into(),
         _ => "running".into(),
@@ -4317,6 +4991,7 @@ fn normalize_tool_status(raw: &str) -> String {
 fn tool_status_to_turn_state(status: &str) -> AgentTurnState {
     match status.to_ascii_lowercase().as_str() {
         "done" | "completed" => AgentTurnState::Completed,
+        "cancelled" | "canceled" | "aborted" => AgentTurnState::Cancelled,
         "failed" | "error" => AgentTurnState::Failed,
         "blocked" | "waiting_permission" => AgentTurnState::WaitingPermission,
         _ => AgentTurnState::Running,
@@ -4753,6 +5428,7 @@ struct ProjectedOutcome {
     saw_terminal: bool,
     should_notify_now: bool,
     saw_subagent_activity: bool,
+    resume_plan: Option<IdleParentResumePlan>,
 }
 
 /// 将单条下行 `AgentTurnStreamEnvelope` 投影到 `AgentManager`（同时复用于 `agent.turn_attach` 与 `agent.session_attach`）。
@@ -4773,6 +5449,7 @@ fn project_stream_envelope(
         saw_terminal: false,
         should_notify_now: false,
         saw_subagent_activity: false,
+        resume_plan: None,
     };
     let event = env.get("event").unwrap_or(env);
     let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
@@ -5375,13 +6052,11 @@ fn project_stream_envelope(
                     }
                     guard.set_turn_state(&target_conv_id, mapped);
                     if let Some((pid, tc)) = parent_step_link {
-                        let step_st = match mapped {
-                            AgentTurnState::Running | AgentTurnState::Unknown => "running",
-                            AgentTurnState::WaitingPermission => "blocked",
-                            AgentTurnState::Completed => "done",
-                            AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
-                        };
-                        guard.set_latest_tool_step_status(&pid, &tc, step_st);
+                        guard.set_latest_tool_step_status(
+                            &pid,
+                            &tc,
+                            turn_state_to_step_status(mapped),
+                        );
                     }
                     outcome.changed = true;
                 }
@@ -5618,18 +6293,51 @@ fn project_stream_envelope(
                 guard.append_assistant_delta(root_conv_id, turn_id, final_text);
             }
             let final_state = match stop_reason {
-                "cancelled" | "steered" => AgentTurnState::Cancelled,
-                "failed" | "error" => AgentTurnState::Failed,
-                _ => AgentTurnState::Completed,
+                "cancelled" => guard.resolve_turn_cancelled_state(root_conv_id, turn_id),
+                "steered" => {
+                    guard.converge_embedded_subagents(
+                        root_conv_id,
+                        turn_id,
+                        AgentTurnState::Cancelled,
+                    );
+                    AgentTurnState::Cancelled
+                }
+                "failed" | "error" => {
+                    guard.converge_embedded_subagents(
+                        root_conv_id,
+                        turn_id,
+                        AgentTurnState::Failed,
+                    );
+                    AgentTurnState::Failed
+                }
+                _ => {
+                    guard.converge_embedded_subagents(
+                        root_conv_id,
+                        turn_id,
+                        AgentTurnState::Completed,
+                    );
+                    AgentTurnState::Completed
+                }
             };
-            guard.converge_embedded_subagents(root_conv_id, turn_id, final_state);
             guard.set_turn_state(root_conv_id, final_state);
             if let Some((pid, ptc)) = guard.hosted_parent_link(root_conv_id) {
-                let step_status = match final_state {
-                    AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
-                    _ => "done",
-                };
-                guard.set_latest_tool_step_status(&pid, &ptc, step_status);
+                guard.set_latest_tool_step_status(
+                    &pid,
+                    &ptc,
+                    turn_state_to_step_status(final_state),
+                );
+            }
+            if matches!(
+                final_state,
+                AgentTurnState::Completed
+                    | AgentTurnState::Failed
+                    | AgentTurnState::Cancelled
+                    | AgentTurnState::Unknown
+            ) {
+                let (plan, _) = guard.claim_idle_parent_auto_resume(root_conv_id);
+                if plan.is_some() {
+                    outcome.resume_plan = plan;
+                }
             }
             outcome.saw_terminal = true;
             outcome.changed = true;
@@ -5656,6 +6364,31 @@ pub fn spawn_turn_stream_consumer(
         turn_id,
         stream,
         None,
+        manager,
+        snapshots,
+        active_streams,
+        None,
+        on_changed,
+    );
+}
+
+/// 启动后台流消费任务（携带可选 `Bridge`，用于在子会话终态时自动唤醒等待中的 `Idle` 父会话）。
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_turn_stream_consumer_with_bridge(
+    conversation_id: String,
+    turn_id: String,
+    stream: BridgeStream,
+    bridge: Option<Arc<dyn Bridge>>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    spawn_turn_stream_consumer_with_session_streams(
+        conversation_id,
+        turn_id,
+        stream,
+        bridge,
         manager,
         snapshots,
         active_streams,
@@ -5715,6 +6448,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                     let saw_terminal;
                     let mut should_notify_now;
                     let saw_subagent_activity;
+                    let mut resume_plan: Option<IdleParentResumePlan>;
                     {
                         let mut guard = manager.lock().unwrap();
                         // 重连后同一 turn 甚至可能复用相同的数字通道。
@@ -5759,6 +6493,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                         should_notify_now = outcome.should_notify_now;
                         saw_subagent_activity = outcome.saw_subagent_activity;
 
+                        resume_plan = outcome.resume_plan;
                         // 高频增量合并落盘，在锁外后台线程写入以避免阻塞 Tokio 工作线程。
                         if !saw_terminal
                             && (ev_type.starts_with("permission_")
@@ -5821,6 +6556,19 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                     if should_notify_now {
                         on_changed();
                     }
+                    if let (Some(plan), Some(br)) = (resume_plan.take(), bridge.as_ref()) {
+                        let br = Arc::clone(br);
+                        let mgr = Arc::clone(&manager);
+                        let snaps = Arc::clone(&snapshots);
+                        let streams = Arc::clone(&active_streams);
+                        let notify = Arc::clone(&on_changed);
+                        tokio::spawn(async move {
+                            execute_idle_parent_auto_resume(
+                                plan, br, mgr, snaps, streams, notify,
+                            )
+                            .await;
+                        });
+                    }
                     if saw_terminal {
                         break;
                     }
@@ -5836,6 +6584,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
             dedup.lock().unwrap().clear_session_pending();
         }
         let mut should_notify = false;
+        let post_close_resume: Option<IdleParentResumePlan>;
         {
             let mut guard = manager.lock().unwrap();
             let mut streams = active_streams.lock().unwrap();
@@ -5851,13 +6600,39 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                 c.active_turn_id.as_deref() == Some(&turn_id) && c.active_channel == Some(channel)
             }) {
                 guard.set_active_turn_and_channel(&conversation_id, None, None);
+                if guard
+                    .conversations
+                    .get(&conversation_id)
+                    .is_some_and(|c| c.awaiting_children_resume)
+                {
+                    guard.set_turn_state(&conversation_id, AgentTurnState::Idle);
+                }
                 guard.save_to_disk();
                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
                 should_notify = true;
             }
+            let (plan, changed) = guard.claim_idle_parent_auto_resume_for_parent(&conversation_id);
+            if changed {
+                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                should_notify = true;
+            }
+            post_close_resume = plan;
         }
         if should_notify {
             on_changed();
+        }
+        if let (Some(plan), Some(br)) = (post_close_resume, bridge) {
+            tokio::spawn(async move {
+                execute_idle_parent_auto_resume(
+                    plan,
+                    br,
+                    manager,
+                    snapshots,
+                    active_streams,
+                    on_changed,
+                )
+                .await;
+            });
         }
     });
 }
@@ -6101,6 +6876,194 @@ pub async fn ensure_session_stream(
     }
 }
 
+/// 后台异步执行 `Idle` 父会话的自动唤醒：
+/// - 对本地尚未拉取到终态文本的子会话，尽力只读查询 `agent.turn_get` 补齐摘要/错误；
+/// - 汇总所有托管子任务终态后发送一轮 `agent.turn_start` 并挂载 `agent.turn_attach`；
+/// - 若唤醒或挂载失败，安全回退父会话到 `AgentTurnState::Idle` 并记录告警。
+pub async fn execute_idle_parent_auto_resume(
+    mut plan: IdleParentResumePlan,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    for child in &mut plan.children {
+        if child.text_excerpt.is_some() {
+            continue;
+        }
+        let (Some(sid), Some(tid)) = (
+            child.backend_session_id.as_deref(),
+            child.active_turn_id.as_deref(),
+        ) else {
+            continue;
+        };
+        if let Ok(info) = bridge
+            .rpc("agent.turn_get", json!({ "session_id": sid, "turn_id": tid }))
+            .await
+        {
+            if let Some(text) = info
+                .get("final_text")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                child.text_excerpt = Some(truncate_resume_excerpt(text, 500));
+            } else if let Some(err) = info
+                .get("error")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                child.text_excerpt = Some(truncate_resume_excerpt(err, 300));
+            }
+        }
+    }
+
+    let mut prompt = String::from(
+        "[系统自动唤醒] 你上一轮回合因被动中断（如单回合超时）转入待命，现在所有后台托管子任务均已结束。请基于以下子任务终态，结合只读检查（git status / diff / 必要测试或核查）完成验收与最终总结，不要重复派发已完成的子任务。\n\n子任务结果汇总：",
+    );
+    for (idx, child) in plan.children.iter().enumerate() {
+        let state_str = match child.state {
+            AgentTurnState::Completed => "completed",
+            AgentTurnState::Cancelled => "cancelled",
+            AgentTurnState::Failed => "failed",
+            AgentTurnState::Unknown => "unknown",
+            AgentTurnState::Idle => "idle",
+            AgentTurnState::Running => "running",
+            AgentTurnState::WaitingPermission => "waiting_permission",
+        };
+        prompt.push_str(&format!(
+            "\n{}. [{}] {}（session={}，state={}）",
+            idx + 1,
+            child.role_label,
+            child.title,
+            child
+                .backend_session_id
+                .as_deref()
+                .unwrap_or(child.conversation_id.as_str()),
+            state_str
+        ));
+        if let Some(excerpt) = child.text_excerpt.as_deref() {
+            prompt.push_str(&format!("\n   摘要：{excerpt}"));
+        }
+    }
+
+    let mut start_params = json!({
+        "session_id": plan.backend_session_id,
+        "text": prompt,
+    });
+    if let Some(access) = plan.turn_access.as_deref() {
+        start_params["access"] = json!(access);
+    }
+    if let Some(model) = plan.model.as_deref().filter(|s| !s.trim().is_empty()) {
+        start_params["model"] = json!(model);
+    }
+    if let Some(effort) = plan.effort.as_deref().filter(|s| !s.trim().is_empty()) {
+        start_params["effort"] = json!(effort);
+    }
+
+    let start_res = bridge.rpc("agent.turn_start", start_params).await;
+    let new_turn_id = match start_res {
+        Ok(val) => val
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Err(err) => {
+            log::warn!(
+                "[agent-auto-resume] conv={} turn_start 失败: {err}",
+                plan.parent_conversation_id
+            );
+            let mut guard = manager.lock().unwrap();
+            guard.set_turn_state(&plan.parent_conversation_id, AgentTurnState::Idle);
+            guard.push_system_notice(
+                &plan.parent_conversation_id,
+                None,
+                SystemNoticeLevel::Warning,
+                &format!("后台子任务已全部结束，但自动唤醒失败（{err}）；请手动发送消息继续验收。"),
+            );
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+            return;
+        }
+    };
+
+    let Some(new_turn_id) = new_turn_id else {
+        let mut guard = manager.lock().unwrap();
+        guard.set_turn_state(&plan.parent_conversation_id, AgentTurnState::Idle);
+        guard.push_system_notice(
+            &plan.parent_conversation_id,
+            None,
+            SystemNoticeLevel::Warning,
+            "后台子任务已全部结束，但自动唤醒未返回有效 turn_id；请手动发送消息继续验收。",
+        );
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+        drop(guard);
+        on_changed();
+        return;
+    };
+
+    // 若会话关联了 subagent MCP 上下文文件，同步更新 parent_turn_id 以便后续派发继续挂接当前回合。
+    if let Some(ctx_path) = plan.subagent_ctx_path.as_ref()
+        && let Ok(raw) = std::fs::read_to_string(ctx_path)
+        && let Ok(mut ctx_val) = serde_json::from_str::<Value>(&raw)
+        && let Some(obj) = ctx_val.as_object_mut()
+    {
+        obj.insert("parent_turn_id".to_string(), json!(new_turn_id));
+        if let Ok(bytes) = serde_json::to_vec_pretty(&ctx_val) {
+            let _ = write_atomic(ctx_path, &bytes);
+        }
+    }
+
+    match bridge
+        .open_stream(
+            "agent.turn_attach",
+            json!({
+                "session_id": plan.backend_session_id,
+                "turn_id": new_turn_id,
+            }),
+        )
+        .await
+    {
+        Ok(stream) => {
+            spawn_turn_stream_consumer_with_bridge(
+                plan.parent_conversation_id,
+                new_turn_id,
+                stream,
+                Some(bridge),
+                manager,
+                snapshots,
+                active_streams,
+                on_changed,
+            );
+        }
+        Err(err) => {
+            log::warn!(
+                "[agent-auto-resume] conv={} turn={} attach 失败: {err}",
+                plan.parent_conversation_id,
+                new_turn_id
+            );
+            let mut guard = manager.lock().unwrap();
+            if let Some(conv) = guard.conversations.get_mut(&plan.parent_conversation_id) {
+                conv.active_turn_id = Some(new_turn_id);
+            }
+            guard.push_system_notice(
+                &plan.parent_conversation_id,
+                None,
+                SystemNoticeLevel::Warning,
+                &format!("自动唤醒已发出但挂载输出流失败（{err}）；稍后重连或刷新可查看结果。"),
+            );
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+        }
+    }
+}
+
 /// 懒挂载指定会话的 `agent.turn_attach` 流（点击子会话、待审批唤醒或终态补拉复用）。
 /// 若 Worker 端已淘汰日志（`evicted` 或挂载失败），标记 `history_incomplete` 并从父 `ToolStep.output` 回填兜底文本。
 pub async fn lazy_attach_conversation(
@@ -6157,10 +7120,11 @@ pub async fn lazy_attach_conversation(
         .await
     {
         Ok(stream) => {
-            spawn_turn_stream_consumer(
+            spawn_turn_stream_consumer_with_bridge(
                 conversation_id,
                 turn_id,
                 stream,
+                Some(bridge),
                 manager,
                 snapshots,
                 active_streams,
@@ -6321,87 +7285,124 @@ pub fn handle_hosted_domain_event(
             parent_session_id,
             delta,
         } => {
-            let (target_conv, is_hosted, needs_wake_attach, needs_terminal_catchup) = {
-                let mut guard = manager.lock().unwrap();
-                let target_conv = match guard.find_by_backend_session_id(session_id) {
-                    Some(id) => id,
-                    None => {
-                        if let Some(parent_sid) = parent_session_id.as_deref() {
-                            if let Some(parent_conv_id) =
-                                guard.find_by_backend_session_id(parent_sid)
-                            {
-                                guard.ensure_hosted_subagent_conversation(
-                                    &parent_conv_id,
-                                    session_id,
-                                    Some(turn_id),
-                                    None,
-                                    None,
-                                    None,
-                                    None,
-                                )
+            let (target_conv, is_hosted, needs_wake_attach, needs_terminal_catchup, resume_plan) =
+                {
+                    let mut guard = manager.lock().unwrap();
+                    let target_conv = match guard.find_by_backend_session_id(session_id) {
+                        Some(id) => id,
+                        None => {
+                            if let Some(parent_sid) = parent_session_id.as_deref() {
+                                if let Some(parent_conv_id) =
+                                    guard.find_by_backend_session_id(parent_sid)
+                                {
+                                    guard.ensure_hosted_subagent_conversation(
+                                        &parent_conv_id,
+                                        session_id,
+                                        Some(turn_id),
+                                        None,
+                                        None,
+                                        None,
+                                        None,
+                                    )
+                                } else {
+                                    session_id.clone()
+                                }
                             } else {
                                 session_id.clone()
                             }
-                        } else {
-                            session_id.clone()
+                        }
+                    };
+                    // 有专属流时以带 seq 的流为准；同时忽略过期旧 Turn 的迟到状态事件。
+                    if guard.get(&target_conv).is_some_and(|c| {
+                        c.active_channel.is_some()
+                            || (c
+                                .active_turn_id
+                                .as_deref()
+                                .is_some_and(|cur| cur != turn_id)
+                                && !matches!(
+                                    c.subagent_origin,
+                                    Some(SubagentOrigin::Hosted { .. })
+                                ))
+                    }) {
+                        return false;
+                    }
+                    let is_hosted = guard.get(&target_conv).is_some_and(|c| {
+                        matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
+                    });
+                    if is_hosted {
+                        if let Some(c) = guard.conversations.get_mut(&target_conv) {
+                            if c.active_turn_id.as_deref() != Some(turn_id.as_str()) {
+                                c.active_turn_id = Some(turn_id.clone());
+                                c.projected_seq = 0;
+                            }
                         }
                     }
-                };
-                // 有专属流时以带 seq 的流为准；同时忽略过期旧 Turn 的迟到状态事件。
-                if guard.get(&target_conv).is_some_and(|c| {
-                    c.active_channel.is_some()
-                        || (c
-                            .active_turn_id
-                            .as_deref()
-                            .is_some_and(|cur| cur != turn_id)
-                            && !matches!(
-                                c.subagent_origin,
-                                Some(SubagentOrigin::Hosted { .. })
-                            ))
-                }) {
-                    return false;
-                }
-                let is_hosted = guard.get(&target_conv).is_some_and(|c| {
-                    matches!(c.subagent_origin, Some(SubagentOrigin::Hosted { .. }))
-                });
-                if is_hosted {
-                    if let Some(c) = guard.conversations.get_mut(&target_conv) {
-                        if c.active_turn_id.as_deref() != Some(turn_id.as_str()) {
-                            c.active_turn_id = Some(turn_id.clone());
-                            c.projected_seq = 0;
+                    if let Some(chunk) = delta {
+                        guard.append_assistant_delta(&target_conv, turn_id, chunk);
+                    }
+                    let resolved_state = match state {
+                        AgentTurnState::Cancelled => {
+                            guard.resolve_turn_cancelled_state(&target_conv, turn_id)
+                        }
+                        AgentTurnState::Completed
+                        | AgentTurnState::Failed
+                        | AgentTurnState::Unknown => {
+                            guard.converge_embedded_subagents(&target_conv, turn_id, *state);
+                            *state
+                        }
+                        AgentTurnState::Idle
+                        | AgentTurnState::Running
+                        | AgentTurnState::WaitingPermission => *state,
+                    };
+                    if is_hosted {
+                        if let Some((pid, ptc)) = guard.hosted_parent_link(&target_conv) {
+                            guard.set_latest_tool_step_status(
+                                &pid,
+                                &ptc,
+                                turn_state_to_step_status(resolved_state),
+                            );
                         }
                     }
-                }
-                if let Some(chunk) = delta {
-                    guard.append_assistant_delta(&target_conv, turn_id, chunk);
-                }
-                guard.set_turn_state(&target_conv, *state);
-                if is_hosted {
-                    if let Some((pid, ptc)) = guard.hosted_parent_link(&target_conv) {
-                        let st = match state {
-                            AgentTurnState::WaitingPermission => "blocked",
-                            AgentTurnState::Completed => "done",
-                            AgentTurnState::Failed | AgentTurnState::Cancelled => "failed",
-                            _ => "running",
-                        };
-                        guard.set_latest_tool_step_status(&pid, &ptc, st);
-                    }
-                }
-                guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                let wake_perm = is_hosted && *state == AgentTurnState::WaitingPermission;
-                let term_catchup = is_hosted
-                    && matches!(
-                        state,
+                    guard.set_turn_state(&target_conv, resolved_state);
+                    let resume_plan = if matches!(
+                        resolved_state,
                         AgentTurnState::Completed
                             | AgentTurnState::Failed
                             | AgentTurnState::Cancelled
-                    );
-                if term_catchup {
-                    guard.save_to_disk();
-                }
-                (target_conv, is_hosted, wake_perm, term_catchup)
-            };
+                            | AgentTurnState::Unknown
+                    ) {
+                        guard.claim_idle_parent_auto_resume(&target_conv).0
+                    } else {
+                        None
+                    };
+                    guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                    let wake_perm =
+                        is_hosted && resolved_state == AgentTurnState::WaitingPermission;
+                    let term_catchup = is_hosted
+                        && matches!(
+                            resolved_state,
+                            AgentTurnState::Idle
+                                | AgentTurnState::Completed
+                                | AgentTurnState::Failed
+                                | AgentTurnState::Cancelled
+                        );
+                    if term_catchup {
+                        guard.save_to_disk();
+                    }
+                    (target_conv, is_hosted, wake_perm, term_catchup, resume_plan)
+                };
             on_changed();
+
+            if let (Some(plan), Some(br)) = (resume_plan, bridge.as_ref()) {
+                let br = Arc::clone(br);
+                let mgr = Arc::clone(manager);
+                let snaps = Arc::clone(snapshots);
+                let streams = Arc::clone(active_streams);
+                let notify = Arc::clone(on_changed);
+                tokio::spawn(async move {
+                    execute_idle_parent_auto_resume(plan, br, mgr, snaps, streams, notify).await;
+                });
+            }
 
             if needs_wake_attach {
                 if let Some(br) = bridge {
@@ -6959,8 +7960,9 @@ impl HostModule for AgentModule {
                             .as_str()
                             .context("缺少 payload.conversationId")?
                             .to_string();
-                        let (deleted, state, running_turn) = {
+                        let (deleted, state, running_turn, hosted_children) = {
                             let mut guard = manager.lock().unwrap();
+                            let children = guard.active_hosted_children(&conversation_id);
                             let running = guard.get(&conversation_id).and_then(|c| {
                                 matches!(
                                     c.turn_state,
@@ -6972,7 +7974,7 @@ impl HostModule for AgentModule {
                             });
                             let deleted = guard.delete_session(&conversation_id);
                             guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            (deleted, guard.active_state_json(), running)
+                            (deleted, guard.active_state_json(), running, children)
                         };
                         session_streams.close(&conversation_id);
                         if let Some(tx) = active_streams.lock().unwrap().remove(&conversation_id) {
@@ -6983,7 +7985,9 @@ impl HostModule for AgentModule {
                             ));
                             let _ = tx.send(BridgeStreamOutgoing::Close);
                         }
-                        if let (Some(br), Some((Some(sid), Some(tid)))) = (bridge, running_turn) {
+                        if let (Some(br), Some((Some(sid), Some(tid)))) =
+                            (bridge.as_ref(), running_turn)
+                        {
                             let _ = br
                                 .rpc(
                                     "agent.turn_cancel",
@@ -6994,6 +7998,30 @@ impl HostModule for AgentModule {
                                     }),
                                 )
                                 .await;
+                        }
+                        for (child_cid, child_sid, child_tid) in hosted_children {
+                            if let Some(tx) = active_streams.lock().unwrap().remove(&child_cid) {
+                                let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                                    TurnControlDecision::Cancel {
+                                        reason: Some("conversation_deleted".into()),
+                                    },
+                                ));
+                                let _ = tx.send(BridgeStreamOutgoing::Close);
+                            }
+                            if let (Some(br), Some(sid), Some(tid)) =
+                                (bridge.as_ref(), child_sid, child_tid)
+                            {
+                                let _ = br
+                                    .rpc(
+                                        "agent.turn_cancel",
+                                        json!({
+                                            "session_id": sid,
+                                            "turn_id": tid,
+                                            "reason": "conversation_deleted",
+                                        }),
+                                    )
+                                    .await;
+                            }
                         }
                         on_changed();
                         Ok(json!({
@@ -8339,23 +9367,66 @@ impl HostModule for AgentModule {
                             return Ok(json!({ "ok": true, "cancelled": true }));
                         }
 
-                        let (channel, backend_sid, active_tid, hosted_children) = {
+                        let (channel, backend_sid, active_tid, hosted_children, resume_plan) = {
                             let mut guard = manager.lock().unwrap();
                             let children = guard.active_hosted_children(&conversation_id);
                             let info = guard.get(&conversation_id).map(|c| {
                                 (c.active_channel, c.backend_session_id, c.active_turn_id)
                             });
-                            if info.is_some() {
+                            let mut resume_plan = None;
+                            if let Some((_, _, ref tid)) = info {
+                                guard.mark_explicit_cancel(&conversation_id, tid.as_deref());
+                                guard.disarm_awaiting_resume_descendants(&conversation_id);
+                                guard.converge_embedded_descendants(
+                                    &conversation_id,
+                                    AgentTurnState::Cancelled,
+                                );
                                 guard.set_turn_state(&conversation_id, AgentTurnState::Cancelled);
-                                for (child_cid, _, _) in &children {
-                                    guard.set_turn_state(child_cid, AgentTurnState::Cancelled);
+                                if let Some((pid, ptc)) =
+                                    guard.hosted_parent_link(&conversation_id)
+                                {
+                                    guard.set_latest_tool_step_status(
+                                        &pid,
+                                        &ptc,
+                                        turn_state_to_step_status(AgentTurnState::Cancelled),
+                                    );
                                 }
+                                for (child_cid, _, child_tid) in &children {
+                                    guard.mark_explicit_cancel(child_cid, child_tid.as_deref());
+                                    guard.set_turn_state(child_cid, AgentTurnState::Cancelled);
+                                    if let Some((pid, ptc)) = guard.hosted_parent_link(child_cid) {
+                                        guard.set_latest_tool_step_status(
+                                            &pid,
+                                            &ptc,
+                                            turn_state_to_step_status(AgentTurnState::Cancelled),
+                                        );
+                                    }
+                                }
+                                // 若用户直接取消的是某个子会话，且其父会话正处于 Idle 等待所有子任务，
+                                // 则在最后一个子任务终止后触发父会话自动唤醒汇总。
+                                resume_plan =
+                                    guard.claim_idle_parent_auto_resume(&conversation_id).0;
+                                guard.save_to_disk();
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
                             }
                             let (ch, sid, tid) = info.unwrap_or((None, None, None));
-                            (ch, sid, tid, children)
+                            (ch, sid, tid, children, resume_plan)
                         };
                         on_changed();
+
+                        if let (Some(plan), Some(br)) = (resume_plan, bridge.as_ref()) {
+                            let br = Arc::clone(br);
+                            let mgr = Arc::clone(&manager);
+                            let snaps = Arc::clone(&snapshots);
+                            let streams = Arc::clone(&active_streams);
+                            let notify = Arc::clone(&on_changed);
+                            tokio::spawn(async move {
+                                execute_idle_parent_auto_resume(
+                                    plan, br, mgr, snaps, streams, notify,
+                                )
+                                .await;
+                            });
+                        }
 
                         if let Some(tx) = active_streams
                             .lock()
@@ -13427,4 +14498,1249 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn tool_status_and_turn_state_mapping_handles_cancelled_variants() {
+        for raw in ["cancelled", "canceled", "aborted", "CANCELLED", "Aborted"] {
+            assert_eq!(normalize_tool_status(raw), "cancelled", "raw={raw}");
+            assert_eq!(
+                tool_status_to_turn_state(raw),
+                AgentTurnState::Cancelled,
+                "raw={raw}"
+            );
+        }
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::Running),
+            "running"
+        );
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::WaitingPermission),
+            "blocked"
+        );
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::Completed),
+            "done"
+        );
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::Cancelled),
+            "cancelled"
+        );
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::Failed),
+            "failed"
+        );
+        assert_eq!(
+            turn_state_to_step_status(AgentTurnState::Unknown),
+            "failed"
+        );
+    }
+
+    #[test]
+    fn converge_embedded_subagents_completed_vs_cancelled_behavior() {
+        let mut mgr = AgentManager::new();
+        let ptid = "turn-conv-diff";
+        mgr.get_or_create("parent-1").turn_state = Some(AgentTurnState::Running);
+
+        let sync_id = mgr.ensure_embedded_subagent_conversation(
+            "parent-1",
+            ptid,
+            "tc_sync",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        let bg_id = mgr.ensure_embedded_subagent_conversation(
+            "parent-1",
+            ptid,
+            "tc_bg",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        mgr.mark_embedded_subagent_background(&bg_id, Some("bg001".into()));
+
+        mgr.upsert_tool_step(
+            "parent-1",
+            ptid,
+            ToolStep {
+                id: Some("tc_sync".into()),
+                kind: "subagent".into(),
+                label: "Sync child".into(),
+                status: "running".into(),
+                child_conversation_id: Some(sync_id.clone()),
+                ..Default::default()
+            },
+        );
+        mgr.upsert_tool_step(
+            "parent-1",
+            ptid,
+            ToolStep {
+                id: Some("tc_bg".into()),
+                kind: "subagent".into(),
+                label: "Bg child".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_id.clone()),
+                ..Default::default()
+            },
+        );
+
+        // 1) Completed: only sync converges to Completed/"done"; background stays Running/"running"
+        mgr.converge_embedded_subagents("parent-1", ptid, AgentTurnState::Completed);
+        assert_eq!(
+            mgr.get(&sync_id).unwrap().turn_state,
+            Some(AgentTurnState::Completed)
+        );
+        assert_eq!(
+            mgr.get(&bg_id).unwrap().turn_state,
+            Some(AgentTurnState::Running)
+        );
+        let parent = mgr.get("parent-1").unwrap();
+        let step_status = |id: &str| {
+            parent
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some(id))
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(step_status("tc_sync"), "done");
+        assert_eq!(step_status("tc_bg"), "running");
+
+        // 2) Cancelled: both sync and background (even across turns when parent_turn_id is empty) converge to Cancelled/"cancelled"
+        let sync2_id = mgr.ensure_embedded_subagent_conversation(
+            "parent-1",
+            "turn-2",
+            "tc_sync_2",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        mgr.upsert_tool_step(
+            "parent-1",
+            "turn-2",
+            ToolStep {
+                id: Some("tc_sync_2".into()),
+                kind: "subagent".into(),
+                label: "Sync child 2".into(),
+                status: "running".into(),
+                child_conversation_id: Some(sync2_id.clone()),
+                ..Default::default()
+            },
+        );
+        mgr.converge_embedded_subagents("parent-1", "", AgentTurnState::Cancelled);
+        assert_eq!(
+            mgr.get(&bg_id).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        assert_eq!(
+            mgr.get(&sync2_id).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        let parent = mgr.get("parent-1").unwrap();
+        let step_status2 = |id: &str| {
+            parent
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some(id))
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(step_status2("tc_bg"), "cancelled");
+        assert_eq!(step_status2("tc_sync_2"), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn agent_cancel_cascades_embedded_and_hosted_descendants_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-cancel-cascade-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let persist_path = dir.join("conversations.json");
+
+        let manager = Arc::new(Mutex::new(AgentManager::load_or_new(&persist_path)));
+        let (sync_id, bg_id, hosted_id, grandchild_id) = {
+            let mut mgr = manager.lock().unwrap();
+            {
+                let root = mgr.get_or_create("conv-root");
+                root.turn_state = Some(AgentTurnState::Running);
+                root.active_turn_id = Some("turn-root".into());
+                root.backend_session_id = Some("as_root".into());
+            }
+            let sync_id = mgr.ensure_embedded_subagent_conversation(
+                "conv-root",
+                "turn-root",
+                "tc_direct_sync",
+                "Agent",
+                None,
+                Some("running"),
+            );
+            let bg_id = mgr.ensure_embedded_subagent_conversation(
+                "conv-root",
+                "turn-root",
+                "tc_direct_bg",
+                "Agent",
+                None,
+                Some("running"),
+            );
+            mgr.mark_embedded_subagent_background(&bg_id, Some("bg_direct".into()));
+            mgr.upsert_tool_step(
+                "conv-root",
+                "turn-root",
+                ToolStep {
+                    id: Some("tc_direct_sync".into()),
+                    kind: "subagent".into(),
+                    label: "Direct sync".into(),
+                    status: "running".into(),
+                    child_conversation_id: Some(sync_id.clone()),
+                    ..Default::default()
+                },
+            );
+            mgr.upsert_tool_step(
+                "conv-root",
+                "turn-root",
+                ToolStep {
+                    id: Some("tc_direct_bg".into()),
+                    kind: "subagent".into(),
+                    label: "Direct bg".into(),
+                    status: "running".into(),
+                    child_conversation_id: Some(bg_id.clone()),
+                    ..Default::default()
+                },
+            );
+            mgr.upsert_tool_step(
+                "conv-root",
+                "turn-root",
+                ToolStep {
+                    id: Some("tc_hosted".into()),
+                    kind: "subagent".into(),
+                    label: "Hosted child".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            );
+            let hosted_id = mgr.ensure_hosted_subagent_conversation(
+                "conv-root",
+                "as_hosted",
+                Some("turn-hosted"),
+                Some("tc_hosted"),
+                Some("worker"),
+                None,
+                None,
+            );
+            let grandchild_id = mgr.ensure_embedded_subagent_conversation(
+                &hosted_id,
+                "turn-hosted",
+                "tc_grand_bg",
+                "Agent",
+                None,
+                Some("running"),
+            );
+            mgr.mark_embedded_subagent_background(&grandchild_id, Some("bg_grand".into()));
+            mgr.upsert_tool_step(
+                &hosted_id,
+                "turn-hosted",
+                ToolStep {
+                    id: Some("tc_grand_bg".into()),
+                    kind: "subagent".into(),
+                    label: "Grand bg".into(),
+                    status: "running".into(),
+                    child_conversation_id: Some(grandchild_id.clone()),
+                    ..Default::default()
+                },
+            );
+            mgr.save_to_disk();
+            (sync_id, bg_id, hosted_id, grandchild_id)
+        };
+
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            projects,
+            bots,
+            snapshots,
+            None,
+            Arc::new(|| {}),
+        );
+        let mut registry = HostRegistry::new();
+        registry.register_module(&module);
+
+        registry
+            .call(
+                host_methods::AGENT_CANCEL,
+                json!({ "conversationId": "conv-root", "reason": "user_cancelled" }),
+            )
+            .await
+            .unwrap();
+
+        // Reload from disk to verify persistence of all converged children & parent steps
+        let reloaded = AgentManager::load_or_new(&persist_path);
+        for cid in ["conv-root", &sync_id, &bg_id, &hosted_id, &grandchild_id] {
+            let conv = reloaded.get(cid).unwrap();
+            assert_eq!(
+                conv.turn_state,
+                Some(AgentTurnState::Cancelled),
+                "conv {cid} should be Cancelled"
+            );
+            assert!(conv.pending_permissions.is_empty());
+            assert!(conv.active_channel.is_none());
+        }
+        let find_step_status = |conv_id: &str, tc_id: &str| {
+            reloaded
+                .get(conv_id)
+                .unwrap()
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some(tc_id))
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(find_step_status("conv-root", "tc_direct_sync"), "cancelled");
+        assert_eq!(find_step_status("conv-root", "tc_direct_bg"), "cancelled");
+        assert_eq!(find_step_status("conv-root", "tc_hosted"), "cancelled");
+        assert_eq!(find_step_status(&hosted_id, "tc_grand_bg"), "cancelled");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handle_hosted_domain_event_cancelled_converges_embedded_children_and_steps() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let (hosted_id, bg_child_id) = {
+            let mut mgr = manager.lock().unwrap();
+            {
+                let root = mgr.get_or_create("conv-top");
+                root.backend_session_id = Some("as_top".into());
+                root.turn_state = Some(AgentTurnState::Running);
+                root.active_turn_id = Some("turn-top".into());
+            }
+            mgr.upsert_tool_step(
+                "conv-top",
+                "turn-top",
+                ToolStep {
+                    id: Some("tc_top_hosted".into()),
+                    kind: "subagent".into(),
+                    label: "Hosted".into(),
+                    status: "running".into(),
+                    ..Default::default()
+                },
+            );
+            let hosted_id = mgr.ensure_hosted_subagent_conversation(
+                "conv-top",
+                "as_child_hosted",
+                Some("turn-h1"),
+                Some("tc_top_hosted"),
+                Some("worker"),
+                None,
+                None,
+            );
+            let bg_child_id = mgr.ensure_embedded_subagent_conversation(
+                &hosted_id,
+                "turn-h1",
+                "tc_emb_bg",
+                "Agent",
+                None,
+                Some("running"),
+            );
+            mgr.mark_embedded_subagent_background(&bg_child_id, Some("emb123".into()));
+            mgr.upsert_tool_step(
+                &hosted_id,
+                "turn-h1",
+                ToolStep {
+                    id: Some("tc_emb_bg".into()),
+                    kind: "subagent".into(),
+                    label: "Embedded bg".into(),
+                    status: "running".into(),
+                    child_conversation_id: Some(bg_child_id.clone()),
+                    ..Default::default()
+                },
+            );
+            (hosted_id, bg_child_id)
+        };
+
+        let event = crate::bridge::DomainEvent::AgentTurnUpdated {
+            conversation_id: "as_child_hosted".into(),
+            turn_id: "turn-h1".into(),
+            state: AgentTurnState::Cancelled,
+            parent_session_id: Some("as_top".into()),
+            delta: None,
+        };
+        let handled = handle_hosted_domain_event(
+            &event,
+            None,
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &on_changed,
+        );
+        assert!(handled);
+
+        let mgr = manager.lock().unwrap();
+        assert_eq!(
+            mgr.get(&hosted_id).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        assert_eq!(
+            mgr.get(&bg_child_id).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        let hosted_step = mgr
+            .get(&hosted_id)
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|m| &m.steps)
+            .find(|s| s.id.as_deref() == Some("tc_emb_bg"))
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(hosted_step, "cancelled");
+        let top_step = mgr
+            .get("conv-top")
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|m| &m.steps)
+            .find(|s| s.id.as_deref() == Some("tc_top_hosted"))
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(top_step, "cancelled");
+    }
+
+    #[test]
+    fn load_or_new_heals_stale_embedded_subagents_and_persists() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-heal-stale-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let persist_path = dir.join("conversations.json");
+
+        // Seed stale conversations on disk directly without running heal yet
+        let mut seed = AgentManager::new();
+
+        // Case A: Cancelled parent with running background:true EmbeddedReadOnly child (repro bug)
+        {
+            let p = seed.get_or_create("parent-cancelled");
+            p.turn_state = Some(AgentTurnState::Cancelled);
+        }
+        let bg_under_cancelled = seed.ensure_embedded_subagent_conversation(
+            "parent-cancelled",
+            "turn-c",
+            "tc_c_bg",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        seed.mark_embedded_subagent_background(&bg_under_cancelled, Some("bg_c".into()));
+        seed.upsert_tool_step(
+            "parent-cancelled",
+            "turn-c",
+            ToolStep {
+                id: Some("tc_c_bg".into()),
+                kind: "subagent".into(),
+                label: "Bg under cancelled".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_under_cancelled.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Case B: Completed parent with sync (must heal) and background:true (must stay Running)
+        {
+            let p = seed.get_or_create("parent-completed");
+            p.turn_state = Some(AgentTurnState::Completed);
+        }
+        let sync_under_completed = seed.ensure_embedded_subagent_conversation(
+            "parent-completed",
+            "turn-d",
+            "tc_d_sync",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        let bg_under_completed = seed.ensure_embedded_subagent_conversation(
+            "parent-completed",
+            "turn-d",
+            "tc_d_bg",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        seed.mark_embedded_subagent_background(&bg_under_completed, Some("bg_d".into()));
+        seed.upsert_tool_step(
+            "parent-completed",
+            "turn-d",
+            ToolStep {
+                id: Some("tc_d_sync".into()),
+                kind: "subagent".into(),
+                label: "Sync under completed".into(),
+                status: "running".into(),
+                child_conversation_id: Some(sync_under_completed.clone()),
+                ..Default::default()
+            },
+        );
+        seed.upsert_tool_step(
+            "parent-completed",
+            "turn-d",
+            ToolStep {
+                id: Some("tc_d_bg".into()),
+                kind: "subagent".into(),
+                label: "Bg under completed".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_under_completed.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Case C: Already-terminal embedded & hosted children with lingering "running"/"blocked" parent steps
+        let done_embedded = seed.ensure_embedded_subagent_conversation(
+            "parent-completed",
+            "turn-d",
+            "tc_d_done_stale",
+            "Agent",
+            None,
+            Some("done"),
+        );
+        seed.upsert_tool_step(
+            "parent-completed",
+            "turn-d",
+            ToolStep {
+                id: Some("tc_d_done_stale".into()),
+                kind: "subagent".into(),
+                label: "Done stale step".into(),
+                status: "running".into(),
+                child_conversation_id: Some(done_embedded.clone()),
+                ..Default::default()
+            },
+        );
+        seed.upsert_tool_step(
+            "parent-completed",
+            "turn-d",
+            ToolStep {
+                id: Some("tc_d_hosted_stale".into()),
+                kind: "subagent".into(),
+                label: "Hosted cancelled stale step".into(),
+                status: "blocked".into(),
+                ..Default::default()
+            },
+        );
+        let hosted_cancelled = seed.ensure_hosted_subagent_conversation(
+            "parent-completed",
+            "as_hosted_done",
+            Some("turn-hc"),
+            Some("tc_d_hosted_stale"),
+            Some("worker"),
+            None,
+            None,
+        );
+        seed.conversations
+            .get_mut(&hosted_cancelled)
+            .unwrap()
+            .turn_state = Some(AgentTurnState::Cancelled);
+
+        // Case D: Orphan embedded child whose parent conversation does not exist
+        let mut orphan = Conversation::new("sub:missing-parent:tc_orphan");
+        orphan.parent_conversation_id = Some("missing-parent".into());
+        orphan.turn_state = Some(AgentTurnState::Running);
+        orphan.subagent_origin = Some(SubagentOrigin::EmbeddedReadOnly {
+            parent_turn_id: "turn-x".into(),
+            parent_tool_call_id: Some("tc_orphan".into()),
+            native_session_id: None,
+            description: None,
+            cwd: None,
+            can_cancel: false,
+            error_message: None,
+            background: true,
+            background_agent_id: None,
+        });
+        seed.conversations.insert(orphan.id.clone(), orphan);
+
+        // Write raw JSON directly to disk
+        let raw_items: Vec<Conversation> = seed.conversations.values().cloned().collect();
+        write_conversations_snapshot(&persist_path, &raw_items);
+
+        // Loading must auto-heal and persist back to disk
+        let healed = AgentManager::load_or_new(&persist_path);
+        assert_eq!(
+            healed.get(&bg_under_cancelled).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+        assert_eq!(
+            healed.get(&sync_under_completed).unwrap().turn_state,
+            Some(AgentTurnState::Completed)
+        );
+        assert_eq!(
+            healed.get(&bg_under_completed).unwrap().turn_state,
+            Some(AgentTurnState::Running),
+            "background child under Completed parent must be kept for bootstrap reconciliation"
+        );
+        assert_eq!(
+            healed
+                .get("sub:missing-parent:tc_orphan")
+                .unwrap()
+                .turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+
+        let step_status = |mgr: &AgentManager, conv_id: &str, tc_id: &str| {
+            mgr.get(conv_id)
+                .unwrap()
+                .messages
+                .iter()
+                .flat_map(|m| &m.steps)
+                .find(|s| s.id.as_deref() == Some(tc_id))
+                .unwrap()
+                .status
+                .clone()
+        };
+        assert_eq!(step_status(&healed, "parent-cancelled", "tc_c_bg"), "cancelled");
+        assert_eq!(step_status(&healed, "parent-completed", "tc_d_sync"), "done");
+        assert_eq!(step_status(&healed, "parent-completed", "tc_d_bg"), "running");
+        assert_eq!(
+            step_status(&healed, "parent-completed", "tc_d_done_stale"),
+            "done"
+        );
+        assert_eq!(
+            step_status(&healed, "parent-completed", "tc_d_hosted_stale"),
+            "cancelled"
+        );
+
+        // Second load from disk should be idempotent (healed state was persisted)
+        let mut second = AgentManager::load_or_new(&persist_path);
+        assert!(!second.heal_stale_embedded_subagents());
+        assert_eq!(
+            second.get(&bg_under_cancelled).unwrap().turn_state,
+            Some(AgentTurnState::Cancelled)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converge_orphaned_embedded_subagents_marks_lost_worker_background_children_unknown() {
+        let mut mgr = AgentManager::new();
+
+        // Completed parent whose backend session disappeared from Worker
+        {
+            let p = mgr.get_or_create("parent-lost");
+            p.turn_state = Some(AgentTurnState::Completed);
+            p.backend_session_id = Some("as_dead".into());
+        }
+        let bg_lost = mgr.ensure_embedded_subagent_conversation(
+            "parent-lost",
+            "turn-lost",
+            "tc_bg_lost",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        mgr.mark_embedded_subagent_background(&bg_lost, Some("bg_dead".into()));
+        mgr.upsert_tool_step(
+            "parent-lost",
+            "turn-lost",
+            ToolStep {
+                id: Some("tc_bg_lost".into()),
+                kind: "subagent".into(),
+                label: "Bg lost".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_lost.clone()),
+                ..Default::default()
+            },
+        );
+
+        // Completed parent whose backend session is still alive on Worker
+        {
+            let p = mgr.get_or_create("parent-alive");
+            p.turn_state = Some(AgentTurnState::Completed);
+            p.backend_session_id = Some("as_alive".into());
+        }
+        let bg_alive = mgr.ensure_embedded_subagent_conversation(
+            "parent-alive",
+            "turn-alive",
+            "tc_bg_alive",
+            "Agent",
+            None,
+            Some("running"),
+        );
+        mgr.mark_embedded_subagent_background(&bg_alive, Some("bg_live".into()));
+        mgr.upsert_tool_step(
+            "parent-alive",
+            "turn-alive",
+            ToolStep {
+                id: Some("tc_bg_alive".into()),
+                kind: "subagent".into(),
+                label: "Bg alive".into(),
+                status: "running".into(),
+                child_conversation_id: Some(bg_alive.clone()),
+                ..Default::default()
+            },
+        );
+
+        let seen: HashSet<String> = HashSet::from(["as_alive".to_string()]);
+        let changed = mgr.converge_orphaned_embedded_subagents(&seen);
+        assert!(changed);
+
+        assert_eq!(
+            mgr.get(&bg_lost).unwrap().turn_state,
+            Some(AgentTurnState::Unknown)
+        );
+        assert_eq!(
+            mgr.get(&bg_alive).unwrap().turn_state,
+            Some(AgentTurnState::Running)
+        );
+
+        let lost_step = mgr
+            .get("parent-lost")
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|m| &m.steps)
+            .find(|s| s.id.as_deref() == Some("tc_bg_lost"))
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(lost_step, "failed");
+
+        let alive_step = mgr
+            .get("parent-alive")
+            .unwrap()
+            .messages
+            .iter()
+            .flat_map(|m| &m.steps)
+            .find(|s| s.id.as_deref() == Some("tc_bg_alive"))
+            .unwrap()
+            .status
+            .clone();
+        assert_eq!(alive_step, "running");
+
+        // Second call is a no-op
+        assert!(!mgr.converge_orphaned_embedded_subagents(&seen));
+    }
+
+    #[tokio::test]
+    async fn passive_parent_cancel_with_active_hosted_children_transitions_to_idle_and_auto_resumes_once()
+    {
+        use crate::bridge::{
+            BoxFuture, Bridge, BridgeStream, BridgeStreamFrame, DomainEvent, TurnControlDecision,
+        };
+        use tokio::sync::{broadcast, mpsc};
+
+        struct ResumeMockBridge {
+            rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+            events: broadcast::Sender<DomainEvent>,
+        }
+
+        impl Bridge for ResumeMockBridge {
+            fn name(&self) -> &'static str {
+                "resume-mock"
+            }
+            fn endpoint(&self) -> String {
+                "mock://resume".into()
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                let method = method.to_string();
+                let calls = Arc::clone(&self.rpc_calls);
+                Box::pin(async move {
+                    calls.lock().unwrap().push((method.clone(), params.clone()));
+                    match method.as_str() {
+                        "agent.turn_get" => Ok(json!({
+                            "state": "completed",
+                            "final_text": "child finished via turn_get",
+                        })),
+                        "agent.turn_start" => Ok(json!({
+                            "turn_id": "turn-auto-resume-1",
+                        })),
+                        _ => Ok(json!({})),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::unbounded_channel();
+                    let done = json!({
+                        "seq": 1,
+                        "event": {
+                            "type": "turn_completed",
+                            "stop_reason": "end_turn",
+                            "final_text": "验收完成",
+                        }
+                    });
+                    let _ = in_tx.send(BridgeStreamFrame::Data(
+                        serde_json::to_vec(&done).unwrap(),
+                    ));
+                    let _ = in_tx.send(BridgeStreamFrame::Closed);
+                    Ok(BridgeStream::new(99, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+                self.events.subscribe()
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let rpc_calls = Arc::new(Mutex::new(Vec::new()));
+        let (ev_tx, _) = broadcast::channel(16);
+        let bridge: Arc<dyn Bridge> = Arc::new(ResumeMockBridge {
+            rpc_calls: Arc::clone(&rpc_calls),
+            events: ev_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let (child1_id, child2_id, emb_id) = {
+            let mut mgr = manager.lock().unwrap();
+            {
+                let parent = mgr.get_or_create("parent-coord");
+                parent.backend_session_id = Some("as_parent".into());
+                parent.active_bot_tag = Some("@coordinator".into());
+                parent.active_turn_id = Some("turn-p1".into());
+                parent.turn_state = Some(AgentTurnState::Running);
+                parent.model = Some("claude-opus".into());
+            }
+            mgr.set_disallowed_tools("parent-coord", vec!["write".into(), "edit".into()]);
+
+            let c1 = mgr.ensure_hosted_subagent_conversation(
+                "parent-coord",
+                "as_child_1",
+                Some("turn-c1"),
+                Some("tc_1"),
+                Some("Coder"),
+                None,
+                None,
+            );
+            mgr.append_assistant_delta(&c1, "turn-c1", "实现了状态机修复");
+            let c2 = mgr.ensure_hosted_subagent_conversation(
+                "parent-coord",
+                "as_child_2",
+                Some("turn-c2"),
+                Some("tc_2"),
+                Some("Reviewer"),
+                None,
+                None,
+            );
+            let emb = mgr.ensure_embedded_subagent_conversation(
+                "parent-coord",
+                "turn-p1",
+                "tc_emb",
+                "Explore",
+                None,
+                Some("running"),
+            );
+            (c1, c2, emb)
+        };
+
+        // 1) 父会话在未显式取消的情况下收到 turn_completed(cancelled)（模拟 1800s watchdog 超时）
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let parent_stream = BridgeStream::new(11, out_tx, in_rx);
+        spawn_turn_stream_consumer_with_bridge(
+            "parent-coord".into(),
+            "turn-p1".into(),
+            parent_stream,
+            Some(Arc::clone(&bridge)),
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            Arc::clone(&notify),
+        );
+        let cancel_env = json!({
+            "seq": 1,
+            "event": {
+                "type": "turn_completed",
+                "stop_reason": "cancelled",
+            }
+        });
+        in_tx
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&cancel_env).unwrap(),
+            ))
+            .unwrap();
+        in_tx.send(BridgeStreamFrame::Closed).unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let mgr = manager.lock().unwrap();
+                    let p = mgr.get("parent-coord").unwrap();
+                    p.turn_state == Some(AgentTurnState::Idle) && p.active_channel.is_none()
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("parent should transition to Idle on passive cancel with active hosted children");
+
+        {
+            let mgr = manager.lock().unwrap();
+            let parent = mgr.get("parent-coord").unwrap();
+            assert_eq!(parent.turn_state, Some(AgentTurnState::Idle));
+            assert!(parent.awaiting_children_resume);
+            assert_eq!(parent.auto_resume_count, 0);
+            assert!(parent.messages.iter().any(|m| {
+                m.role == MessageRole::System
+                    && m.level == Some(SystemNoticeLevel::Warning)
+                    && m.content.contains("已转为待命（idle）")
+            }));
+            // B 类内生子代理收敛为 Cancelled，A 类 Hosted 子会话保持 Running
+            assert_eq!(
+                mgr.get(&emb_id).unwrap().turn_state,
+                Some(AgentTurnState::Cancelled)
+            );
+            assert_eq!(
+                mgr.get(&child1_id).unwrap().turn_state,
+                Some(AgentTurnState::Running)
+            );
+            assert_eq!(
+                mgr.get(&child2_id).unwrap().turn_state,
+                Some(AgentTurnState::Running)
+            );
+        }
+
+        // 2) 第一个 Hosted 子会话完成：还有第二个在运行，父会话保持 Idle 且不触发唤醒
+        handle_hosted_domain_event(
+            &DomainEvent::AgentTurnUpdated {
+                conversation_id: "as_child_1".into(),
+                turn_id: "turn-c1".into(),
+                state: AgentTurnState::Completed,
+                parent_session_id: Some("as_parent".into()),
+                delta: None,
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &notify,
+        );
+        {
+            let mgr = manager.lock().unwrap();
+            let parent = mgr.get("parent-coord").unwrap();
+            assert_eq!(parent.turn_state, Some(AgentTurnState::Idle));
+            assert!(parent.awaiting_children_resume);
+            assert!(
+                !rpc_calls
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|(m, _)| m == "agent.turn_start"),
+                "must not auto-resume while child-2 is still running"
+            );
+        }
+
+        // 3) 最后一个 Hosted 子会话完成：自动唤醒父会话一次，保留 read_only 并完成验收回合
+        handle_hosted_domain_event(
+            &DomainEvent::AgentTurnUpdated {
+                conversation_id: "as_child_2".into(),
+                turn_id: "turn-c2".into(),
+                state: AgentTurnState::Completed,
+                parent_session_id: Some("as_parent".into()),
+                delta: None,
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &notify,
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                let done = {
+                    let mgr = manager.lock().unwrap();
+                    let p = mgr.get("parent-coord").unwrap();
+                    p.active_turn_id.as_deref() == Some("turn-auto-resume-1")
+                        && p.turn_state == Some(AgentTurnState::Completed)
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("parent should auto-resume and finish once last hosted child completes");
+
+        {
+            let mgr = manager.lock().unwrap();
+            let parent = mgr.get("parent-coord").unwrap();
+            assert!(!parent.awaiting_children_resume);
+            assert_eq!(parent.auto_resume_count, 1);
+            assert!(parent.messages.iter().any(|m| m.content.contains("验收完成")));
+        }
+
+        let calls = rpc_calls.lock().unwrap();
+        let start_calls: Vec<&Value> = calls
+            .iter()
+            .filter(|(m, _)| m == "agent.turn_start")
+            .map(|(_, p)| p)
+            .collect();
+        assert_eq!(start_calls.len(), 1);
+        assert_eq!(start_calls[0]["session_id"], "as_parent");
+        assert_eq!(start_calls[0]["access"], "read_only");
+        let prompt_text = start_calls[0]["text"].as_str().unwrap();
+        assert!(prompt_text.contains("as_child_1"));
+        assert!(prompt_text.contains("实现了状态机修复"));
+        assert!(prompt_text.contains("as_child_2"));
+        assert!(prompt_text.contains("child finished via turn_get"));
+    }
+
+    #[test]
+    fn passive_cancel_without_active_hosted_children_and_auto_resume_cap() {
+        let mut mgr = AgentManager::new();
+        {
+            let parent = mgr.get_or_create("p-solo");
+            parent.backend_session_id = Some("as_solo".into());
+            parent.active_turn_id = Some("turn-1".into());
+            parent.turn_state = Some(AgentTurnState::Running);
+        }
+        let finished_child = mgr.ensure_hosted_subagent_conversation(
+            "p-solo",
+            "as_child_done",
+            Some("turn-c1"),
+            None,
+            Some("Coder"),
+            None,
+            None,
+        );
+        mgr.set_turn_state(&finished_child, AgentTurnState::Completed);
+
+        // 无活跃 Hosted 子会话时，被动取消仍收敛为 Cancelled
+        let st = mgr.resolve_turn_cancelled_state("p-solo", "turn-1");
+        assert_eq!(st, AgentTurnState::Cancelled);
+        assert!(!mgr.get("p-solo").unwrap().awaiting_children_resume);
+
+        // 达到自动唤醒上限后，再次被动中断 -> Idle，但子任务结束不再自动唤醒而是推送 Info 提示
+        let running_child = mgr.ensure_hosted_subagent_conversation(
+            "p-solo",
+            "as_child_2",
+            Some("turn-c2"),
+            None,
+            Some("Coder"),
+            None,
+            None,
+        );
+        mgr.conversations.get_mut("p-solo").unwrap().auto_resume_count = MAX_AUTO_RESUME_ATTEMPTS;
+        let st2 = mgr.resolve_turn_cancelled_state("p-solo", "turn-2");
+        assert_eq!(st2, AgentTurnState::Idle);
+        mgr.set_turn_state("p-solo", st2);
+        assert!(mgr.get("p-solo").unwrap().awaiting_children_resume);
+
+        mgr.set_turn_state(&running_child, AgentTurnState::Completed);
+        let (plan, changed) = mgr.claim_idle_parent_auto_resume(&running_child);
+        assert!(plan.is_none(), "should not auto-resume beyond cap");
+        assert!(changed);
+        let parent = mgr.get("p-solo").unwrap();
+        assert_eq!(parent.turn_state, Some(AgentTurnState::Idle));
+        assert!(!parent.awaiting_children_resume);
+        assert!(parent.messages.iter().any(|m| {
+            m.role == MessageRole::System
+                && m.level == Some(SystemNoticeLevel::Info)
+                && m.content.contains("已达自动唤醒上限")
+        }));
+
+        // 用户手动发新消息后重置自动唤醒计数
+        mgr.record_user_turn("p-solo", None, None, "继续".into());
+        assert_eq!(mgr.get("p-solo").unwrap().auto_resume_count, 0);
+        assert!(!mgr.get("p-solo").unwrap().awaiting_children_resume);
+    }
+
+    #[tokio::test]
+    async fn explicit_user_cancel_on_idle_parent_disarms_resume_and_never_downgrades_to_idle() {
+        use crate::bridge::{BoxFuture, Bridge, BridgeStream, DomainEvent, TurnControlDecision};
+        use tokio::sync::{broadcast, mpsc};
+
+        struct CancelSpyBridge {
+            rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+            events: broadcast::Sender<DomainEvent>,
+        }
+        impl Bridge for CancelSpyBridge {
+            fn name(&self) -> &'static str {
+                "cancel-spy"
+            }
+            fn endpoint(&self) -> String {
+                "mock://cancel".into()
+            }
+            fn mode(&self) -> crate::bridge::BridgeMode {
+                crate::bridge::BridgeMode::LocalOnly
+            }
+            fn rpc(&self, method: &str, params: Value) -> BoxFuture<'_, anyhow::Result<Value>> {
+                let method = method.to_string();
+                let calls = Arc::clone(&self.rpc_calls);
+                Box::pin(async move {
+                    calls.lock().unwrap().push((method, params));
+                    Ok(json!({}))
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> BoxFuture<'_, anyhow::Result<BridgeStream>> {
+                Box::pin(async { anyhow::bail!("unused") })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> BoxFuture<'_, anyhow::Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn attach_stream(&self, _channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
+                let (_tx, rx) = mpsc::unbounded_channel();
+                rx
+            }
+            fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+                self.events.subscribe()
+            }
+            fn poll_events(&self) -> BoxFuture<'_, anyhow::Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let rpc_calls = Arc::new(Mutex::new(Vec::new()));
+        let (ev_tx, _) = broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(CancelSpyBridge {
+            rpc_calls: Arc::clone(&rpc_calls),
+            events: ev_tx,
+        });
+
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let child_id = {
+            let mut mgr = manager.lock().unwrap();
+            {
+                let p = mgr.get_or_create("p-idle");
+                p.backend_session_id = Some("as_p_idle".into());
+                p.active_turn_id = Some("turn-p-idle".into());
+                p.turn_state = Some(AgentTurnState::Idle);
+                p.awaiting_children_resume = true;
+            }
+            mgr.ensure_hosted_subagent_conversation(
+                "p-idle",
+                "as_c_idle",
+                Some("turn-c-idle"),
+                None,
+                Some("Coder"),
+                None,
+                None,
+            )
+        };
+
+        let mut reg = HostRegistry::new();
+        let module = AgentModule::new(
+            Arc::clone(&manager),
+            projects,
+            bots,
+            Arc::clone(&snapshots),
+            Some(Arc::clone(&bridge)),
+            Arc::clone(&notify),
+        );
+        reg.register_module(&module);
+
+        reg.call(
+            host_methods::AGENT_CANCEL,
+            json!({ "conversationId": "p-idle", "reason": "user_cancelled" }),
+        )
+        .await
+        .unwrap();
+
+        // 显式取消后：父会话与子会话均收敛为 Cancelled，且解除 awaiting_children_resume
+        {
+            let mgr = manager.lock().unwrap();
+            let p = mgr.get("p-idle").unwrap();
+            assert_eq!(p.turn_state, Some(AgentTurnState::Cancelled));
+            assert!(!p.awaiting_children_resume);
+            assert_eq!(
+                mgr.get(&child_id).unwrap().turn_state,
+                Some(AgentTurnState::Cancelled)
+            );
+            // 显式取消标记生效：即使迟到 Cancelled 事件重入，也绝不退回 Idle
+            assert!(mgr.is_explicitly_cancelled("p-idle", "turn-p-idle"));
+        }
+
+        // 模拟子会话迟到的 Cancelled DomainEvent：不得重新唤醒已显式取消的父会话
+        handle_hosted_domain_event(
+            &DomainEvent::AgentTurnUpdated {
+                conversation_id: "as_c_idle".into(),
+                turn_id: "turn-c-idle".into(),
+                state: AgentTurnState::Cancelled,
+                parent_session_id: Some("as_p_idle".into()),
+                delta: None,
+            },
+            Some(Arc::clone(&bridge)),
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &notify,
+        );
+
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        let calls = rpc_calls.lock().unwrap();
+        assert!(
+            calls.iter().any(|(m, p)| m == "agent.turn_cancel"
+                && p["session_id"] == "as_c_idle"
+                && p["turn_id"] == "turn-c-idle"),
+            "explicit cancel must cascade agent.turn_cancel to active hosted child"
+        );
+        assert!(
+            !calls.iter().any(|(m, _)| m == "agent.turn_start"),
+            "explicitly cancelled parent must never auto-resume"
+        );
+    }
+
 }

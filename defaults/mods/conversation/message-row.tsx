@@ -423,6 +423,9 @@ export function MessageRow(props: MessageRowProps) {
           const hasPanel = () => Boolean(step().command?.trim() || outText());
           const status = () => (step().status || "done").toLowerCase();
           const isRunningStep = () => status() === "running";
+          const isIdleStep = () => status() === "idle";
+          const isCancelled = () =>
+            status() === "cancelled" || status() === "canceled" || status() === "aborted";
           const isFailed = () =>
             status() === "failed" || status() === "error" || status() === "blocked";
           const stepExpanded = () => {
@@ -515,9 +518,23 @@ export function MessageRow(props: MessageRowProps) {
                     when={isRunningStep()}
                     else={
                       <Icon
-                        name={isFailed() ? "xCircle" : "check"}
+                        name={
+                          isFailed()
+                            ? "xCircle"
+                            : isCancelled()
+                              ? "stop"
+                              : isIdleStep()
+                                ? "pause"
+                                : "check"
+                        }
                         size={12}
-                        color={isFailed() ? colors.blocked : colors.done}
+                        color={
+                          isFailed()
+                            ? colors.blocked
+                            : isCancelled() || isIdleStep()
+                              ? colors.dim
+                              : colors.done
+                        }
                       />
                     }
                   >
@@ -532,7 +549,11 @@ export function MessageRow(props: MessageRowProps) {
                     class="flex-1 font-mono"
                     style={{
                       fontSize: 12,
-                      color: isFailed() ? colors.blocked : colors.foreground,
+                      color: isFailed()
+                        ? colors.blocked
+                        : isCancelled()
+                          ? colors.muted
+                          : colors.foreground,
                       numberOfLines: 1,
                     }}
                   >
@@ -587,6 +608,10 @@ export function MessageRow(props: MessageRowProps) {
                   <Each of={substeps()} key="index">
                     {(sub) => {
                       const subStatus = () => String(sub().status || "done").toLowerCase();
+                      const isSubCancelled = () =>
+                        subStatus() === "cancelled" ||
+                        subStatus() === "canceled" ||
+                        subStatus() === "aborted";
                       return (
                         <View class="w-full flex-row items-center justify-between gap-2">
                           <View class="flex-1 flex-row items-center gap-1.5" style={{ minWidth: 0 }}>
@@ -596,7 +621,9 @@ export function MessageRow(props: MessageRowProps) {
                                   ? "spark"
                                   : subStatus() === "failed"
                                     ? "xCircle"
-                                    : "check"
+                                    : isSubCancelled()
+                                      ? "stop"
+                                      : "check"
                               }
                               size={11}
                               color={
@@ -604,21 +631,34 @@ export function MessageRow(props: MessageRowProps) {
                                   ? colors.working
                                   : subStatus() === "failed"
                                     ? colors.blocked
-                                    : colors.done
+                                    : isSubCancelled()
+                                      ? colors.dim
+                                      : colors.done
                               }
                             />
                             <Text
                               class="flex-1 font-mono"
-                              style={{ fontSize: 11, color: colors.muted, numberOfLines: 1 }}
+                              style={{
+                                fontSize: 11,
+                                color: isSubCancelled() ? colors.dim : colors.muted,
+                                numberOfLines: 1,
+                              }}
                             >
                               {String(sub().label || "")}
                             </Text>
                           </View>
-                          <If when={Boolean(sub().duration || sub().timestamp)}>
-                            <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
-                              {[sub().duration, sub().timestamp].filter(Boolean).join("  ")}
-                            </Text>
-                          </If>
+                          <View class="flex-row items-center gap-1.5">
+                            <If when={isSubCancelled()}>
+                              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                                Cancelled
+                              </Text>
+                            </If>
+                            <If when={Boolean(sub().duration || sub().timestamp)}>
+                              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                                {[sub().duration, sub().timestamp].filter(Boolean).join("  ")}
+                              </Text>
+                            </If>
+                          </View>
                         </View>
                       );
                     }}
@@ -772,6 +812,10 @@ export function MessageRow(props: MessageRowProps) {
                         const hasPanel = () => Boolean(step().command?.trim() || outText());
                         const status = () => (step().status || "done").toLowerCase();
                         const isRunningStep = () => status() === "running";
+                        const isCancelled = () =>
+                          status() === "cancelled" ||
+                          status() === "canceled" ||
+                          status() === "aborted";
                         const stepExpanded = () => {
                           if (!hasPanel()) return false;
                           const manual = expandedSteps()[idx()];
@@ -843,6 +887,22 @@ export function MessageRow(props: MessageRowProps) {
                                     style={{ color: statusColor() }}
                                   >
                                     Blocked
+                                  </Text>
+                                </If>
+                                <If when={isCancelled()}>
+                                  <Text
+                                    class="text-xs font-medium"
+                                    style={{ color: colors.dim }}
+                                  >
+                                    Cancelled
+                                  </Text>
+                                </If>
+                                <If when={status() === "idle"}>
+                                  <Text
+                                    class="text-xs font-medium"
+                                    style={{ color: colors.dim }}
+                                  >
+                                    Idle
                                   </Text>
                                 </If>
                               </View>

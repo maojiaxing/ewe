@@ -26,6 +26,8 @@ pub enum TerminalStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTurnState {
+    /// 空闲/待命态（例如父回合被动中断后，因仍有活跃 Hosted 子会话而在后台等待其完成后自动唤醒）。
+    Idle,
     Running,
     WaitingPermission,
     Completed,

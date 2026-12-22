@@ -23,7 +23,8 @@ use ewe_core::{
 #[cfg(feature = "bridge-sheepcote")]
 use ewe_core::{
     agent::{
-        SystemNoticeLevel, ensure_session_stream, spawn_turn_stream_consumer_with_session_streams,
+        SystemNoticeLevel, ensure_session_stream, execute_idle_parent_auto_resume,
+        spawn_turn_stream_consumer_with_session_streams,
     },
     bridge::{AgentTurnState, TerminalStatus},
     terminal::TerminalSession,
@@ -1196,12 +1197,29 @@ impl AppContext {
                                                         "上次回合已在离线期间结束，但部分尾部流历史已过期，输出可能不完整。",
                                                     );
                                                 }
-                                                manager.set_turn_state(&conv_id, final_state);
+                                                let resolved_state =
+                                                    if final_state == AgentTurnState::Cancelled {
+                                                        manager.resolve_turn_cancelled_state(
+                                                            &conv_id, &tid,
+                                                        )
+                                                    } else {
+                                                        manager.converge_embedded_subagents(
+                                                            &conv_id,
+                                                            &tid,
+                                                            final_state,
+                                                        );
+                                                        final_state
+                                                    };
+                                                manager.set_turn_state(&conv_id, resolved_state);
                                                 manager
                                                     .sync_snapshot(&mut snapshots.lock().unwrap());
                                                 continue;
                                             }
                                         }
+                                        manager.converge_embedded_descendants(
+                                            &conv_id,
+                                            AgentTurnState::Unknown,
+                                        );
                                         manager.push_system_notice(
                                             &conv_id,
                                             Some(&tid),
@@ -1241,18 +1259,69 @@ impl AppContext {
                             })
                             .map(|c| (c.id, c.active_turn_id))
                             .collect();
-                        if !orphaned.is_empty() {
-                            for (conv_id, tid) in orphaned {
-                                manager.push_system_notice(
-                                    &conv_id,
-                                    tid.as_deref(),
-                                    SystemNoticeLevel::Warning,
-                                    "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合结果未知，请核对实际文件后再继续，未自动重发请求。",
-                                );
-                                manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
-                            }
+                        let mut changed = !orphaned.is_empty();
+                        for (conv_id, tid) in orphaned {
+                            manager.converge_embedded_descendants(
+                                &conv_id,
+                                AgentTurnState::Unknown,
+                            );
+                            manager.push_system_notice(
+                                &conv_id,
+                                tid.as_deref(),
+                                SystemNoticeLevel::Warning,
+                                "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合结果未知，请核对实际文件后再继续，未自动重发请求。",
+                            );
+                            manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
+                        }
+                        if manager.converge_orphaned_embedded_subagents(&seen_backend_sessions) {
+                            manager.save_to_disk();
+                            changed = true;
+                        }
+                        if changed {
                             manager.sync_snapshot(&mut snapshots.lock().unwrap());
                         }
+                    }
+                    // 对账完成后，检查所有处于 Idle 待命等待子任务的父会话：若离线期间子任务已全部终态，自动唤醒。
+                    let pending_resumes = {
+                        let mut manager = agents.lock().unwrap();
+                        let awaiting_ids: Vec<String> = manager
+                            .list()
+                            .into_iter()
+                            .filter(|c| {
+                                c.turn_state == Some(AgentTurnState::Idle)
+                                    && c.awaiting_children_resume
+                            })
+                            .map(|c| c.id)
+                            .collect();
+                        let mut plans = Vec::new();
+                        let mut any_changed = false;
+                        for pid in awaiting_ids {
+                            let (plan, changed) =
+                                manager.claim_idle_parent_auto_resume_for_parent(&pid);
+                            if changed {
+                                any_changed = true;
+                            }
+                            if let Some(p) = plan {
+                                plans.push(p);
+                            }
+                        }
+                        if any_changed {
+                            manager.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                        plans
+                    };
+                    for plan in pending_resumes {
+                        let br: Arc<dyn Bridge> = sc.clone();
+                        let mgr = Arc::clone(&agents);
+                        let snaps = Arc::clone(&snapshots);
+                        let streams = Arc::clone(&active_streams);
+                        let on_changed = Arc::clone(&notify);
+                        tokio::spawn(async move {
+                            execute_idle_parent_auto_resume(
+                                plan, br, mgr, snaps, streams, on_changed,
+                            )
+                            .await;
+                        });
                     }
                     // 5) P3：对账完成后刷新未完成任务检查点的只读现实审计（结合当前实测 Worker 版本）
                     sync_tasks_snapshot(

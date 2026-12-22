@@ -167,6 +167,7 @@ export function summarizeToolSteps(steps: ToolStep[]): string {
   const counts: Record<string, number> = {};
   let failed = 0;
   let blocked = 0;
+  let cancelled = 0;
 
   for (const st of steps) {
     const kind = (st.kind || "command").toLowerCase();
@@ -178,6 +179,7 @@ export function summarizeToolSteps(steps: ToolStep[]): string {
     const status = (st.status || "done").toLowerCase();
     if (status === "failed" || status === "error") failed += 1;
     else if (status === "blocked") blocked += 1;
+    else if (status === "cancelled" || status === "canceled" || status === "aborted") cancelled += 1;
   }
 
   const phraseFor = (kind: string, n: number) => {
@@ -204,6 +206,7 @@ export function summarizeToolSteps(steps: ToolStep[]): string {
   let out = phrases.join(", ");
   if (failed > 0) out += `, ${failed} failed`;
   if (blocked > 0) out += `, ${blocked} blocked`;
+  if (cancelled > 0) out += `, ${cancelled} cancelled`;
   return out ? out.charAt(0).toUpperCase() + out.slice(1) : "";
 }
 

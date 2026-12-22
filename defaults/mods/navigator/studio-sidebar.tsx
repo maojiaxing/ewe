@@ -47,7 +47,7 @@ export function registerSidebarTopContributor(
 interface SubagentRowItem {
   id: string;
   label: string;
-  status: "running" | "waiting" | "done" | "failed" | "idle";
+  status: "running" | "waiting" | "done" | "cancelled" | "failed" | "idle";
   conversationId?: string;
   depth: number;
   background?: boolean;
@@ -138,7 +138,8 @@ function subagentRowStatus(child: Conversation): SubagentRowItem["status"] {
   const st = sessionStatus(child);
   if (st === "running") return "running";
   if (st === "waiting_permission") return "waiting";
-  if (st === "failed" || child.turn_state === "cancelled") return "failed";
+  if (st === "failed") return "failed";
+  if (child.turn_state === "cancelled") return "cancelled";
   if (child.turn_state === "completed") return "done";
   const origin = child.subagent_origin;
   if (origin?.kind === "embedded_readonly" && origin.background) return "running";
@@ -203,11 +204,13 @@ function extractSubagentRows(
             ? "running"
             : statusLower === "waiting" || statusLower === "waiting_permission" || statusLower === "blocked"
               ? "waiting"
-              : statusLower === "failed" || statusLower === "error" || statusLower === "cancelled"
-                ? "failed"
-                : statusLower === "done" || statusLower === "completed"
-                  ? "done"
-                  : "idle",
+              : statusLower === "cancelled" || statusLower === "canceled" || statusLower === "aborted"
+                ? "cancelled"
+                : statusLower === "failed" || statusLower === "error"
+                  ? "failed"
+                  : statusLower === "done" || statusLower === "completed"
+                    ? "done"
+                    : "idle",
         conversationId: st.child_conversation_id ?? undefined,
         depth: 0,
       });
@@ -1257,9 +1260,11 @@ export function StudioSidebar() {
                                         ? colors.ansi3
                                         : sub().status === "failed"
                                           ? colors.blocked
-                                          : sub().status === "done"
-                                            ? colors.done
-                                            : colors.dim;
+                                          : sub().status === "cancelled"
+                                            ? colors.dim
+                                            : sub().status === "done"
+                                              ? colors.done
+                                              : colors.dim;
                                   const subIcon = (): IconName =>
                                     sub().status === "running"
                                       ? "spark"
@@ -1267,9 +1272,11 @@ export function StudioSidebar() {
                                         ? "alertCircle"
                                         : sub().status === "failed"
                                           ? "xCircle"
-                                          : sub().status === "done"
-                                            ? "checkCircle"
-                                            : "pause";
+                                          : sub().status === "cancelled"
+                                            ? "stop"
+                                            : sub().status === "done"
+                                              ? "checkCircle"
+                                              : "pause";
                                   const subWord = () =>
                                     sub().status === "running"
                                       ? "working"
@@ -1277,9 +1284,11 @@ export function StudioSidebar() {
                                         ? "waits on you"
                                         : sub().status === "failed"
                                           ? "failed"
-                                          : sub().status === "done"
-                                            ? "done"
-                                            : "idle";
+                                          : sub().status === "cancelled"
+                                            ? "cancelled"
+                                            : sub().status === "done"
+                                              ? "done"
+                                              : "idle";
 
                                   return (
                                     <View
