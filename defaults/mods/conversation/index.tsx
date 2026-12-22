@@ -80,6 +80,160 @@ function ConversationMod() {
     return "branch · coordinator";
   };
 
+  const isSubagentActive = () =>
+    store.isRunning() ||
+    store.turnState() === "waiting_permission" ||
+    store.subagentBackground();
+
+  const subagentStatusLabel = () => {
+    if (store.turnState() === "waiting_permission") return "等待权限审批";
+    if (store.subagentBackground()) return "后台运行中";
+    if (store.isRunning()) return "运行中";
+    if (store.turnState() === "completed") return "已完成";
+    if (store.turnState() === "cancelled") return "已停止";
+    if (store.turnState() === "failed") return "已失败";
+    return "空闲";
+  };
+
+  const subagentStatusColor = () => {
+    if (store.turnState() === "waiting_permission") return colors.ansi3;
+    if (store.isRunning() || store.subagentBackground()) return colors.working;
+    if (store.turnState() === "completed") return colors.done;
+    if (store.turnState() === "failed") return colors.blocked;
+    return colors.dim;
+  };
+
+  const cwdLooksLikeWorktree = () => {
+    const cwd = store.subagentCwd() || "";
+    return /worktree/i.test(cwd);
+  };
+
+  const renderSubagentContextBar = () => (
+    <If
+      when={Boolean(
+        store.parentConversationId() &&
+          (store.subagentDescription() ||
+            store.subagentCwd() ||
+            store.subagentError() ||
+            store.subagentBackground()),
+      )}
+    >
+      <View
+        testID="conversation-subagent-context-bar"
+        class="px-3.5 py-1.5 border-b flex-col gap-1"
+        style={{
+          backgroundColor: colors.surface,
+          borderColor: store.subagentError() ? colors.blocked : colors.border,
+        }}
+      >
+        <View class="flex-row items-center justify-between gap-2 flex-wrap">
+          <If when={Boolean(store.subagentDescription())}>
+            <Text
+              class="text-xs"
+              style={{ color: colors.muted, flexShrink: 1, numberOfLines: 2 }}
+            >
+              {store.subagentDescription() || ""}
+            </Text>
+          </If>
+          <View class="flex-row items-center gap-2">
+            <If when={Boolean(store.subagentCwd())}>
+              <View class="flex-row items-center gap-1">
+                <Icon
+                  name={cwdLooksLikeWorktree() ? "gitBranch" : "folder"}
+                  size={11}
+                  color={cwdLooksLikeWorktree() ? colors.accent : colors.dim}
+                />
+                <Text
+                  class="font-mono"
+                  style={{ fontSize: 10.5, color: colors.dim, numberOfLines: 1 }}
+                >
+                  {cwdLooksLikeWorktree()
+                    ? `worktree · ${store.subagentCwd()}`
+                    : store.subagentCwd() || ""}
+                </Text>
+              </View>
+            </If>
+            <If when={store.subagentBackground()}>
+              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.working }}>
+                background
+              </Text>
+            </If>
+          </View>
+        </View>
+        <If when={Boolean(store.subagentError())}>
+          <Text class="text-xs" style={{ color: colors.blocked }}>
+            {`错误：${store.subagentError()}`}
+          </Text>
+        </If>
+      </View>
+    </If>
+  );
+
+  const renderSubagentReadonlyBar = () => (
+    <View
+      testID="conversation-subagent-readonly-bar"
+      class="w-full px-3.5 py-2.5 rounded-xl border flex-col gap-1.5"
+      style={{
+        backgroundColor: colors.surface,
+        borderColor: colors.border,
+      }}
+    >
+      <View class="flex-row items-center justify-between gap-2 flex-wrap">
+        <View class="flex-row items-center gap-2" style={{ minWidth: 0 }}>
+          <View
+            class="rounded-full"
+            style={{ width: 6, height: 6, backgroundColor: subagentStatusColor() }}
+          />
+          <Text class="text-xs" style={{ color: colors.muted }}>
+            由父会话托管（只读观测）
+          </Text>
+          <Text class="font-mono" style={{ fontSize: 11, color: subagentStatusColor() }}>
+            {`· ${subagentStatusLabel()}`}
+          </Text>
+        </View>
+
+        <View class="flex-row items-center gap-2">
+          <If when={isSubagentActive() && store.canCancel()}>
+            <Button
+              variant="surface"
+              testID="conversation-subagent-stop"
+              class="h-7 px-2.5 rounded-md flex-row items-center gap-1.5"
+              onPress={() => {
+                void store.cancelTurn();
+              }}
+            >
+              <Icon name="stop" size={11} color={colors.blocked} />
+              <Text class="text-xs font-medium" style={{ color: colors.blocked }}>
+                停止此子代理
+              </Text>
+            </Button>
+          </If>
+          <If when={Boolean(store.parentConversationId())}>
+            <Button
+              variant="ghost"
+              testID="conversation-subagent-back-parent"
+              class="h-7 px-2.5 rounded-md flex-row items-center gap-1"
+              onPress={() => {
+                const pid = store.parentConversationId();
+                if (pid) void store.openConversation(pid);
+              }}
+            >
+              <Icon name="back" size={12} color={colors.foreground} />
+              <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                返回父会话
+              </Text>
+            </Button>
+          </If>
+        </View>
+      </View>
+      <If when={Boolean(store.cancelNotice())}>
+        <Text class="text-xs" style={{ color: colors.working }}>
+          {store.cancelNotice() || ""}
+        </Text>
+      </If>
+    </View>
+  );
+
   const studioMetrics = () => {
     const tokens = store.contextTokens();
     const input = store.inputTokens();
@@ -138,11 +292,60 @@ function ConversationMod() {
           />
         </Button>
 
-        <Text class="font-mono" style={{ fontSize: 11.5, color: colors.dim }}>
-          {studioRoleCrumb()}
-        </Text>
+        <If
+          when={Boolean(store.parentConversationId())}
+          else={
+            <Text class="font-mono" style={{ fontSize: 11.5, color: colors.dim }}>
+              {studioRoleCrumb()}
+            </Text>
+          }
+        >
+          <View
+            testID="conversation-parent-breadcrumb"
+            class="flex-row items-center gap-1"
+            style={{ minWidth: 0 }}
+          >
+            <Button
+              variant="ghost"
+              testID="conversation-header-back-parent"
+              class="h-6 px-1.5 rounded flex-row items-center gap-1"
+              onPress={() => {
+                const pid = store.parentConversationId();
+                if (pid) void store.openConversation(pid);
+              }}
+            >
+              <Icon name="back" size={12} color={colors.accent} />
+              <Text class="font-mono" style={{ fontSize: 11, color: colors.accent }}>
+                返回父会话
+              </Text>
+            </Button>
+            <Each of={store.parentChain()} key={(anc) => anc.id}>
+              {(anc) => (
+                <View class="flex-row items-center gap-1">
+                  <Button
+                    variant="ghost"
+                    class="h-6 px-1 rounded"
+                    onPress={() => {
+                      void store.openConversation(anc().id);
+                    }}
+                  >
+                    <Text
+                      class="font-mono"
+                      style={{ fontSize: 11, color: colors.dim, numberOfLines: 1 }}
+                    >
+                      {anc().title}
+                    </Text>
+                  </Button>
+                  <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
+                    ›
+                  </Text>
+                </View>
+              )}
+            </Each>
+          </View>
+        </If>
 
-        <If when={store.isRunning()}>
+        <If when={store.isRunning() || store.subagentBackground()}>
           <View
             class="rounded-full"
             style={{ width: 6, height: 6, backgroundColor: colors.working }}
@@ -252,7 +455,7 @@ function ConversationMod() {
       <If
         when={isStudio}
         else={
-          <If when={store.navigatorHidden() || store.hasMessages()}>
+          <If when={store.navigatorHidden() || store.hasMessages() || Boolean(store.parentConversationId())}>
             <View
               class="h-11 flex-row items-center justify-between px-4 border-b"
               style={{ borderColor: colors.border }}
@@ -269,6 +472,21 @@ function ConversationMod() {
                     }
                   >
                     <Icon name="sidebar" size={16} color={colors.muted} />
+                  </Button>
+                </If>
+                <If when={Boolean(store.parentConversationId())}>
+                  <Button
+                    variant="ghost"
+                    class="h-7 px-1.5 rounded flex-row items-center gap-1"
+                    onPress={() => {
+                      const pid = store.parentConversationId();
+                      if (pid) void store.openConversation(pid);
+                    }}
+                  >
+                    <Icon name="back" size={13} color={colors.accent} />
+                    <Text class="text-xs" style={{ color: colors.accent }}>
+                      返回父会话
+                    </Text>
                   </Button>
                 </If>
                 <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
@@ -313,6 +531,8 @@ function ConversationMod() {
       >
         {renderStudioHeader()}
       </If>
+
+      {renderSubagentContextBar()}
 
       <If when={store.workerUpdateAvailable()}>
         <View
@@ -449,10 +669,19 @@ function ConversationMod() {
                   class={isStudio ? "text-xl font-medium" : "text-3xl"}
                   style={{ color: colors.foreground }}
                 >
-                  {isStudio ? "Start a conversation" : getGreeting()}
+                  {store.isEmbeddedReadOnly()
+                    ? store.title() || "Subagent session"
+                    : isStudio
+                      ? "Start a conversation"
+                      : getGreeting()}
                 </Text>
               </View>
-              <Composer store={store} docked={isStudio} studio={isStudio} />
+              <If
+                when={store.isEmbeddedReadOnly()}
+                else={<Composer store={store} docked={isStudio} studio={isStudio} />}
+              >
+                {renderSubagentReadonlyBar()}
+              </If>
               <If when={isStudio}>{renderStudioMicroBar()}</If>
             </View>
           </View>
@@ -490,6 +719,7 @@ function ConversationMod() {
                             isRunning={store.isRunning}
                             activeTurnId={store.activeTurnId}
                             studio={isStudio}
+                            resolveChildSession={store.sessionById}
                           />
                         </If>
                         <If when={turn().responses.length > 0}>
@@ -506,6 +736,7 @@ function ConversationMod() {
                                   isLatestActiveSegment={() => msg().id === activeSegmentId()}
                                   turnElapsedMs={store.turnElapsedMs}
                                   studio={isStudio}
+                                  resolveChildSession={store.sessionById}
                                   onConfirmDecision={(text) => {
                                     void store.sendDirectMessage(text);
                                   }}
@@ -568,7 +799,12 @@ function ConversationMod() {
 
             <View class="w-full px-6 pt-1 pb-2.5 items-center">
               <View class="w-full" style={{ maxWidth: isStudio ? 736 : 760 }}>
-                <Composer store={store} docked={true} studio={isStudio} />
+                <If
+                  when={store.isEmbeddedReadOnly()}
+                  else={<Composer store={store} docked={true} studio={isStudio} />}
+                >
+                  {renderSubagentReadonlyBar()}
+                </If>
                 <If when={isStudio}>{renderStudioMicroBar()}</If>
               </View>
             </View>

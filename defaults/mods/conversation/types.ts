@@ -10,6 +10,8 @@ export type {
   ModelFamilySpec,
   PendingPermission,
   ResolvedModelProvenance,
+  SessionMessageMeta,
+  SubagentOrigin,
   SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";

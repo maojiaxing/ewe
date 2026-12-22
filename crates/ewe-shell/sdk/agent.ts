@@ -102,12 +102,27 @@ export type SubagentOrigin =
   | {
       kind: "embedded_readonly";
       parent_turn_id: string;
-      parent_tool_call_id: string;
+      parent_tool_call_id?: string | null;
+      native_session_id?: string | null;
+      description?: string | null;
+      cwd?: string | null;
+      can_cancel?: boolean;
+      error_message?: string | null;
+      background?: boolean;
+      background_agent_id?: string | null;
     }
   | {
       kind: "hosted";
       parent_tool_call_id?: string | null;
     };
+
+export interface SessionMessageMeta {
+  direction: "incoming" | "outgoing" | string;
+  sender_session_id?: string | null;
+  recipient_session_id?: string | null;
+  peer_conversation_id?: string | null;
+  peer_title?: string | null;
+}
 
 export interface ChatMessage {
   id: string;
@@ -122,6 +137,8 @@ export interface ChatMessage {
   /** 随消息附带的文件附件（宿主已落盘的路径引用）。
    */
   attachments?: ChatAttachment[];
+  /** 会话间消息元信息（ACP `session_message`）。 */
+  session_message?: SessionMessageMeta | null;
 }
 
 export interface ChatAttachment {
@@ -364,6 +381,8 @@ export interface AgentCancelParams {
 
 export interface AgentCancelResult {
   ok: boolean;
+  cancelled?: boolean;
+  message?: string;
 }
 
 export interface AgentProfilesListParams {

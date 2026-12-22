@@ -67,14 +67,32 @@ function StudioStatusBarMod() {
 
   void refresh();
 
-  const runningSessions = () =>
-    studioSessions().filter((s) => s.turn_state === "running");
+  const isEmbeddedSubagent = (s: Conversation): boolean =>
+    s.subagent_origin?.kind === "embedded_readonly";
+
+  const isSessionActive = (s: Conversation): boolean => {
+    if (s.turn_state === "running" || s.turn_state === "waiting_permission") {
+      return true;
+    }
+    return Boolean(
+      s.subagent_origin?.kind === "embedded_readonly" && s.subagent_origin.background,
+    );
+  };
+
+  const isSessionCancellable = (s: Conversation): boolean => {
+    if (!isSessionActive(s)) return false;
+    if (s.subagent_origin?.kind === "embedded_readonly") {
+      return Boolean(s.subagent_origin.can_cancel);
+    }
+    return true;
+  };
+
+  const runningSessions = () => studioSessions().filter(isSessionActive);
+  const cancellableSessions = () => runningSessions().filter(isSessionCancellable);
 
   const activeCount = () => runningSessions().length;
+  const activeEmbeddedCount = () => runningSessions().filter(isEmbeddedSubagent).length;
   const totalSessions = () => studioSessions().length;
-
-  const isEmbeddedSubagent = (s: Conversation): boolean =>
-    (s as any).subagent_origin?.kind === "embedded_readonly";
 
   const totalTokens = () => {
     let sum = 0;
@@ -127,9 +145,11 @@ function StudioStatusBarMod() {
   };
 
   const stopRunningTurn = async () => {
-    const target = activeConversation()?.turn_state === "running"
-      ? activeConversation()
-      : runningSessions()[0];
+    const active = activeConversation();
+    const target =
+      active && isSessionCancellable(active)
+        ? active
+        : cancellableSessions()[0];
     if (!target || stopping()) return;
     stopping.set(true);
     try {
@@ -173,7 +193,9 @@ function StudioStatusBarMod() {
             }}
           >
             {activeCount() > 0
-              ? `${activeCount()} active`
+              ? activeEmbeddedCount() > 0 && activeEmbeddedCount() === activeCount()
+                ? `${activeCount()} subagent${activeCount() === 1 ? "" : "s"} active`
+                : `${activeCount()} active`
               : `${totalSessions()} ${totalSessions() === 1 ? "agent" : "agents"}`}
           </Text>
         </View>
@@ -209,7 +231,7 @@ function StudioStatusBarMod() {
 
       {/* Right: Control & runtime health */}
       <View class="flex-row items-center gap-3">
-        <If when={activeCount() > 0}>
+        <If when={cancellableSessions().length > 0}>
           <Button
             variant="ghost"
             testID="studio-statusbar-stop"

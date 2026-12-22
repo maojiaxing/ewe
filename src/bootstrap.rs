@@ -5,7 +5,7 @@
 
 use anyhow::Result;
 use ewe_core::{
-    agent::{ActiveStreamMap, AgentManager, AgentModule},
+    agent::{ActiveStreamMap, AgentManager, AgentModule, SessionStreamMap},
     bot::{BotModule, BotStore},
     bridge::{Bridge, BridgeMode, ConnectionSnapshot, DomainEvent},
     copy_store::CopyCommandRouter,
@@ -22,7 +22,9 @@ use ewe_core::{
 };
 #[cfg(feature = "bridge-sheepcote")]
 use ewe_core::{
-    agent::{SystemNoticeLevel, spawn_turn_stream_consumer},
+    agent::{
+        SystemNoticeLevel, ensure_session_stream, spawn_turn_stream_consumer_with_session_streams,
+    },
     bridge::{AgentTurnState, TerminalStatus},
     terminal::TerminalSession,
 };
@@ -59,6 +61,7 @@ pub struct AppContext {
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub active_agent_streams: ActiveStreamMap,
+    pub session_agent_streams: SessionStreamMap,
     pub connection: Arc<Mutex<ConnectionSnapshot>>,
     pub agent_profiles: Arc<Mutex<Value>>,
     pub bridge: Option<Arc<dyn Bridge>>,
@@ -339,6 +342,7 @@ impl AppContext {
             .unwrap()
             .set_model_catalog(Arc::clone(&model_catalog));
         let active_agent_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let session_agent_streams = SessionStreamMap::new();
 
         let (state_tx, _) = broadcast::channel(64);
         let notify: Arc<dyn Fn() + Send + Sync> = {
@@ -718,6 +722,7 @@ impl AppContext {
                 Arc::clone(&active_agent_streams),
                 Arc::clone(&notify),
             )
+            .with_session_streams(session_agent_streams.clone())
             .with_memory(Arc::clone(&memory))
             .with_model_families(
                 Arc::clone(&model_families),
@@ -824,6 +829,7 @@ impl AppContext {
             terminals,
             agents,
             active_agent_streams,
+            session_agent_streams,
             connection,
             agent_profiles,
             bridge,
@@ -957,6 +963,8 @@ impl AppContext {
             let agents = Arc::clone(&self.agents);
             let tasks = Arc::clone(&self.tasks);
             let active_streams = Arc::clone(&self.active_agent_streams);
+            let session_streams = self.session_agent_streams.clone();
+            let bridge_for_session = self.bridge.clone();
             let profiles = Arc::clone(&self.agent_profiles);
             let connection = Arc::clone(&self.connection);
             let model_families_ready = Arc::clone(&self.model_families);
@@ -1078,7 +1086,7 @@ impl AppContext {
                                 continue;
                             };
                             seen_backend_sessions.insert(sid.to_owned());
-                            let (conv_id, tid, after_seq) = {
+                            let (conv_id, active_turn_target, need_session_attach) = {
                                 let manager = agents.lock().unwrap();
                                 let Some(id) = manager.find_by_backend_session_id(sid) else {
                                     continue;
@@ -1086,35 +1094,66 @@ impl AppContext {
                                 let Some(conv) = manager.get(&id) else {
                                     continue;
                                 };
+                                let need_session_attach = !session_streams.is_attached(&id)
+                                    && (manager.has_active_embedded_subagents(&id)
+                                        || item["active_turn_id"].as_str().is_some());
                                 if active_streams.lock().unwrap().contains_key(&id) {
-                                    continue;
+                                    (id, None, need_session_attach)
+                                } else {
+                                    // 离线期间已完成的回合也尝试取回最后的输出，绝不重新 turn_start。
+                                    let pending = matches!(
+                                        conv.turn_state,
+                                        Some(
+                                            AgentTurnState::Running
+                                                | AgentTurnState::WaitingPermission
+                                        )
+                                    );
+                                    let target = item["active_turn_id"]
+                                        .as_str()
+                                        .or_else(|| conv.active_turn_id.as_deref().filter(|_| pending))
+                                        .map(|tid| {
+                                            let seq = manager.after_seq(&id, tid);
+                                            (tid.to_owned(), seq)
+                                        });
+                                    (id, target, need_session_attach)
                                 }
-                                // 离线期间已完成的回合也尝试取回最后的输出，绝不重新 turn_start。
-                                let pending = matches!(
-                                    conv.turn_state,
-                                    Some(
-                                        AgentTurnState::Running | AgentTurnState::WaitingPermission
-                                    )
-                                );
-                                let Some(tid) = item["active_turn_id"]
-                                    .as_str()
-                                    .or_else(|| conv.active_turn_id.as_deref().filter(|_| pending))
-                                else {
-                                    continue;
-                                };
-                                let seq = manager.after_seq(&id, tid);
-                                (id, tid.to_owned(), seq)
+                            };
+                            if need_session_attach {
+                                if let Some(ref br) = bridge_for_session {
+                                    let cid = conv_id.clone();
+                                    let br_clone = Arc::clone(br);
+                                    let mgr = Arc::clone(&agents);
+                                    let snaps = Arc::clone(&snapshots);
+                                    let sstreams = session_streams.clone();
+                                    let notify_clone = Arc::clone(&notify);
+                                    tokio::spawn(async move {
+                                        let _ = ensure_session_stream(
+                                            cid,
+                                            br_clone,
+                                            mgr,
+                                            snaps,
+                                            sstreams,
+                                            notify_clone,
+                                        )
+                                        .await;
+                                    });
+                                }
+                            }
+                            let Some((tid, after_seq)) = active_turn_target else {
+                                continue;
                             };
                             let params =
                                 json!({"session_id": sid, "turn_id": tid, "after_seq": after_seq});
                             match sc.open_stream_rpc("agent.turn_attach", params).await {
-                                Ok(stream) => spawn_turn_stream_consumer(
+                                Ok(stream) => spawn_turn_stream_consumer_with_session_streams(
                                     conv_id,
                                     tid,
                                     stream,
+                                    bridge_for_session.clone(),
                                     Arc::clone(&agents),
                                     Arc::clone(&snapshots),
                                     Arc::clone(&active_streams),
+                                    Some(session_streams.clone()),
                                     Arc::clone(&notify),
                                 ),
                                 Err(err) => {

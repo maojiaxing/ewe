@@ -17,6 +17,7 @@ import {
   summarizeToolSteps,
   withAlpha,
   type ChatMessage,
+  type Conversation,
 } from "./types";
 
 export interface MessageRowProps {
@@ -26,6 +27,7 @@ export interface MessageRowProps {
   isLatestActiveSegment?: () => boolean;
   turnElapsedMs?: () => number;
   studio?: boolean;
+  resolveChildSession?: (id: string) => Conversation | undefined;
   onConfirmDecision?: (text: string) => void;
   onFillDecisionDraft?: (text: string) => void;
 }
@@ -57,6 +59,27 @@ export function MessageRow(props: MessageRowProps) {
               : "0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
           }}
         >
+          <If when={Boolean(props.msg().session_message)}>
+            <View testID="message-session-meta" class="flex-row items-center gap-1.5">
+              <Text class="font-mono" style={{ fontSize: 10.5, color: colors.accent }}>
+                {props.msg().session_message?.direction === "outgoing"
+                  ? `→ Sent to ${props.msg().session_message?.peer_title || "subagent"}`
+                  : `← From ${props.msg().session_message?.peer_title || "parent"}`}
+              </Text>
+              <If when={Boolean(props.msg().session_message?.peer_conversation_id)}>
+                <Button
+                  variant="ghost"
+                  class="h-4 px-1 rounded"
+                  onPress={() => {
+                    const pid = props.msg().session_message?.peer_conversation_id;
+                    if (pid) void agent.setActive({ conversationId: pid });
+                  }}
+                >
+                  <Icon name="externalLink" size={10} color={colors.accent} />
+                </Button>
+              </If>
+            </View>
+          </If>
           <If when={Boolean(props.msg().bot_tag)}>
             <View testID="message-bot-tag" class="flex-row items-center">
               <Text class="text-xs font-medium" style={{ color: colors.accent }}>
@@ -101,6 +124,64 @@ export function MessageRow(props: MessageRowProps) {
   }
 
   if (props.msg().role === "system") {
+    const sm = () => props.msg().session_message;
+    if (sm()) {
+      const isOut = () => sm()?.direction === "outgoing";
+      const peerLabel = () =>
+        sm()?.peer_title || (isOut() ? "parent" : "subagent");
+      const peerConvId = () => sm()?.peer_conversation_id || null;
+      return (
+        <View class="w-full flex-row justify-start">
+          <View
+            testID="message-session-card"
+            class="w-full px-3 py-2 rounded-lg border flex-col gap-1"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+            }}
+          >
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="flex-row items-center gap-1.5">
+                <Icon
+                  name={isOut() ? "forward" : "back"}
+                  size={11}
+                  color={colors.accent}
+                />
+                <Text class="font-mono" style={{ fontSize: 11, color: colors.accent }}>
+                  {isOut()
+                    ? `Sent to ${peerLabel()}`
+                    : `Received from ${peerLabel()}`}
+                </Text>
+              </View>
+              <If when={Boolean(peerConvId())}>
+                <Button
+                  variant="ghost"
+                  class="h-5 px-1.5 rounded flex-row items-center gap-1"
+                  onPress={() => {
+                    const pid = peerConvId();
+                    if (pid) void agent.setActive({ conversationId: pid });
+                  }}
+                >
+                  <Text class="font-mono" style={{ fontSize: 10.5, color: colors.accent }}>
+                    查看对话
+                  </Text>
+                  <Icon name="externalLink" size={10} color={colors.accent} />
+                </Button>
+              </If>
+            </View>
+            <If when={Boolean(props.msg().content?.trim())}>
+              <Text
+                class="text-xs"
+                style={{ color: colors.foreground, lineHeight: 18, userSelect: "text" }}
+              >
+                {props.msg().content}
+              </Text>
+            </If>
+          </View>
+        </View>
+      );
+    }
+
     const level = () => props.msg().level ?? "info";
     const iconName = () =>
       level() === "error"
@@ -378,6 +459,35 @@ export function MessageRow(props: MessageRowProps) {
             const raw = (step() as any).child_conversation_id;
             return typeof raw === "string" && raw.trim() ? raw.trim() : null;
           };
+          const childConv = () => {
+            const cid = childConvId();
+            return cid && props.resolveChildSession
+              ? props.resolveChildSession(cid)
+              : undefined;
+          };
+          const childStatusBadge = (): { text: string; color: string } | null => {
+            const c = childConv();
+            if (!c) return null;
+            const bg =
+              c.subagent_origin?.kind === "embedded_readonly" &&
+              Boolean(c.subagent_origin.background);
+            if ((c.pending_permissions?.length ?? 0) > 0 || c.turn_state === "waiting_permission") {
+              return { text: "waits on you", color: colors.ansi3 };
+            }
+            if (c.turn_state === "running" || bg) {
+              return { text: bg ? "background" : "working", color: colors.working };
+            }
+            if (c.turn_state === "failed") {
+              return { text: "failed", color: colors.blocked };
+            }
+            if (c.turn_state === "cancelled") {
+              return { text: "cancelled", color: colors.dim };
+            }
+            if (c.turn_state === "completed") {
+              return { text: "done", color: colors.done };
+            }
+            return null;
+          };
 
           return (
             <View
@@ -448,7 +558,23 @@ export function MessageRow(props: MessageRowProps) {
                       </If>
                     }
                   >
-                    <Icon name="externalLink" size={12} color={colors.accent} />
+                    <View class="flex-row items-center gap-1.5">
+                      <If when={Boolean(childStatusBadge())}>
+                        <Text
+                          class="font-mono"
+                          style={{
+                            fontSize: 10.5,
+                            color: childStatusBadge()?.color || colors.dim,
+                          }}
+                        >
+                          {childStatusBadge()?.text || ""}
+                        </Text>
+                      </If>
+                      <Text class="font-mono" style={{ fontSize: 10.5, color: colors.accent }}>
+                        查看对话
+                      </Text>
+                      <Icon name="externalLink" size={11} color={colors.accent} />
+                    </View>
                   </If>
                 </View>
               </Button>

@@ -44,6 +44,9 @@ pub fn turn_decision_to_client_frame(decision: TurnControlDecision) -> AgentTurn
             remember,
         },
         TurnControlDecision::Cancel { reason } => AgentTurnClientFrame::Cancel { reason },
+        TurnControlDecision::CancelSubagent { session_id, reason } => {
+            AgentTurnClientFrame::CancelSubagent { session_id, reason }
+        }
     }
 }
 
@@ -126,5 +129,25 @@ pub fn event_envelope_to_domain_event(env: EventEnvelope) -> DomainEvent {
             source: "sheepcote".into(),
             payload: serde_json::to_value(other).unwrap_or(serde_json::Value::Null),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_cancel_subagent_decision_to_wire_frame() {
+        let frame = turn_decision_to_client_frame(TurnControlDecision::CancelSubagent {
+            session_id: "sub_42".into(),
+            reason: Some("stop_child".into()),
+        });
+        assert_eq!(
+            frame,
+            AgentTurnClientFrame::CancelSubagent {
+                session_id: "sub_42".into(),
+                reason: Some("stop_child".into()),
+            }
+        );
     }
 }

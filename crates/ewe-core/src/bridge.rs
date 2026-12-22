@@ -51,6 +51,12 @@ pub enum TurnControlDecision {
         #[serde(default)]
         reason: Option<String>,
     },
+    /// 取消 ACP 原生子会话（仅在子会话声明 `can_cancel == true` 时有效）
+    CancelSubagent {
+        session_id: String,
+        #[serde(default)]
+        reason: Option<String>,
+    },
 }
 
 /// 桥接层连接运行模式（单机本地 / 云端建连协调中 / 云端在线 / 云端断网降级）

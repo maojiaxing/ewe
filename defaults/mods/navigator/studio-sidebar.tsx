@@ -49,6 +49,8 @@ interface SubagentRowItem {
   label: string;
   status: "running" | "waiting" | "done" | "failed" | "idle";
   conversationId?: string;
+  depth: number;
+  background?: boolean;
 }
 
 interface PendingCandidateItem {
@@ -132,40 +134,57 @@ function deriveFeatureTag(
   return "General";
 }
 
+function subagentRowStatus(child: Conversation): SubagentRowItem["status"] {
+  const st = sessionStatus(child);
+  if (st === "running") return "running";
+  if (st === "waiting_permission") return "waiting";
+  if (st === "failed" || child.turn_state === "cancelled") return "failed";
+  if (child.turn_state === "completed") return "done";
+  const origin = child.subagent_origin;
+  if (origin?.kind === "embedded_readonly" && origin.background) return "running";
+  return "idle";
+}
+
 function extractSubagentRows(
   item: Conversation,
   childrenByParent: Record<string, Conversation[]>,
 ): SubagentRowItem[] {
-  const childConvs = childrenByParent[item.id] ?? [];
-  if (childConvs.length > 0) {
-    return childConvs.map((child) => {
-      const st = sessionStatus(child);
+  const rows: SubagentRowItem[] = [];
+  const visited = new Set<string>([item.id]);
+
+  const walk = (parentId: string, depth: number) => {
+    if (depth > 8) return;
+    const childConvs = childrenByParent[parentId] ?? [];
+    for (const child of childConvs) {
+      if (visited.has(child.id)) continue;
+      visited.add(child.id);
       const role =
         typeof child.role_label === "string" && child.role_label.trim()
           ? child.role_label.trim()
           : "";
       const title = sessionDisplayTitle(child);
       const label =
-        role && title && title.toLowerCase() !== role.toLowerCase() && title !== "New chat"
-          ? `${role} · ${title}`
-          : `${role || title} ${shortId(child.id)}`;
-      const status: SubagentRowItem["status"] =
-        st === "running"
-          ? "running"
-          : st === "waiting_permission"
-            ? "waiting"
-            : st === "failed" || child.turn_state === "cancelled"
-              ? "failed"
-              : child.turn_state === "completed"
-                ? "done"
-                : "idle";
-      return {
+        title && title !== "New chat" && role && title.toLowerCase() !== role.toLowerCase()
+          ? `${title} · ${role}`
+          : title && title !== "New chat"
+            ? title
+            : `${role || title} ${shortId(child.id)}`;
+      const origin = child.subagent_origin;
+      rows.push({
         id: child.id,
         label,
-        status,
+        status: subagentRowStatus(child),
         conversationId: child.id,
-      };
-    });
+        depth,
+        background: origin?.kind === "embedded_readonly" ? Boolean(origin.background) : false,
+      });
+      walk(child.id, depth + 1);
+    }
+  };
+
+  walk(item.id, 0);
+  if (rows.length > 0) {
+    return rows;
   }
 
   const out: SubagentRowItem[] = [];
@@ -190,6 +209,7 @@ function extractSubagentRows(
                   ? "done"
                   : "idle",
         conversationId: st.child_conversation_id ?? undefined,
+        depth: 0,
       });
     }
   }
@@ -449,17 +469,23 @@ export function StudioSidebar() {
     });
   };
 
+  const hasActiveDescendant = (parentId: string, seen = new Set<string>()): boolean => {
+    if (seen.has(parentId) || seen.size > 32) return false;
+    seen.add(parentId);
+    const children = childrenByParent()[parentId] ?? [];
+    for (const c of children) {
+      const cst = subagentRowStatus(c);
+      if (cst === "running" || cst === "waiting") return true;
+      if (hasActiveDescendant(c.id, seen)) return true;
+    }
+    return false;
+  };
+
   const isSessionConcluded = (s: Conversation): boolean => {
     if (s.concluded === true) return true;
     const st = sessionStatus(s);
     if (st !== "idle") return false;
-    const children = childrenByParent()[s.id] ?? [];
-    if (
-      children.some((c) => {
-        const cst = sessionStatus(c);
-        return cst === "running" || cst === "waiting_permission";
-      })
-    ) {
+    if (hasActiveDescendant(s.id)) {
       return false;
     }
     const cutoff = Date.now() - 3 * 86_400_000;
@@ -1256,52 +1282,61 @@ export function StudioSidebar() {
                                             : "idle";
 
                                   return (
-                                    <Button
-                                      variant="ghost"
-                                      class="w-full h-6 px-1.5 rounded-md flex-row items-center justify-between gap-1.5"
+                                    <View
+                                      class={sub().depth > 0 ? "pl-2 border-l" : ""}
                                       style={{
-                                        backgroundColor: isSubActive()
-                                          ? colors.raised
-                                          : "transparent",
-                                      }}
-                                      hoverStyle={{
-                                        backgroundColor: isSubActive()
-                                          ? colors.raised
-                                          : colors.hover,
-                                      }}
-                                      onPress={() => {
-                                        if (sub().conversationId) {
-                                          void openSession(sub().conversationId!);
-                                        } else {
-                                          void openSession(item().id);
-                                        }
+                                        marginLeft: sub().depth * 10,
+                                        borderColor: colors.border,
                                       }}
                                     >
-                                      <View
-                                        class="flex-1 flex-row items-center gap-1.5"
-                                        style={{ minWidth: 0 }}
+                                      <Button
+                                        variant="ghost"
+                                        testID={`studio-subagent-row-${sub().id}`}
+                                        class="w-full h-6 px-1.5 rounded-md flex-row items-center justify-between gap-1.5"
+                                        style={{
+                                          backgroundColor: isSubActive()
+                                            ? colors.raised
+                                            : "transparent",
+                                        }}
+                                        hoverStyle={{
+                                          backgroundColor: isSubActive()
+                                            ? colors.raised
+                                            : colors.hover,
+                                        }}
+                                        onPress={() => {
+                                          if (sub().conversationId) {
+                                            void openSession(sub().conversationId!);
+                                          } else {
+                                            void openSession(item().id);
+                                          }
+                                        }}
                                       >
-                                        <Icon name={subIcon()} size={11} color={subColor()} />
-                                        <Text
-                                          class="flex-1 font-mono"
-                                          style={{
-                                            fontSize: 10.5,
-                                            color: isSubActive()
-                                              ? colors.foreground
-                                              : colors.muted,
-                                            numberOfLines: 1,
-                                          }}
+                                        <View
+                                          class="flex-1 flex-row items-center gap-1.5"
+                                          style={{ minWidth: 0 }}
                                         >
-                                          {sub().label}
+                                          <Icon name={subIcon()} size={11} color={subColor()} />
+                                          <Text
+                                            class="flex-1 font-mono"
+                                            style={{
+                                              fontSize: 10.5,
+                                              color: isSubActive()
+                                                ? colors.foreground
+                                                : colors.muted,
+                                              numberOfLines: 1,
+                                            }}
+                                          >
+                                            {sub().label}
+                                          </Text>
+                                        </View>
+                                        <Text
+                                          class="font-mono"
+                                          style={{ fontSize: 10, color: subColor() }}
+                                        >
+                                          {subWord()}
                                         </Text>
-                                      </View>
-                                      <Text
-                                        class="font-mono"
-                                        style={{ fontSize: 10, color: subColor() }}
-                                      >
-                                        {subWord()}
-                                      </Text>
-                                    </Button>
+                                      </Button>
+                                    </View>
                                   );
                                 }}
                               </Each>

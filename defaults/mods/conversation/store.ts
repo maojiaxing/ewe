@@ -17,6 +17,7 @@ import type {
   ProjectItem,
   QueuedMessage,
   ResolvedModelProvenance,
+  SubagentOrigin,
   TaskCheckpointEntry,
 } from "./types";
 
@@ -120,6 +121,10 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   const cacheWriteTokens = signal<number>(0);
   const contextWindow = signal<number>(200_000);
   const roleLabel = signal<string | null>(null);
+  const subagentOrigin = signal<SubagentOrigin | null>(null);
+  const parentConversationId = signal<string | null>(null);
+  const sessionsList = signal<Conversation[]>([]);
+  const cancelNotice = signal<string | null>(null);
   const diffAdded = signal<number>(0);
   const diffRemoved = signal<number>(0);
   const sessionAvailableModels = signal<AgentModelOption[]>([]);
@@ -381,6 +386,9 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   };
 
   const applyAgentState = (payload: any) => {
+    if (Array.isArray(payload?.sessions)) {
+      sessionsList.set(payload.sessions);
+    }
     const conv: Partial<Conversation> | null =
       payload?.conversation ?? (payload?.id ? payload : null);
     if (!conv) return;
@@ -397,6 +405,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         delete draftsByConv[prevId];
       }
       flushStoredDrafts();
+      cancelNotice.set(null);
     }
     setIfChanged(conversationId, nextId);
     if (switched) {
@@ -424,6 +433,11 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         : 200_000,
     );
     setIfChanged(roleLabel, conv.role_label ?? null);
+    setIfChanged(parentConversationId, conv.parent_conversation_id ?? null);
+    const nextOrigin = conv.subagent_origin ?? null;
+    if (!sameJson(subagentOrigin(), nextOrigin)) {
+      subagentOrigin.set(nextOrigin);
+    }
     setIfChanged(diffAdded, conv.diff_added ?? 0);
     setIfChanged(diffRemoved, conv.diff_removed ?? 0);
 
@@ -1066,8 +1080,65 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     await refresh();
   };
 
+  const isEmbeddedReadOnly = () => subagentOrigin()?.kind === "embedded_readonly";
+
+  const canCancel = () => {
+    const o = subagentOrigin();
+    if (o?.kind === "embedded_readonly") return Boolean(o.can_cancel);
+    return true;
+  };
+
+  const subagentDescription = () => {
+    const o = subagentOrigin();
+    return o?.kind === "embedded_readonly" ? (o.description ?? null) : null;
+  };
+
+  const subagentCwd = () => {
+    const o = subagentOrigin();
+    return (o?.kind === "embedded_readonly" ? o.cwd : null) ?? selectedCwd();
+  };
+
+  const subagentError = () => {
+    const o = subagentOrigin();
+    return o?.kind === "embedded_readonly" ? (o.error_message ?? null) : null;
+  };
+
+  const subagentBackground = () => {
+    const o = subagentOrigin();
+    return o?.kind === "embedded_readonly" ? Boolean(o.background) : false;
+  };
+
+  const sessionById = (id: string): Conversation | undefined =>
+    sessionsList().find((s) => s.id === id);
+
+  const parentChain = (): Array<{ id: string; title: string }> => {
+    const byId = new Map<string, Conversation>();
+    for (const s of sessionsList()) byId.set(s.id, s);
+    const chain: Array<{ id: string; title: string }> = [];
+    const seen = new Set<string>([conversationId()]);
+    let pid = parentConversationId();
+    for (let depth = 0; depth < 8 && pid; depth++) {
+      if (seen.has(pid)) break;
+      seen.add(pid);
+      const p = byId.get(pid);
+      const label = (p?.title || p?.role_label || pid).trim();
+      chain.unshift({ id: pid, title: label });
+      pid = p?.parent_conversation_id ?? null;
+    }
+    return chain;
+  };
+
+  const openConversation = async (id: string) => {
+    if (!id) return;
+    await agent.setActive({ conversationId: id });
+  };
+
   const cancelTurn = async () => {
-    await agent.cancel({ conversationId: conversationId() });
+    cancelNotice.set(null);
+    const res = await agent.cancel({ conversationId: conversationId() });
+    if (res && res.ok === false && res.message) {
+      cancelNotice.set(res.message);
+    }
     await refresh();
   };
 
@@ -1139,6 +1210,18 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     cacheWriteTokens,
     contextWindow,
     roleLabel,
+    subagentOrigin,
+    parentConversationId,
+    isEmbeddedReadOnly,
+    canCancel,
+    subagentDescription,
+    subagentCwd,
+    subagentError,
+    subagentBackground,
+    parentChain,
+    sessionById,
+    openConversation,
+    cancelNotice,
     diffAdded,
     diffRemoved,
     availableModels,
