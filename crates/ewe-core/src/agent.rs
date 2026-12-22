@@ -4980,7 +4980,10 @@ fn project_stream_envelope(
                 outcome.changed = true;
             }
         }
-        "user_message" => {
+        // 主会话与宿主托管会话（!is_scoped）只保留宿主写入的干净 `msg-u-*` 用户气泡；
+        // 后端回显的 `user_message` / `user_message_chunk` 携带注入前缀的完整 prompt_text，必须忽略。
+        // 仅内生子代理（is_scoped）才将这些事件投影为入站任务/追问。
+        "user_message" if is_scoped => {
             if let (Some(msg_id), Some(text)) = (
                 event.get("message_id").and_then(Value::as_str),
                 event.get("text").and_then(Value::as_str),
@@ -4989,7 +4992,7 @@ fn project_stream_envelope(
                 outcome.changed = true;
             }
         }
-        "user_message_chunk" => {
+        "user_message_chunk" if is_scoped => {
             if let (Some(msg_id), Some(text)) = (
                 event.get("message_id").and_then(Value::as_str),
                 event.get("text").and_then(Value::as_str),
@@ -12919,6 +12922,262 @@ mod tests {
         };
 
         assert_ne!(child_id, grandchild_id);
+    }
+
+    #[test]
+    fn main_session_ignores_echoed_user_message_and_chunk_with_injected_prefix() {
+        let mut mgr = AgentManager::new();
+        mgr.set_backend_binding(
+            "main",
+            "as_main".into(),
+            Some("m1".into()),
+            Some("pi".into()),
+            None,
+        );
+        // 宿主写入干净用户气泡（主会话 + @ewe 托管 + Project 绑定）。
+        let (turn_id, _) = mgr.record_user_turn(
+            "main",
+            Some("proj-1".into()),
+            Some("ewe".into()),
+            "Inspect auth".into(),
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+        let mut state = StreamProjectState::new();
+
+        // 后端回显的完整 prompt_text（含 [Bot: @ewe] / [Project: ...] 注入前缀）必须被忽略。
+        let env = json!({
+            "seq": 1,
+            "event": {
+                "type": "user_message",
+                "message_id": "u1",
+                "text": "[Bot: @ewe]\nRead-only orchestrator.\n\n[Project: proj]\nAudit rules.\n\nInspect auth"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "main", &turn_id, 1, &tx, &env, false, None, &mut state,
+        );
+        assert!(
+            !outcome.changed,
+            "echoed user_message must be ignored in main/hosted session"
+        );
+
+        let chunk_env = json!({
+            "seq": 2,
+            "event": {
+                "type": "user_message_chunk",
+                "message_id": "u1",
+                "text": " (continued)"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "main", &turn_id, 1, &tx, &chunk_env, false, None, &mut state,
+        );
+        assert!(
+            !outcome.changed,
+            "echoed user_message_chunk must be ignored in main/hosted session"
+        );
+
+        // `session_attach` 携带与根会话相同的 `scope_session_id` 时同样视为非子会话并忽略。
+        let self_scoped_env = json!({
+            "seq": 3,
+            "scope_session_id": "as_main",
+            "event": {
+                "type": "user_message",
+                "message_id": "u2",
+                "text": "[Bot: @ewe]\nRead-only orchestrator.\n\nInspect auth"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr,
+            "main",
+            &turn_id,
+            1,
+            &tx,
+            &self_scoped_env,
+            true,
+            None,
+            &mut state,
+        );
+        assert!(
+            !outcome.changed,
+            "root-scoped session_attach user_message must be ignored"
+        );
+
+        let self_scoped_chunk_env = json!({
+            "seq": 4,
+            "scope_session_id": "as_main",
+            "event": {
+                "type": "user_message_chunk",
+                "message_id": "u2",
+                "text": " (chunk)"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr,
+            "main",
+            &turn_id,
+            1,
+            &tx,
+            &self_scoped_chunk_env,
+            true,
+            None,
+            &mut state,
+        );
+        assert!(
+            !outcome.changed,
+            "root-scoped session_attach user_message_chunk must be ignored"
+        );
+
+        let conv = mgr.get("main").unwrap();
+        let user_msgs: Vec<_> = conv
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .collect();
+        assert_eq!(user_msgs.len(), 1, "only the clean host-written bubble remains");
+        assert_eq!(user_msgs[0].id, "msg-u-1");
+        assert_eq!(user_msgs[0].content, "Inspect auth");
+        assert!(
+            !conv.messages.iter().any(|m| m.id.starts_with("um-")),
+            "no um-* message may be appended"
+        );
+    }
+
+    #[test]
+    fn scoped_embedded_subagent_projects_user_message_replacement_and_chunk_append() {
+        let mut mgr = AgentManager::new();
+        mgr.set_backend_binding(
+            "root",
+            "as_root".into(),
+            Some("m1".into()),
+            Some("pi".into()),
+            None,
+        );
+        let (turn_id, _) = mgr.record_user_turn("root", None, None, "Dispatch explorer".into());
+
+        // 父工具入参硬拆出的合成首条 `msg-u-*` 占位。
+        let child_id = mgr.ensure_embedded_subagent_conversation(
+            "root",
+            &turn_id,
+            "tc_sub",
+            "Run subagent",
+            Some(r#"{"subagent_type":"Explorer","description":"Audit","prompt":"placeholder"}"#),
+            Some("in_progress"),
+        );
+        let child_conv = mgr.get(&child_id).unwrap();
+        assert!(
+            child_conv
+                .messages
+                .iter()
+                .any(|m| m.id == "msg-u-tc_sub" && m.role == MessageRole::User),
+            "synthetic msg-u-* placeholder expected"
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+        let mut state = StreamProjectState::new();
+
+        // 内生子代理的入站 user_message：原地替换合成占位为 `um-*`，而非追加重复气泡。
+        let env = json!({
+            "scope_tool_call_id": "tc_sub",
+            "event": {
+                "type": "user_message",
+                "message_id": "u1",
+                "text": "Inspect auth.rs"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "root", &turn_id, 1, &tx, &env, false, None, &mut state,
+        );
+        assert!(outcome.changed, "scoped user_message must project");
+
+        // 内生子代理的入站 user_message_chunk：增量拼接到同一条 `um-*`。
+        let chunk_env = json!({
+            "scope_tool_call_id": "tc_sub",
+            "event": {
+                "type": "user_message_chunk",
+                "message_id": "u1",
+                "text": " deeply"
+            }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "root", &turn_id, 1, &tx, &chunk_env, false, None, &mut state,
+        );
+        assert!(outcome.changed, "scoped user_message_chunk must project");
+
+        let child = mgr.get(&child_id).unwrap();
+        let user_msgs: Vec<_> = child
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .collect();
+        assert_eq!(
+            user_msgs.len(),
+            1,
+            "synthetic placeholder replaced, no duplicate bubble"
+        );
+        assert_eq!(user_msgs[0].id, "um-u1");
+        assert_eq!(user_msgs[0].content, "Inspect auth.rs deeply");
+    }
+
+    #[test]
+    fn scoped_embedded_subagent_by_scope_session_id_projects_user_message_and_chunk() {
+        let mut mgr = AgentManager::new();
+        mgr.set_backend_binding(
+            "root2",
+            "as_root2".into(),
+            Some("m1".into()),
+            Some("pi".into()),
+            None,
+        );
+        let (turn_id, _) = mgr.record_user_turn("root2", None, None, "Delegate".into());
+        let child_id = mgr.ensure_embedded_subagent_by_session(
+            "root2",
+            "root2",
+            &turn_id,
+            "child_sid",
+            None,
+            Some("Explorer"),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
+
+        let (tx, _rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+        let mut state = StreamProjectState::new();
+
+        // 无合成占位时，scope_session_id 路由的入站 user_message 直接创建 `um-*`。
+        let env = json!({
+            "scope_session_id": "child_sid",
+            "event": { "type": "user_message", "message_id": "u1", "text": "Task one" }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "root2", &turn_id, 1, &tx, &env, false, None, &mut state,
+        );
+        assert!(outcome.changed, "scoped user_message via scope_session_id must project");
+
+        let chunk_env = json!({
+            "scope_session_id": "child_sid",
+            "event": { "type": "user_message_chunk", "message_id": "u1", "text": " done" }
+        });
+        let outcome = project_stream_envelope(
+            &mut mgr, "root2", &turn_id, 1, &tx, &chunk_env, false, None, &mut state,
+        );
+        assert!(outcome.changed, "scoped user_message_chunk via scope_session_id must project");
+
+        let child = mgr.get(&child_id).unwrap();
+        let user_msgs: Vec<_> = child
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::User)
+            .collect();
+        assert_eq!(user_msgs.len(), 1);
+        assert_eq!(user_msgs[0].id, "um-u1");
+        assert_eq!(user_msgs[0].content, "Task one done");
     }
 
     #[tokio::test]
