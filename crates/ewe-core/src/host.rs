@@ -51,7 +51,22 @@ pub mod host_methods {
     pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
     pub const AGENT_PROFILES_LIST: &str = "v1.agent.profiles.list";
+    pub const AGENT_SUBAGENT_GET: &str = "v1.agent.subagent.get";
+    pub const AGENT_SUBAGENT_CANCEL: &str = "v1.agent.subagent.cancel";
+    pub const AGENT_SUBAGENT_APPROVE: &str = "v1.agent.subagent.approve";
+    pub const AGENT_SUBAGENT_PROMOTE: &str = "v1.agent.subagent.promote";
     pub const ACTIVITY_LIST: &str = "v1.activity.list";
+
+    // Workspace 壳层扩展能力（由 ewe-shell::ShellModule 注册）
+    pub const WORKSPACE_MODE_GET: &str = "v1.workspace.mode.get";
+    pub const WORKSPACE_MODE_SET: &str = "v1.workspace.mode.set";
+    pub const WORKSPACE_DETAILS_SET: &str = "v1.workspace.details.set";
+    pub const WORKSPACE_DETAILS_TOGGLE: &str = "v1.workspace.details.toggle";
+    pub const WORKSPACE_PANELS_LIST: &str = "v1.workspace.panels.list";
+    pub const WORKSPACE_PANEL_OPEN: &str = "v1.workspace.panel.open";
+    pub const WORKSPACE_PANEL_EXPAND: &str = "v1.workspace.panel.expand";
+    pub const WORKSPACE_PANEL_CLOSE: &str = "v1.workspace.panel.close";
+    pub const WORKSPACE_HISTORY_GO: &str = "v1.workspace.history.go";
 
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
     pub const TERMINAL_RUN: &str = "v1.terminal.run";
@@ -100,7 +115,11 @@ pub mod host_events {
     pub const LAYOUT_CHANGED: &str = "v1.layout.changed";
     pub const KEYS_CHANGED: &str = "v1.keys.changed";
     pub const AGENT_CHANGED: &str = "v1.agent.changed";
+    pub const AGENT_SUBAGENT_CHANGED: &str = "v1.agent.subagent.changed";
     pub const AGENT_PROFILES_CHANGED: &str = "v1.agent.profiles.changed";
+    pub const WORKSPACE_MODE_CHANGED: &str = "v1.workspace.mode.changed";
+    pub const WORKSPACE_PANELS_CHANGED: &str = "v1.workspace.panels.changed";
+    pub const WINDOW_CHROME_CHANGED: &str = "v1.window.chrome.changed";
     pub const TERMINALS_CHANGED: &str = "v1.terminals.changed";
     pub const CONNECTION_CHANGED: &str = "v1.connection.changed";
     pub const PROJECTS_CHANGED: &str = "v1.projects.changed";
@@ -240,6 +259,10 @@ pub fn uses_redacted_agent_projection(allowed_methods: &[String]) -> bool {
         host_methods::AGENT_ACTIVE_SET,
         host_methods::AGENT_UPDATE,
         host_methods::AGENT_DELETE,
+        host_methods::AGENT_SUBAGENT_GET,
+        host_methods::AGENT_SUBAGENT_CANCEL,
+        host_methods::AGENT_SUBAGENT_APPROVE,
+        host_methods::AGENT_SUBAGENT_PROMOTE,
     ];
     !privileged
         .iter()

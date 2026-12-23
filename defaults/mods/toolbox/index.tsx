@@ -40,31 +40,13 @@ const EXTENSIONS: ExtensionSpec[] = [
   },
 ];
 
-const STUDIO_STACK_TABS: ReadonlyArray<{ id: string; label: string; icon: IconName }> = [
-  { id: "studio-activity", label: "Activity", icon: "activity" },
-  { id: "studio-memory", label: "Memory", icon: "brain" },
-  { id: "studio-toolbox", label: "Toolbox", icon: "plugins" },
-  { id: "studio-context", label: "Context", icon: "info" },
-];
-
 function findExtension(id: ExtensionId): ExtensionSpec {
   return EXTENSIONS.find((item) => item.id === id) ?? EXTENSIONS[0];
 }
 
 function ToolboxMod() {
-  const params = (host.params ?? {}) as Record<string, unknown>;
-  const embedded = Boolean(params.embedded);
-  const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const openTabs = signal<ExtensionId[]>([]);
   const activeTab = signal<ExtensionId | null>(null);
-
-  const selectStackTab = (blockId: string) => {
-    if (!stackId) return;
-    host.call("v1.command.run", {
-      name: "stack.select",
-      args: { stackId, blockId },
-    });
-  };
 
   const openExtension = (id: ExtensionId) => {
     if (!openTabs().includes(id)) {
@@ -83,8 +65,8 @@ function ToolboxMod() {
 
   const closeToolbox = () => {
     host.call("v1.command.run", {
-      name: "layout.toggle",
-      args: { id: stackId ?? "toolbox" },
+      name: "workspace.panel.close",
+      args: { slot: "workspace-side" },
     });
   };
 
@@ -102,53 +84,6 @@ function ToolboxMod() {
         borderColor: theme().border,
       }}
     >
-      <If when={embedded && stackId !== null}>
-        <View
-          testID="studio-stack-bar"
-          class="h-10 flex-row items-center justify-between px-2 border-b gap-1"
-          style={{ borderColor: theme().border }}
-        >
-          <View class="flex-row items-center gap-0.5">
-            <Each of={STUDIO_STACK_TABS} key={(t) => t.id}>
-              {(tab) => {
-                const isActive = () => tab().id === "studio-toolbox";
-                return (
-                  <Button
-                    variant="ghost"
-                    testID={`studio-tab-${tab().id}`}
-                    class="h-6 rounded-md flex-row items-center justify-center gap-1.5"
-                    style={{
-                      paddingLeft: isActive() ? 8 : 6,
-                      paddingRight: isActive() ? 8 : 6,
-                      backgroundColor: isActive() ? theme().raised : "transparent",
-                    }}
-                    onPress={() => selectStackTab(tab().id)}
-                  >
-                    <Icon
-                      name={tab().icon}
-                      size={13}
-                      color={isActive() ? theme().foreground : theme().muted}
-                    />
-                    <If when={isActive()}>
-                      <Text
-                        class="font-mono"
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: "500",
-                          color: theme().foreground,
-                        }}
-                      >
-                        {tab().label}
-                      </Text>
-                    </If>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-        </View>
-      </If>
-
       {/* Top tab & utility bar */}
       <View
         testID="toolbox-header"

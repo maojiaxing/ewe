@@ -24,13 +24,16 @@ use axum::{
     routing::{get, post},
 };
 use ewe_core::{
-    copy_store::{CopyId, CopyStorage, fnv1a64},
+    copy_store::{CopyId, fnv1a64},
     host::{
-        CommandInvocation, authorize_snapshot_topic, host_events, host_methods,
-        is_host_method_allowed, project_agent_session_count, uses_redacted_agent_projection,
+        CommandInvocation, host_events, host_methods, is_host_method_allowed,
+        uses_redacted_agent_projection,
     },
 };
-use ewe_shell::devtools::{HostCallOutcome, Observations, Slot, block_path};
+use ewe_shell::{
+    devtools::{HostCallOutcome, Observations, Slot, block_path},
+    gateway::{DevToolsPanelProvider, GatewayCallRequest, ModSessionGateway},
+};
 use flate2::read::GzDecoder;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -93,13 +96,22 @@ impl ewe_devtools::WebRuntimeHook for WebRuntimeProbe {
 #[derive(Clone)]
 struct WebState {
     ctx: PlatformContext,
+    gateway: Arc<ModSessionGateway>,
     mods: Arc<WebModRegistry>,
     web_dir: Option<PathBuf>,
     bound_addr: Option<SocketAddr>,
     required_token: Option<String>,
-    copy_storages: Arc<Mutex<HashMap<String, Arc<Mutex<CopyStorage>>>>>,
     runtime_ready_tx: tokio::sync::broadcast::Sender<()>,
     dev: Option<DevWebState>,
+}
+
+fn build_web_gateway(ctx: &PlatformContext, dev: Option<&DevWebState>) -> Arc<ModSessionGateway> {
+    let provider: DevToolsPanelProvider = {
+        let ctx = ctx.clone();
+        let shared = dev.map(|d| d.shared.clone());
+        Arc::new(move || web_devtools_panel_snapshot(&ctx, shared.as_deref()))
+    };
+    Arc::new(ModSessionGateway::new(ctx.gateway_context(), Some(provider)))
 }
 
 #[derive(Clone)]
@@ -262,13 +274,14 @@ fn build_router(
         runtime_ready_tx.clone(),
     );
 
+    let gateway = build_web_gateway(&ctx, dev.as_ref());
     let state = WebState {
         ctx,
+        gateway,
         mods,
         web_dir: web_dir.clone(),
         bound_addr: Some(bound_addr),
         required_token,
-        copy_storages: Arc::new(Mutex::new(HashMap::new())),
         runtime_ready_tx,
         dev,
     };
@@ -1472,8 +1485,12 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
     let mut runtime_ready_rx = state.runtime_ready_tx.subscribe();
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<String>(32);
     let rpc_sem = Arc::new(tokio::sync::Semaphore::new(16));
+    let mut conn_viewport_width: Option<f32> = None;
 
-    if send_full_state(&mut socket, &state.ctx).await.is_err() {
+    if send_full_state(&mut socket, &state.gateway, conn_viewport_width)
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -1487,12 +1504,12 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
             changed = state_rx.recv() => {
                 match changed {
                     Ok(()) => {
-                        if send_full_state(&mut socket, &state.ctx).await.is_err() {
+                        if send_full_state(&mut socket, &state.gateway, conn_viewport_width).await.is_err() {
                             break;
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if send_full_state(&mut socket, &state.ctx).await.is_err() {
+                        if send_full_state(&mut socket, &state.gateway, conn_viewport_width).await.is_err() {
                             break;
                         }
                     }
@@ -1554,11 +1571,31 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                         {
                             continue;
                         }
+                        if text.len() <= 512
+                            && let Ok(val) = serde_json::from_str::<Value>(&text)
+                            && val.get("type").and_then(Value::as_str) == Some("ewe:shell:viewport")
+                            && let Some(width) = val.get("width").and_then(Value::as_f64)
+                            && width.is_finite()
+                            && width >= 320.0
+                        {
+                            let w = width as f32;
+                            if conn_viewport_width.is_none_or(|prev| (prev - w).abs() > 1.0) {
+                                conn_viewport_width = Some(w);
+                                if send_full_state(&mut socket, &state.gateway, conn_viewport_width)
+                                    .await
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                            continue;
+                        }
                         if let Some(view) = &view && text.len() <= 4096
                             && let Ok(slot) = serde_json::from_str::<Slot>(&text) {
                             let key = {
                                 let shell = state.ctx.shell.lock().unwrap();
-                                block_path(&shell.active_layout().root, &slot.block_id).map(|(key,_)| key)
+                                block_path(&shell.effective_layout_for_viewport(conn_viewport_width).root, &slot.block_id)
+                                    .map(|(key, _)| key)
                             };
                             if key.as_ref() == Some(&slot.mod_key) {
                                 view.obs.lock().unwrap().receive(&view.id, slot);
@@ -1570,6 +1607,7 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                             let reply_tx = reply_tx.clone();
                             let rpc_sem = Arc::clone(&rpc_sem);
                             let obs_info = view.as_ref().map(|v| (v.id.clone(), v.obs.clone()));
+                            let viewport_for_call = conn_viewport_width;
                             tokio::spawn(async move {
                                 let Ok(_permit) = rpc_sem.acquire_owned().await else {
                                     return;
@@ -1583,8 +1621,11 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                                         .filter(|s| !s.is_empty())
                                         .and_then(|block| {
                                             let shell = state.ctx.shell.lock().unwrap();
-                                            block_path(&shell.active_layout().root, block)
-                                                .map(|(key, _)| key)
+                                            block_path(
+                                                &shell.effective_layout_for_viewport(viewport_for_call).root,
+                                                block,
+                                            )
+                                            .map(|(key, _)| key)
                                         });
                                     record_ws_call(
                                         authored.as_deref(),
@@ -1608,62 +1649,12 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
     }
 }
 
-async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Result<(), axum::Error> {
-    let (snap, theme, settings, keys, effective_layout, authored_layout) = {
-        let guard = ctx.shell.lock().unwrap();
-        (
-            guard.snapshot(),
-            guard.resolve_theme(),
-            guard.settings.clone(),
-            guard.keys.clone(),
-            guard.effective_layout(),
-            guard.active_layout().clone(),
-        )
-    };
-    let agent_state = ctx.agents.lock().unwrap().active_state_json();
-    let projects = json!(ctx.projects.lock().unwrap().list());
-    let bots = json!(ctx.bots.lock().unwrap().list());
-    let terminals = json!(ctx.terminals.lock().unwrap().list());
-    let connection = json!(ctx.connection.lock().unwrap().clone());
-    let agent_profiles = ctx.agent_profiles.lock().unwrap().clone();
-    let tasks = ctx
-        .snapshots
-        .lock()
-        .unwrap()
-        .get(ewe_core::snapshot::topics::TASKS)
-        .unwrap_or_else(|| json!({ "items": [] }));
-    let memory = ctx
-        .snapshots
-        .lock()
-        .unwrap()
-        .get(ewe_core::snapshot::topics::MEMORY)
-        .unwrap_or_else(|| json!({ "projects": {} }));
-    let model_families = ctx
-        .snapshots
-        .lock()
-        .unwrap()
-        .get(ewe_core::snapshot::topics::MODEL_FAMILIES)
-        .unwrap_or_else(|| json!({ "items": [] }));
-    let events = [
-        (
-            host_events::LAYOUT_CHANGED,
-            json!({ "effective": effective_layout, "authored": authored_layout }),
-        ),
-        (host_events::THEME_CHANGED, json!(theme)),
-        (host_events::SETTINGS_CHANGED, json!(settings)),
-        (host_events::KEYS_CHANGED, json!(keys)),
-        (host_events::STATE_CHANGED, json!(snap)),
-        (host_events::AGENT_CHANGED, agent_state),
-        (host_events::PROJECTS_CHANGED, projects),
-        (host_events::BOTS_CHANGED, bots),
-        (host_events::TERMINALS_CHANGED, terminals),
-        (host_events::CONNECTION_CHANGED, connection),
-        (host_events::AGENT_PROFILES_CHANGED, agent_profiles),
-        (host_events::TASKS_CHANGED, tasks),
-        (host_events::MEMORY_CHANGED, memory),
-        (host_events::MODEL_FAMILIES_CHANGED, model_families),
-    ];
-    for (name, payload) in events {
+async fn send_full_state(
+    socket: &mut WebSocket,
+    gateway: &ModSessionGateway,
+    viewport_width: Option<f32>,
+) -> Result<(), axum::Error> {
+    for (name, payload) in gateway.initial_events_for_viewport(None, true, viewport_width) {
         let frame = json!({
             "type": "nsh:host:event",
             "name": name,
@@ -1672,29 +1663,6 @@ async fn send_full_state(socket: &mut WebSocket, ctx: &PlatformContext) -> Resul
         socket.send(Message::Text(frame.to_string().into())).await?;
     }
     Ok(())
-}
-
-const MAX_COPY_STORAGES: usize = 128;
-
-fn get_or_open_copy_storage(
-    state: &WebState,
-    mod_key: &str,
-    copy_key: &str,
-) -> Result<Arc<Mutex<CopyStorage>>> {
-    let cache_key = format!("{mod_key}::{copy_key}");
-    let mut map = state.copy_storages.lock().unwrap();
-    if let Some(existing) = map.get(&cache_key) {
-        return Ok(Arc::clone(existing));
-    }
-    if map.len() >= MAX_COPY_STORAGES
-        && let Some(evict_key) = map.keys().next().cloned()
-    {
-        map.remove(&evict_key);
-    }
-    let storage = CopyStorage::open(&state.ctx.data_dir, mod_key, &json!({ "copyId": copy_key }))?;
-    let arc = Arc::new(Mutex::new(storage));
-    map.insert(cache_key, Arc::clone(&arc));
-    Ok(arc)
 }
 
 fn record_ws_call(
@@ -1721,9 +1689,7 @@ fn record_ws_call(
 }
 
 async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCallOutcome) {
-    // 1. 服务端能力白名单二次校验（来自 Mod 自身的 mod.json capabilities）；
-    //    无 mod_key 的顶层壳层仅允许 v1.command.run，空字符串 mod_key 一律拒绝。
-    let mut redact_agent_count = false;
+    // 无 mod_key 的顶层壳层仅允许 v1.command.run，空字符串 mod_key 一律拒绝。
     let allowed_methods: Vec<String> = match req.mod_key.as_deref() {
         Some(raw) if raw.trim().is_empty() => {
             return (
@@ -1737,25 +1703,7 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCa
             );
         }
         Some(mod_key) => match state.mods.allowed_methods_for(mod_key).await {
-            Ok(allowed) => {
-                if !is_host_method_allowed(&req.method, &allowed) {
-                    return (
-                        json!({
-                            "type": "nsh:host:reply",
-                            "callId": req.call_id,
-                            "ok": false,
-                            "error": format!("ERR_ACCESS_DENIED: `{}` is not allowed for mod `{}`", req.method, mod_key),
-                        }),
-                        HostCallOutcome::Denied,
-                    );
-                }
-                if req.method == host_methods::AGENT_ACTIVE_GET
-                    && uses_redacted_agent_projection(&allowed)
-                {
-                    redact_agent_count = true;
-                }
-                allowed
-            }
+            Ok(allowed) => allowed,
             Err(err) => {
                 return (
                     json!({
@@ -1768,182 +1716,57 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCa
                 );
             }
         },
-        None => {
-            if req.method != host_methods::COMMAND_RUN {
-                return (
-                    json!({
-                        "type": "nsh:host:reply",
-                        "callId": req.call_id,
-                        "ok": false,
-                        "error": format!("ERR_ACCESS_DENIED: `{}` requires a valid modKey", req.method),
-                    }),
-                    HostCallOutcome::Denied,
-                );
-            }
-            vec![host_methods::COMMAND_RUN.to_string()]
-        }
+        None => vec![host_methods::COMMAND_RUN.to_string()],
     };
 
-    // 1.5 只读 DevTools Frame 专用面板总览（不注册到 HostRegistry，仅限内置 `frame/devtools` 调用）
-    if req.method == "v1.devtools.panel.get" {
-        if req.mod_key.as_deref() != Some("frame/devtools") {
-            return (
-                json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": false,
-                    "error": "ERR_ACCESS_DENIED: `v1.devtools.panel.get` is restricted to built-in frame/devtools",
-                }),
-                HostCallOutcome::Denied,
-            );
-        }
-        let data = web_devtools_panel_snapshot(state);
-        return (
+    let copy_key = req
+        .copy_id
+        .as_deref()
+        .or(req.mod_key.as_deref())
+        .unwrap_or("web-shell");
+    let (res, outcome) = state
+        .gateway
+        .dispatch_call(GatewayCallRequest {
+            method: &req.method,
+            data: req.data.clone(),
+            mod_key: req.mod_key.as_deref(),
+            copy_id: CopyId(fnv1a64(copy_key.as_bytes())),
+            copy_key,
+            allowed_methods: &allowed_methods,
+            copy_storage: None,
+        })
+        .await;
+    match res {
+        Ok(data) => (
             json!({
                 "type": "nsh:host:reply",
                 "callId": req.call_id,
                 "ok": true,
                 "data": data,
             }),
-            HostCallOutcome::Ok,
-        );
-    }
-
-    // 2. 副本级运行时能力（v1.snapshot.read / v1.storage.*），与 Desktop bridge 齐平
-    let copy_key = req
-        .copy_id
-        .as_deref()
-        .or(req.mod_key.as_deref())
-        .unwrap_or("web-shell");
-
-    if req.method == host_methods::SNAPSHOT_READ {
-        let topic = req.data["topic"].as_str().unwrap_or("");
-        if topic.is_empty() {
-            return (
-                json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": false,
-                    "error": "missing topic",
-                }),
-                HostCallOutcome::Failed,
-            );
-        }
-        let raw = state
-            .ctx
-            .snapshots
-            .lock()
-            .unwrap()
-            .read(CopyId(fnv1a64(copy_key.as_bytes())), topic);
-        match authorize_snapshot_topic(topic, &allowed_methods, raw) {
-            Ok(val) => {
-                return (
-                    json!({
-                        "type": "nsh:host:reply",
-                        "callId": req.call_id,
-                        "ok": true,
-                        "data": val,
-                    }),
-                    HostCallOutcome::Ok,
-                );
-            }
-            Err(err) => {
-                return (
-                    json!({
-                        "type": "nsh:host:reply",
-                        "callId": req.call_id,
-                        "ok": false,
-                        "error": err.to_string(),
-                    }),
-                    HostCallOutcome::Denied,
-                );
-            }
-        }
-    }
-
-    if matches!(
-        req.method.as_str(),
-        host_methods::STORAGE_GET | host_methods::STORAGE_SET | host_methods::STORAGE_REMOVE
-    ) {
-        let mod_name = req.mod_key.as_deref().unwrap_or("web-shell");
-        let res = (|| -> Result<Value> {
-            let storage = get_or_open_copy_storage(state, mod_name, copy_key)?;
-            let mut guard = storage.lock().unwrap();
-            let key = req.data["key"].as_str().unwrap_or("");
-            if key.is_empty() {
-                anyhow::bail!("missing key");
-            }
-            match req.method.as_str() {
-                host_methods::STORAGE_GET => Ok(guard.get(key).unwrap_or(Value::Null)),
-                host_methods::STORAGE_SET => {
-                    guard.set(key, req.data["value"].clone())?;
-                    Ok(json!({ "ok": true }))
-                }
-                host_methods::STORAGE_REMOVE => {
-                    guard.remove(key)?;
-                    Ok(json!({ "ok": true }))
-                }
-                _ => unreachable!(),
-            }
-        })();
-        return match res {
-            Ok(data) => (
-                json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": true,
-                    "data": data,
-                }),
-                HostCallOutcome::Ok,
-            ),
-            Err(err) => (
-                json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": false,
-                    "error": err.to_string(),
-                }),
-                HostCallOutcome::Failed,
-            ),
-        };
-    }
-
-    // 3. 共享 HostRegistry RPC 透传
-    match state.ctx.registry.call(&req.method, req.data.clone()).await {
-        Ok(data) => {
-            let data = if redact_agent_count {
-                project_agent_session_count(&data)
-            } else {
-                data
-            };
-            (
-                json!({
-                    "type": "nsh:host:reply",
-                    "callId": req.call_id,
-                    "ok": true,
-                    "data": data,
-                }),
-                HostCallOutcome::Ok,
-            )
-        }
+            outcome,
+        ),
         Err(error) => (
             json!({
                 "type": "nsh:host:reply",
                 "callId": req.call_id,
                 "ok": false,
-                "error": error.to_string(),
+                "error": error,
             }),
-            HostCallOutcome::Failed,
+            outcome,
         ),
     }
 }
 
-fn web_devtools_panel_snapshot(state: &WebState) -> Value {
-    if let Some(dev) = &state.dev {
-        return dev.shared.panel_snapshot();
+fn web_devtools_panel_snapshot(
+    ctx: &PlatformContext,
+    shared: Option<&ewe_devtools::SharedDevTools>,
+) -> Value {
+    if let Some(shared) = shared {
+        return shared.panel_snapshot();
     }
     let (active, available, has_error, last_error, authored, effective) = {
-        let shell = state.ctx.shell.lock().unwrap();
+        let shell = ctx.shell.lock().unwrap();
         let mut names: Vec<String> = shell.layouts.keys().cloned().collect();
         names.sort();
         (
@@ -1961,16 +1784,16 @@ fn web_devtools_panel_snapshot(state: &WebState) -> Value {
         "runtime": {
             "instanceId": Value::Null,
             "hostPlatform": "web",
-            "mode": if state.ctx.dev_defaults { "defaults" } else { "user" },
+            "mode": if ctx.dev_defaults { "defaults" } else { "user" },
             "version": env!("CARGO_PKG_VERSION"),
             "views": [],
-            "modules": state.ctx.registry.module_names(),
-            "registeredHostMethodsCount": state.ctx.registry.method_names().len(),
+            "modules": ctx.registry.module_names(),
+            "registeredHostMethodsCount": ctx.registry.method_names().len(),
             "paths": {
-                "config": absolute(&state.ctx.config_dir),
-                "mods": absolute(&state.ctx.user_mods_dir),
-                "frame": absolute(&state.ctx.user_frame_dir),
-                "sdk": absolute(&state.ctx.config_dir.join("ewe.d.ts")),
+                "config": absolute(&ctx.config_dir),
+                "mods": absolute(&ctx.user_mods_dir),
+                "frame": absolute(&ctx.user_frame_dir),
+                "sdk": absolute(&ctx.config_dir.join("ewe.d.ts")),
             },
         },
         "mods": [],
@@ -2194,13 +2017,14 @@ mod tests {
             cache_dir,
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, None);
         let state = WebState {
             ctx,
+            gateway,
             mods,
             web_dir: None,
             bound_addr: None,
             required_token: None,
-            copy_storages: Arc::new(Mutex::new(HashMap::new())),
             runtime_ready_tx,
             dev: None,
         };
@@ -2362,14 +2186,15 @@ mod tests {
         });
 
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, dev.as_ref());
         let state = WebState {
             ctx,
+            gateway,
             mods,
             web_dir: Some(web_dir.clone()),
             bound_addr: Some(addr),
             // 故意配置强生产令牌，验证独立预览路由不依赖生产 Token，同时 /api/state 仍受保护
             required_token: Some("prod-secret-token".into()),
-            copy_storages: Arc::new(Mutex::new(HashMap::new())),
             runtime_ready_tx,
             dev,
         };
@@ -2669,13 +2494,14 @@ mod tests {
             cache_dir,
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, None);
         let state = WebState {
             ctx,
+            gateway,
             mods,
             web_dir: None,
             bound_addr: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
             required_token: None,
-            copy_storages: Arc::new(Mutex::new(HashMap::new())),
             runtime_ready_tx,
             dev: None,
         };
@@ -2912,13 +2738,14 @@ mod tests {
         });
 
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, dev.as_ref());
         let state = WebState {
             ctx,
+            gateway,
             mods,
             web_dir: None,
             bound_addr: Some(addr),
             required_token: None,
-            copy_storages: Arc::new(Mutex::new(HashMap::new())),
             runtime_ready_tx,
             dev,
         };

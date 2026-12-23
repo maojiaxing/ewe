@@ -27,7 +27,7 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 /// 嵌入式 Worker 默认放行的会话级动态 MCP 名称（对应上游 R6 `allowed_session_mcp_names`）。
-const EMBEDDED_SESSION_MCP_NAMES: &[&str] = &["ewe-devtools", "ewe-subagent"];
+const EMBEDDED_SESSION_MCP_NAMES: &[&str] = &["ewe-devtools", "ewe-orchestrator"];
 
 pub fn parse_connection_mode(raw: &str) -> Result<ConnectionMode> {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -264,7 +264,7 @@ fn load_embedded_worker_config(
     }
     if cfg.allowed_exec_prefixes.is_empty() {
         cfg.allowed_exec_prefixes = default_shell_exec_prefixes();
-        // 精确放行当前 ewe 自身二进制的 `dev mcp` 与 `subagent mcp` 子命令（满足上游 R6 Stdio MCP 校验）
+        // 精确放行当前 ewe 自身二进制的 `dev mcp` 与 `orchestrator mcp` 子命令（满足上游 R6 Stdio MCP 校验）
         if let Ok(exe) = std::env::current_exe() {
             let exe_str = exe.to_string_lossy().into_owned();
             cfg.allowed_exec_prefixes.push(vec![
@@ -274,7 +274,7 @@ fn load_embedded_worker_config(
             ]);
             cfg.allowed_exec_prefixes.push(vec![
                 exe_str,
-                "subagent".to_string(),
+                "orchestrator".to_string(),
                 "mcp".to_string(),
             ]);
         }

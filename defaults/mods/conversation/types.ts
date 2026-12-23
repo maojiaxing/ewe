@@ -11,7 +11,8 @@ export type {
   PendingPermission,
   ResolvedModelProvenance,
   SessionMessageMeta,
-  SubagentOrigin,
+  StepLink,
+  SubagentRunSummary,
   SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";

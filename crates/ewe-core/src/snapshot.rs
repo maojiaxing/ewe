@@ -17,6 +17,9 @@ pub mod topics {
     pub const KEYS: &str = "keys";
     pub const FOCUSED: &str = "focused";
     pub const FRAME: &str = "frame";
+    pub const WORKSPACE_MODE: &str = "workspace_mode";
+    pub const WORKSPACE_PANELS: &str = "workspace_panels";
+    pub const WINDOW_CHROME: &str = "window_chrome";
 
     // 核心业务领域主题（后端无关，由任意 Bridge 投影写入）
     pub const PROJECTS: &str = "domain.projects";

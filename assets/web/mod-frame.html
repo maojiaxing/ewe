@@ -92,6 +92,21 @@
       let started = false;
       let mounted = false;
       let startupError = false;
+      let activeGlobalChords = new Set([
+        "mod+n",
+        "mod+k",
+        "mod+b",
+        "mod+,",
+        "mod+\\",
+        "mod+shift+d",
+        "mod+shift+enter",
+        "mod+shift+l",
+        "mod+shift+p",
+        "alt+arrowleft",
+        "alt+arrowright",
+        "alt+left",
+        "alt+right",
+      ]);
 
       function callParentHost(method, data = {}) {
         return new Promise((resolve, reject) => {
@@ -475,17 +490,47 @@
         }
 
         if (m.type === "nsh:host:event") {
+          if (m.name === "v1.keys.changed" && m.payload && typeof m.payload.global === "object") {
+            activeGlobalChords = new Set(
+              Object.keys(m.payload.global).map((k) => String(k).trim().toLowerCase())
+            );
+          }
           dispatchHostEvent(m.name, m.payload);
         }
       });
 
-      // 转发全局快捷键（冒泡阶段：若 NSH 内部组件如 Select/Dialog 已消费 Escape 则不穿透）
+      // 转发全局快捷键（按 v1.keys.changed 动态同步，不再硬编码 5 键）
       function normalizeKeyName(e) {
         const code = e.code || "";
         if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
         if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
-        const map = { Comma: ",", Period: ".", Slash: "/", Escape: "escape" };
-        return map[code] || null;
+        const map = {
+          Comma: ",",
+          Period: ".",
+          Slash: "/",
+          Backslash: "\\",
+          Semicolon: ";",
+          Quote: "'",
+          BracketLeft: "[",
+          BracketRight: "]",
+          Minus: "-",
+          Equal: "=",
+          Backquote: "`",
+          Space: "space",
+          Escape: "escape",
+          Tab: "tab",
+          Enter: "enter",
+          ArrowLeft: "arrowleft",
+          ArrowRight: "arrowright",
+          ArrowUp: "arrowup",
+          ArrowDown: "arrowdown",
+        };
+        if (map[code]) return map[code];
+        const key = (e.key || "").toLowerCase();
+        if (!key || ["meta", "control", "alt", "shift", "process", "dead", "unidentified"].includes(key)) {
+          return null;
+        }
+        return key;
       }
 
       window.addEventListener("keydown", (e) => {
@@ -494,19 +539,25 @@
           parent.postMessage({ type: "nsh:host:keydown", chord: "escape", key: "Escape", code: "Escape" }, "*");
           return;
         }
-        if (e.metaKey || e.ctrlKey) {
-          const key = normalizeKeyName(e);
-          if (key) {
-            const parts = ["mod"];
-            if (e.altKey) parts.push("alt");
-            if (e.shiftKey) parts.push("shift");
-            parts.push(key);
-            const chord = parts.join("+");
-            if (["mod+k", "mod+b", "mod+,", "mod+shift+p", "mod+shift+l"].includes(chord)) {
-              e.preventDefault();
-              parent.postMessage({ type: "nsh:host:keydown", chord, key: e.key, code: e.code }, "*");
-            }
-          }
+        const key = normalizeKeyName(e);
+        if (!key) return;
+        const parts = [];
+        if (e.metaKey || e.ctrlKey) parts.push("mod");
+        if (e.altKey) parts.push("alt");
+        if (e.shiftKey) parts.push("shift");
+        if (parts.length === 0) return;
+        parts.push(key);
+        const chord = parts.join("+");
+        const aliasChord =
+          key === "arrowleft" ? [...parts.slice(0, -1), "left"].join("+") :
+          key === "arrowright" ? [...parts.slice(0, -1), "right"].join("+") :
+          null;
+        const matched = activeGlobalChords.has(chord)
+          ? chord
+          : (aliasChord && activeGlobalChords.has(aliasChord) ? aliasChord : null);
+        if (matched) {
+          e.preventDefault();
+          parent.postMessage({ type: "nsh:host:keydown", chord: matched, key: e.key, code: e.code }, "*");
         }
       });
 

@@ -260,6 +260,10 @@ fn mod_referenced_by_other_layouts(
     fn node_refs(node: &LayoutNode, target: &str) -> bool {
         match node {
             LayoutNode::Block { content, .. } => content.mod_name() == Some(target),
+            LayoutNode::PanelSlot { profiles, .. } => profiles
+                .values()
+                .flat_map(|p| p.panels.iter())
+                .any(|pref| pref.mod_name == target),
             LayoutNode::Row { children, .. }
             | LayoutNode::Column { children, .. }
             | LayoutNode::Stack { children, .. } => children.iter().any(|c| node_refs(c, target)),
@@ -487,7 +491,7 @@ impl Service {
         let workspace = {
             let ctl = self.control.lock().unwrap();
             let grant = ctl.grant(view, token, Instant::now())?;
-            if !grant.preview || grant.block != drafts::SLOT {
+            if !grant.preview || !drafts::is_draft_slot(&grant.block) {
                 return Err("denied");
             }
             grant.workspace.clone().ok_or("denied")?

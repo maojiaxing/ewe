@@ -14,6 +14,7 @@ use ewe_core::{
     model_families::{
         ModelCatalogStore, ModelFamilyModule, ModelFamilyStore, new_settings_file_lock,
     },
+    orchestrator::OrchestratorEndpoint,
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
     task::{TaskCheckpointStore, TaskModule, sync_tasks_snapshot},
@@ -23,10 +24,11 @@ use ewe_core::{
 #[cfg(feature = "bridge-sheepcote")]
 use ewe_core::{
     agent::{
-        SystemNoticeLevel, ensure_session_stream, execute_idle_parent_auto_resume,
+        BackendSessionRoute, SubagentCarrier, SystemNoticeLevel, ensure_session_stream,
+        execute_idle_parent_auto_resume, spawn_subagent_stream_consumer,
         spawn_turn_stream_consumer_with_session_streams,
     },
-    bridge::{AgentTurnState, TerminalStatus},
+    bridge::{AgentTurnState, ResolvedConnectionMode, TerminalStatus},
     terminal::TerminalSession,
 };
 use ewe_shell::{
@@ -39,7 +41,9 @@ use ewe_shell::{
     paths::{EwePaths, seed_config_from_defaults},
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+#[cfg(feature = "bridge-sheepcote")]
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::{
     Arc, Mutex,
@@ -61,6 +65,8 @@ pub struct AppContext {
     pub model_catalog: Arc<Mutex<ModelCatalogStore>>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
+    pub orchestrator: Arc<OrchestratorEndpoint>,
+    orchestrator_listener: Arc<Mutex<Option<std::net::TcpListener>>>,
     pub active_agent_streams: ActiveStreamMap,
     pub session_agent_streams: SessionStreamMap,
     pub connection: Arc<Mutex<ConnectionSnapshot>>,
@@ -348,7 +354,15 @@ impl AppContext {
         let (state_tx, _) = broadcast::channel(64);
         let notify: Arc<dyn Fn() + Send + Sync> = {
             let tx = state_tx.clone();
+            let shell_for_notify = Arc::clone(&shell);
+            let agents_for_notify = Arc::clone(&agents);
+            let bots_for_notify = Arc::clone(&bots);
             Arc::new(move || {
+                ewe_platform::context::sync_workspace_context(
+                    &shell_for_notify,
+                    &agents_for_notify,
+                    &bots_for_notify,
+                );
                 let _ = tx.send(());
             })
         };
@@ -541,12 +555,11 @@ impl AppContext {
                                         .publish(topics::AGENT_PROFILES, val.clone());
                                 }
                                 if cat_changed {
-                                    publish_model_families_and_refresh_subagents(
+                                    publish_model_families_snapshot(
                                         &mf_for_list,
                                         &catalog_for_list,
                                         &bots_for_list,
                                         &trust_for_list,
-                                        &agents_for_list,
                                         &snaps,
                                     );
                                 }
@@ -696,7 +709,19 @@ impl AppContext {
             );
         }
 
-        registry.register_module(&ShellModule::new(Arc::clone(&shell), Arc::clone(&notify)));
+        {
+            let agents_for_history = Arc::clone(&agents);
+            let snaps_for_history = Arc::clone(&snapshots);
+            let shell_mod = ShellModule::new(Arc::clone(&shell), Arc::clone(&notify))
+                .with_conversation_selector(Arc::new(move |cid| {
+                    let mut ag = agents_for_history.lock().unwrap();
+                    if ag.get(cid).is_some() {
+                        ag.select_session_with_scope(Some(cid), None, None, None);
+                        ag.sync_snapshot(&mut snaps_for_history.lock().unwrap());
+                    }
+                }));
+            registry.register_module(&shell_mod);
+        }
         registry.register_module(&ProjectModule::new(
             Arc::clone(&projects),
             Arc::clone(&snapshots),
@@ -713,6 +738,20 @@ impl AppContext {
             bridge.clone(),
             Arc::clone(&notify),
         ));
+        let (orchestrator, orchestrator_listener) = OrchestratorEndpoint::bind_sync(
+            state_dir.clone(),
+            Arc::clone(&agents),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_agent_streams),
+            bridge.clone(),
+            Some(Arc::clone(&model_families)),
+            Some(Arc::clone(&model_catalog)),
+            Some(Arc::clone(&trust)),
+            Arc::clone(&notify),
+        )?;
+        let orchestrator_listener = Arc::new(Mutex::new(Some(orchestrator_listener)));
+
         registry.register_module(
             &AgentModule::new_with_streams(
                 Arc::clone(&agents),
@@ -730,27 +769,11 @@ impl AppContext {
                 Arc::clone(&model_catalog),
                 Arc::clone(&trust),
             )
+            .with_orchestrator(Arc::clone(&orchestrator))
             .with_attachments_root(state_dir.join("attachments")),
         );
         {
-            let mf_cb = Arc::clone(&model_families);
-            let cat_cb = Arc::clone(&model_catalog);
-            let trust_cb = Arc::clone(&trust);
-            let agents_cb = Arc::clone(&agents);
             let notify_cb = Arc::clone(&notify);
-            let on_mf_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-                let cat = cat_cb.lock().unwrap();
-                let t = trust_cb.lock().unwrap();
-                let mut mf = mf_cb.lock().unwrap();
-                agents_cb
-                    .lock()
-                    .unwrap()
-                    .refresh_subagent_family_snapshots(&mut mf, &cat, Some(&t));
-                drop(mf);
-                drop(t);
-                drop(cat);
-                notify_cb();
-            });
             registry.register_module(&ModelFamilyModule::new(
                 Arc::clone(&model_families),
                 Arc::clone(&model_catalog),
@@ -758,7 +781,7 @@ impl AppContext {
                 Arc::clone(&projects),
                 Arc::clone(&trust),
                 Arc::clone(&snapshots),
-                on_mf_changed,
+                notify_cb,
             ));
         }
         {
@@ -775,6 +798,9 @@ impl AppContext {
             Arc::clone(&snapshots),
             Arc::clone(&notify),
         ));
+
+        // 首次启动时同步一次 WorkspaceContextSnapshot 到 ShellEngine
+        ewe_platform::context::sync_workspace_context(&shell, &agents, &bots);
 
         // 升级嵌入式 Worker 前确保无活跃 Turn，防止热更打断运行中的会话
         #[cfg(feature = "bridge-sheepcote")]
@@ -829,6 +855,8 @@ impl AppContext {
             model_catalog,
             terminals,
             agents,
+            orchestrator,
+            orchestrator_listener,
             active_agent_streams,
             session_agent_streams,
             connection,
@@ -851,6 +879,7 @@ impl AppContext {
 
     /// 通知桌面端与所有已连接的 Web 客户端刷新状态
     pub fn notify_state_changed(&self) {
+        ewe_platform::context::sync_workspace_context(&self.shell, &self.agents, &self.bots);
         let _ = self.state_tx.send(());
     }
 
@@ -895,6 +924,11 @@ impl AppContext {
     /// 2. 每次连接受管 Worker 或 Cloud 后同步存量终端、Agent Profile 与运行中 Turn；
     /// 3. 将 `DomainEvent` 实时同步到 `ewe-core` 领域状态与 `LiveSnapshotStore`。
     pub fn spawn_bridge_projector(&self) {
+        if let Some(std_listener) = self.orchestrator_listener.lock().unwrap().take()
+            && let Err(err) = self.orchestrator.spawn_listener(std_listener)
+        {
+            log::error!("[orchestrator] 启动常开编排端点失败: {err}");
+        }
         // 启动 config_dir 配置文件热重载监听（layouts / themes / settings / keys）
         {
             let config_dir = self.config_dir.clone();
@@ -939,12 +973,11 @@ impl AppContext {
                         }
                         if settings_touched {
                             model_families.lock().unwrap().force_reload();
-                            publish_model_families_and_refresh_subagents(
+                            publish_model_families_snapshot(
                                 &model_families,
                                 &model_catalog,
                                 &bots,
                                 &trust,
-                                &agents,
                                 &snapshots,
                             );
                             changed = true;
@@ -962,6 +995,7 @@ impl AppContext {
         if let Some(sc) = &self.sheepcote {
             let terminals = Arc::clone(&self.terminals);
             let agents = Arc::clone(&self.agents);
+            let orchestrator = Arc::clone(&self.orchestrator);
             let tasks = Arc::clone(&self.tasks);
             let active_streams = Arc::clone(&self.active_agent_streams);
             let session_streams = self.session_agent_streams.clone();
@@ -1004,6 +1038,11 @@ impl AppContext {
                         .lock()
                         .unwrap()
                         .publish(topics::CONNECTION, json!(snap));
+                    if snap.connection_mode == Some(ResolvedConnectionMode::ManagedExternal) {
+                        log::info!(
+                            "[orchestrator] 检测到外部自管 Sheepcote Worker：如需编排 Thread/Subagent，请确认 worker.toml 已放行 allowed_session_mcp_names=[\"ewe-orchestrator\"] 与 allowed_exec_prefixes=[\"ewe\", \"orchestrator\", \"mcp\"]"
+                        );
+                    }
 
                     // 2) 拉取独立 Worker 中存活的终端列表（误关重开后自动恢复）
                     if let Ok(term_res) = sc.rpc_call("terminal.list", json!({})).await {
@@ -1053,12 +1092,11 @@ impl AppContext {
                             .lock()
                             .unwrap()
                             .publish(topics::AGENT_PROFILES, prof_res);
-                        publish_model_families_and_refresh_subagents(
+                        publish_model_families_snapshot(
                             &model_families_ready,
                             &model_catalog_ready,
                             &bots_ready,
                             &trust_ready,
-                            &agents,
                             &snapshots,
                         );
                     }
@@ -1087,149 +1125,163 @@ impl AppContext {
                                 continue;
                             };
                             seen_backend_sessions.insert(sid.to_owned());
-                            let (conv_id, active_turn_target, need_session_attach) = {
-                                let manager = agents.lock().unwrap();
-                                let Some(id) = manager.find_by_backend_session_id(sid) else {
+                            let route = agents
+                                .lock()
+                                .unwrap()
+                                .find_route_by_backend_session_id(sid);
+                            match route {
+                                Some(BackendSessionRoute::Subagent {
+                                    conversation_id: parent_cid,
+                                    run_id,
+                                }) => {
+                                    let sub_target = {
+                                        let manager = agents.lock().unwrap();
+                                        manager.get_subagent_run(&parent_cid, &run_id).and_then(|r| {
+                                            let SubagentCarrier::Hosted {
+                                                active_turn_id,
+                                                projected_seq,
+                                                active_channel,
+                                                ..
+                                            } = r.carrier
+                                            else {
+                                                return None;
+                                            };
+                                            if active_channel.is_some() {
+                                                return None;
+                                            }
+                                            let tid = item["active_turn_id"]
+                                                .as_str()
+                                                .map(str::to_string)
+                                                .or(active_turn_id.filter(|_| r.is_active()))?;
+                                            Some((tid, projected_seq))
+                                        })
+                                    };
+                                    if let Some((tid, after_seq)) = sub_target
+                                        && let Ok(stream) = sc
+                                            .open_stream_rpc(
+                                                "agent.turn_attach",
+                                                json!({ "session_id": sid, "turn_id": tid, "after_seq": after_seq }),
+                                            )
+                                            .await
+                                    {
+                                        spawn_subagent_stream_consumer(
+                                            parent_cid,
+                                            run_id,
+                                            sid.to_owned(),
+                                            tid,
+                                            stream,
+                                            bridge_for_session.clone(),
+                                            Arc::clone(&agents),
+                                            Arc::clone(&snapshots),
+                                            Arc::clone(&active_streams),
+                                            Some(Arc::clone(&orchestrator)),
+                                            Arc::clone(&notify),
+                                        );
+                                    }
                                     continue;
-                                };
-                                let Some(conv) = manager.get(&id) else {
-                                    continue;
-                                };
-                                let need_session_attach = !session_streams.is_attached(&id)
-                                    && (manager.has_active_embedded_subagents(&id)
-                                        || item["active_turn_id"].as_str().is_some());
-                                if active_streams.lock().unwrap().contains_key(&id) {
-                                    (id, None, need_session_attach)
-                                } else {
-                                    // 离线期间已完成的回合也尝试取回最后的输出，绝不重新 turn_start。
-                                    let pending = matches!(
-                                        conv.turn_state,
-                                        Some(
-                                            AgentTurnState::Running
-                                                | AgentTurnState::WaitingPermission
-                                        )
-                                    );
-                                    let target = item["active_turn_id"]
-                                        .as_str()
-                                        .or_else(|| conv.active_turn_id.as_deref().filter(|_| pending))
-                                        .map(|tid| {
-                                            let seq = manager.after_seq(&id, tid);
-                                            (tid.to_owned(), seq)
+                                }
+                                Some(BackendSessionRoute::Thread {
+                                    conversation_id: conv_id,
+                                }) => {
+                                    let (active_turn_target, need_session_attach) = {
+                                        let manager = agents.lock().unwrap();
+                                        let Some(conv) = manager.get(&conv_id) else {
+                                            continue;
+                                        };
+                                        let need_session_attach = !session_streams
+                                            .is_attached(&conv_id)
+                                            && (manager.has_active_embedded_subagents(&conv_id)
+                                                || item["active_turn_id"].as_str().is_some());
+                                        if active_streams.lock().unwrap().contains_key(&conv_id) {
+                                            (None, need_session_attach)
+                                        } else {
+                                            let pending = matches!(
+                                                conv.turn_state,
+                                                Some(
+                                                    AgentTurnState::Running
+                                                        | AgentTurnState::WaitingPermission
+                                                )
+                                            );
+                                            let target = item["active_turn_id"]
+                                                .as_str()
+                                                .or_else(|| {
+                                                    conv.active_turn_id.as_deref().filter(|_| pending)
+                                                })
+                                                .map(|tid| {
+                                                    let seq = manager.after_seq(&conv_id, tid);
+                                                    (tid.to_owned(), seq)
+                                                });
+                                            (target, need_session_attach)
+                                        }
+                                    };
+                                    if need_session_attach
+                                        && let Some(ref br) = bridge_for_session
+                                    {
+                                        let cid = conv_id.clone();
+                                        let br_clone = Arc::clone(br);
+                                        let mgr = Arc::clone(&agents);
+                                        let snaps = Arc::clone(&snapshots);
+                                        let sstreams = session_streams.clone();
+                                        let notify_clone = Arc::clone(&notify);
+                                        tokio::spawn(async move {
+                                            let _ = ensure_session_stream(
+                                                cid,
+                                                br_clone,
+                                                mgr,
+                                                snaps,
+                                                sstreams,
+                                                notify_clone,
+                                            )
+                                            .await;
                                         });
-                                    (id, target, need_session_attach)
-                                }
-                            };
-                            if need_session_attach {
-                                if let Some(ref br) = bridge_for_session {
-                                    let cid = conv_id.clone();
-                                    let br_clone = Arc::clone(br);
-                                    let mgr = Arc::clone(&agents);
-                                    let snaps = Arc::clone(&snapshots);
-                                    let sstreams = session_streams.clone();
-                                    let notify_clone = Arc::clone(&notify);
-                                    tokio::spawn(async move {
-                                        let _ = ensure_session_stream(
-                                            cid,
-                                            br_clone,
-                                            mgr,
-                                            snaps,
-                                            sstreams,
-                                            notify_clone,
-                                        )
-                                        .await;
-                                    });
-                                }
-                            }
-                            let Some((tid, after_seq)) = active_turn_target else {
-                                continue;
-                            };
-                            let params =
-                                json!({"session_id": sid, "turn_id": tid, "after_seq": after_seq});
-                            match sc.open_stream_rpc("agent.turn_attach", params).await {
-                                Ok(stream) => spawn_turn_stream_consumer_with_session_streams(
-                                    conv_id,
-                                    tid,
-                                    stream,
-                                    bridge_for_session.clone(),
-                                    Arc::clone(&agents),
-                                    Arc::clone(&snapshots),
-                                    Arc::clone(&active_streams),
-                                    Some(session_streams.clone()),
-                                    Arc::clone(&notify),
-                                ),
-                                Err(err) => {
-                                    log::warn!("[bridge] 无法续接 Turn {tid}: {err}");
-                                    // 对接上游 Sheepcote PR 1：尝试只读查询 `agent.turn_get` 获取权威终态，
-                                    // 区分「离线正常完成但缓冲已淘汰」与「崩溃/中断导致结果未知」。
-                                    let turn_info = sc
-                                        .rpc_call(
-                                            "agent.turn_get",
-                                            json!({"session_id": sid, "turn_id": tid}),
-                                        )
-                                        .await
-                                        .ok();
-                                    let mut manager = agents.lock().unwrap();
-                                    if manager.get(&conv_id).is_some_and(|c| {
-                                        c.active_turn_id.as_deref() == Some(&tid)
-                                            && c.active_channel.is_none()
-                                    }) {
-                                        if let Some(info) = turn_info {
-                                            let interrupted =
-                                                info["interrupted"].as_bool().unwrap_or(false);
-                                            let evicted = info["evicted"].as_bool().unwrap_or(true);
-                                            let parsed_state = info.get("state").and_then(|s| {
-                                                serde_json::from_value::<AgentTurnState>(s.clone())
-                                                    .ok()
-                                            });
-                                            if !interrupted
-                                                && let Some(
-                                                    final_state @ (AgentTurnState::Completed
-                                                    | AgentTurnState::Failed
-                                                    | AgentTurnState::Cancelled),
-                                                ) = parsed_state
-                                            {
-                                                if evicted {
-                                                    manager.mark_history_incomplete(&conv_id, true);
-                                                    manager.push_system_notice(
-                                                        &conv_id,
-                                                        Some(&tid),
-                                                        SystemNoticeLevel::Info,
-                                                        "上次回合已在离线期间结束，但部分尾部流历史已过期，输出可能不完整。",
-                                                    );
-                                                }
-                                                let resolved_state =
-                                                    if final_state == AgentTurnState::Cancelled {
-                                                        manager.resolve_turn_cancelled_state(
-                                                            &conv_id, &tid,
-                                                        )
-                                                    } else {
-                                                        manager.converge_embedded_subagents(
-                                                            &conv_id,
-                                                            &tid,
-                                                            final_state,
-                                                        );
-                                                        final_state
-                                                    };
-                                                manager.set_turn_state(&conv_id, resolved_state);
+                                    }
+                                    let Some((tid, after_seq)) = active_turn_target else {
+                                        continue;
+                                    };
+                                    let params = json!({"session_id": sid, "turn_id": tid, "after_seq": after_seq});
+                                    match sc.open_stream_rpc("agent.turn_attach", params).await {
+                                        Ok(stream) => {
+                                            spawn_turn_stream_consumer_with_session_streams(
+                                                conv_id,
+                                                tid,
+                                                stream,
+                                                bridge_for_session.clone(),
+                                                Arc::clone(&agents),
+                                                Arc::clone(&snapshots),
+                                                Arc::clone(&active_streams),
+                                                Some(session_streams.clone()),
+                                                Some(Arc::clone(&orchestrator)),
+                                                Arc::clone(&notify),
+                                            )
+                                        }
+                                        Err(err) => {
+                                            log::warn!("[bridge] 无法续接 Turn {tid}: {err}");
+                                            let mut manager = agents.lock().unwrap();
+                                            if manager.get(&conv_id).is_some_and(|c| {
+                                                c.active_turn_id.as_deref() == Some(&tid)
+                                                    && c.active_channel.is_none()
+                                            }) {
+                                                manager.converge_all_embedded_subagents(
+                                                    &conv_id,
+                                                    AgentTurnState::Interrupted,
+                                                );
+                                                manager.push_system_notice(
+                                                    &conv_id,
+                                                    Some(&tid),
+                                                    SystemNoticeLevel::Warning,
+                                                    "无法恢复上次回合的输出，已标记为中断。",
+                                                );
+                                                manager.set_turn_state(
+                                                    &conv_id,
+                                                    AgentTurnState::Interrupted,
+                                                );
                                                 manager
                                                     .sync_snapshot(&mut snapshots.lock().unwrap());
-                                                continue;
                                             }
                                         }
-                                        manager.converge_embedded_descendants(
-                                            &conv_id,
-                                            AgentTurnState::Unknown,
-                                        );
-                                        manager.push_system_notice(
-                                            &conv_id,
-                                            Some(&tid),
-                                            SystemNoticeLevel::Warning,
-                                            "无法恢复上次回合的输出，结果待核对。未自动重发请求。",
-                                        );
-                                        manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
-                                        manager.sync_snapshot(&mut snapshots.lock().unwrap());
                                     }
                                 }
+                                None => continue,
                             }
                         }
                         let Some(next) = page["next_cursor"].as_str() else {
@@ -1261,27 +1313,27 @@ impl AppContext {
                             .collect();
                         let mut changed = !orphaned.is_empty();
                         for (conv_id, tid) in orphaned {
-                            manager.converge_embedded_descendants(
+                            manager.converge_all_embedded_subagents(
                                 &conv_id,
-                                AgentTurnState::Unknown,
+                                AgentTurnState::Interrupted,
                             );
                             manager.push_system_notice(
                                 &conv_id,
                                 tid.as_deref(),
                                 SystemNoticeLevel::Warning,
-                                "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合结果未知，请核对实际文件后再继续，未自动重发请求。",
+                                "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合已中断，请核对实际文件后再继续。",
                             );
-                            manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
+                            manager.set_turn_state(&conv_id, AgentTurnState::Interrupted);
                         }
-                        if manager.converge_orphaned_embedded_subagents(&seen_backend_sessions) {
-                            manager.save_to_disk();
+                        if manager.reconcile_orphaned_subagents_after_bridge(&seen_backend_sessions)
+                        {
                             changed = true;
                         }
                         if changed {
                             manager.sync_snapshot(&mut snapshots.lock().unwrap());
                         }
                     }
-                    // 对账完成后，检查所有处于 Idle 待命等待子任务的父会话：若离线期间子任务已全部终态，自动唤醒。
+                    // 对账完成后，检查所有处于 Idle 待命等待 Subagent 的父 Thread：若离线期间全部终态，自动唤醒。
                     let pending_resumes = {
                         let mut manager = agents.lock().unwrap();
                         let awaiting_ids: Vec<String> = manager
@@ -1289,7 +1341,7 @@ impl AppContext {
                             .into_iter()
                             .filter(|c| {
                                 c.turn_state == Some(AgentTurnState::Idle)
-                                    && c.awaiting_children_resume
+                                    && c.awaiting_subagents_resume
                             })
                             .map(|c| c.id)
                             .collect();
@@ -1315,10 +1367,11 @@ impl AppContext {
                         let mgr = Arc::clone(&agents);
                         let snaps = Arc::clone(&snapshots);
                         let streams = Arc::clone(&active_streams);
+                        let orch = Some(Arc::clone(&orchestrator));
                         let on_changed = Arc::clone(&notify);
                         tokio::spawn(async move {
                             execute_idle_parent_auto_resume(
-                                plan, br, mgr, snaps, streams, on_changed,
+                                plan, br, mgr, snaps, streams, orch, on_changed,
                             )
                             .await;
                         });
@@ -1342,6 +1395,7 @@ impl AppContext {
         let bridge_ref = Arc::downgrade(bridge);
         let terminals = Arc::clone(&self.terminals);
         let agents = Arc::clone(&self.agents);
+        let orchestrator = Arc::clone(&self.orchestrator);
         let active_streams = Arc::clone(&self.active_agent_streams);
         let connection = Arc::clone(&self.connection);
         let profiles = Arc::clone(&self.agent_profiles);
@@ -1357,13 +1411,6 @@ impl AppContext {
                 let _ = tx.send(());
             })
         };
-        let catchup_queue = ewe_core::agent::TerminalCatchupQueue::spawn(
-            Arc::clone(bridge),
-            Arc::clone(&agents),
-            Arc::clone(&snapshots),
-            Arc::clone(&active_streams),
-            Arc::clone(&notify),
-        );
 
         tokio::spawn(async move {
             loop {
@@ -1395,7 +1442,6 @@ impl AppContext {
                     }
                     ev @ (DomainEvent::AgentSessionChanged { .. }
                     | DomainEvent::AgentTurnUpdated { .. }) => {
-                        // 重连对账期间暂不消费无 seq 的状态广播，等待 turn_attach(after_seq) 权威补全。
                         if reconciling.load(Ordering::Acquire) {
                             continue;
                         }
@@ -1405,7 +1451,7 @@ impl AppContext {
                             &agents,
                             &snapshots,
                             &active_streams,
-                            Some(&catchup_queue),
+                            Some(&orchestrator),
                             &notify,
                         );
                     }
@@ -1452,12 +1498,11 @@ impl AppContext {
                             .lock()
                             .unwrap()
                             .publish(topics::AGENT_PROFILES, val);
-                        publish_model_families_and_refresh_subagents(
+                        publish_model_families_snapshot(
                             &model_families_ev,
                             &model_catalog_ev,
                             &bots_ev,
                             &trust_ev,
-                            &agents,
                             &snapshots,
                         );
                         let _ = state_tx.send(());
@@ -1475,12 +1520,11 @@ impl AppContext {
     }
 }
 
-fn publish_model_families_and_refresh_subagents(
+fn publish_model_families_snapshot(
     model_families: &Mutex<ModelFamilyStore>,
     model_catalog: &Mutex<ModelCatalogStore>,
     bots: &Mutex<BotStore>,
     trust: &Mutex<ProjectTrustStore>,
-    agents: &Mutex<AgentManager>,
     snapshots: &Mutex<LiveSnapshotStore>,
 ) {
     let cat = model_catalog.lock().unwrap();
@@ -1493,10 +1537,6 @@ fn publish_model_families_and_refresh_subagents(
         "devDefaults": mf.is_dev_defaults(),
         "settingsPath": mf.user_settings_path().display().to_string(),
     });
-    agents
-        .lock()
-        .unwrap()
-        .refresh_subagent_family_snapshots(&mut mf, &cat, Some(&t));
     drop(mf);
     drop(t);
     drop(b);

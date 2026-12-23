@@ -8,47 +8,197 @@
       "default": false,
       "set": {
         "navigator": {
-          "size": { "px": 200 }
+          "size": {
+            "px": 220
+          }
         }
       }
     }
   },
   "root": {
     "type": "row",
-    "id": "root-row",
+    "id": "app-root",
+    "flex": 1,
+    "resizable": true,
     "background": "background",
     "children": [
       {
         "type": "block",
         "id": "navigator",
-        "size": { "px": 250 },
+        "size": {
+          "px": 264
+        },
         "hidden": false,
         "background": "chrome",
         "content": {
           "mod": "navigator",
-          "props": {}
+          "props": {
+            "primaryStackId": "workspace-primary",
+            "sideSlotId": "workspace-side"
+          }
         }
       },
       {
-        "type": "block",
-        "id": "conversation",
+        "type": "row",
+        "id": "workspace",
         "flex": 1,
+        "resizable": true,
         "background": "background",
-        "content": {
-          "mod": "conversation",
-          "props": {}
-        }
-      },
-      {
-        "type": "block",
-        "id": "toolbox",
-        "size": { "px": 280 },
-        "hidden": true,
-        "background": "chrome",
-        "content": {
-          "mod": "toolbox",
-          "props": {}
-        }
+        "children": [
+          {
+            "type": "stack",
+            "id": "workspace-primary",
+            "flex": 1,
+            "background": "background",
+            "active": "pane-chat",
+            "children": [
+              {
+                "type": "block",
+                "id": "pane-chat",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "mod": "conversation",
+                  "props": {
+                    "sideSlotId": "workspace-side"
+                  }
+                }
+              },
+              {
+                "type": "block",
+                "id": "pane-review",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "mod": "review",
+                  "props": {
+                    "primaryStackId": "workspace-primary",
+                    "sideSlotId": "workspace-side"
+                  }
+                }
+              },
+              {
+                "type": "block",
+                "id": "pane-tasks",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "mod": "tasks",
+                  "props": {
+                    "embedded": false,
+                    "primaryStackId": "workspace-primary"
+                  }
+                }
+              },
+              {
+                "type": "block",
+                "id": "pane-system",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "mod": "frame/devtools",
+                  "props": {
+                    "embedded": false,
+                    "surface": true,
+                    "primaryStackId": "workspace-primary"
+                  }
+                }
+              }
+            ]
+          },
+          {
+            "type": "block",
+            "id": "pane-details",
+            "size": {
+              "px": 260
+            },
+            "hidden": true,
+            "background": "background",
+            "content": {
+              "mod": "details",
+              "props": {
+                "sideSlotId": "workspace-side"
+              }
+            }
+          },
+          {
+            "type": "panel_slot",
+            "id": "workspace-side",
+            "slot": "workspace-side",
+            "expandTarget": "workspace",
+            "size": {
+              "px": 400
+            },
+            "hidden": true,
+            "background": "background",
+            "profiles": {
+              "default": {
+                "defaultOpen": false,
+                "panels": [
+                  {
+                    "mod": "subagent-pane",
+                    "when": "hasSubagents"
+                  },
+                  {
+                    "mod": "toolbox"
+                  }
+                ]
+              },
+              "ewe": {
+                "defaultOpen": true,
+                "defaultPanel": "activity",
+                "panels": [
+                  {
+                    "mod": "activity"
+                  },
+                  {
+                    "mod": "memory",
+                    "props": {
+                      "scope": "ewe"
+                    }
+                  },
+                  {
+                    "mod": "toolbox"
+                  }
+                ]
+              },
+              "coordinator": {
+                "defaultOpen": false,
+                "defaultPanel": "subagent-pane",
+                "panels": [
+                  {
+                    "mod": "subagent-pane"
+                  },
+                  {
+                    "mod": "memory"
+                  },
+                  {
+                    "mod": "toolbox"
+                  }
+                ]
+              },
+              "project": {
+                "defaultOpen": false,
+                "defaultPanel": "subagent-pane",
+                "panels": [
+                  {
+                    "mod": "subagent-pane",
+                    "when": "hasSubagents"
+                  },
+                  {
+                    "mod": "memory",
+                    "props": {
+                      "scope": "project"
+                    }
+                  },
+                  {
+                    "mod": "toolbox"
+                  }
+                ]
+              }
+            }
+          }
+        ]
       }
     ]
   }

@@ -1,0 +1,2001 @@
+//! 宿主常开编排端点（`OrchestratorEndpoint`）：
+//! - 绑定本机随机空闲端口 `127.0.0.1:0`（独立于 DevTools 开关，随 `AgentManager` 生命周期常开）；
+//! - 协议：HTTP/1.1 `POST /rpc` + `Authorization: Bearer <256-bit token>` + `Transfer-Encoding: chunked` NDJSON 心跳流（每 10s 一帧）；
+//! - 句柄文件：`state_dir/orchestrator/<conversation_id>.json`（Unix 0600 / dir 0700），每轮 `turn_start` 前原子覆写，回合结束立即吊销并清空；
+//! - 统一在 ewe 宿主侧裁定权限上限（`child_max_access`）、`@ewe` 白名单 `bot_tag` 硬校验、兄弟 git worktree `cwd` 校验、模型家族路由与并发上限（6），
+//!   再调用 Sheepcote 通用 RPC（`parent_session_id` / `cascade_cancel`），绝不向 Sheepcote 透传任何 ewe 产品语义。
+
+use crate::{
+    agent::{
+        ActiveStreamMap, AgentManager, Conversation, MAX_ORCHESTRATION_DEPTH, SessionScope,
+        StepLink, SubagentCarrier, THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ThreadOrigin,
+        next_session_id, next_update_seq, spawn_subagent_stream_consumer,
+        spawn_turn_stream_consumer_with_session_streams,
+    },
+    bot::{BotStore, bot_can_spawn_subagents},
+    bridge::{AgentTurnState, Bridge, BridgeStreamOutgoing, TurnControlDecision},
+    model_families::{ModelCatalogStore, ModelFamilyStore, ResolvedModelProvenance},
+    snapshot::LiveSnapshotStore,
+    trust::ProjectTrustStore,
+};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::net::SocketAddr;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+
+pub const MAX_ACTIVE_HOSTED_SUBAGENTS_PER_THREAD: usize = 6;
+pub const SUBAGENT_PERMISSION_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS: u64 = 300_000;
+pub const MAX_SUBAGENT_WAIT_TIMEOUT_MS: u64 = 600_000;
+const HEARTBEAT_INTERVAL_SECS: u64 = 10;
+
+/// 写入 `state_dir/orchestrator/<conversation_id>.json` 的短期会话句柄（Unix 0600）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OrchestratorHandleFile {
+    pub endpoint: String,
+    pub conversation_id: String,
+    pub turn_id: String,
+    pub token: String,
+}
+
+/// 每次 `turn_start` 签发的 Bearer Token 绑定上下文。
+#[derive(Debug, Clone)]
+pub struct TurnTokenSpec {
+    pub parent_conversation_id: String,
+    pub turn_id: String,
+    pub caller_depth: u8,
+    pub caller_bot_tag: Option<String>,
+    pub caller_read_only: bool,
+    pub allow_thread_tools: bool,
+    pub allow_subagent_tools: bool,
+    /// depth-0 硬只读协调者（`@ewe`）调用 `thread_spawn` 必须指定白名单 `bot_tag`，禁止省略。
+    pub require_allowlisted_bot_tag_for_thread_spawn: bool,
+    pub child_max_access: String,
+    pub allowed_bots: Vec<String>,
+    pub default_profile_id: Option<String>,
+    pub default_cwd: Option<String>,
+    pub default_machine_id: Option<String>,
+    pub dev_mcp_spec: Option<Value>,
+    pub dev_prompt_section: Option<String>,
+}
+
+/// Subagent 同步等待器的唤醒事件。
+#[derive(Debug, Clone)]
+pub enum SubagentWaitEvent {
+    Running,
+    Terminal {
+        state: AgentTurnState,
+        summary: Option<String>,
+        error: Option<String>,
+    },
+    Promoted {
+        promoted_thread_id: String,
+    },
+}
+
+/// 构造 `ewe-orchestrator` MCP Server 描述（与 Sheepcote `McpServerSpec::Stdio` 兼容）。
+pub fn orchestrator_mcp_server_spec(handle_path: &Path) -> Option<Value> {
+    let exe = std::env::current_exe().ok()?;
+    Some(json!({
+        "transport": "stdio",
+        "name": "ewe-orchestrator",
+        "command": exe.to_string_lossy(),
+        "args": ["orchestrator", "mcp"],
+        "env": {
+            "EWE_ORCHESTRATOR_HANDLE": handle_path.to_string_lossy(),
+        }
+    }))
+}
+
+pub fn orchestrator_handle_path(state_dir: &Path, conversation_id: &str) -> PathBuf {
+    let safe: String = conversation_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let name = if safe.is_empty() {
+        "session".to_string()
+    } else {
+        safe
+    };
+    state_dir
+        .join("orchestrator")
+        .join(format!("{name}.json"))
+}
+
+struct IssuedToken {
+    token: String,
+    spec: TurnTokenSpec,
+}
+
+/// 宿主常开编排端点（与 `AgentManager` 同生命周期）。
+pub struct OrchestratorEndpoint {
+    addr: SocketAddr,
+    state_dir: PathBuf,
+    /// `conversation_id -> IssuedToken`（同一 Thread 仅允许最新一轮 Turn Token 生效）
+    tokens_by_conv: Mutex<HashMap<String, IssuedToken>>,
+    /// `run_id -> watch::Sender<SubagentWaitEvent>`
+    waiters: Mutex<HashMap<String, watch::Sender<SubagentWaitEvent>>>,
+    manager: Arc<Mutex<AgentManager>>,
+    bots: Arc<Mutex<BotStore>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    bridge: Mutex<Option<Arc<dyn Bridge>>>,
+    model_families: Option<Arc<Mutex<ModelFamilyStore>>>,
+    model_catalog: Option<Arc<Mutex<ModelCatalogStore>>>,
+    trust: Option<Arc<Mutex<ProjectTrustStore>>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl OrchestratorEndpoint {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        state_dir: PathBuf,
+        manager: Arc<Mutex<AgentManager>>,
+        bots: Arc<Mutex<BotStore>>,
+        snapshots: Arc<Mutex<LiveSnapshotStore>>,
+        active_streams: ActiveStreamMap,
+        bridge: Option<Arc<dyn Bridge>>,
+        model_families: Option<Arc<Mutex<ModelFamilyStore>>>,
+        model_catalog: Option<Arc<Mutex<ModelCatalogStore>>>,
+        trust: Option<Arc<Mutex<ProjectTrustStore>>>,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<Arc<Self>> {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("绑定本机 Orchestrator Endpoint 端口失败")?;
+        let addr = listener.local_addr()?;
+        let endpoint = Arc::new(Self {
+            addr,
+            state_dir,
+            tokens_by_conv: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(HashMap::new()),
+            manager,
+            bots,
+            snapshots,
+            active_streams,
+            bridge: Mutex::new(bridge),
+            model_families,
+            model_catalog,
+            trust,
+            on_changed,
+        });
+
+        let server = Arc::clone(&endpoint);
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let srv = Arc::clone(&server);
+                tokio::spawn(async move {
+                    if let Err(err) = srv.handle_connection(stream).await {
+                        log::debug!("[orchestrator] 连接处理结束: {err}");
+                    }
+                });
+            }
+        });
+
+        log::info!("[orchestrator] 常开编排端点已就绪: http://{}", addr);
+        Ok(endpoint)
+    }
+
+    /// 同步预绑定随机空闲端口（供同步 `AppContext::init` 构造，随后在 Tokio 运行时内调用 `spawn_listener` 启动监听）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_sync(
+        state_dir: PathBuf,
+        manager: Arc<Mutex<AgentManager>>,
+        bots: Arc<Mutex<BotStore>>,
+        snapshots: Arc<Mutex<LiveSnapshotStore>>,
+        active_streams: ActiveStreamMap,
+        bridge: Option<Arc<dyn Bridge>>,
+        model_families: Option<Arc<Mutex<ModelFamilyStore>>>,
+        model_catalog: Option<Arc<Mutex<ModelCatalogStore>>>,
+        trust: Option<Arc<Mutex<ProjectTrustStore>>>,
+        on_changed: Arc<dyn Fn() + Send + Sync>,
+    ) -> Result<(Arc<Self>, std::net::TcpListener)> {
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .context("绑定本机 Orchestrator Endpoint 端口失败")?;
+        std_listener.set_nonblocking(true)?;
+        let addr = std_listener.local_addr()?;
+        let endpoint = Arc::new(Self {
+            addr,
+            state_dir,
+            tokens_by_conv: Mutex::new(HashMap::new()),
+            waiters: Mutex::new(HashMap::new()),
+            manager,
+            bots,
+            snapshots,
+            active_streams,
+            bridge: Mutex::new(bridge),
+            model_families,
+            model_catalog,
+            trust,
+            on_changed,
+        });
+        Ok((endpoint, std_listener))
+    }
+
+    /// 在 Tokio 运行时中启动已预绑定的监听循环。
+    pub fn spawn_listener(self: &Arc<Self>, std_listener: std::net::TcpListener) -> Result<()> {
+        let listener = TcpListener::from_std(std_listener)?;
+        let server = Arc::clone(self);
+        let addr = self.addr;
+        tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    break;
+                };
+                let srv = Arc::clone(&server);
+                tokio::spawn(async move {
+                    if let Err(err) = srv.handle_connection(stream).await {
+                        log::debug!("[orchestrator] 连接处理结束: {err}");
+                    }
+                });
+            }
+        });
+        log::info!("[orchestrator] 常开编排端点已就绪: http://{}", addr);
+        Ok(())
+    }
+
+    pub fn addr(&self) -> SocketAddr {
+        self.addr
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        format!("http://{}/rpc", self.addr)
+    }
+
+    pub fn set_bridge(&self, bridge: Option<Arc<dyn Bridge>>) {
+        *self.bridge.lock().unwrap() = bridge;
+    }
+
+    fn current_bridge(&self) -> Option<Arc<dyn Bridge>> {
+        self.bridge.lock().unwrap().clone()
+    }
+
+    /// 签发新一轮 Turn Token 并原子覆写 `state_dir/orchestrator/<conversation_id>.json`。
+    pub fn issue_turn_token(&self, spec: TurnTokenSpec) -> Result<PathBuf> {
+        let token = generate_bearer_token()?;
+        let conv_id = spec.parent_conversation_id.clone();
+        let turn_id = spec.turn_id.clone();
+        let path = orchestrator_handle_path(&self.state_dir, &conv_id);
+        let handle = OrchestratorHandleFile {
+            endpoint: self.endpoint_url(),
+            conversation_id: conv_id.clone(),
+            turn_id,
+            token: token.clone(),
+        };
+        write_private_json(&path, &handle)?;
+        self.tokens_by_conv
+            .lock()
+            .unwrap()
+            .insert(conv_id, IssuedToken { token, spec });
+        Ok(path)
+    }
+
+    /// 拿到后端真实 `turn_id` 后同步更新已签发 Token 的 `turn_id` 并覆写句柄文件。
+    pub fn update_token_turn_id(&self, conversation_id: &str, turn_id: &str) -> Result<()> {
+        let mut guard = self.tokens_by_conv.lock().unwrap();
+        let Some(entry) = guard.get_mut(conversation_id) else {
+            return Ok(());
+        };
+        entry.spec.turn_id = turn_id.to_string();
+        let path = orchestrator_handle_path(&self.state_dir, conversation_id);
+        let handle = OrchestratorHandleFile {
+            endpoint: self.endpoint_url(),
+            conversation_id: conversation_id.to_string(),
+            turn_id: turn_id.to_string(),
+            token: entry.token.clone(),
+        };
+        drop(guard);
+        write_private_json(&path, &handle)
+    }
+
+    /// 自动唤醒父 Thread 前基于历史策略签发新 Token（若该 Thread 曾有签发记录则复用并刷新 turn_id）。
+    pub fn refresh_turn_token_for_resume(
+        &self,
+        conversation_id: &str,
+        turn_id: &str,
+    ) -> Result<Option<PathBuf>> {
+        let existing_spec = self
+            .tokens_by_conv
+            .lock()
+            .unwrap()
+            .get(conversation_id)
+            .map(|t| t.spec.clone());
+        let Some(mut spec) = existing_spec else {
+            return Ok(None);
+        };
+        spec.turn_id = turn_id.to_string();
+        self.issue_turn_token(spec).map(Some)
+    }
+
+    /// 回合结束、取消或删除时立即吊销 Token 并删除句柄文件。
+    pub fn revoke_turn_token(&self, conversation_id: &str, expected_turn_id: Option<&str>) {
+        let mut guard = self.tokens_by_conv.lock().unwrap();
+        let should_remove = match (guard.get(conversation_id), expected_turn_id) {
+            (Some(entry), Some(tid)) => entry.spec.turn_id == tid,
+            (Some(_), None) => true,
+            (None, _) => false,
+        };
+        if should_remove {
+            guard.remove(conversation_id);
+            let path = orchestrator_handle_path(&self.state_dir, conversation_id);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    pub fn notify_subagent_waiter(&self, run_id: &str, event: SubagentWaitEvent) {
+        if let Some(tx) = self.waiters.lock().unwrap().get(run_id) {
+            let _ = tx.send(event);
+        }
+    }
+
+    fn subscribe_waiter(&self, run_id: &str) -> watch::Receiver<SubagentWaitEvent> {
+        let mut map = self.waiters.lock().unwrap();
+        if let Some(tx) = map.get(run_id) {
+            return tx.subscribe();
+        }
+        let (tx, rx) = watch::channel(SubagentWaitEvent::Running);
+        map.insert(run_id.to_string(), tx);
+        rx
+    }
+
+    fn authenticate(&self, bearer: &str) -> Option<TurnTokenSpec> {
+        let guard = self.tokens_by_conv.lock().unwrap();
+        guard
+            .values()
+            .find(|entry| ct_eq(&entry.token, bearer))
+            .map(|entry| entry.spec.clone())
+    }
+
+    async fn handle_connection(self: Arc<Self>, stream: TcpStream) -> Result<()> {
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        // 1. 解析 HTTP/1.1 请求行
+        let mut req_line = String::new();
+        if reader.read_line(&mut req_line).await? == 0 {
+            return Ok(());
+        }
+        let parts: Vec<&str> = req_line.split_whitespace().collect();
+        if parts.len() < 2 || parts[0] != "POST" || parts[1] != "/rpc" {
+            write_http_json(&mut write_half, 404, &json!({ "ok": false, "error": "not_found" }))
+                .await?;
+            return Ok(());
+        }
+
+        // 2. 解析 Headers
+        let mut content_length: usize = 0;
+        let mut auth_bearer: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).await?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "content-length" {
+                    content_length = val.parse().unwrap_or(0);
+                } else if key == "authorization"
+                    && let Some(tok) = val.strip_prefix("Bearer ").map(str::trim)
+                {
+                    auth_bearer = Some(tok.to_string());
+                }
+            }
+        }
+
+        let Some(token) = auth_bearer else {
+            write_http_json(
+                &mut write_half,
+                401,
+                &json!({ "ok": false, "error": "missing bearer token" }),
+            )
+            .await?;
+            return Ok(());
+        };
+        let Some(spec) = self.authenticate(&token) else {
+            write_http_json(
+                &mut write_half,
+                401,
+                &json!({ "ok": false, "error": "invalid or revoked turn token" }),
+            )
+            .await?;
+            return Ok(());
+        };
+
+        if content_length == 0 || content_length > 2 * 1024 * 1024 {
+            write_http_json(
+                &mut write_half,
+                400,
+                &json!({ "ok": false, "error": "invalid content-length" }),
+            )
+            .await?;
+            return Ok(());
+        }
+        let mut body = vec![0u8; content_length];
+        reader.read_exact(&mut body).await?;
+        let req_val: Value = match serde_json::from_slice(&body) {
+            Ok(v) => v,
+            Err(err) => {
+                write_http_json(
+                    &mut write_half,
+                    400,
+                    &json!({ "ok": false, "error": format!("invalid json: {err}") }),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
+        // 3. 发送 HTTP/1.1 Chunked 响应头，支持长等待期间 10s 分块心跳流
+        write_half
+            .write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            )
+            .await?;
+        write_half.flush().await?;
+
+        let method = req_val["method"].as_str().unwrap_or("");
+        let params = req_val.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let (hb_tx, mut hb_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+        let srv = Arc::clone(&self);
+        let method_owned = method.to_string();
+        let rpc_task = tokio::spawn(async move {
+            srv.dispatch_rpc(&spec, &method_owned, params, hb_tx).await
+        });
+
+        let mut rpc_pin = Box::pin(rpc_task);
+        let final_frame = loop {
+            tokio::select! {
+                Some(progress) = hb_rx.recv() => {
+                    write_chunk_json(&mut write_half, &progress).await?;
+                }
+                res = &mut rpc_pin => {
+                    while let Ok(progress) = hb_rx.try_recv() {
+                        write_chunk_json(&mut write_half, &progress).await?;
+                    }
+                    break match res {
+                        Ok(Ok(data)) => json!({ "type": "result", "ok": true, "data": data }),
+                        Ok(Err((kind, msg))) => json!({ "type": "result", "ok": false, "error": { "kind": kind, "message": msg } }),
+                        Err(err) => json!({ "type": "result", "ok": false, "error": { "kind": "internal", "message": err.to_string() } }),
+                    };
+                }
+            }
+        };
+
+        write_chunk_json(&mut write_half, &final_frame).await?;
+        write_half.write_all(b"0\r\n\r\n").await?;
+        write_half.flush().await?;
+        Ok(())
+    }
+
+    async fn dispatch_rpc(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        method: &str,
+        params: Value,
+        hb_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        match method {
+            "tools/list" => Ok(build_tools_list(spec)),
+            "thread_spawn" => self.handle_thread_spawn(spec, params).await,
+            "thread_message" => self.handle_thread_message(spec, params).await,
+            "thread_cancel" => self.handle_thread_cancel(spec, params).await,
+            "thread_status" => self.handle_thread_status(spec, params),
+            "subagent_run" => self.handle_subagent_run(spec, params, hb_tx).await,
+            "subagent_wait" => self.handle_subagent_wait(spec, params, hb_tx).await,
+            "subagent_message" => self.handle_subagent_message(spec, params).await,
+            "subagent_cancel" => self.handle_subagent_cancel(spec, params).await,
+            other => Err(("unsupported_tool", format!("未知编排工具: {other}"))),
+        }
+    }
+
+    async fn handle_thread_spawn(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        if !spec.allow_thread_tools || spec.caller_depth >= MAX_ORCHESTRATION_DEPTH {
+            return Err(("access_denied", "当前会话无权派发子 Thread".into()));
+        }
+        let prompt = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少非空 prompt".into()))?
+            .to_string();
+        let title = params["title"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少非空 title".into()))?
+            .to_string();
+        let raw_bot_tag = params
+            .get("bot_tag")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('@').to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        // 强制收紧 @ewe 边界：depth-0 硬只读协调者调用 thread_spawn 必须指定白名单 bot_tag，禁止省略创建可写 Thread
+        if spec.require_allowlisted_bot_tag_for_thread_spawn {
+            let Some(ref tag) = raw_bot_tag else {
+                return Err((
+                    "bot_tag_required",
+                    "只读总控（@ewe）调用 thread_spawn 必须指定白名单 bot_tag（如 \"coordinator\"）"
+                        .into(),
+                ));
+            };
+            if !spec.allowed_bots.iter().any(|b| b == tag) {
+                return Err((
+                    "bot_not_allowed",
+                    format!("bot_tag `{tag}` 不在宿主允许的白名单中"),
+                ));
+            }
+        }
+
+        let resolved_bot = raw_bot_tag
+            .as_deref()
+            .and_then(|t| self.bots.lock().unwrap().resolve_tag(t));
+        if raw_bot_tag.is_some() && resolved_bot.is_none() {
+            return Err((
+                "bot_not_found",
+                format!("未找到 Bot `@{}`", raw_bot_tag.as_deref().unwrap_or("")),
+            ));
+        }
+
+        let child_depth = spec.caller_depth.saturating_add(1);
+        let child_cwd = validate_child_cwd(
+            spec.default_cwd.as_deref(),
+            params.get("cwd").and_then(Value::as_str),
+        )
+        .map_err(|e| ("invalid_cwd", e.to_string()))?;
+
+        let (disallowed, turn_access, session_access, bot_allows_spawn) =
+            compute_bot_access_for_child(resolved_bot.as_ref(), child_depth, &spec.child_max_access);
+
+        let (profile_id, resolved_model, resolved_effort, provenance) = self.resolve_model_routing(
+            spec,
+            resolved_bot.as_ref(),
+            params.get("model_family").and_then(Value::as_str),
+            params.get("model").and_then(Value::as_str),
+            params.get("effort").and_then(Value::as_str),
+            child_cwd.as_deref(),
+        );
+        let profile_id = profile_id
+            .or_else(|| spec.default_profile_id.clone())
+            .ok_or(("no_profile", "未解析到可用 Agent profile".into()))?;
+
+        let br = self
+            .current_bridge()
+            .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
+
+        let new_thread_id = next_session_id();
+        let tool_call_id = params
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        // 若子 Thread 自身允许继续编排（如 @coordinator, child_depth=1），为其签发独立 Orchestrator 句柄
+        let child_orch_handle = if child_depth < MAX_ORCHESTRATION_DEPTH && bot_allows_spawn {
+            self.issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: new_thread_id.clone(),
+                turn_id: "pending".to_string(),
+                caller_depth: child_depth,
+                caller_bot_tag: resolved_bot.as_ref().map(|b| b.tag.clone()),
+                caller_read_only: turn_access == "read_only",
+                allow_thread_tools: true,
+                allow_subagent_tools: true,
+                require_allowlisted_bot_tag_for_thread_spawn: false,
+                child_max_access: spec.child_max_access.clone(),
+                allowed_bots: spec.allowed_bots.clone(),
+                default_profile_id: Some(profile_id.clone()),
+                default_cwd: child_cwd.clone(),
+                default_machine_id: spec.default_machine_id.clone(),
+                dev_mcp_spec: spec.dev_mcp_spec.clone(),
+                dev_prompt_section: spec.dev_prompt_section.clone(),
+            })
+            .ok()
+        } else {
+            None
+        };
+
+        // 调用 Sheepcote 通用 session_open（不传 parent_session_id：一等独立 Thread！）
+        let mut open_params = json!({
+            "profile_id": profile_id,
+            "access": session_access,
+        });
+        if let Some(ref m) = spec.default_machine_id {
+            open_params["machine"] = json!(m);
+        }
+        if let Some(ref cwd) = child_cwd {
+            open_params["cwd"] = json!(cwd);
+        }
+        if let Some(ref m) = resolved_model {
+            open_params["model"] = json!(m);
+        }
+        let mut mcp_specs = Vec::new();
+        if let Some(ref dev_spec) = spec.dev_mcp_spec {
+            mcp_specs.push(dev_spec.clone());
+        }
+        if let Some(ref hpath) = child_orch_handle
+            && let Some(mspec) = orchestrator_mcp_server_spec(hpath)
+        {
+            mcp_specs.push(mspec);
+        }
+        if !mcp_specs.is_empty() {
+            open_params["mcp_servers"] = json!(mcp_specs);
+        }
+
+        let sess_val = br
+            .rpc("agent.session_open", open_params)
+            .await
+            .map_err(|e| ("session_open_failed", e.to_string()))?;
+        let backend_sid = sess_val["session_id"]
+            .as_str()
+            .ok_or(("session_open_failed", "响应缺少 session_id".into()))?
+            .to_string();
+
+        // 在 ewe 本地登记独立 Thread 并建立 BackendSessionRoute
+        {
+            let mut guard = self.manager.lock().unwrap();
+            let parent_scope = guard
+                .get(&spec.parent_conversation_id)
+                .map(|c| c.scope)
+                .unwrap_or(SessionScope::Studio);
+            let parent_project_id = guard
+                .get(&spec.parent_conversation_id)
+                .and_then(|c| c.project_id);
+            let parent_dev_ctx = guard
+                .dev_session_context(&spec.parent_conversation_id)
+                .cloned();
+            let thread_type = resolved_bot
+                .as_ref()
+                .map(|b| {
+                    b.thread_type
+                        .clone()
+                        .unwrap_or_else(|| b.tag.to_ascii_lowercase())
+                })
+                .unwrap_or_else(|| {
+                    if parent_project_id.is_some() || child_cwd.is_some() {
+                        THREAD_TYPE_PROJECT.to_string()
+                    } else {
+                        THREAD_TYPE_CHAT.to_string()
+                    }
+                });
+            let mut conv = Conversation::new(&new_thread_id);
+            conv.scope = parent_scope;
+            conv.thread_type = thread_type;
+            conv.origin = ThreadOrigin::Spawned {
+                parent_thread_id: spec.parent_conversation_id.clone(),
+                parent_tool_call_id: tool_call_id.clone(),
+            };
+            conv.title = title;
+            conv.updated_at = next_update_seq();
+            conv.project_id = parent_project_id;
+            conv.active_bot_tag = resolved_bot.as_ref().map(|b| b.tag.clone());
+            conv.model = resolved_model.clone();
+            conv.effort = resolved_effort.clone();
+            conv.last_model_provenance = provenance;
+            conv.orchestration_depth = child_depth;
+            conv.turn_state = Some(AgentTurnState::Running);
+            guard.conversations.insert(new_thread_id.clone(), conv);
+            guard.set_backend_binding(
+                &new_thread_id,
+                backend_sid.clone(),
+                spec.default_machine_id.clone(),
+                Some(profile_id.clone()),
+                child_cwd.clone(),
+            );
+            guard.set_session_access(&new_thread_id, session_access);
+            guard.set_disallowed_tools(&new_thread_id, disallowed);
+            guard.set_session_orchestrator_mcp(&new_thread_id, child_orch_handle.clone());
+            if let Some(dctx) = parent_dev_ctx {
+                guard.set_dev_session_context(&new_thread_id, dctx);
+            }
+            let _ = guard.record_user_turn(
+                &new_thread_id,
+                None,
+                resolved_bot.as_ref().map(|b| b.tag.clone()),
+                prompt.clone(),
+            );
+            if let Some(ref tc) = tool_call_id {
+                guard.link_tool_step(
+                    &spec.parent_conversation_id,
+                    &spec.turn_id,
+                    tc,
+                    StepLink::Thread {
+                        thread_id: new_thread_id.clone(),
+                    },
+                );
+            }
+            guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+        }
+        (self.on_changed)();
+
+        // 装配子 Thread 提示词并发起 turn_start
+        let mut sections = Vec::new();
+        if let Some(ref b) = resolved_bot
+            && !b.system_prompt.trim().is_empty()
+        {
+            sections.push(format!("[Bot: @{}]\n{}", b.tag, b.system_prompt.trim()));
+        }
+        if let Some(ref dev_sec) = spec.dev_prompt_section {
+            sections.push(dev_sec.clone());
+        }
+        sections.push(prompt);
+        let mut start_params = json!({
+            "session_id": backend_sid,
+            "text": sections.join("\n\n"),
+            "access": turn_access,
+            "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
+        });
+        if let Some(ref m) = resolved_model {
+            start_params["model"] = json!(m);
+        }
+        if let Some(ref e) = resolved_effort {
+            start_params["effort"] = json!(e);
+        }
+
+        let start_val = br
+            .rpc("agent.turn_start", start_params)
+            .await
+            .map_err(|e| ("turn_start_failed", e.to_string()))?;
+        let turn_id = start_val["turn_id"]
+            .as_str()
+            .unwrap_or("turn-spawned")
+            .to_string();
+        if child_orch_handle.is_some() {
+            let _ = self.update_token_turn_id(&new_thread_id, &turn_id);
+        }
+        if let Ok(stream) = br
+            .open_stream(
+                "agent.turn_attach",
+                json!({ "session_id": backend_sid, "turn_id": turn_id }),
+            )
+            .await
+        {
+            spawn_turn_stream_consumer_with_session_streams(
+                new_thread_id.clone(),
+                turn_id.clone(),
+                stream,
+                Some(Arc::clone(&br)),
+                Arc::clone(&self.manager),
+                Arc::clone(&self.snapshots),
+                Arc::clone(&self.active_streams),
+                None,
+                Some(Arc::clone(&self)),
+                Arc::clone(&self.on_changed),
+            );
+        }
+
+        Ok(json!({
+            "thread_id": new_thread_id,
+            "turn_id": turn_id,
+            "state": "running",
+        }))
+    }
+
+    async fn handle_thread_message(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        if !spec.allow_thread_tools {
+            return Err(("access_denied", "当前会话无权操作子 Thread".into()));
+        }
+        let thread_id = params["thread_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 thread_id".into()))?;
+        let prompt = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少 prompt".into()))?;
+        let steer = params["steer"].as_bool().unwrap_or(false);
+
+        let (backend_sid, turn_access) = {
+            let guard = self.manager.lock().unwrap();
+            let conv = guard
+                .get(thread_id)
+                .ok_or(("not_found", format!("Thread `{thread_id}` 不存在")))?;
+            let owned = matches!(
+                &conv.origin,
+                ThreadOrigin::Spawned { parent_thread_id, .. }
+                    if parent_thread_id == &spec.parent_conversation_id
+            );
+            if !owned {
+                return Err(("access_denied", "无权向非本会话派发的 Thread 发送消息".into()));
+            }
+            let sid = conv
+                .backend_session_id
+                .clone()
+                .ok_or(("not_bound", "目标 Thread 尚未绑定后端会话".into()))?;
+            let is_ro = !guard.disallowed_tools(thread_id).is_empty()
+                && crate::agent::AgentManager::disallowed_tools(&guard, thread_id)
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case("write") || t.eq_ignore_ascii_case("edit"));
+            (sid, if is_ro { Some("read_only") } else { None })
+        };
+
+        let br = self
+            .current_bridge()
+            .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
+        let mut rpc_params = json!({
+            "session_id": backend_sid,
+            "text": prompt,
+        });
+        if let Some(acc) = turn_access {
+            rpc_params["access"] = json!(acc);
+        }
+        let method = if steer {
+            rpc_params["delivery"] = json!("steer");
+            "agent.turn_steer"
+        } else {
+            "agent.turn_start"
+        };
+        let res = br
+            .rpc(method, rpc_params)
+            .await
+            .map_err(|e| ("rpc_failed", e.to_string()))?;
+        let turn_id = res["turn_id"].as_str().unwrap_or("").to_string();
+        if !turn_id.is_empty()
+            && !steer
+            && let Ok(stream) = br
+                .open_stream(
+                    "agent.turn_attach",
+                    json!({ "session_id": backend_sid, "turn_id": turn_id }),
+                )
+                .await
+        {
+            spawn_turn_stream_consumer_with_session_streams(
+                thread_id.to_string(),
+                turn_id.clone(),
+                stream,
+                Some(Arc::clone(&br)),
+                Arc::clone(&self.manager),
+                Arc::clone(&self.snapshots),
+                Arc::clone(&self.active_streams),
+                None,
+                Some(Arc::clone(&self)),
+                Arc::clone(&self.on_changed),
+            );
+        }
+        Ok(json!({ "thread_id": thread_id, "turn_id": turn_id, "ok": true }))
+    }
+
+    async fn handle_thread_cancel(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        if !spec.allow_thread_tools {
+            return Err(("access_denied", "当前会话无权取消子 Thread".into()));
+        }
+        let thread_id = params["thread_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 thread_id".into()))?;
+        let reason = params.get("reason").and_then(Value::as_str);
+
+        let (backend_sid, active_tid) = {
+            let guard = self.manager.lock().unwrap();
+            let conv = guard
+                .get(thread_id)
+                .ok_or(("not_found", format!("Thread `{thread_id}` 不存在")))?;
+            let owned = matches!(
+                &conv.origin,
+                ThreadOrigin::Spawned { parent_thread_id, .. }
+                    if parent_thread_id == &spec.parent_conversation_id
+            );
+            if !owned {
+                return Err(("access_denied", "无权取消非本会话派发的 Thread".into()));
+            }
+            (conv.backend_session_id, conv.active_turn_id)
+        };
+        if let (Some(br), Some(sid), Some(tid)) = (self.current_bridge(), backend_sid, active_tid) {
+            let _ = br
+                .rpc(
+                    "agent.turn_cancel",
+                    json!({ "session_id": sid, "turn_id": tid, "reason": reason }),
+                )
+                .await;
+        }
+        {
+            let mut guard = self.manager.lock().unwrap();
+            guard.mark_explicit_cancel(thread_id, None);
+            guard.set_turn_state(thread_id, AgentTurnState::Cancelled);
+            guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+        }
+        (self.on_changed)();
+        Ok(json!({ "thread_id": thread_id, "cancelled": true }))
+    }
+
+    fn handle_thread_status(
+        &self,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let thread_id = params["thread_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 thread_id".into()))?;
+        let guard = self.manager.lock().unwrap();
+        let conv = guard
+            .get(thread_id)
+            .ok_or(("not_found", format!("Thread `{thread_id}` 不存在")))?;
+        let owned = matches!(
+            &conv.origin,
+            ThreadOrigin::Spawned { parent_thread_id, .. }
+                | ThreadOrigin::Promoted { parent_thread_id, .. }
+                if parent_thread_id == &spec.parent_conversation_id
+        );
+        if !owned {
+            return Err(("access_denied", "无权查询非本会话派发的 Thread".into()));
+        }
+        let summary = conv
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == crate::agent::MessageRole::Assistant && !m.content.trim().is_empty())
+            .map(|m| m.content.chars().take(1200).collect::<String>());
+        Ok(json!({
+            "thread_id": conv.id,
+            "title": conv.title,
+            "state": conv.turn_state,
+            "concluded": conv.concluded,
+            "pending_permissions": conv.pending_permissions.len(),
+            "summary": summary,
+        }))
+    }
+
+    async fn handle_subagent_run(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+        hb_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        if !spec.allow_subagent_tools || spec.caller_depth >= MAX_ORCHESTRATION_DEPTH {
+            return Err(("access_denied", "当前会话无权派发 Subagent".into()));
+        }
+        let prompt = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少非空 prompt".into()))?
+            .to_string();
+        let role_label = params["role_label"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少非空 role_label".into()))?
+            .to_string();
+        let title = params
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| role_label.clone());
+        let background = params
+            .get("background")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let tool_call_id = params
+            .get("tool_call_id")
+            .and_then(Value::as_str)
+            .map(str::to_string);
+
+        // 1. 并发上限护栏（默认单 Thread 最多 6 个活跃 Hosted Subagent）
+        let (parent_backend_sid, active_count) = {
+            let guard = self.manager.lock().unwrap();
+            let active = guard
+                .active_hosted_subagent_runs(&spec.parent_conversation_id)
+                .len();
+            let sid = guard
+                .get(&spec.parent_conversation_id)
+                .and_then(|c| c.backend_session_id);
+            (sid, active)
+        };
+        if active_count >= MAX_ACTIVE_HOSTED_SUBAGENTS_PER_THREAD {
+            return Err((
+                "concurrency_limit",
+                format!("单 Thread 并发活跃 Subagent 已达上限 ({MAX_ACTIVE_HOSTED_SUBAGENTS_PER_THREAD})"),
+            ));
+        }
+
+        // 2. 权限上限（fail-closed）与 cwd 校验（放行同一 Git 主仓库下的兄弟 worktree）
+        let requested_access = params
+            .get("access")
+            .and_then(Value::as_str)
+            .unwrap_or("read_only");
+        let effective_access = clamp_access(requested_access, &spec.child_max_access)
+            .map_err(|e| ("access_denied", e.to_string()))?;
+        let child_cwd = validate_child_cwd(
+            spec.default_cwd.as_deref(),
+            params.get("cwd").and_then(Value::as_str),
+        )
+        .map_err(|e| ("invalid_cwd", e.to_string()))?;
+
+        let (profile_id, resolved_model, resolved_effort, provenance) = self.resolve_model_routing(
+            spec,
+            None,
+            params.get("model_family").and_then(Value::as_str),
+            params.get("model").and_then(Value::as_str),
+            params.get("effort").and_then(Value::as_str),
+            child_cwd.as_deref(),
+        );
+        let profile_id = profile_id
+            .or_else(|| spec.default_profile_id.clone())
+            .ok_or(("no_profile", "未解析到可用 Agent profile".into()))?;
+
+        let br = self
+            .current_bridge()
+            .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
+
+        // 3. 调 Sheepcote 通用 session_open（带 parent_session_id + cascade_cancel: !background，零 ewe 语义字段）
+        let mut open_params = json!({
+            "profile_id": profile_id,
+            "access": effective_access,
+            "cascade_cancel": !background,
+        });
+        if let Some(ref psid) = parent_backend_sid {
+            open_params["parent_session_id"] = json!(psid);
+        }
+        if let Some(ref m) = spec.default_machine_id {
+            open_params["machine"] = json!(m);
+        }
+        if let Some(ref cwd) = child_cwd {
+            open_params["cwd"] = json!(cwd);
+        }
+        if let Some(ref m) = resolved_model {
+            open_params["model"] = json!(m);
+        }
+        if let Some(ref dev_spec) = spec.dev_mcp_spec {
+            open_params["mcp_servers"] = json!([dev_spec]);
+        }
+
+        let sess_val = br
+            .rpc("agent.session_open", open_params)
+            .await
+            .map_err(|e| ("session_open_failed", e.to_string()))?;
+        let sub_backend_sid = sess_val["session_id"]
+            .as_str()
+            .ok_or(("session_open_failed", "响应缺少 session_id".into()))?
+            .to_string();
+
+        // 4. 先在 ewe 本地登记 SubagentRun 并建立 BackendSessionRoute
+        let run = {
+            let mut guard = self.manager.lock().unwrap();
+            let r = guard.register_hosted_subagent_run(
+                &spec.parent_conversation_id,
+                &spec.turn_id,
+                tool_call_id,
+                title,
+                Some(role_label),
+                child_cwd,
+                sub_backend_sid.clone(),
+                None,
+                Some(profile_id),
+                spec.default_machine_id.clone(),
+                Some(effective_access.to_string()),
+                background,
+                provenance,
+                Some(prompt.clone()),
+            );
+            guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+            r
+        };
+        let run_id = run.id.clone();
+        let mut wait_rx = self.subscribe_waiter(&run_id);
+        (self.on_changed)();
+
+        // 5. 发起 turn_start（显式传 permission_timeout_ms = 600_000）并挂载子流
+        let full_prompt = match &spec.dev_prompt_section {
+            Some(sec) => format!("{sec}\n\n{prompt}"),
+            None => prompt,
+        };
+        let mut start_params = json!({
+            "session_id": sub_backend_sid,
+            "text": full_prompt,
+            "access": effective_access,
+            "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
+        });
+        if let Some(ref m) = resolved_model {
+            start_params["model"] = json!(m);
+        }
+        if let Some(ref e) = resolved_effort {
+            start_params["effort"] = json!(e);
+        }
+
+        let start_val = br
+            .rpc("agent.turn_start", start_params)
+            .await
+            .map_err(|e| ("turn_start_failed", e.to_string()))?;
+        let sub_turn_id = start_val["turn_id"]
+            .as_str()
+            .unwrap_or("turn-sub")
+            .to_string();
+
+        if let Ok(stream) = br
+            .open_stream(
+                "agent.turn_attach",
+                json!({ "session_id": sub_backend_sid, "turn_id": sub_turn_id }),
+            )
+            .await
+        {
+            spawn_subagent_stream_consumer(
+                spec.parent_conversation_id.clone(),
+                run_id.clone(),
+                sub_backend_sid,
+                sub_turn_id,
+                stream,
+                Some(Arc::clone(&br)),
+                Arc::clone(&self.manager),
+                Arc::clone(&self.snapshots),
+                Arc::clone(&self.active_streams),
+                Some(Arc::clone(&self)),
+                Arc::clone(&self.on_changed),
+            );
+        }
+
+        if background {
+            return Ok(json!({
+                "run_id": run_id,
+                "state": "running",
+                "background": true,
+            }));
+        }
+
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS)
+            .clamp(100, MAX_SUBAGENT_WAIT_TIMEOUT_MS);
+        self.wait_for_subagent(&spec.parent_conversation_id, &run_id, &mut wait_rx, timeout_ms, hb_tx)
+            .await
+    }
+
+    async fn handle_subagent_wait(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+        hb_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let run_id = params["run_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 run_id".into()))?
+            .to_string();
+        let timeout_ms = params
+            .get("timeout_ms")
+            .and_then(Value::as_u64)
+            .unwrap_or(DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS)
+            .clamp(100, MAX_SUBAGENT_WAIT_TIMEOUT_MS);
+
+        // 先检查是否已终态或已 Promote
+        {
+            let guard = self.manager.lock().unwrap();
+            let run = guard
+                .get_subagent_run(&spec.parent_conversation_id, &run_id)
+                .ok_or(("not_found", format!("SubagentRun `{run_id}` 不存在")))?;
+            if let Some(promoted_id) = run.promoted_thread_id {
+                return Ok(json!({
+                    "run_id": run_id,
+                    "state": "promoted",
+                    "promoted_thread_id": promoted_id,
+                }));
+            }
+            if run.is_terminal() {
+                return Ok(json!({
+                    "run_id": run_id,
+                    "state": run.state,
+                    "summary": run.summary,
+                    "error_message": run.error_message,
+                }));
+            }
+        }
+
+        let mut wait_rx = self.subscribe_waiter(&run_id);
+        self.wait_for_subagent(&spec.parent_conversation_id, &run_id, &mut wait_rx, timeout_ms, hb_tx)
+            .await
+    }
+
+    async fn wait_for_subagent(
+        &self,
+        parent_conv_id: &str,
+        run_id: &str,
+        wait_rx: &mut watch::Receiver<SubagentWaitEvent>,
+        timeout_ms: u64,
+        hb_tx: tokio::sync::mpsc::UnboundedSender<Value>,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let mut ticker = tokio::time::interval(Duration::from_secs(HEARTBEAT_INTERVAL_SECS));
+        ticker.tick().await; // 跳过首次立即触发
+        let mut tick_count: u64 = 0;
+
+        loop {
+            match wait_rx.borrow().clone() {
+                SubagentWaitEvent::Promoted { promoted_thread_id } => {
+                    return Ok(json!({
+                        "run_id": run_id,
+                        "state": "promoted",
+                        "promoted_thread_id": promoted_thread_id,
+                    }));
+                }
+                SubagentWaitEvent::Terminal {
+                    state,
+                    summary,
+                    error,
+                } => {
+                    return Ok(json!({
+                        "run_id": run_id,
+                        "state": state,
+                        "summary": summary,
+                        "error_message": error,
+                    }));
+                }
+                SubagentWaitEvent::Running => {}
+            }
+
+            tokio::select! {
+                changed = wait_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+                _ = ticker.tick() => {
+                    tick_count += 1;
+                    let _ = hb_tx.send(json!({
+                        "type": "progress",
+                        "progress": tick_count,
+                        "message": format!("waiting for subagent {run_id}"),
+                    }));
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    // 审批超时优雅挂起：若当前处于 waiting_permission，由父 Thread 置 awaiting_subagents_resume = true
+                    let mut guard = self.manager.lock().unwrap();
+                    let cur_state = guard
+                        .get_subagent_run(parent_conv_id, run_id)
+                        .map(|r| r.state)
+                        .unwrap_or(AgentTurnState::Running);
+                    if cur_state == AgentTurnState::WaitingPermission
+                        && let Some(parent) = guard.conversations.get_mut(parent_conv_id)
+                    {
+                        parent.awaiting_subagents_resume = true;
+                        guard.save_to_disk();
+                        guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+                    }
+                    return Ok(json!({
+                        "run_id": run_id,
+                        "state": cur_state,
+                        "timed_out": true,
+                    }));
+                }
+            }
+        }
+
+        let guard = self.manager.lock().unwrap();
+        let run = guard.get_subagent_run(parent_conv_id, run_id);
+        Ok(json!({
+            "run_id": run_id,
+            "state": run.as_ref().map(|r| r.state),
+            "summary": run.as_ref().and_then(|r| r.summary.clone()),
+        }))
+    }
+
+    async fn handle_subagent_message(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let run_id = params["run_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 run_id".into()))?
+            .to_string();
+        let prompt = params["prompt"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(("invalid_params", "缺少非空 prompt".into()))?
+            .to_string();
+        let steer = params["steer"].as_bool().unwrap_or(false);
+
+        // 护栏：显式拒绝 Embedded 与已 Promote 的 Subagent；强制保留原 access
+        let (backend_sid, orig_access) = {
+            let mut guard = self.manager.lock().unwrap();
+            let run = guard
+                .get_subagent_run_mut(&spec.parent_conversation_id, &run_id)
+                .ok_or(("not_found", format!("SubagentRun `{run_id}` 不存在")))?;
+            if run.promoted_thread_id.is_some() {
+                return Err((
+                    "already_promoted",
+                    "该 Subagent 已转为独立 Thread，请直接向该 Thread 交互".into(),
+                ));
+            }
+            let SubagentCarrier::Hosted {
+                ref backend_session_id,
+                ref access,
+                ..
+            } = run.carrier
+            else {
+                return Err((
+                    "embedded_not_supported",
+                    "后端内生（Embedded）Subagent 不支持 subagent_message 续跑".into(),
+                ));
+            };
+            let sid = backend_session_id.clone();
+            let acc = access
+                .clone()
+                .unwrap_or_else(|| "read_only".to_string());
+            run.finished_at = None;
+            run.state = AgentTurnState::Running;
+            run.error_message = None;
+            (sid, acc)
+        };
+
+        let br = self
+            .current_bridge()
+            .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
+        let mut rpc_params = json!({
+            "session_id": backend_sid,
+            "text": prompt,
+            "access": orig_access,
+            "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
+        });
+        let method = if steer {
+            rpc_params["delivery"] = json!("steer");
+            "agent.turn_steer"
+        } else {
+            "agent.turn_start"
+        };
+        let res = br
+            .rpc(method, rpc_params)
+            .await
+            .map_err(|e| ("rpc_failed", e.to_string()))?;
+        let sub_turn_id = res["turn_id"].as_str().unwrap_or("turn-sub-2").to_string();
+
+        // 重置等待器并重挂流消费器
+        self.notify_subagent_waiter(&run_id, SubagentWaitEvent::Running);
+        if !steer
+            && let Ok(stream) = br
+                .open_stream(
+                    "agent.turn_attach",
+                    json!({ "session_id": backend_sid, "turn_id": sub_turn_id }),
+                )
+                .await
+        {
+            spawn_subagent_stream_consumer(
+                spec.parent_conversation_id.clone(),
+                run_id.clone(),
+                backend_sid,
+                sub_turn_id.clone(),
+                stream,
+                Some(Arc::clone(&br)),
+                Arc::clone(&self.manager),
+                Arc::clone(&self.snapshots),
+                Arc::clone(&self.active_streams),
+                Some(Arc::clone(&self)),
+                Arc::clone(&self.on_changed),
+            );
+        }
+        (self.on_changed)();
+        Ok(json!({ "run_id": run_id, "turn_id": sub_turn_id, "state": "running" }))
+    }
+
+    async fn handle_subagent_cancel(
+        self: Arc<Self>,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        let run_id = params["run_id"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 run_id".into()))?
+            .to_string();
+        let reason = params.get("reason").and_then(Value::as_str);
+
+        let carrier = {
+            let guard = self.manager.lock().unwrap();
+            let run = guard
+                .get_subagent_run(&spec.parent_conversation_id, &run_id)
+                .ok_or(("not_found", format!("SubagentRun `{run_id}` 不存在")))?;
+            run.carrier
+        };
+        match carrier {
+            SubagentCarrier::Hosted {
+                backend_session_id,
+                active_turn_id,
+                ..
+            } => {
+                if let (Some(br), Some(tid)) = (self.current_bridge(), active_turn_id) {
+                    let _ = br
+                        .rpc(
+                            "agent.turn_cancel",
+                            json!({
+                                "session_id": backend_session_id,
+                                "turn_id": tid,
+                                "reason": reason,
+                            }),
+                        )
+                        .await;
+                }
+                {
+                    let mut guard = self.manager.lock().unwrap();
+                    guard.set_subagent_state(
+                        &spec.parent_conversation_id,
+                        &run_id,
+                        AgentTurnState::Cancelled,
+                        None,
+                    );
+                    guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+                }
+                self.notify_subagent_waiter(
+                    &run_id,
+                    SubagentWaitEvent::Terminal {
+                        state: AgentTurnState::Cancelled,
+                        summary: None,
+                        error: None,
+                    },
+                );
+                (self.on_changed)();
+                Ok(json!({ "run_id": run_id, "cancelled": true }))
+            }
+            SubagentCarrier::Embedded {
+                native_session_id,
+                can_cancel,
+                ..
+            } => {
+                if !can_cancel {
+                    return Err(("unsupported", "该内生 Subagent 不支持定向取消".into()));
+                }
+                let Some(nsid) = native_session_id else {
+                    return Err(("unsupported", "缺少内生子会话 ID".into()));
+                };
+                if let Some(tx) = self
+                    .active_streams
+                    .lock()
+                    .unwrap()
+                    .get(&spec.parent_conversation_id)
+                    .cloned()
+                {
+                    let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                        TurnControlDecision::CancelSubagent {
+                            session_id: nsid,
+                            reason: reason.map(str::to_string),
+                        },
+                    ));
+                }
+                {
+                    let mut guard = self.manager.lock().unwrap();
+                    guard.set_subagent_state(
+                        &spec.parent_conversation_id,
+                        &run_id,
+                        AgentTurnState::Cancelled,
+                        None,
+                    );
+                    guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+                }
+                (self.on_changed)();
+                Ok(json!({ "run_id": run_id, "cancelled": true }))
+            }
+        }
+    }
+
+    fn resolve_model_routing(
+        &self,
+        spec: &TurnTokenSpec,
+        bot: Option<&crate::bot::Bot>,
+        req_family: Option<&str>,
+        req_model: Option<&str>,
+        req_effort: Option<&str>,
+        cwd: Option<&str>,
+    ) -> (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<ResolvedModelProvenance>,
+    ) {
+        if let Some(pin) = req_model
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !crate::model_families::is_regex_pattern(s))
+        {
+            return (
+                spec.default_profile_id.clone(),
+                Some(pin.to_string()),
+                req_effort.map(str::to_string),
+                None,
+            );
+        }
+        let target_family = req_family
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .or_else(|| bot.and_then(|b| b.model_family.clone()));
+        if let (Some(fid), Some(mf_store), Some(cat_store)) = (
+            target_family.as_deref(),
+            self.model_families.as_ref(),
+            self.model_catalog.as_ref(),
+        ) {
+            let cat = cat_store.lock().unwrap();
+            let trust_guard = self.trust.as_ref().map(|t| t.lock().unwrap());
+            let is_remote = spec
+                .default_machine_id
+                .as_deref()
+                .is_some_and(|m| !m.is_empty() && m != "local");
+            let prov = mf_store.lock().unwrap().resolve_family_target(
+                fid,
+                spec.default_machine_id.as_deref(),
+                spec.default_profile_id.as_deref(),
+                req_effort,
+                cwd.map(Path::new),
+                None,
+                is_remote,
+                trust_guard.as_deref(),
+                &cat,
+            );
+            return (
+                prov.profile_id.clone(),
+                prov.resolved_model_id.clone(),
+                prov.resolved_effort.clone(),
+                Some(prov),
+            );
+        }
+        (
+            spec.default_profile_id.clone(),
+            bot.and_then(|b| b.model.clone()),
+            req_effort.map(str::to_string),
+            None,
+        )
+    }
+}
+
+fn build_tools_list(spec: &TurnTokenSpec) -> Value {
+    let mut tools = Vec::new();
+    if spec.caller_depth >= MAX_ORCHESTRATION_DEPTH {
+        return json!({ "tools": tools });
+    }
+    if spec.allow_thread_tools {
+        tools.push(json!({
+            "name": "thread_spawn",
+            "description": "Spawn a new independent user-facing Thread (appears in the sidebar, supports multi-turn interaction). Returns immediately with thread_id and turn_id.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "title": { "type": "string" },
+                    "bot_tag": { "type": "string" },
+                    "model_family": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "tool_call_id": { "type": "string" }
+                },
+                "required": ["prompt", "title"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "thread_message",
+            "description": "Send a follow-up instruction or steer a spawned child Thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "steer": { "type": "boolean" }
+                },
+                "required": ["thread_id", "prompt"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "thread_cancel",
+            "description": "Cancel the active turn of a spawned child Thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["thread_id"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "thread_status",
+            "description": "Query the current state and latest summary of a spawned child Thread.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thread_id": { "type": "string" }
+                },
+                "required": ["thread_id"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    if spec.allow_subagent_tools {
+        tools.push(json!({
+            "name": "subagent_run",
+            "description": "Run an isolated Subagent inside the current Workspace (never clutters the sidebar). Waits with progress heartbeats unless background=true.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "prompt": { "type": "string" },
+                    "role_label": { "type": "string" },
+                    "title": { "type": "string" },
+                    "access": { "type": "string", "enum": ["read_only", "workspace"] },
+                    "model_family": { "type": "string" },
+                    "model": { "type": "string" },
+                    "effort": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "background": { "type": "boolean" },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000 },
+                    "tool_call_id": { "type": "string" }
+                },
+                "required": ["prompt", "role_label"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "subagent_wait",
+            "description": "Wait for a background Subagent to finish or be promoted.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000 }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "subagent_message",
+            "description": "Send follow-up instructions to a hosted, non-promoted Subagent (preserves original access ceiling).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "prompt": { "type": "string" },
+                    "steer": { "type": "boolean" }
+                },
+                "required": ["run_id", "prompt"],
+                "additionalProperties": false
+            }
+        }));
+        tools.push(json!({
+            "name": "subagent_cancel",
+            "description": "Cancel a running Subagent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "run_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "required": ["run_id"],
+                "additionalProperties": false
+            }
+        }));
+    }
+    json!({ "tools": tools })
+}
+
+fn compute_bot_access_for_child(
+    bot: Option<&crate::bot::Bot>,
+    child_depth: u8,
+    ceiling: &str,
+) -> (Vec<String>, &'static str, &'static str, bool) {
+    let disallowed: Vec<String> = bot
+        .and_then(|b| b.metadata.get("disallowedTools"))
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
+    let bot_allows_spawn = bot.is_some_and(bot_can_spawn_subagents);
+    let is_ro = disallowed
+        .iter()
+        .any(|t| t == "write" || t == "edit");
+    let turn_access = if is_ro || ceiling == "read_only" {
+        "read_only"
+    } else {
+        "workspace"
+    };
+    let session_access =
+        if turn_access == "read_only" && bot_allows_spawn && child_depth < MAX_ORCHESTRATION_DEPTH && ceiling == "workspace" {
+            "workspace"
+        } else {
+            turn_access
+        };
+    (disallowed, turn_access, session_access, bot_allows_spawn)
+}
+
+fn access_rank(access: &str) -> Option<u8> {
+    match access {
+        "read_only" => Some(0),
+        "workspace" => Some(1),
+        _ => None,
+    }
+}
+
+fn clamp_access(requested: &str, ceiling: &str) -> Result<&'static str> {
+    let req_rank = access_rank(requested)
+        .ok_or_else(|| anyhow!("无效的 access 参数: `{requested}`"))?;
+    let max_rank = access_rank(ceiling).unwrap_or(0);
+    if req_rank > max_rank {
+        bail!("请求的 access=`{requested}` 超出允许上限 `{ceiling}`");
+    }
+    Ok(if req_rank == 0 {
+        "read_only"
+    } else {
+        "workspace"
+    })
+}
+
+/// 校验子任务 `cwd`：允许处于父 `cwd` 之下，或属于同一 Git 主仓库的兄弟 worktree 目录。
+pub fn validate_child_cwd(parent_cwd: Option<&str>, requested: Option<&str>) -> Result<Option<String>> {
+    let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(parent_cwd.map(str::to_string));
+    };
+    let Some(parent_raw) = parent_cwd.map(str::trim).filter(|s| !s.is_empty()) else {
+        let p = Path::new(req_raw);
+        if !p.is_absolute() {
+            bail!("cwd 必须是绝对路径");
+        }
+        return Ok(Some(req_raw.to_string()));
+    };
+
+    let parent_path = Path::new(parent_raw);
+    let candidate = if Path::new(req_raw).is_absolute() {
+        PathBuf::from(req_raw)
+    } else {
+        parent_path.join(req_raw)
+    };
+    if candidate
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        let canon_parent = parent_path
+            .canonicalize()
+            .unwrap_or_else(|_| parent_path.to_path_buf());
+        let canon_cand = candidate
+            .canonicalize()
+            .with_context(|| format!("cwd 目录不存在: {}", candidate.display()))?;
+        if canon_cand.starts_with(&canon_parent) || same_git_main_repo(&canon_parent, &canon_cand) {
+            return Ok(Some(canon_cand.to_string_lossy().into_owned()));
+        }
+        bail!("cwd `{}` 超出父工作区及同一 Git 仓库 worktree 范围", req_raw);
+    }
+
+    let canon_parent = parent_path
+        .canonicalize()
+        .unwrap_or_else(|_| parent_path.to_path_buf());
+    let canon_cand = candidate.canonicalize().unwrap_or(candidate);
+    if canon_cand.starts_with(&canon_parent) || same_git_main_repo(&canon_parent, &canon_cand) {
+        return Ok(Some(canon_cand.to_string_lossy().into_owned()));
+    }
+    bail!("cwd `{req_raw}` 超出父工作区及同一 Git 仓库 worktree 范围")
+}
+
+fn same_git_main_repo(a: &Path, b: &Path) -> bool {
+    let root_a = crate::model_families::normalize_project_root(a);
+    let root_b = crate::model_families::normalize_project_root(b);
+    root_a == root_b && root_a.join(".git").exists()
+}
+
+fn generate_bearer_token() -> Result<String> {
+    let mut raw = [0u8; 32];
+    getrandom::fill(&mut raw).map_err(|e| anyhow!("生成随机 Orchestrator Token 失败: {e}"))?;
+    let mut out = String::with_capacity(64);
+    for b in raw {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    let bytes = serde_json::to_vec(value)?;
+    std::fs::write(&tmp, &bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+async fn write_http_json(
+    w: &mut tokio::net::tcp::OwnedWriteHalf,
+    status: u16,
+    body: &Value,
+) -> Result<()> {
+    let bytes = serde_json::to_vec(body)?;
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let header = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    w.write_all(header.as_bytes()).await?;
+    w.write_all(&bytes).await?;
+    w.flush().await?;
+    Ok(())
+}
+
+async fn write_chunk_json(w: &mut tokio::net::tcp::OwnedWriteHalf, value: &Value) -> Result<()> {
+    let mut line = serde_json::to_vec(value)?;
+    line.push(b'\n');
+    let prefix = format!("{:x}\r\n", line.len());
+    w.write_all(prefix.as_bytes()).await?;
+    w.write_all(&line).await?;
+    w.write_all(b"\r\n").await?;
+    w.flush().await?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_child_cwd_allows_sibling_git_worktree_and_rejects_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-wt-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_repo = base.join("repo");
+        let worktree = base.join("repo-wt");
+        let outside = base.join("other");
+        std::fs::create_dir_all(main_repo.join(".git/worktrees/wt1")).unwrap();
+        std::fs::create_dir_all(&worktree).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let gitdir = main_repo.join(".git/worktrees/wt1");
+        std::fs::write(worktree.join(".git"), format!("gitdir: {}\n", gitdir.display())).unwrap();
+        std::fs::write(gitdir.join("commondir"), "../..\n").unwrap();
+
+        assert!(
+            validate_child_cwd(
+                Some(main_repo.to_str().unwrap()),
+                Some(worktree.to_str().unwrap()),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_child_cwd(
+                Some(main_repo.to_str().unwrap()),
+                Some(outside.to_str().unwrap()),
+            )
+            .is_err()
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn ewe_thread_spawn_rejects_missing_bot_tag_and_enforces_token_auth() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-ep-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            manager,
+            bots,
+            snapshots,
+            streams,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let handle_path = ep
+            .issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: "conv-ewe".into(),
+                turn_id: "turn-1".into(),
+                caller_depth: 0,
+                caller_bot_tag: Some("ewe".into()),
+                caller_read_only: true,
+                allow_thread_tools: true,
+                allow_subagent_tools: false,
+                require_allowlisted_bot_tag_for_thread_spawn: true,
+                child_max_access: "workspace".into(),
+                allowed_bots: vec!["coordinator".into()],
+                default_profile_id: Some("claude".into()),
+                default_cwd: None,
+                default_machine_id: None,
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            })
+            .unwrap();
+        let handle: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+
+        // 1. 缺 bot_tag 必须被 @ewe 边界硬拒绝
+        let mut conn = TcpStream::connect(ep.addr()).await.unwrap();
+        let body = serde_json::to_vec(&json!({
+            "method": "thread_spawn",
+            "params": { "title": "Sneaky writable thread", "prompt": "edit files" }
+        }))
+        .unwrap();
+        let req = format!(
+            "POST /rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n",
+            ep.addr(),
+            handle.token,
+            body.len()
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        conn.write_all(&body).await.unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.contains("bot_tag_required"), "resp={resp}");
+
+        // 2. 吊销 token 后返回 401
+        ep.revoke_turn_token("conv-ewe", Some("turn-1"));
+        assert!(!handle_path.exists());
+        let mut conn2 = TcpStream::connect(ep.addr()).await.unwrap();
+        conn2.write_all(req.as_bytes()).await.unwrap();
+        conn2.write_all(&body).await.unwrap();
+        let mut resp2 = String::new();
+        conn2.read_to_string(&mut resp2).await.unwrap();
+        assert!(resp2.starts_with("HTTP/1.1 401"), "resp2={resp2}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

@@ -45,7 +45,10 @@ pub(crate) const SKILLS: &[(&str, &[u8])] = &[
 pub(crate) fn skill_names() -> Vec<&'static str> {
     SKILLS.iter().map(|(name, _)| *name).collect()
 }
-pub(super) const SLOT: &str = "toolbox";
+pub(super) const SLOT: &str = "workspace-side";
+pub(crate) fn is_draft_slot(block: &str) -> bool {
+    block == SLOT || block == "panel-toolbox"
+}
 pub(super) const METHODS: &[&str] = &[
     "dev.draft.create",
     "dev.draft.status",
@@ -258,6 +261,10 @@ fn references(node: &LayoutNode, installed: &HashSet<String>) -> bool {
     use LayoutNode::*;
     match node {
         Block { content, .. } => content.mod_name().is_none_or(|key| installed.contains(key)),
+        PanelSlot { profiles, .. } => profiles
+            .values()
+            .flat_map(|p| p.panels.iter())
+            .all(|pref| installed.contains(&pref.mod_name)),
         Row { children, .. } | Column { children, .. } | Stack { children, .. } => {
             children.iter().all(|child| references(child, installed))
         }
@@ -313,16 +320,6 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
             matches!(path.symlink_metadata(), Err(err) if err.kind()==std::io::ErrorKind::NotFound)
         );
     }
-    let placeholder = mods.join(SLOT);
-    ensure!(placeholder.symlink_metadata()?.is_dir() && fs::read_dir(&placeholder)?.count() == 2);
-    ensure!(
-        read(&placeholder.join("mod.json"), 16384)?
-            == include_bytes!("../../../defaults/mods/toolbox/mod.json")
-    );
-    ensure!(
-        read(&placeholder.join("index.tsx"), 262144)?
-            == include_bytes!("../../../defaults/mods/toolbox/index.tsx")
-    );
     let mut installed = HashSet::from([name.to_owned()]);
     let expected_id = format!("mod.local.{name}");
     for (root, prefix) in [(&mods, ""), (&frame, "frame/")] {
@@ -638,7 +635,7 @@ impl Service {
         let workspace = {
             let ctl = self.control.lock().unwrap();
             let grant = ctl.grant(view, token, std::time::Instant::now())?;
-            if grant.block != SLOT {
+            if !is_draft_slot(&grant.block) {
                 return Err("denied");
             }
             grant.workspace.clone().ok_or("denied")?
@@ -692,7 +689,7 @@ impl Service {
     ) -> RpcResult {
         let (event, result) = if method == "dev.draft.create" {
             let name = p["modKey"].as_str().ok_or("invalid_params")?;
-            if p["blockId"] != SLOT {
+            if p["blockId"] != SLOT && p["blockId"] != "panel-toolbox" {
                 return Err("denied");
             }
             draft::validate_name(name).map_err(|_| "invalid_params")?;

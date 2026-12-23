@@ -15,7 +15,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 当前数据目录（`conversations.json` 等持久化结构）的 Schema 版本；
 /// 发生不兼容数据迁移时递增此值，阻止 `_handoff` 盲目回退到无法读取新数据的旧版二进制。
-pub const DATA_SCHEMA_VERSION: u32 = 1;
+pub const DATA_SCHEMA_VERSION: u32 = 2;
 
 /// 旧 ewe 收到受信任切换信号、刷盘并释放锁后退出所用的约定退出码。
 pub const HANDOFF_EXIT_CODE: i32 = 42;

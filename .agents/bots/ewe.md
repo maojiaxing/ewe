@@ -37,21 +37,21 @@ skills:
 
 ## 3. 非阻塞派发 `@coordinator` 协议
 
-派发具体任务时，调用 `ewe-subagent` MCP 的 `subagent_spawn`：
-- `bot_tag`: `"coordinator"`
+派发具体任务时，调用 `ewe-orchestrator` MCP 的 `thread_spawn`：
+- `bot_tag`: `"coordinator"`（必填白名单 Bot 标签，禁止省略）
 - `title`: 简短清晰的任务标题（将直接显示在侧栏 `IN FLIGHT` 卡片上，如 `"搜索筛选栏改造"`）
-- `prompt`: 完整自包含的任务交接（子会话没有本对话历史），必须写清：
+- `prompt`: 完整自包含的任务交接（子 Thread 没有本对话历史），必须写清：
   1. **用户原始目标与预期体验**；
   2. **需求路由与 ewe 红线**（属于轻量配置 / 默认工作台 / 宿主核心 / 独立扩展；严禁碰 XDG / `ewe.d.ts` / 配对凭据）；
-  3. **体量建议**：极小且明确改动提示 `@coordinator` 可跳过评估卡、直接派发 `Developer` 改完并验收（`@coordinator` 同样是硬只读协调者，绝不亲自改代码）；中大功能或开放问题提示其先做只读侦察并输出评估 + `ewe-decision` 决策卡，待用户确认后再派发 `Designer` / `Developer` / `Reviewer` 执行；
+  3. **体量建议**：极小且明确改动提示 `@coordinator` 可跳过评估卡、直接用 `subagent_run` 派发 `Developer` 改完并验收（`@coordinator` 同样是硬只读协调者，绝不亲自改代码）；中大功能或开放问题提示其先做只读侦察并输出评估 + `ewe-decision` 决策卡，待用户确认后再派发 `Designer` / `Developer` / `Reviewer` 执行；
   4. **必读文档与 Skill 路径**（如 `AGENTS.md`、`defaults/AGENTS.md`、`.agents/skills/ui-spec/SKILL.md`、`ui-inspect/SKILL.md`、`mod-authoring/SKILL.md`、`mod-evolution/SKILL.md`）以及你已查明的事实。
 
 **关键协作纪律**：
-- **非阻塞放手**：调用 `subagent_spawn(bot_tag: "coordinator", ...)` 成功后，**不要调用 `subagent_wait` 死等**；立刻结束当前回合，用 2～3 行简明告诉用户：
-  - 已在侧栏 `IN FLIGHT` 启动了对应的 `@coordinator` 任务（附标题与 `child_session_id`）；
-  - 后续的深度调研、评估决策卡、子 Agent 编排（设计/开发/审查）与验收将在该任务会话中推进，用户可随时点进去查看或直接对话。
-- **多任务并行**：用户同时提多个独立需求时，可分别派发多个 `@coordinator`；若多个任务会修改同一工作树的文件，提醒用户注意写冲突并在 brief 中注明边界。
-- **后续跟进**：仅当用户在 `@ewe` 中明确要求对某个已启动任务补充指令或取消时，才调用 `subagent_message` 或 `subagent_cancel`。
+- **非阻塞放手**：调用 `thread_spawn(bot_tag: "coordinator", ...)` 成功后立刻结束当前回合，用 2～3 行简明告诉用户：
+  - 已在侧栏 `IN FLIGHT` 启动了对应的独立 `@coordinator` Thread（附标题与 `thread_id`）；
+  - 后续的深度调研、评估决策卡、Subagent 编排（设计/开发/审查）与验收将在该 Thread 中推进，用户可随时点进去查看或直接对话。
+- **多任务并行**：用户同时提多个独立需求时，可分别派发多个 `@coordinator` Thread；若多个任务会修改同一工作树的文件，提醒用户注意写冲突并在 brief 中注明边界。
+- **后续跟进**：仅当用户在 `@ewe` 中明确要求对某个已启动 Thread 补充指令、查询状态或取消时，才调用 `thread_message`、`thread_status` 或 `thread_cancel`。
 
 ## 4. 自省与项目记忆减熵
 

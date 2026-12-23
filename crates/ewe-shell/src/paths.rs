@@ -285,7 +285,15 @@ fn sync_config_file(
     Ok(())
 }
 
-const REMOVED_DEMO_MODS: &[&str] = &["tabbar", "statusbar", "workspace", "inspector"];
+const REMOVED_DEMO_MODS: &[&str] = &[
+    "tabbar",
+    "statusbar",
+    "workspace",
+    "inspector",
+    "studio-topbar",
+    "studio-statusbar",
+    "context",
+];
 
 fn json_references_removed_demo_mods(val: &serde_json::Value) -> bool {
     match val {
@@ -313,13 +321,15 @@ fn layout_file_uses_removed_demo_mods(path: &Path) -> bool {
 }
 
 fn migrate_legacy_demo_layouts(src_dir: &Path, dst_dir: &Path) -> Result<()> {
-    let focus_dst = dst_dir.join("focus.json");
-    if focus_dst.is_file()
-        && !src_dir.join("focus.json").exists()
-        && layout_file_uses_removed_demo_mods(&focus_dst)
-    {
-        let _ = fs::remove_file(&focus_dst);
-        log::info!("[config-migrate] 已清理旧版实验性布局 focus.json");
+    for legacy_name in ["focus.json", "studio.json"] {
+        let legacy_dst = dst_dir.join(legacy_name);
+        if legacy_dst.is_file()
+            && !src_dir.join(legacy_name).exists()
+            && layout_file_uses_removed_demo_mods(&legacy_dst)
+        {
+            let _ = fs::remove_file(&legacy_dst);
+            log::info!("[config-migrate] 已清理旧版布局 {legacy_name}");
+        }
     }
 
     let main_src = src_dir.join("main.json");
@@ -362,6 +372,13 @@ fn is_legacy_demo_settings(path: &Path) -> bool {
     let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) else {
         return false;
     };
+    if val
+        .get("default_layout")
+        .and_then(|v| v.as_str())
+        .is_some_and(|l| l == "studio")
+    {
+        return true;
+    }
     let Some(layouts) = val.get("layouts").and_then(|v| v.as_object()) else {
         return false;
     };

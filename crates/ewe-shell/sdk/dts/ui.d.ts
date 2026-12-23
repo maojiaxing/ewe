@@ -61,7 +61,12 @@ export type IconName =
   | "externalLink"
   | "sliders"
   | "cpu"
-  | "terminal";
+  | "terminal"
+  | "maximize"
+  | "minimize"
+  | "inbox"
+  | "chevronLeft"
+  | "gitFork";
 
 export interface IconProps {
   name: IconName;

@@ -3,7 +3,7 @@
     "mod+k": [
       "frame.open",
       {
-        "screen": "palette"
+        "screen": "search"
       }
     ],
     "mod+shift+p": [
@@ -30,13 +30,36 @@
         "id": "navigator"
       }
     ],
-    "mod+shift+l": [
-      "layout.toggle_between",
+    "mod+shift+d": [
+      "workspace.details.toggle",
+      {}
+    ],
+    "mod+\\": [
+      "workspace.panel.toggle",
       {
-        "layouts": [
-          "main",
-          "studio"
-        ]
+        "slot": "workspace-side"
+      }
+    ],
+    "mod+shift+enter": [
+      "workspace.panel.expand.toggle",
+      {
+        "slot": "workspace-side"
+      }
+    ],
+    "mod+shift+l": [
+      "workspace.mode.toggle",
+      {}
+    ],
+    "alt+left": [
+      "workspace.history.go",
+      {
+        "delta": -1
+      }
+    ],
+    "alt+right": [
+      "workspace.history.go",
+      {
+        "delta": 1
       }
     ]
   }

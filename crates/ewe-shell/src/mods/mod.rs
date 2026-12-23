@@ -11,5 +11,7 @@ pub mod sync;
 
 #[cfg(feature = "bundler")]
 pub mod builder;
+#[cfg(feature = "bundler")]
+pub mod catalog;
 #[cfg(feature = "nshpkg")]
 pub mod signer;

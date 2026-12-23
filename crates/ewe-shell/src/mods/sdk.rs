@@ -54,6 +54,11 @@ const AGENT_FILES: &[SdkFile] = &[SdkFile {
     content: include_str!("../../sdk/agent.ts"),
 }];
 
+const WORKSPACE_FILES: &[SdkFile] = &[SdkFile {
+    rel_path: "workspace.ts",
+    content: include_str!("../../sdk/workspace.ts"),
+}];
+
 const UI_FILES: &[SdkFile] = &[
     SdkFile {
         rel_path: "ui/index.ts",
@@ -109,6 +114,13 @@ pub const BUILTIN_SUBMODULES: &[SdkSubmodule] = &[
         types_path: "./agent.d.ts",
         files: AGENT_FILES,
         declaration_ts: include_str!("../../sdk/dts/agent.d.ts"),
+    },
+    SdkSubmodule {
+        name: "workspace",
+        entry: "./workspace.ts",
+        types_path: "./workspace.d.ts",
+        files: WORKSPACE_FILES,
+        declaration_ts: include_str!("../../sdk/dts/workspace.d.ts"),
     },
     SdkSubmodule {
         name: "ui",
@@ -341,6 +353,7 @@ mod tests {
             BUILTIN_SUBMODULES[0],
             BUILTIN_SUBMODULES[1],
             BUILTIN_SUBMODULES[2],
+            BUILTIN_SUBMODULES[3],
             SdkSubmodule {
                 name: "settings",
                 entry: "./settings.ts",

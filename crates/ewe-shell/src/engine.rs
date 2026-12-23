@@ -6,9 +6,14 @@
 //! - 变更后自动同步到共享 `LiveSnapshotStore`
 
 use crate::{
+    chrome::{TopChromeViewModel, build_top_chrome},
     keys::KeysConfig,
     layout::{LayoutClickState, LayoutDocument},
     theme::{Appearance, ResolvedTheme, SettingsConfig, ThemeFile, ThemeSpec, builtin_themes},
+    workspace::{
+        DEFAULT_SIDE_SLOT_ID, HistoryEntry, PRIMARY_STACK_ID, PanelMetadata,
+        WorkspaceContextSnapshot, WorkspacePanelsSnapshot, WorkspaceState, scan_panel_catalog,
+    },
 };
 use anyhow::{Context, Result, bail};
 use ewe_core::{
@@ -37,7 +42,9 @@ pub struct ShellStateSnapshot {
     pub active_frame_params: Option<Value>,
     pub focused_pane_id: Option<String>,
     pub navigator_hidden: bool,
-    pub toolbox_hidden: bool,
+    pub side_open: bool,
+    pub details_open: bool,
+    pub workspace_mode: String,
     #[serde(default)]
     pub active_stacks: HashMap<String, String>,
     pub layout_options: HashMap<String, Value>,
@@ -52,7 +59,7 @@ pub struct ShellEngine {
     pub state_dir: PathBuf,
     pub layouts: HashMap<String, LayoutDocument>,
     pub click_states: HashMap<String, LayoutClickState>,
-    /// 独立于 layout 的框架级界面清单（对应 `frame/*`）
+    /// 独立于 layout 的框架级界面清单（对应 `frame/*`，已过滤 `frameOverlay == false` 的内嵌帧）
     pub frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
     pub active_frame_params: Option<Value>,
@@ -63,6 +70,7 @@ pub struct ShellEngine {
     pub system_is_dark: bool,
     pub active_layout_name: String,
     pub keys: KeysConfig,
+    pub workspace: WorkspaceState,
     pub last_error: Option<String>,
     pub snapshots: Arc<Mutex<LiveSnapshotStore>>,
 }
@@ -103,7 +111,19 @@ impl ShellEngine {
                 let path = entry?.path();
                 if path.is_dir() {
                     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                        frame_screens.push(name.to_string());
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        // 过滤声明 `"frameOverlay": false` 的内嵌帧（如 `frame/panel-launcher`）
+                        let manifest_path = path.join("mod.json");
+                        let is_overlay = fs::read_to_string(&manifest_path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| v.get("frameOverlay").and_then(Value::as_bool))
+                            .unwrap_or(true);
+                        if is_overlay {
+                            frame_screens.push(name.to_string());
+                        }
                     }
                 }
             }
@@ -169,6 +189,17 @@ impl ShellEngine {
             .or_else(|| layouts.contains_key("main").then(|| "main".to_string()))
             .unwrap_or_else(|| layouts.keys().next().cloned().unwrap());
 
+        let mut mods_scan_dirs: Vec<PathBuf> = vec![config_dir.join("mods")];
+        if let Some(frame_parent) = effective_frame_dir.parent() {
+            let sibling_mods = frame_parent.join("mods");
+            if sibling_mods != mods_scan_dirs[0] && sibling_mods.is_dir() {
+                mods_scan_dirs.push(sibling_mods);
+            }
+        }
+        let scan_refs: Vec<&Path> = mods_scan_dirs.iter().map(PathBuf::as_path).collect();
+        let panel_catalog = scan_panel_catalog(&scan_refs);
+        let workspace = WorkspaceState::load(state_dir, panel_catalog);
+
         let mut engine = Self {
             config_dir: config_dir.to_path_buf(),
             read_only_config: false,
@@ -178,13 +209,14 @@ impl ShellEngine {
             frame_screens,
             active_frame_screen: None,
             active_frame_params: None,
-            focused_pane_id: Some("conversation".into()),
+            focused_pane_id: Some("pane-chat".into()),
             themes,
             settings,
             settings_lock: new_settings_file_lock(),
             system_is_dark: false,
             active_layout_name,
             keys,
+            workspace,
             last_error: None,
             snapshots,
         };
@@ -316,7 +348,20 @@ impl ShellEngine {
         &self.layouts[&self.active_layout_name]
     }
 
-    pub fn effective_layout(&self) -> LayoutDocument {
+    pub fn refresh_panel_catalog(&mut self, extra_mods_dirs: &[&Path]) {
+        let mut dirs: Vec<PathBuf> = vec![self.config_dir.join("mods")];
+        for dir in extra_mods_dirs {
+            let pb = dir.to_path_buf();
+            if !dirs.contains(&pb) {
+                dirs.push(pb);
+            }
+        }
+        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
+        let catalog: HashMap<String, PanelMetadata> = scan_panel_catalog(&refs);
+        self.workspace.set_panel_catalog(catalog);
+    }
+
+    fn pre_slot_layout(&self) -> LayoutDocument {
         let doc = self.active_layout();
         let clicks = self
             .click_states
@@ -325,6 +370,154 @@ impl ShellEngine {
             .unwrap_or_default();
         let opts = self.active_option_values();
         doc.resolve_effective(&clicks, &opts)
+    }
+
+    pub fn active_primary_surface(&self) -> String {
+        self.pre_slot_layout()
+            .find_stack_active(PRIMARY_STACK_ID)
+            .unwrap_or_else(|| "pane-chat".to_string())
+    }
+
+    pub fn chrome_view_model(&self) -> TopChromeViewModel {
+        self.chrome_view_model_for_viewport(None, None, None)
+    }
+
+    pub fn chrome_view_model_for_viewport(
+        &self,
+        viewport_width_override: Option<f32>,
+        chrome_inset_left_override: Option<f32>,
+        chrome_inset_right_override: Option<f32>,
+    ) -> TopChromeViewModel {
+        let authored = self.active_layout();
+        let pre_slot = self.pre_slot_layout();
+        let active_surface = pre_slot
+            .find_stack_active(PRIMARY_STACK_ID)
+            .unwrap_or_else(|| "pane-chat".to_string());
+        let resolved_theme = self.resolve_theme();
+        build_top_chrome(
+            authored,
+            &pre_slot,
+            &self.workspace,
+            &active_surface,
+            viewport_width_override,
+            chrome_inset_left_override,
+            chrome_inset_right_override,
+            resolved_theme.is_dark,
+            resolved_theme.name,
+        )
+    }
+
+    pub fn effective_layout(&self) -> LayoutDocument {
+        self.effective_layout_for_viewport(None)
+    }
+
+    pub fn effective_layout_for_viewport(&self, viewport_width_override: Option<f32>) -> LayoutDocument {
+        let authored = self.active_layout();
+        let mut resolved = self.pre_slot_layout();
+        let active_surface = resolved
+            .find_stack_active(PRIMARY_STACK_ID)
+            .unwrap_or_else(|| "pane-chat".to_string());
+        let chrome = self.chrome_view_model_for_viewport(viewport_width_override, None, None);
+
+        let mut compiled_slots = HashMap::new();
+        if authored.find_panel_slot(DEFAULT_SIDE_SLOT_ID).is_some() {
+            let effective_expanded =
+                chrome.expanded || (chrome.side_overlay && chrome.side_open);
+            compiled_slots.insert(
+                DEFAULT_SIDE_SLOT_ID.to_string(),
+                self.workspace.compile_panel_slot(
+                    authored,
+                    DEFAULT_SIDE_SLOT_ID,
+                    &active_surface,
+                    chrome.side_open,
+                    effective_expanded,
+                ),
+            );
+        }
+        resolved.compile_workspace_layout(&compiled_slots, chrome.details_open, chrome.side_overlay);
+        resolved
+    }
+
+    pub fn workspace_panels_snapshot(&self, slot_id: Option<&str>) -> WorkspacePanelsSnapshot {
+        let slot = slot_id.unwrap_or(DEFAULT_SIDE_SLOT_ID);
+        let active_surface = self.active_primary_surface();
+        let chrome = self.chrome_view_model();
+        let open_override = if slot == DEFAULT_SIDE_SLOT_ID {
+            Some(chrome.side_open)
+        } else {
+            None
+        };
+        self.workspace
+            .panels_snapshot(self.active_layout(), slot, &active_surface, open_override)
+    }
+
+    pub fn update_workspace_context(&mut self, next: WorkspaceContextSnapshot) -> bool {
+        let active_surface = self.active_primary_surface();
+        let changed = self.workspace.update_context(next, &active_surface);
+        if changed {
+            self.sync_live_snapshot();
+        }
+        changed
+    }
+
+    pub fn set_viewport_metrics(
+        &mut self,
+        viewport_width: f32,
+        chrome_inset_left: Option<f32>,
+        chrome_inset_right: Option<f32>,
+    ) -> bool {
+        let mut next = self.workspace.context.clone();
+        let mut changed = false;
+        if viewport_width.is_finite()
+            && viewport_width > 0.0
+            && (next.viewport_width - viewport_width).abs() > 0.5
+        {
+            next.viewport_width = viewport_width;
+            changed = true;
+        }
+        if let Some(left) = chrome_inset_left
+            && (next.chrome_inset_left - left).abs() > 0.5
+        {
+            next.chrome_inset_left = left;
+            changed = true;
+        }
+        if let Some(right) = chrome_inset_right
+            && (next.chrome_inset_right - right).abs() > 0.5
+        {
+            next.chrome_inset_right = right;
+            changed = true;
+        }
+        if changed {
+            self.workspace.context = next;
+            self.sync_live_snapshot();
+        }
+        changed
+    }
+
+    pub fn navigate_history(&mut self, delta: i32) -> Option<HistoryEntry> {
+        let entry = self.workspace.step_history(delta)?;
+        self.workspace.begin_history_navigation();
+        if self.active_layout().find_stack_active(PRIMARY_STACK_ID).is_some() {
+            let layout_name = self.active_layout_name.clone();
+            let authored_active = self
+                .active_layout()
+                .find_stack_active(PRIMARY_STACK_ID)
+                .unwrap_or_else(|| "pane-chat".to_string());
+            let clicks = self.click_states.entry(layout_name.clone()).or_default();
+            clicks
+                .authored_stacks
+                .insert(PRIMARY_STACK_ID.to_string(), authored_active);
+            clicks
+                .active_stacks
+                .insert(PRIMARY_STACK_ID.to_string(), entry.surface.clone());
+            let _ = self.persist_click_state(&layout_name);
+        }
+        if entry.surface != "pane-chat" {
+            self.workspace.expanded = false;
+        }
+        self.workspace.end_history_navigation();
+        self.sync_live_snapshot();
+        Some(entry)
     }
 
     pub fn active_option_values(&self) -> HashMap<String, Value> {
@@ -391,8 +584,7 @@ impl ShellEngine {
             .map(|c| !c.is_empty())
             .unwrap_or(false);
         let effective = self.effective_layout();
-        let navigator_hidden = effective.find_node_hidden("navigator").unwrap_or(false);
-        let toolbox_hidden = effective.find_node_hidden("toolbox").unwrap_or(true);
+        let chrome = self.chrome_view_model();
         let active_stacks = effective.collect_active_stacks();
         ShellStateSnapshot {
             active_layout: self.active_layout_name.clone(),
@@ -404,8 +596,10 @@ impl ShellEngine {
             active_frame_screen: self.active_frame_screen.clone(),
             active_frame_params: self.active_frame_params.clone(),
             focused_pane_id: self.focused_pane_id.clone(),
-            navigator_hidden,
-            toolbox_hidden,
+            navigator_hidden: chrome.sidebar_hidden,
+            side_open: chrome.side_open,
+            details_open: chrome.details_open,
+            workspace_mode: chrome.mode,
             active_stacks,
             layout_options: self.active_option_values(),
             has_click_state,
@@ -458,6 +652,9 @@ impl ShellEngine {
             "active": self.active_frame_screen,
             "params": self.active_frame_params,
         });
+        let mode_val = json!({ "mode": self.workspace.mode() });
+        let panels_val = json!(self.workspace_panels_snapshot(None));
+        let chrome_val = json!(self.chrome_view_model());
         let mut snap = self.snapshots.lock().unwrap();
         snap.publish(topics::LAYOUT, layout_val);
         snap.publish(topics::LAYOUT_OPTIONS, opts_val);
@@ -466,6 +663,9 @@ impl ShellEngine {
         snap.publish(topics::KEYS, keys_val);
         snap.publish(topics::FOCUSED, focused_val);
         snap.publish(topics::FRAME, frame_val);
+        snap.publish(topics::WORKSPACE_MODE, mode_val);
+        snap.publish(topics::WORKSPACE_PANELS, panels_val);
+        snap.publish(topics::WINDOW_CHROME, chrome_val);
     }
 
     pub fn dispatch_command(&mut self, cmd: CommandInvocation) -> Result<Value> {
@@ -596,9 +796,91 @@ impl ShellEngine {
                 clicks
                     .authored_stacks
                     .insert(stack_id.clone(), authored_active);
-                clicks.active_stacks.insert(stack_id, block_id.clone());
+                clicks.active_stacks.insert(stack_id.clone(), block_id.clone());
                 self.persist_click_state(&layout_name)?;
+                if stack_id == PRIMARY_STACK_ID {
+                    self.workspace.on_surface_changed(&block_id);
+                }
                 Ok(json!({ "active": block_id }))
+            }
+            "workspace.mode.set" => {
+                let mode = cmd.args["mode"].as_str().context("缺少 args.mode")?;
+                let updated = self.workspace.set_mode(mode)?;
+                Ok(json!({ "mode": updated }))
+            }
+            "workspace.mode.toggle" => {
+                let updated = self.workspace.toggle_mode()?;
+                Ok(json!({ "mode": updated }))
+            }
+            "workspace.details.set" => {
+                let open = cmd.args["open"].as_bool().context("缺少 args.open")?;
+                self.workspace.set_details_open(open);
+                let chrome = self.chrome_view_model();
+                Ok(json!({ "open": chrome.details_open, "chrome": chrome }))
+            }
+            "workspace.details.toggle" => {
+                let currently_open = self.chrome_view_model().details_open;
+                self.workspace.toggle_details(currently_open);
+                let chrome = self.chrome_view_model();
+                Ok(json!({ "open": chrome.details_open, "chrome": chrome }))
+            }
+            "workspace.panel.open" => {
+                let slot = cmd.args["slot"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_SIDE_SLOT_ID);
+                let panel_id = cmd.args["panelId"].as_str();
+                let payload = cmd.args.get("payload").cloned().filter(|v| !v.is_null());
+                let expanded = cmd.args.get("expanded").and_then(Value::as_bool);
+                let authored = self.active_layout().clone();
+                self.workspace
+                    .open_panel(&authored, slot, panel_id, payload, expanded);
+                Ok(json!(self.workspace_panels_snapshot(Some(slot))))
+            }
+            "workspace.panel.close" => {
+                let slot = cmd.args["slot"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_SIDE_SLOT_ID);
+                let panel_id = cmd.args["panelId"].as_str();
+                self.workspace.close_panel(slot, panel_id);
+                Ok(json!(self.workspace_panels_snapshot(Some(slot))))
+            }
+            "workspace.panel.toggle" => {
+                let slot = cmd.args["slot"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_SIDE_SLOT_ID);
+                let currently_open = self.chrome_view_model().side_open;
+                let authored = self.active_layout().clone();
+                self.workspace.toggle_side(&authored, slot, currently_open);
+                Ok(json!(self.workspace_panels_snapshot(Some(slot))))
+            }
+            "workspace.panel.expand" => {
+                let slot = cmd.args["slot"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_SIDE_SLOT_ID);
+                let expanded = cmd.args["expanded"]
+                    .as_bool()
+                    .context("缺少 args.expanded")?;
+                let active_surface = self.active_primary_surface();
+                let authored = self.active_layout().clone();
+                self.workspace
+                    .set_expanded(&authored, slot, expanded, &active_surface);
+                Ok(json!(self.workspace_panels_snapshot(Some(slot))))
+            }
+            "workspace.panel.expand.toggle" => {
+                let slot = cmd.args["slot"]
+                    .as_str()
+                    .unwrap_or(DEFAULT_SIDE_SLOT_ID);
+                let currently_expanded = self.chrome_view_model().expanded;
+                let active_surface = self.active_primary_surface();
+                let authored = self.active_layout().clone();
+                self.workspace
+                    .set_expanded(&authored, slot, !currently_expanded, &active_surface);
+                Ok(json!(self.workspace_panels_snapshot(Some(slot))))
+            }
+            "workspace.history.go" => {
+                let delta = cmd.args["delta"].as_i64().context("缺少 args.delta")? as i32;
+                let entry = self.navigate_history(delta);
+                Ok(json!({ "entry": entry, "chrome": self.chrome_view_model() }))
             }
             "floating.move" => {
                 let id = cmd.args["id"].as_str().context("缺少 args.id")?.to_string();
@@ -826,8 +1108,8 @@ mod tests {
         assert!(state_dir.join("layouts").join("main.json").is_file());
         assert!(!config_dir.join("layouts").join(".state").exists());
 
-        // 折叠左右栏应反映到 snapshot.navigator_hidden / toolbox_hidden
-        assert!(engine.snapshot().toolbox_hidden);
+        // 折叠左栏与展开 workspace-side 应反映到 snapshot.navigator_hidden / side_open
+        assert!(!engine.snapshot().side_open);
         engine
             .dispatch_command(CommandInvocation {
                 name: "layout.toggle".into(),
@@ -837,11 +1119,11 @@ mod tests {
         assert!(engine.snapshot().navigator_hidden);
         engine
             .dispatch_command(CommandInvocation {
-                name: "layout.toggle".into(),
-                args: json!({ "id": "toolbox" }),
+                name: "workspace.panel.open".into(),
+                args: json!({ "slot": "workspace-side", "panelId": "toolbox" }),
             })
             .unwrap();
-        assert!(!engine.snapshot().toolbox_hidden);
+        assert!(engine.snapshot().side_open);
 
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&state_dir);
@@ -866,13 +1148,13 @@ mod tests {
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let mut engine =
             ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
-        assert_eq!(engine.effective_layout().find_node_size_px("navigator"), Some(250.0));
+        assert_eq!(engine.effective_layout().find_node_size_px("navigator"), Some(264.0));
         assert_eq!(
-            engine.effective_layout().find_node_size_px("toolbox"),
-            Some(280.0)
+            engine.effective_layout().find_node_size_px("workspace-side"),
+            Some(400.0)
         );
 
-        // 合法调整 navigator 与 toolbox，小于 80px 时应钳位到 80px
+        // 合法调整 navigator 与 workspace-side，小于 80px 时应钳位到 80px
         let r1 = engine
             .dispatch_command(CommandInvocation {
                 name: "layout.resize".into(),
@@ -883,14 +1165,14 @@ mod tests {
         let r2 = engine
             .dispatch_command(CommandInvocation {
                 name: "layout.resize".into(),
-                args: json!({ "id": "toolbox", "px": 40.0 }),
+                args: json!({ "id": "workspace-side", "px": 40.0 }),
             })
             .unwrap();
         assert_eq!(r2["px"], json!(80.0));
 
         assert_eq!(engine.effective_layout().find_node_size_px("navigator"), Some(320.0));
         assert_eq!(
-            engine.effective_layout().find_node_size_px("toolbox"),
+            engine.effective_layout().find_node_size_px("workspace-side"),
             Some(80.0)
         );
 
@@ -913,7 +1195,7 @@ mod tests {
             Some(320.0)
         );
         assert_eq!(
-            reloaded.effective_layout().find_node_size_px("toolbox"),
+            reloaded.effective_layout().find_node_size_px("workspace-side"),
             Some(80.0)
         );
 
@@ -921,9 +1203,9 @@ mod tests {
     }
 
     #[test]
-    fn layout_toggle_between_switches_main_and_studio_with_independent_stack_state() {
+    fn unified_workspace_mode_panel_slot_breakpoints_and_history_work() {
         let base = std::env::temp_dir().join(format!(
-            "ewe-shell-studio-test-{}",
+            "ewe-shell-workspace-test-{}",
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap()
@@ -940,79 +1222,77 @@ mod tests {
             ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap();
 
         assert_eq!(engine.snapshot().active_layout, "main");
-        assert!(engine.snapshot().toolbox_hidden);
+        assert_eq!(engine.snapshot().workspace_mode, "chat");
+        assert!(!engine.snapshot().side_open);
+        assert!(!engine.snapshot().details_open);
 
-        // 单键往返：main -> studio
+        // Chat <-> Studio 模式切换不重建布局，且持久化至 workspace.json
         engine
             .dispatch_command(CommandInvocation {
-                name: "layout.toggle_between".into(),
-                args: json!({ "layouts": ["main", "studio"] }),
+                name: "workspace.mode.toggle".into(),
+                args: json!({}),
             })
             .unwrap();
-        assert_eq!(engine.snapshot().active_layout, "studio");
-        assert!(!engine.snapshot().toolbox_hidden);
+        assert_eq!(engine.snapshot().workspace_mode, "studio");
+        assert!(state_dir.join("workspace.json").is_file());
+
+        // 切入 @ewe 对话类型时，应自动按 profiles["ewe"] 打开 activity
+        engine.update_workspace_context(WorkspaceContextSnapshot {
+            active_conversation_id: Some("conv-ewe".into()),
+            thread_type: "ewe".into(),
+            active_title: "@ewe".into(),
+            known_conversation_ids: vec!["conv-ewe".into(), "conv-chat".into()],
+            viewport_width: 1440.0,
+            ..WorkspaceContextSnapshot::default()
+        });
+        let chrome = engine.chrome_view_model();
+        assert!(chrome.side_open);
+        assert_eq!(chrome.active_panel_id.as_deref(), Some("activity"));
+        assert!(chrome.merge_side_tabs_in_header);
+
+        // 铺满 workspace-side 隐藏 workspace-primary 并清除内联 width
+        engine
+            .dispatch_command(CommandInvocation {
+                name: "workspace.panel.expand".into(),
+                args: json!({ "slot": "workspace-side", "expanded": true }),
+            })
+            .unwrap();
+        assert!(engine.chrome_view_model().expanded);
         assert_eq!(
-            engine.effective_layout().find_stack_active("studio-surface").as_deref(),
-            Some("surface-agent")
-        );
-        assert_eq!(
-            engine.effective_layout().find_stack_active("toolbox").as_deref(),
-            Some("studio-activity")
-        );
-        assert_eq!(
-            engine.snapshot().active_stacks.get("studio-surface").map(String::as_str),
-            Some("surface-agent")
+            engine.effective_layout().find_node_hidden("workspace-primary"),
+            Some(true)
         );
 
-        // 在 studio 中切换右栏 stack 页签与顶部 Surface，交互状态应独立持久化并反映在 snapshot.active_stacks
+        // 切换到非 Chat 主视图（pane-review）应自动收起右侧抽屉并退出铺满，且写入历史栈
         engine
             .dispatch_command(CommandInvocation {
                 name: "stack.select".into(),
-                args: json!({ "stackId": "toolbox", "blockId": "studio-memory" }),
+                args: json!({ "stackId": "workspace-primary", "blockId": "pane-review" }),
             })
             .unwrap();
-        assert_eq!(
-            engine.effective_layout().find_stack_active("toolbox").as_deref(),
-            Some("studio-memory")
-        );
+        let review_chrome = engine.chrome_view_model();
+        assert!(!review_chrome.side_open);
+        assert!(!review_chrome.expanded);
+        assert!(review_chrome.can_go_back);
+
+        // 历史后退回到 pane-chat，自动恢复 @ewe 的 side_open 记忆
+        let back = engine.navigate_history(-1).unwrap();
+        assert_eq!(back.surface, "pane-chat");
+        assert_eq!(back.conversation_id.as_deref(), Some("conv-ewe"));
+        assert!(engine.chrome_view_model().side_open);
+
+        // 宽屏 >= 1360 允许 Details 与 Side 共存，1200 断点下互斥
         engine
             .dispatch_command(CommandInvocation {
-                name: "stack.select".into(),
-                args: json!({ "stackId": "studio-surface", "blockId": "surface-system" }),
+                name: "workspace.details.set".into(),
+                args: json!({ "open": true }),
             })
             .unwrap();
-        assert_eq!(
-            engine.snapshot().active_stacks.get("studio-surface").map(String::as_str),
-            Some("surface-system")
-        );
-
-        // 再次往返：studio -> main，main 的 toolbox 仍保持隐藏
-        engine
-            .dispatch_command(CommandInvocation {
-                name: "layout.toggle_between".into(),
-                args: json!({ "layouts": ["main", "studio"] }),
-            })
-            .unwrap();
-        assert_eq!(engine.snapshot().active_layout, "main");
-        assert!(engine.snapshot().toolbox_hidden);
-
-        // 少于 2 个布局或未知布局必须报错
-        assert!(
-            engine
-                .dispatch_command(CommandInvocation {
-                    name: "layout.toggle_between".into(),
-                    args: json!({ "layouts": ["main"] }),
-                })
-                .is_err()
-        );
-        assert!(
-            engine
-                .dispatch_command(CommandInvocation {
-                    name: "layout.toggle_between".into(),
-                    args: json!({ "layouts": ["main", "nonexistent"] }),
-                })
-                .is_err()
-        );
+        assert!(engine.chrome_view_model_for_viewport(Some(1440.0), None, None).details_open);
+        assert!(engine.chrome_view_model_for_viewport(Some(1440.0), None, None).side_open);
+        let mid = engine.chrome_view_model_for_viewport(Some(1200.0), None, None);
+        assert!(mid.details_open);
+        assert!(!mid.side_open);
 
         let _ = fs::remove_dir_all(&base);
     }

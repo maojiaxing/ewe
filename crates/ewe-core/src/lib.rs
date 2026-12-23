@@ -13,6 +13,7 @@ pub mod copy_store;
 pub mod host;
 pub mod memory;
 pub mod model_families;
+pub mod orchestrator;
 pub mod project;
 pub mod snapshot;
 pub mod task;

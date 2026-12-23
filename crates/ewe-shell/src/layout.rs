@@ -234,6 +234,28 @@ pub struct FloatingBlock {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSlotPanelRef {
+    #[serde(rename = "mod")]
+    pub mod_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub props: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PanelSlotProfile {
+    #[serde(default)]
+    pub default_open: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_panel: Option<String>,
+    #[serde(default)]
+    pub panels: Vec<PanelSlotPanelRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum LayoutNode {
     Row {
@@ -303,6 +325,27 @@ pub enum LayoutNode {
         #[serde(default)]
         hidden: bool,
         content: BlockContent,
+    },
+    #[serde(rename = "panel_slot")]
+    PanelSlot {
+        id: String,
+        slot: String,
+        #[serde(
+            default,
+            rename = "expandTarget",
+            skip_serializing_if = "Option::is_none"
+        )]
+        expand_target: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        size: Option<NodeSize>,
+        #[serde(default, deserialize_with = "de_opt_f32")]
+        flex: Option<f32>,
+        #[serde(default)]
+        background: Option<String>,
+        #[serde(default)]
+        hidden: bool,
+        #[serde(default)]
+        profiles: HashMap<String, PanelSlotProfile>,
     },
 }
 
@@ -504,6 +547,187 @@ impl LayoutDocument {
         collect_stacks_recursive(&self.root, &mut out);
         out
     }
+
+    pub fn find_panel_slot(&self, slot_id: &str) -> Option<&LayoutNode> {
+        find_panel_slot_recursive(&self.root, slot_id)
+    }
+
+    pub fn compile_workspace_layout(
+        &mut self,
+        compiled_slots: &HashMap<String, crate::workspace::CompiledPanelSlot>,
+        details_open: bool,
+        side_overlay: bool,
+    ) {
+        let mut expand_requests: Vec<(String, String)> = Vec::new();
+        compile_panel_slots_recursive(&mut self.root, compiled_slots, &mut expand_requests);
+        apply_details_override_recursive(&mut self.root, details_open, side_overlay);
+        if side_overlay && details_open {
+            expand_requests.push((
+                "workspace".to_string(),
+                crate::workspace::DETAILS_BLOCK_ID.to_string(),
+            ));
+        }
+        for (target_container, winner_id) in expand_requests {
+            hide_siblings_in_target(&mut self.root, &target_container, &winner_id);
+        }
+    }
+}
+
+fn find_panel_slot_recursive<'a>(node: &'a LayoutNode, slot_id: &str) -> Option<&'a LayoutNode> {
+    match node {
+        LayoutNode::PanelSlot { id, slot, .. } if id == slot_id || slot == slot_id => Some(node),
+        LayoutNode::Row { children, .. }
+        | LayoutNode::Column { children, .. }
+        | LayoutNode::Stack { children, .. } => children
+            .iter()
+            .find_map(|c| find_panel_slot_recursive(c, slot_id)),
+        _ => None,
+    }
+}
+
+fn compile_panel_slots_recursive(
+    node: &mut LayoutNode,
+    compiled_slots: &HashMap<String, crate::workspace::CompiledPanelSlot>,
+    expand_requests: &mut Vec<(String, String)>,
+) {
+    match node {
+        LayoutNode::Row { children, .. }
+        | LayoutNode::Column { children, .. }
+        | LayoutNode::Stack { children, .. } => {
+            for child in children {
+                compile_panel_slots_recursive(child, compiled_slots, expand_requests);
+            }
+        }
+        LayoutNode::PanelSlot {
+            id,
+            slot,
+            expand_target,
+            size,
+            flex,
+            background,
+            hidden,
+            ..
+        } => {
+            let Some(compiled) = compiled_slots.get(slot).or_else(|| compiled_slots.get(id)) else {
+                return;
+            };
+            let mut stack_children = Vec::with_capacity(compiled.panels.len() + 1);
+            stack_children.push(LayoutNode::Block {
+                id: crate::workspace::LAUNCHER_BLOCK_ID.to_string(),
+                size: None,
+                flex: Some(1.0),
+                padding: None,
+                background: background.clone(),
+                hidden: false,
+                content: BlockContent::Mod {
+                    mod_name: crate::workspace::LAUNCHER_MOD_KEY.to_string(),
+                    props: serde_json::json!({ "slot": slot }),
+                },
+            });
+            for (mod_name, static_props) in &compiled.panels {
+                stack_children.push(LayoutNode::Block {
+                    id: format!("panel-{mod_name}"),
+                    size: None,
+                    flex: Some(1.0),
+                    padding: None,
+                    background: background.clone(),
+                    hidden: false,
+                    content: BlockContent::Mod {
+                        mod_name: mod_name.clone(),
+                        props: static_props.clone(),
+                    },
+                });
+            }
+            if compiled.expanded && compiled.open {
+                let target = expand_target
+                    .clone()
+                    .unwrap_or_else(|| "workspace".to_string());
+                expand_requests.push((target, id.clone()));
+            }
+            let next_size = if compiled.expanded && compiled.open {
+                None
+            } else {
+                *size
+            };
+            let next_flex = if compiled.expanded && compiled.open {
+                Some(1.0)
+            } else {
+                *flex
+            };
+            let next_hidden = if compiled.open { false } else { true };
+            let _ = hidden;
+            *node = LayoutNode::Stack {
+                id: id.clone(),
+                size: next_size,
+                flex: next_flex,
+                background: background.clone(),
+                hidden: next_hidden,
+                active: compiled.active_block_id.clone(),
+                children: stack_children,
+            };
+        }
+        LayoutNode::Block { .. } => {}
+    }
+}
+
+fn apply_details_override_recursive(node: &mut LayoutNode, details_open: bool, side_overlay: bool) {
+    match node {
+        LayoutNode::Row { children, .. }
+        | LayoutNode::Column { children, .. }
+        | LayoutNode::Stack { children, .. } => {
+            for child in children {
+                apply_details_override_recursive(child, details_open, side_overlay);
+            }
+        }
+        LayoutNode::Block {
+            id,
+            size,
+            flex,
+            hidden,
+            ..
+        } if id == crate::workspace::DETAILS_BLOCK_ID => {
+            *hidden = !details_open;
+            if details_open && side_overlay {
+                *size = None;
+                *flex = Some(1.0);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn hide_siblings_in_target(node: &mut LayoutNode, target_id: &str, winner_id: &str) {
+    match node {
+        LayoutNode::Row { id, children, .. } | LayoutNode::Column { id, children, .. } => {
+            if id == target_id {
+                for child in children.iter_mut() {
+                    if node_id(child) != winner_id {
+                        set_node_hidden(child, true);
+                    }
+                }
+                return;
+            }
+            for child in children {
+                hide_siblings_in_target(child, target_id, winner_id);
+            }
+        }
+        LayoutNode::Stack { children, .. } => {
+            for child in children {
+                hide_siblings_in_target(child, target_id, winner_id);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn set_node_hidden(node: &mut LayoutNode, value: bool) {
+    match node {
+        LayoutNode::Row { hidden, .. }
+        | LayoutNode::Column { hidden, .. }
+        | LayoutNode::Stack { hidden, .. }
+        | LayoutNode::Block { hidden, .. }
+        | LayoutNode::PanelSlot { hidden, .. } => *hidden = value,
+    }
 }
 
 fn validate_node(node: &LayoutNode, seen: &mut HashSet<String>) -> Result<()> {
@@ -531,6 +755,18 @@ fn validate_node(node: &LayoutNode, seen: &mut HashSet<String>) -> Result<()> {
             }
             _ => {}
         },
+        LayoutNode::PanelSlot { slot, profiles, .. } => {
+            if slot.trim().is_empty() {
+                bail!("panel_slot `{id}` 缺少非空 slot");
+            }
+            for (profile_key, profile) in profiles {
+                for pref in &profile.panels {
+                    if pref.mod_name.trim().is_empty() {
+                        bail!("panel_slot `{id}` 的 profile `{profile_key}` 存在空 mod 名称");
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -540,7 +776,8 @@ pub fn node_id(node: &LayoutNode) -> &str {
         LayoutNode::Row { id, .. }
         | LayoutNode::Column { id, .. }
         | LayoutNode::Stack { id, .. }
-        | LayoutNode::Block { id, .. } => id,
+        | LayoutNode::Block { id, .. }
+        | LayoutNode::PanelSlot { id, .. } => id,
     }
 }
 
@@ -592,6 +829,9 @@ fn apply_clicks_recursive(node: &mut LayoutNode, clicks: &LayoutClickState) {
             }
         }
         LayoutNode::Block {
+            id, size, hidden, ..
+        }
+        | LayoutNode::PanelSlot {
             id, size, hidden, ..
         } => {
             if let Some(h) = clicks.hidden.get(id) {
@@ -718,6 +958,25 @@ fn apply_patch_recursive(node: &mut LayoutNode, target_id: &str, patch: &NodePat
                 }
             }
         }
+        LayoutNode::PanelSlot {
+            id,
+            size,
+            background,
+            hidden,
+            ..
+        } => {
+            if id == target_id {
+                if let Some(h) = patch.hidden {
+                    *hidden = h;
+                }
+                if let Some(s) = patch.size {
+                    *size = Some(s);
+                }
+                if let Some(bg) = &patch.background {
+                    *background = Some(bg.clone());
+                }
+            }
+        }
     }
 }
 
@@ -748,7 +1007,7 @@ fn find_hidden_recursive(node: &LayoutNode, target_id: &str) -> Option<bool> {
                 .iter()
                 .find_map(|c| find_hidden_recursive(c, target_id))
         }
-        LayoutNode::Block { id, hidden, .. } => {
+        LayoutNode::Block { id, hidden, .. } | LayoutNode::PanelSlot { id, hidden, .. } => {
             if id == target_id {
                 Some(*hidden)
             } else {
@@ -776,7 +1035,7 @@ fn find_size_recursive(node: &LayoutNode, target_id: &str) -> Option<f32> {
                 .iter()
                 .find_map(|c| find_size_recursive(c, target_id))
         }
-        LayoutNode::Block { id, size, .. } => {
+        LayoutNode::Block { id, size, .. } | LayoutNode::PanelSlot { id, size, .. } => {
             if id == target_id {
                 size.and_then(|s| s.as_px())
             } else {
@@ -804,7 +1063,7 @@ fn find_stack_recursive(node: &LayoutNode, stack_id: &str) -> Option<String> {
         LayoutNode::Row { children, .. } | LayoutNode::Column { children, .. } => children
             .iter()
             .find_map(|c| find_stack_recursive(c, stack_id)),
-        LayoutNode::Block { .. } => None,
+        LayoutNode::Block { .. } | LayoutNode::PanelSlot { .. } => None,
     }
 }
 
@@ -826,7 +1085,7 @@ fn collect_stacks_recursive(node: &LayoutNode, out: &mut HashMap<String, String>
                 collect_stacks_recursive(c, out);
             }
         }
-        LayoutNode::Block { .. } => {}
+        LayoutNode::Block { .. } | LayoutNode::PanelSlot { .. } => {}
     }
 }
 
@@ -859,23 +1118,60 @@ mod tests {
     }
 
     #[test]
-    fn default_studio_layout_parses_and_validates() {
-        let doc: LayoutDocument =
-            serde_json::from_str(include_str!("../../../defaults/layouts/studio.json")).unwrap();
-        assert_eq!(doc.name, "studio");
+    fn panel_slot_compiles_into_pure_content_stack_and_supports_expand() {
+        let mut doc: LayoutDocument = serde_json::from_value(serde_json::json!({
+            "name": "main",
+            "title": "ewe",
+            "root": {
+                "type": "row",
+                "id": "app-root",
+                "flex": 1,
+                "children": [
+                    { "type": "block", "id": "navigator", "size": { "px": 264 }, "content": { "mod": "navigator" } },
+                    {
+                        "type": "row",
+                        "id": "workspace",
+                        "flex": 1,
+                        "children": [
+                            { "type": "block", "id": "workspace-primary", "flex": 1, "content": { "mod": "conversation" } },
+                            { "type": "block", "id": "pane-details", "size": { "px": 260 }, "hidden": true, "content": { "mod": "details" } },
+                            {
+                                "type": "panel_slot",
+                                "id": "workspace-side",
+                                "slot": "workspace-side",
+                                "expandTarget": "workspace",
+                                "size": { "px": 400 },
+                                "hidden": true,
+                                "profiles": {
+                                    "default": { "panels": [{ "mod": "subagent-pane" }] }
+                                }
+                            }
+                        ]
+                    }
+                ]
+            }
+        }))
+        .unwrap();
         doc.validate().unwrap();
-        assert_eq!(doc.find_node_hidden("toolbox"), Some(false));
-        assert_eq!(doc.find_node_size_px("toolbox"), Some(360.0));
-        assert_eq!(doc.find_node_size_px("navigator"), Some(280.0));
-        assert_eq!(doc.find_node_size_px("studio-topbar"), Some(38.0));
-        assert_eq!(doc.find_node_size_px("studio-statusbar"), Some(28.0));
-        assert_eq!(
-            doc.find_stack_active("studio-surface").as_deref(),
-            Some("surface-agent")
+        let mut slots = HashMap::new();
+        slots.insert(
+            "workspace-side".to_string(),
+            crate::workspace::CompiledPanelSlot {
+                open: true,
+                expanded: true,
+                active_block_id: "panel-subagent-pane".to_string(),
+                panels: vec![("subagent-pane".to_string(), serde_json::json!({}))],
+            },
         );
+        doc.compile_workspace_layout(&slots, false, false);
+        assert_eq!(doc.find_node_hidden("navigator"), Some(false));
+        assert_eq!(doc.find_node_hidden("workspace-primary"), Some(true));
+        assert_eq!(doc.find_node_hidden("pane-details"), Some(true));
+        assert_eq!(doc.find_node_hidden("workspace-side"), Some(false));
+        assert_eq!(doc.find_node_size_px("workspace-side"), None);
         assert_eq!(
-            doc.find_stack_active("toolbox").as_deref(),
-            Some("studio-activity")
+            doc.find_stack_active("workspace-side").as_deref(),
+            Some("panel-subagent-pane")
         );
     }
 }

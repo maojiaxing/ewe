@@ -1,14 +1,20 @@
 {
   "id": "mod.local.activity",
   "name": "Activity",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
   "entry": "index.tsx",
+  "panel": {
+    "title": "Activity",
+    "icon": "activity",
+    "expandable": true
+  },
   "capabilities": {
     "host": [
       "v1.theme.get",
       "v1.state.get",
       "v1.command.run",
+      "v1.workspace.mode.get",
       "v1.agent.active.get",
       "v1.agent.active.set",
       "v1.projects.list",

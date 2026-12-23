@@ -26,6 +26,32 @@ pub fn bot_can_spawn_subagents(bot: &Bot) -> bool {
         .unwrap_or(false)
 }
 
+/// Bot frontmatter 中 `workspace_side.panels` 的单个面板声明。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceSidePanel {
+    #[serde(rename = "mod")]
+    pub mod_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
+    #[serde(default, skip_serializing_if = "Value::is_null")]
+    pub props: Value,
+}
+
+/// Bot frontmatter 中的 `workspace_side` 侧栏工作面配方（优先级高于 `main.json` 的 `profiles`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotWorkspaceSideSpec {
+    #[serde(default, alias = "defaultOpen")]
+    pub default_open: bool,
+    #[serde(
+        default,
+        alias = "defaultPanel",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub default_panel: Option<String>,
+    #[serde(default)]
+    pub panels: Vec<BotWorkspaceSidePanel>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Bot {
     pub id: String,
@@ -40,6 +66,10 @@ pub struct Bot {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thread_type: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_side: Option<BotWorkspaceSideSpec>,
     #[serde(default)]
     pub tools: Vec<String>,
     #[serde(default)]
@@ -176,79 +206,88 @@ impl BotStore {
     }
 }
 
-/// 解析带可选 YAML frontmatter 的 Bot Markdown 定义。
+/// 解析带可选 YAML frontmatter 的 Bot Markdown 定义（支持完整嵌套 YAML，如 `workspace_side`）。
 pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyhow::Result<Bot> {
     let normalized = raw.replace("\r\n", "\n");
     let (frontmatter, body) = split_frontmatter(&normalized);
-    let fields = parse_simple_yaml_frontmatter(frontmatter);
+    let fm_value: Value = if frontmatter.trim().is_empty() {
+        Value::Object(Map::new())
+    } else {
+        serde_saphyr::from_str::<Value>(frontmatter)
+            .with_context(|| format!("解析 Bot `{fallback_name}` YAML frontmatter 失败"))?
+    };
+    let fm_map = fm_value.as_object();
+    let get_str = |key: &str| -> Option<String> {
+        fm_map
+            .and_then(|m| m.get(key))
+            .and_then(|v| match v {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Number(n) => Some(n.to_string()),
+                Value::Bool(b) => Some(b.to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+    };
+    let get_str_list = |key: &str| -> Vec<String> {
+        fm_map
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
 
     let fallback = fallback_name.trim().trim_start_matches('@');
-    let name = fields
-        .scalars
-        .get("name")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(fallback)
-        .to_string();
-    let tag = fields
-        .scalars
-        .get("tag")
-        .map(String::as_str)
-        .unwrap_or(&name)
+    let name = get_str("name").unwrap_or_else(|| fallback.to_string());
+    let tag = get_str("tag")
+        .unwrap_or_else(|| name.clone())
         .trim()
         .trim_start_matches('@')
         .to_string();
     anyhow::ensure!(!tag.is_empty(), "Bot 定义缺少有效的 name 或 tag");
 
-    let id = fields
-        .scalars
-        .get("id")
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("bot-{}", tag.to_ascii_lowercase()));
-    let description = fields
-        .scalars
-        .get("description")
-        .cloned()
-        .unwrap_or_default();
-    let model = fields
-        .scalars
-        .get("model")
-        .cloned()
-        .filter(|s| !s.is_empty());
-    let model_family = fields
-        .scalars
-        .get("model_family")
-        .or_else(|| fields.scalars.get("family"))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let tools = fields.lists.get("tools").cloned().unwrap_or_default();
+    let id = get_str("id").unwrap_or_else(|| format!("bot-{}", tag.to_ascii_lowercase()));
+    let description = get_str("description").unwrap_or_default();
+    let model = get_str("model");
+    let model_family = get_str("model_family")
+        .or_else(|| get_str("family"))
+        .map(|s| s.to_ascii_lowercase());
+    let thread_type = get_str("thread_type").or_else(|| get_str("threadType"));
+    let workspace_side = fm_map
+        .and_then(|m| m.get("workspace_side").or_else(|| m.get("workspaceSide")))
+        .filter(|v| !v.is_null())
+        .map(|v| serde_json::from_value::<BotWorkspaceSideSpec>(v.clone()))
+        .transpose()
+        .with_context(|| format!("解析 Bot `{fallback_name}` 的 workspace_side 失败"))?;
+    let tools = get_str_list("tools");
 
     let mut metadata = Map::new();
     metadata.insert("source".to_string(), json!(source));
-    if let Some(disallowed) = fields.lists.get("disallowedTools")
-        && !disallowed.is_empty()
-    {
+    let disallowed = get_str_list("disallowedTools");
+    if !disallowed.is_empty() {
         metadata.insert("disallowedTools".to_string(), json!(disallowed));
     }
-    if let Some(skills) = fields.lists.get("skills")
-        && !skills.is_empty()
-    {
+    let skills = get_str_list("skills");
+    if !skills.is_empty() {
         metadata.insert("skills".to_string(), json!(skills));
     }
-    if let Some(effort) = fields
-        .scalars
-        .get("effort")
-        .or_else(|| fields.scalars.get("thinking"))
-    {
+    if let Some(effort) = get_str("effort").or_else(|| get_str("thinking")) {
         metadata.insert("effort".to_string(), json!(effort));
     }
-    if let Some(raw_spawn) = fields.scalars.get("canSpawnSubagents") {
-        if raw_spawn.eq_ignore_ascii_case("true") {
-            metadata.insert("canSpawnSubagents".to_string(), json!(true));
-        } else if raw_spawn.eq_ignore_ascii_case("false") {
-            metadata.insert("canSpawnSubagents".to_string(), json!(false));
+    if let Some(raw_spawn) = fm_map.and_then(|m| m.get("canSpawnSubagents")) {
+        if let Some(b) = raw_spawn.as_bool() {
+            metadata.insert("canSpawnSubagents".to_string(), json!(b));
+        } else if let Some(s) = raw_spawn.as_str() {
+            if s.eq_ignore_ascii_case("true") {
+                metadata.insert("canSpawnSubagents".to_string(), json!(true));
+            } else if s.eq_ignore_ascii_case("false") {
+                metadata.insert("canSpawnSubagents".to_string(), json!(false));
+            }
         }
     }
 
@@ -260,6 +299,8 @@ pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyho
         system_prompt: body.trim().to_string(),
         model,
         model_family,
+        thread_type,
+        workspace_side,
         tools,
         metadata: Value::Object(metadata),
     })
@@ -279,68 +320,6 @@ fn split_frontmatter(input: &str) -> (&str, &str) {
         offset += line.len();
     }
     ("", input)
-}
-
-#[derive(Default)]
-struct FrontmatterFields {
-    scalars: BTreeMap<String, String>,
-    lists: BTreeMap<String, Vec<String>>,
-}
-
-fn unquote_yaml(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() >= 2
-        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
-            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
-    {
-        return trimmed[1..trimmed.len() - 1].to_string();
-    }
-    trimmed.to_string()
-}
-
-fn parse_inline_list(raw: &str) -> Vec<String> {
-    let inner = raw.trim().trim_start_matches('[').trim_end_matches(']');
-    inner
-        .split(',')
-        .map(unquote_yaml)
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
-/// 轻量 YAML frontmatter 解析：支持标量 `key: value`、行内列表 `[a, b]` 与多行 `- item`。
-fn parse_simple_yaml_frontmatter(frontmatter: &str) -> FrontmatterFields {
-    let mut out = FrontmatterFields::default();
-    let mut active_list_key: Option<String> = None;
-
-    for raw_line in frontmatter.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if let Some(item) = trimmed.strip_prefix("- ") {
-            if let Some(ref key) = active_list_key {
-                let val = unquote_yaml(item);
-                if !val.is_empty() {
-                    out.lists.entry(key.clone()).or_default().push(val);
-                }
-            }
-            continue;
-        }
-        active_list_key = None;
-        let Some((k, v)) = trimmed.split_once(':') else {
-            continue;
-        };
-        let key = k.trim().to_string();
-        let val = v.trim();
-        if val.is_empty() {
-            active_list_key = Some(key);
-        } else if val.starts_with('[') && val.ends_with(']') {
-            out.lists.insert(key, parse_inline_list(val));
-        } else {
-            out.scalars.insert(key, unquote_yaml(val));
-        }
-    }
-    out
 }
 
 pub struct BotModule {
@@ -482,6 +461,8 @@ mod tests {
             system_prompt: "Review PRs".into(),
             model: None,
             model_family: Some("review".into()),
+            thread_type: None,
+            workspace_side: None,
             tools: vec![],
             metadata: Value::Null,
         });
@@ -558,5 +539,32 @@ mod tests {
 
         let helper = store.resolve_tag("helper").unwrap();
         assert_eq!(helper.system_prompt, "Just a prompt body");
+    }
+
+    #[test]
+    fn parses_nested_workspace_side_and_thread_type_from_yaml_frontmatter() {
+        let raw = r#"---
+name: analyst
+tag: analyst
+thread_type: analyst
+workspace_side:
+  default_open: true
+  default_panel: sql-charts
+  panels:
+    - mod: sql-charts
+    - mod: subagent-pane
+      when: hasSubagents
+---
+You are a SQL analyst.
+"#;
+        let bot = parse_bot_markdown("analyst", raw, "workspace").unwrap();
+        assert_eq!(bot.thread_type.as_deref(), Some("analyst"));
+        let ws = bot.workspace_side.expect("workspace_side parsed");
+        assert!(ws.default_open);
+        assert_eq!(ws.default_panel.as_deref(), Some("sql-charts"));
+        assert_eq!(ws.panels.len(), 2);
+        assert_eq!(ws.panels[0].mod_name, "sql-charts");
+        assert_eq!(ws.panels[1].mod_name, "subagent-pane");
+        assert_eq!(ws.panels[1].when.as_deref(), Some("hasSubagents"));
     }
 }

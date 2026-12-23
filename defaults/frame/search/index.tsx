@@ -3,6 +3,7 @@ import {
   agent,
   filterSessionsByScope,
   theme,
+  workspace,
   type Conversation,
   type SessionScope,
 } from "ewe";
@@ -33,20 +34,12 @@ function SearchFrameMod() {
   const activeTab = signal<SearchTab>("All");
   const sessions = signal<Conversation[]>([]);
   const projects = signal<ProjectItem[]>([]);
-  const activeLayout = signal<string>("main");
 
-  // scope 隔离：studio 布局下只检索 studio 会话，其余（含未知布局）按 chat 处理
-  const currentScope = (): SessionScope => (activeLayout() === "studio" ? "studio" : "chat");
+  const currentScope = (): SessionScope => workspace.mode();
 
   const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
 
   const refresh = async () => {
-    try {
-      const shellState = await host.call<any>("v1.state.get", {});
-      if (typeof shellState?.active_layout === "string") {
-        activeLayout.set(shellState.active_layout);
-      }
-    } catch {}
     try {
       const state = await agent.getActive();
       if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
@@ -62,9 +55,6 @@ function SearchFrameMod() {
   });
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
-  });
-  host.on("v1.state.changed", (s: any) => {
-    if (typeof s?.active_layout === "string") activeLayout.set(s.active_layout);
   });
 
   const results = (): SearchResult[] => {

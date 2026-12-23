@@ -1,0 +1,28 @@
+{
+  "id": "mod.local.subagent-pane",
+  "name": "Subagents",
+  "version": "0.1.0",
+  "build": 1,
+  "entry": "index.tsx",
+  "panel": {
+    "title": "Subagents",
+    "icon": "layers",
+    "shortcut": "mod+shift+a",
+    "expandable": true
+  },
+  "capabilities": {
+    "host": [
+      "v1.theme.get",
+      "v1.agent.active.get",
+      "v1.agent.active.set",
+      "v1.agent.subagent.get",
+      "v1.agent.subagent.cancel",
+      "v1.agent.subagent.approve",
+      "v1.agent.subagent.promote",
+      "v1.workspace.panels.list",
+      "v1.workspace.panel.open",
+      "v1.workspace.panel.close",
+      "v1.workspace.panel.expand"
+    ]
+  }
+}

@@ -978,7 +978,7 @@ impl Service {
         let workspace: Arc<Mutex<drafts::Workspace>> = {
             let ctl = self.control.lock().unwrap();
             let grant = ctl.grant(view, token, std::time::Instant::now())?;
-            if !grant.preview || grant.block != drafts::SLOT {
+            if !grant.preview || !drafts::is_draft_slot(&grant.block) {
                 return Err("denied");
             }
             grant.workspace.clone().ok_or("denied")?

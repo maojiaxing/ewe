@@ -5,12 +5,6 @@ import { Button, Icon, View } from "ewe/ui";
 type TabId = "Runtime" | "Mods" | "Layout" | "Console" | "Preview" | "Tests";
 
 const TABS: TabId[] = ["Runtime", "Mods", "Layout", "Console", "Preview", "Tests"];
-const STUDIO_STACK_TABS = [
-  { id: "studio-devtools", label: "DevTools" },
-  { id: "studio-tasks", label: "Tasks" },
-  { id: "studio-memory", label: "Memory" },
-  { id: "studio-toolbox", label: "Toolbox" },
-] as const;
 
 type PanelSnapshot = {
   enabled: boolean;
@@ -82,7 +76,7 @@ function DevToolsFrame() {
   const isSurface = Boolean(params.surface);
   const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const surfaceStackId =
-    typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
+    typeof params.primaryStackId === "string" ? params.primaryStackId : "workspace-primary";
   const activeTab = signal<TabId>("Runtime");
   const snapshot = signal<PanelSnapshot | null>(null);
   const errorText = signal<string | null>(null);
@@ -420,41 +414,6 @@ function DevToolsFrame() {
         borderColor: colors.border,
       }}
     >
-      {embedded && stackId ? (
-        <View
-          testID="studio-stack-bar"
-          class="flex-row items-center justify-between px-2 py-1.5 border-b gap-1"
-          style={{ borderColor: colors.border }}
-        >
-          <View class="flex-row items-center gap-1">
-            {STUDIO_STACK_TABS.map((tab) => {
-              const isActive = tab.id === "studio-devtools";
-              return (
-                <Button
-                  variant="ghost"
-                  testID={`studio-tab-${tab.id}`}
-                  class="px-2 py-1 rounded-md"
-                  style={{
-                    backgroundColor: isActive ? colors.selected : "transparent",
-                  }}
-                  onPress={() => selectStackTab(tab.id)}
-                >
-                  <Text
-                    class="text-xs font-medium"
-                    style={{ color: isActive ? colors.foreground : colors.muted }}
-                  >
-                    {tab.label}
-                  </Text>
-                </Button>
-              );
-            })}
-          </View>
-          <Button variant="icon" testID="studio-collapse-panel" onPress={collapsePanel}>
-            <Icon name="panelRight" size={15} color={colors.muted} />
-          </Button>
-        </View>
-      ) : null}
-
       {/* Header */}
       <View
         class={
@@ -502,7 +461,7 @@ function DevToolsFrame() {
               onPress={() =>
                 host.call("v1.command.run", {
                   name: "stack.select",
-                  args: { stackId: surfaceStackId, blockId: "surface-agent" },
+                  args: { stackId: surfaceStackId, blockId: "pane-chat" },
                 })
               }
             >

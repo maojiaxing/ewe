@@ -1,22 +1,24 @@
 {
   "id": "mod.local.navigator",
   "name": "Navigator",
-  "version": "0.3.0",
-  "build": 3,
+  "version": "0.4.0",
+  "build": 4,
   "entry": "index.tsx",
   "capabilities": {
     "host": [
       "v1.state.get",
       "v1.theme.get",
       "v1.command.run",
+      "v1.workspace.mode.get",
+      "v1.workspace.panel.open",
       "v1.agent.active.get",
       "v1.agent.active.set",
       "v1.agent.update",
       "v1.agent.delete",
+      "v1.agent.cancel",
+      "v1.connection.get",
       "v1.projects.list",
-      "v1.projects.upsert",
-      "v1.memory.candidate.get",
-      "v1.task.checkpoint.list"
+      "v1.projects.upsert"
     ]
   }
 }

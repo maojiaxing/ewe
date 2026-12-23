@@ -662,6 +662,7 @@ pub fn block_path(root: &LayoutNode, target: &str) -> Option<(String, Vec<Value>
                 vec![json!({"type":"block","id":id,"mod":key,"hidden":hidden,"size":size})],
             ));
         }
+        PanelSlot { .. } => return None,
     };
     let (key, mut path) = children
         .iter()

@@ -1,9 +1,14 @@
 {
   "id": "mod.local.memory",
   "name": "Memory",
-  "version": "0.1.0",
-  "build": 1,
+  "version": "0.2.0",
+  "build": 2,
   "entry": "index.tsx",
+  "panel": {
+    "title": "Memory",
+    "icon": "brain",
+    "expandable": true
+  },
   "capabilities": {
     "host": [
       "v1.theme.get",

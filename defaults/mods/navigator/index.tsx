@@ -1,61 +1,86 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
-import { agent, filterSessionsByScope, isStudioSession, theme, themeMeta, type AgentState, type Conversation } from "ewe";
+import {
+  agent,
+  filterSessionsByScope,
+  theme,
+  workspace,
+  type AgentState,
+  type Conversation,
+} from "ewe";
 import { Button, Icon, type IconName, Input, View } from "ewe/ui";
-import { SessionRail, type NavigatorProjectItem } from "./session-rail";
-import { StudioSidebar } from "./studio-sidebar";
 
-type NavSection = "chat" | "projects" | "artifacts" | "scheduled" | "plugins";
+interface ProjectItem {
+  id: string;
+  name: string;
+  description?: string;
+  workspace_path?: string | null;
+}
+
+interface ConnectionInfo {
+  mode?: string;
+  connection_mode?: string | null;
+  endpoint?: string;
+}
+
+function countPendingApprovals(sessions: Conversation[]): number {
+  let total = 0;
+  for (const s of sessions) {
+    total += s.pending_permissions?.length ?? 0;
+    for (const run of s.subagent_runs ?? []) {
+      total += run.pending_permissions?.length ?? 0;
+    }
+  }
+  return total;
+}
+
+function threadWaitingCount(conv: Conversation): number {
+  let total = conv.pending_permissions?.length ?? 0;
+  for (const run of conv.subagent_runs ?? []) {
+    total += run.pending_permissions?.length ?? 0;
+  }
+  return total;
+}
+
+function threadActiveSubagents(conv: Conversation): number {
+  return (conv.subagent_runs ?? []).filter(
+    (r) => r.state === "running" || r.state === "waiting_permission",
+  ).length;
+}
+
+function isThreadRunning(conv: Conversation): boolean {
+  return (
+    conv.turn_state === "running" ||
+    conv.turn_state === "waiting_permission" ||
+    threadActiveSubagents(conv) > 0
+  );
+}
 
 function NavigatorMod() {
-  const params = (host.params ?? {}) as Record<string, unknown>;
-  if (params.variant === "studio") {
-    return <StudioSidebar />;
-  }
-
   const colors = theme();
-  const mode = signal<"chat" | "code">("chat");
-  const activeNav = signal<NavSection>("chat");
-  const activeLayout = signal<string>("");
+  const params = (host.params ?? {}) as Record<string, unknown>;
+  const primaryStackId =
+    typeof params.primaryStackId === "string" ? params.primaryStackId : "workspace-primary";
+  const sideSlotId =
+    typeof params.sideSlotId === "string" ? params.sideSlotId : "workspace-side";
+
   const sessions = signal<Conversation[]>([]);
   const activeConversationId = signal<string>("");
-  const activeConversation = signal<Conversation | null>(null);
-  const chatSessions = () =>
-    filterSessionsByScope(sessions(), "chat").filter((s) => !s.parent_conversation_id);
-  let agentStateReady = false;
-  let scopeSwitchInFlight = false;
-  let lastScopeAttempt = "";
-  const projects = signal<NavigatorProjectItem[]>([]);
+  const activeSurface = signal<string>("pane-chat");
+  const projects = signal<ProjectItem[]>([]);
+  const connection = signal<ConnectionInfo>({});
+  const collapsedGroups = signal<Record<string, boolean>>({});
+  const creatingProject = signal(false);
   const newProjectName = signal("");
+  const newProjectPath = signal("");
+  const editingConvId = signal<string | null>(null);
+  const editingTitle = signal("");
 
   const run = (name: string, args: Record<string, unknown> = {}) =>
     host.call("v1.command.run", { name, args });
 
-  // 仅已知布局与当前 AgentState 都就绪后纠偏；相同失败状态不重试，避免重入循环。
-  const enforceChatScope = () => {
-    if (!agentStateReady || !activeLayout() || activeLayout() === "studio") return;
-    const conv = activeConversation();
-    if (!conv || !isStudioSession(conv, sessions())) {
-      lastScopeAttempt = "";
-      return;
-    }
-    const key = `${activeLayout()}|${conv.id}`;
-    if (scopeSwitchInFlight || lastScopeAttempt === key) return;
-    lastScopeAttempt = key;
-    scopeSwitchInFlight = true;
-    void agent.setActive({ conversationId: chatSessions()[0]?.id ?? null, scope: "chat" })
-      .then(applyAgentState)
-      .catch(() => {})
-      .finally(() => {
-        scopeSwitchInFlight = false;
-        enforceChatScope();
-      });
-  };
-
-  const applyShellState = (state: any) => {
-    if (typeof state?.active_layout !== "string") return;
-    if (activeLayout() !== state.active_layout) lastScopeAttempt = "";
-    activeLayout.set(state.active_layout);
-    enforceChatScope();
+  const selectSurface = (blockId: string) => {
+    activeSurface.set(blockId);
+    void run("stack.select", { stackId: primaryStackId, blockId });
   };
 
   const applyAgentState = (payload: AgentState) => {
@@ -66,14 +91,13 @@ function NavigatorMod() {
     if (Array.isArray(payload.sessions)) {
       sessions.set(payload.sessions);
     }
-    const nextConv =
-      payload.conversation ??
-      (Array.isArray(payload.sessions)
-        ? payload.sessions.find((s) => s.id === payload.activeConversationId) ?? null
-        : null);
-    activeConversation.set(nextConv);
-    agentStateReady = true;
-    enforceChatScope();
+  };
+
+  const applyShellState = (st: any) => {
+    const surface = st?.active_stacks?.[primaryStackId];
+    if (typeof surface === "string" && surface) {
+      activeSurface.set(surface);
+    }
   };
 
   const refresh = async () => {
@@ -82,12 +106,16 @@ function NavigatorMod() {
       applyAgentState(state);
     } catch {}
     try {
-      const shellState = await host.call<any>("v1.state.get", {});
-      applyShellState(shellState);
+      const st = await host.call<any>("v1.state.get", {});
+      applyShellState(st);
     } catch {}
     try {
-      const list = await host.call<NavigatorProjectItem[]>("v1.projects.list", {});
+      const list = await host.call<ProjectItem[]>("v1.projects.list", {});
       if (Array.isArray(list)) projects.set(list);
+    } catch {}
+    try {
+      const conn = await host.call<ConnectionInfo>("v1.connection.get", {});
+      if (conn) connection.set(conn);
     } catch {}
   };
 
@@ -96,300 +124,563 @@ function NavigatorMod() {
   host.on("v1.projects.changed", (list: any) => {
     if (Array.isArray(list)) projects.set(list);
   });
+  host.on("v1.connection.changed", (conn: any) => {
+    if (conn) connection.set(conn);
+  });
 
-  const startNewSession = async () => {
-    activeNav.set("chat");
-    const state = await agent.setActive({ conversationId: null, scope: "chat" });
-    applyAgentState(state);
+  const mode = () => workspace.mode();
+  const scopedSessions = () => filterSessionsByScope(sessions(), mode());
+  const pendingInboxCount = () => countPendingApprovals(sessions());
+  const totalRunningCount = () => sessions().filter(isThreadRunning).length;
+
+  const startNewSession = async (projectId?: string | null) => {
+    selectSurface("pane-chat");
+    const st = await agent.setActive({
+      conversationId: null,
+      projectId: projectId ?? null,
+      scope: mode(),
+      threadType: projectId ? "project" : "chat",
+    });
+    applyAgentState(st);
+  };
+
+  const openEweThread = async () => {
+    selectSurface("pane-chat");
+    const existing = sessions().find(
+      (s) =>
+        s.thread_type === "ewe" ||
+        (typeof s.active_bot_tag === "string" && s.active_bot_tag.toLowerCase() === "ewe"),
+    );
+    const st = existing
+      ? await agent.setActive({ conversationId: existing.id })
+      : await agent.setActive({
+          conversationId: null,
+          scope: "studio",
+          threadType: "ewe",
+          botTag: "ewe",
+        });
+    applyAgentState(st);
   };
 
   const openSession = async (id: string) => {
-    activeNav.set("chat");
-    const state = await agent.setActive({ conversationId: id });
-    applyAgentState(state);
+    selectSurface("pane-chat");
+    const st = await agent.setActive({ conversationId: id });
+    applyAgentState(st);
   };
 
-  const renameSession = async (id: string, title: string) => {
-    const res = await agent.update({ conversationId: id, title });
-    if (Array.isArray(res?.sessions)) {
-      sessions.set(res.sessions);
-    }
+  const openSessionSubagents = async (id: string) => {
+    await openSession(id);
+    await workspace.openPanel({ slot: sideSlotId, panelId: "subagent-pane" });
+  };
+
+  const toggleConcluded = async (conv: Conversation) => {
+    await agent.update({ conversationId: conv.id, concluded: !conv.concluded });
+  };
+
+  const saveRename = async (id: string) => {
+    const next = editingTitle().trim();
+    editingConvId.set(null);
+    if (!next) return;
+    await agent.update({ conversationId: id, title: next });
   };
 
   const deleteSession = async (id: string) => {
-    const res = await agent.delete(id);
-    if (res) {
-      applyAgentState({
-        activeConversationId: res.activeConversationId,
-        conversation: res.conversation,
-        sessions: res.sessions,
-      });
+    await agent.delete(id);
+  };
+
+  const stopAllActive = async () => {
+    const running = sessions().filter((s) => s.turn_state === "running" || s.turn_state === "waiting_permission");
+    for (const s of running) {
+      await agent.cancel({ conversationId: s.id }).catch(() => {});
     }
   };
 
-  const addQuickProject = async () => {
+  const createProject = async () => {
     const name = newProjectName().trim();
     if (!name) return;
     const id = `proj-${Date.now()}`;
     await host.call("v1.projects.upsert", {
       id,
       name,
+      workspace_path: newProjectPath().trim() || null,
       description: "",
       instructions: "",
     });
     newProjectName.set("");
+    newProjectPath.set("");
+    creatingProject.set(false);
     await refresh();
   };
 
+  const toggleGroup = (groupKey: string) => {
+    collapsedGroups.update((prev) => ({ ...prev, [groupKey]: !prev[groupKey] }));
+  };
+
+  const chatGroups = () => {
+    const list = scopedSessions();
+    const groups: Array<{ key: string; label: string; projectId: string | null; items: Conversation[] }> = [];
+    for (const p of projects()) {
+      const items = list.filter((s) => s.project_id === p.id);
+      groups.push({ key: `proj:${p.id}`, label: p.name, projectId: p.id, items });
+    }
+    const projectIds = new Set(projects().map((p) => p.id));
+    const general = list.filter((s) => !s.project_id || !projectIds.has(s.project_id));
+    groups.push({ key: "general", label: "Threads", projectId: null, items: general });
+    return groups;
+  };
+
+  const studioGroups = () => {
+    const list = scopedSessions();
+    const inFlight = list.filter((s) => !s.concluded);
+    const concluded = list.filter((s) => Boolean(s.concluded));
+    return [
+      { key: "in-flight", label: "IN FLIGHT", items: inFlight },
+      { key: "concluded", label: "CONCLUDED", items: concluded },
+    ];
+  };
+
+  const connLabel = () => {
+    const c = connection();
+    if (c.connection_mode === "cloud") return "cloud";
+    if (c.mode && c.mode !== "local_only") return "worker";
+    return "local";
+  };
+
   const renderNavRow = (
+    testId: string,
     icon: IconName,
     label: string,
     isActive: boolean,
+    badgeCount: number,
     onPress: () => void,
   ) => (
     <Button
       variant="ghost"
-      class="w-full h-8 px-2.5 rounded-lg flex-row items-center justify-start gap-2.5"
+      testID={testId}
+      class="w-full h-7 px-2 rounded-md flex-row items-center justify-between gap-2"
       style={{
         backgroundColor: isActive ? colors.hover : "transparent",
       }}
       onPress={onPress}
     >
-      <Icon
-        name={icon}
-        size={15}
-        color={isActive ? colors.foreground : colors.muted}
-      />
-      <Text
-        class="text-sm"
-        style={{ color: isActive ? colors.foreground : colors.muted }}
-      >
-        {label}
-      </Text>
+      <View class="flex-row items-center gap-2 flex-1">
+        <Icon name={icon} size={14} color={isActive ? colors.foreground : colors.muted} />
+        <Text class="text-xs font-medium" style={{ color: isActive ? colors.foreground : colors.muted }}>
+          {label}
+        </Text>
+      </View>
+      <If when={badgeCount > 0}>
+        <View
+          class="px-1.5 py-0.5 rounded-full"
+          style={{ backgroundColor: colors.warning }}
+        >
+          <Text class="font-mono" style={{ fontSize: 10, fontWeight: "600", color: "#151515" }}>
+            {String(badgeCount)}
+          </Text>
+        </View>
+      </If>
     </Button>
   );
 
-  refresh();
+  const renderThreadRow = (conv: () => Conversation) => {
+    const isSel = () =>
+      activeSurface() === "pane-chat" && activeConversationId() === conv().id;
+    const waiting = () => threadWaitingCount(conv());
+    const subCount = () => threadActiveSubagents(conv());
+    const isEditing = () => editingConvId() === conv().id;
+
+    return (
+      <View
+        testID={`nav-thread-${conv().id}`}
+        class="w-full flex-col rounded-md"
+        style={{
+          backgroundColor: isSel() ? colors.surface : "transparent",
+        }}
+      >
+        <If
+          when={isEditing()}
+          else={
+            <View class="w-full flex-row items-center px-2 py-1 gap-1.5">
+              <Button
+                variant="ghost"
+                class="flex-1 flex-row items-center gap-1.5 py-0.5"
+                onPress={() => openSession(conv().id)}
+              >
+                <If when={conv().turn_state === "running"}>
+                  <View
+                    class="w-1.5 h-1.5 rounded-full"
+                    style={{ backgroundColor: colors.accent }}
+                  />
+                </If>
+                <Text
+                  class="text-xs flex-1"
+                  style={{
+                    color: isSel() ? colors.foreground : colors.muted,
+                    fontWeight: isSel() ? "500" : "400",
+                  }}
+                  numberOfLines={1}
+                >
+                  {conv().title?.trim() || conv().id}
+                </Text>
+              </Button>
+
+              <If when={waiting() > 0}>
+                <Button
+                  variant="ghost"
+                  class="px-1.5 py-0.5 rounded-full"
+                  style={{ backgroundColor: colors.warning }}
+                  onPress={() => openSession(conv().id)}
+                >
+                  <Text style={{ fontSize: 10, fontWeight: "600", color: "#151515" }}>
+                    waits on you
+                  </Text>
+                </Button>
+              </If>
+
+              <If when={waiting() === 0 && subCount() > 0}>
+                <Button
+                  variant="ghost"
+                  testID={`nav-subagents-${conv().id}`}
+                  class="px-1.5 py-0.5 rounded-full border"
+                  style={{
+                    backgroundColor: colors.chrome,
+                    borderColor: colors.border,
+                  }}
+                  onPress={() => openSessionSubagents(conv().id)}
+                >
+                  <Text class="font-mono" style={{ fontSize: 10, color: colors.accent }}>
+                    {`● ${subCount()} ${subCount() === 1 ? "agent" : "agents"}`}
+                  </Text>
+                </Button>
+              </If>
+
+              <If when={mode() === "studio"}>
+                <Button
+                  variant="icon"
+                  class="w-5 h-5"
+                  onPress={() => toggleConcluded(conv())}
+                >
+                  <Icon
+                    name={conv().concluded ? "back" : "check"}
+                    size={11}
+                    color={colors.dim}
+                  />
+                </Button>
+              </If>
+              <Button
+                variant="icon"
+                class="w-5 h-5"
+                onPress={() => {
+                  editingConvId.set(conv().id);
+                  editingTitle.set(conv().title || "");
+                }}
+              >
+                <Icon name="pencil" size={11} color={colors.dim} />
+              </Button>
+              <Button
+                variant="icon"
+                class="w-5 h-5"
+                onPress={() => deleteSession(conv().id)}
+              >
+                <Icon name="trash" size={11} color={colors.dim} />
+              </Button>
+            </View>
+          }
+        >
+          <View class="flex-row items-center gap-1 px-2 py-1">
+            <Input
+              autoFocus
+              value={editingTitle()}
+              class="flex-1 text-xs px-1.5 py-0.5 rounded border"
+              style={{
+                backgroundColor: colors.background,
+                borderColor: colors.accent,
+                color: colors.foreground,
+              }}
+              onChangeText={(t: string) => editingTitle.set(t)}
+              onSubmit={() => saveRename(conv().id)}
+            />
+            <Button variant="icon" onPress={() => saveRename(conv().id)}>
+              <Icon name="check" size={12} color={colors.accent} />
+            </Button>
+          </View>
+        </If>
+      </View>
+    );
+  };
+
+  void refresh();
 
   return (
     <View
+      testID="navigator"
       class="flex-1 flex-col border-r"
       style={{
         backgroundColor: colors.chrome,
         borderColor: colors.border,
       }}
     >
-      {/* Top utility bar */}
-      <View class="flex-row items-center justify-between px-2.5 pt-2.5 pb-2 gap-1.5">
-        <View class="flex-row items-center gap-0.5">
-          <Button
-            variant="icon"
-            onPress={() => run("frame.open", { screen: "palette" })}
-          >
-            <Icon name="menu" size={16} color={colors.muted} />
-          </Button>
-          <Button
-            variant="icon"
-            onPress={() => run("layout.toggle", { id: "navigator" })}
-          >
-            <Icon name="sidebar" size={16} color={colors.muted} />
-          </Button>
-        </View>
-        <View
-          class="flex-row items-center rounded-lg p-0.5 border gap-0.5"
-          style={{
-            backgroundColor: colors.surface,
-            borderColor: colors.border,
-          }}
-        >
-          <Button
-            variant="ghost"
-            class="w-7 h-6 rounded-md flex-row items-center justify-center"
-            style={{
-              backgroundColor: mode() === "chat" ? colors.popover : "transparent",
-            }}
-            onPress={() => mode.set("chat")}
-          >
-            <Icon
-              name="chatMode"
-              size={15}
-              color={mode() === "chat" ? colors.foreground : colors.dim}
-            />
-          </Button>
-          <Button
-            variant="ghost"
-            class="w-7 h-6 rounded-md flex-row items-center justify-center"
-            style={{
-              backgroundColor: mode() === "code" ? colors.popover : "transparent",
-            }}
-            onPress={() => mode.set("code")}
-          >
-            <Icon
-              name="codeMode"
-              size={15}
-              color={mode() === "code" ? colors.foreground : colors.dim}
-            />
-          </Button>
-        </View>
-      </View>
-
-      {/* Primary navigation */}
-      <View class="flex-col px-2 pt-1 pb-1.5 gap-0.5">
+      {/* 轻量化单行主导航（顶部无自绘工具栏，由顶层 40px 栏承载） */}
+      <View class="flex-col px-2 pt-2 pb-1.5 gap-0.5 border-b" style={{ borderColor: colors.border }}>
         <Button
           variant="ghost"
-          class="w-full h-9 px-2 mb-1 rounded-lg flex-row items-center justify-start gap-2.5"
-          onPress={startNewSession}
+          testID="nav-new-session"
+          class="w-full h-8 px-2 rounded-md flex-row items-center justify-start gap-2"
+          onPress={() => startNewSession(null)}
         >
           <View
-            class="w-5 h-5 rounded-full items-center justify-center"
+            class="w-4 h-4 rounded-full items-center justify-center"
             style={{ backgroundColor: colors.accent }}
           >
-            <Icon name="plus" size={12} color={colors.accent_foreground} />
+            <Icon name="plus" size={11} color="#ffffff" />
           </View>
-          <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
-            {mode() === "code" ? "New session" : "New chat"}
+          <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+            New
           </Text>
         </Button>
 
-        {renderNavRow("search", "Search", false, () => run("frame.open", { screen: "search" }))}
-        {renderNavRow("projects", "Projects", activeNav() === "projects", () =>
-          activeNav.set(activeNav() === "projects" ? "chat" : "projects"),
+        {renderNavRow("nav-search", "search", "Search", false, 0, () =>
+          run("frame.open", { screen: "search" }),
         )}
-        {renderNavRow("artifacts", "Artifacts", activeNav() === "artifacts", () =>
-          activeNav.set("artifacts"),
+
+        <If when={mode() === "studio"}>
+          {renderNavRow("nav-ewe", "spark", "@ewe", false, 0, () => {
+            void openEweThread();
+          })}
+        </If>
+
+        {renderNavRow(
+          "nav-inbox",
+          "inbox",
+          "Inbox",
+          activeSurface() === "pane-review",
+          pendingInboxCount(),
+          () => selectSurface("pane-review"),
         )}
-        {renderNavRow("scheduled", "Scheduled", activeNav() === "scheduled", () =>
-          activeNav.set("scheduled"),
+
+        {renderNavRow(
+          "nav-tasks",
+          "scheduled",
+          "Tasks",
+          activeSurface() === "pane-tasks",
+          0,
+          () => selectSurface("pane-tasks"),
         )}
-        {renderNavRow("plugins", "Plugins", activeNav() === "plugins", () =>
-          activeNav.set("plugins"),
+
+        {renderNavRow(
+          "nav-system",
+          "cpu",
+          "System",
+          activeSurface() === "pane-system",
+          0,
+          () => selectSurface("pane-system"),
         )}
       </View>
 
-      {/* Inline Projects panel */}
-      <If when={activeNav() === "projects"}>
-        <View
-          class="flex-col px-2.5 py-2 gap-1.5 border-b"
-          style={{ borderColor: colors.border }}
-        >
-          <Text class="text-xs font-medium" style={{ color: colors.dim }}>
-            Projects ({projects().length})
+      {/* 项目区顶部 + New Project 入口 */}
+      <View class="flex-col px-2 pt-2 pb-1 gap-1.5">
+        <View class="flex-row items-center justify-between px-1">
+          <Text class="font-mono" style={{ fontSize: 10.5, fontWeight: "600", color: colors.dim }}>
+            {mode() === "studio" ? "STUDIO THREADS" : "PROJECTS & THREADS"}
           </Text>
-          <Input
-            value={newProjectName()}
-            placeholder="New project name..."
-            class="px-2.5 py-1.5 rounded-lg border text-xs"
+          <Button
+            variant="ghost"
+            testID="nav-new-project"
+            class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+            onPress={() => creatingProject.set(!creatingProject())}
+          >
+            <Icon name="plus" size={11} color={colors.accent} />
+            <Text class="text-xs" style={{ color: colors.accent }}>
+              New Project
+            </Text>
+          </Button>
+        </View>
+
+        <If when={creatingProject()}>
+          <View
+            class="flex-col gap-1.5 p-2 rounded-lg border"
             style={{
               backgroundColor: colors.surface,
               borderColor: colors.border,
-              color: colors.foreground,
             }}
-            onChangeText={(t: string) => newProjectName.set(t)}
-            onSubmit={addQuickProject}
-          />
-          <Button
-            variant="raised"
-            class="px-2.5 py-1 rounded-md border flex-row items-center justify-center"
-            label="+ Create"
-            onPress={addQuickProject}
-          />
-        </View>
-      </If>
-
-      {/* Session rail */}
-      <Scroll class="flex-1">
-        <SessionRail
-          sessions={chatSessions}
-          activeConversationId={activeConversationId}
-          mode={mode}
-          projects={projects}
-          onSelect={openSession}
-          onRename={renameSession}
-          onDelete={deleteSession}
-          onViewAll={() => run("frame.open", { screen: "search" })}
-        />
-      </Scroll>
-
-      {/* Layout switcher (Main / Studio) */}
-      <View
-        testID="navigator-layout-switcher"
-        class="px-2.5 py-2 border-t"
-        style={{ borderColor: colors.border }}
-      >
-        <View
-          class="flex-row items-center rounded-lg p-0.5 border gap-0.5"
-          style={{
-            backgroundColor: colors.surface,
-            borderColor: colors.border,
-          }}
-        >
-          <Button
-            variant="ghost"
-            testID="navigator-layout-main"
-            class="flex-1 h-6 rounded-md flex-row items-center justify-center"
-            style={{
-              backgroundColor: activeLayout() === "main" ? colors.popover : "transparent",
-            }}
-            onPress={() => run("layout.switch", { name: "main" })}
           >
-            <Text
-              class="text-xs font-medium"
-              style={{ color: activeLayout() === "main" ? colors.foreground : colors.muted }}
-            >
-              Main
-            </Text>
-          </Button>
-          <Button
-            variant="ghost"
-            testID="navigator-layout-studio"
-            class="flex-1 h-6 rounded-md flex-row items-center justify-center"
-            style={{
-              backgroundColor: activeLayout() === "studio" ? colors.popover : "transparent",
-            }}
-            onPress={() => run("layout.switch", { name: "studio" })}
-          >
-            <Text
-              class="text-xs font-medium"
-              style={{ color: activeLayout() === "studio" ? colors.foreground : colors.muted }}
-            >
-              Studio
-            </Text>
-          </Button>
-        </View>
+            <Input
+              autoFocus
+              value={newProjectName()}
+              placeholder="Project name..."
+              class="px-2 py-1 rounded border text-xs"
+              style={{
+                backgroundColor: colors.background,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              onChangeText={(t: string) => newProjectName.set(t)}
+              onSubmit={createProject}
+            />
+            <Input
+              value={newProjectPath()}
+              placeholder="Workspace path (optional)"
+              class="px-2 py-1 rounded border text-xs font-mono"
+              style={{
+                backgroundColor: colors.background,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              onChangeText={(t: string) => newProjectPath.set(t)}
+              onSubmit={createProject}
+            />
+            <View class="flex-row items-center justify-end gap-1.5">
+              <Button variant="ghost" class="px-2 py-1" onPress={() => creatingProject.set(false)}>
+                <Text class="text-xs" style={{ color: colors.muted }}>
+                  Cancel
+                </Text>
+              </Button>
+              <Button variant="accent" class="px-2.5 py-1 rounded-md" onPress={createProject}>
+                <Text class="text-xs font-medium" style={{ color: "#ffffff" }}>
+                  Create
+                </Text>
+              </Button>
+            </View>
+          </View>
+        </If>
       </View>
 
-      {/* Bottom account / settings footer */}
+      {/* 分组折叠 Thread 列表（仅列一等 Thread） */}
+      <Scroll class="flex-1">
+        <View class="flex-col px-1.5 pb-3 gap-2">
+          <If
+            when={mode() === "studio"}
+            else={
+              <Each of={chatGroups()} key={(g) => g.key}>
+                {(group) => {
+                  const collapsed = () => Boolean(collapsedGroups()[group().key]);
+                  return (
+                    <View class="flex-col gap-0.5">
+                      <View class="flex-row items-center justify-between px-1.5 py-1">
+                        <Button
+                          variant="ghost"
+                          class="flex-1 flex-row items-center gap-1"
+                          onPress={() => toggleGroup(group().key)}
+                        >
+                          <Icon
+                            name={collapsed() ? "chevronRight" : "chevronDown"}
+                            size={11}
+                            color={colors.dim}
+                          />
+                          <Text
+                            class="text-xs font-medium"
+                            style={{ color: colors.muted }}
+                            numberOfLines={1}
+                          >
+                            {group().label}
+                          </Text>
+                          <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                            {String(group().items.length)}
+                          </Text>
+                        </Button>
+                        <If when={group().projectId !== null}>
+                          <Button
+                            variant="icon"
+                            class="w-5 h-5"
+                            onPress={() => startNewSession(group().projectId)}
+                          >
+                            <Icon name="plus" size={11} color={colors.dim} />
+                          </Button>
+                        </If>
+                      </View>
+                      <If when={!collapsed()}>
+                        <View class="flex-col gap-0.5 pl-1">
+                          <Each of={group().items} key={(s) => s.id}>
+                            {(conv) => renderThreadRow(conv)}
+                          </Each>
+                        </View>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
+            }
+          >
+            <Each of={studioGroups()} key={(g) => g.key}>
+              {(group) => {
+                const collapsed = () => Boolean(collapsedGroups()[group().key]);
+                return (
+                  <View class="flex-col gap-0.5">
+                    <Button
+                      variant="ghost"
+                      class="w-full flex-row items-center justify-between px-1.5 py-1"
+                      onPress={() => toggleGroup(group().key)}
+                    >
+                      <View class="flex-row items-center gap-1">
+                        <Icon
+                          name={collapsed() ? "chevronRight" : "chevronDown"}
+                          size={11}
+                          color={colors.dim}
+                        />
+                        <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                          {group().label}
+                        </Text>
+                      </View>
+                      <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                        {String(group().items.length)}
+                      </Text>
+                    </Button>
+                    <If when={!collapsed()}>
+                      <View class="flex-col gap-0.5 pl-1">
+                        <Each of={group().items} key={(s) => s.id}>
+                          {(conv) => renderThreadRow(conv)}
+                        </Each>
+                      </View>
+                    </If>
+                  </View>
+                );
+              }}
+            </Each>
+          </If>
+        </View>
+      </Scroll>
+
+      {/* 极简底脚一行：连接态 · 总活跃数 · 全局 Stop · Settings */}
       <View
-        class="flex-row items-center justify-between px-2.5 py-2 border-t gap-1"
+        testID="navigator-footer"
+        class="h-9 px-2.5 flex-row items-center justify-between border-t gap-2"
         style={{ borderColor: colors.border }}
       >
-        <Button
-          variant="ghost"
-          class="flex-1 px-1.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
-          onPress={() => run("frame.open", { screen: "settings" })}
-        >
-          <View
-            class="w-5 h-5 rounded-full items-center justify-center"
-            style={{ backgroundColor: colors.ansi6 }}
-          >
-            <Text class="text-xs font-semibold" style={{ color: colors.accent_foreground }}>
-              E
+        <View class="flex-row items-center gap-2">
+          <View class="flex-row items-center gap-1">
+            <View
+              class="w-1.5 h-1.5 rounded-full"
+              style={{ backgroundColor: colors.success }}
+            />
+            <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>
+              {connLabel()}
             </Text>
           </View>
-          <Text class="text-sm" style={{ color: colors.foreground }}>
-            ewe
+          <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+            {`${totalRunningCount()} active`}
           </Text>
-        </Button>
-        <Button
-          variant="icon"
-          onPress={() => run("theme.toggle", {})}
-        >
-          <Icon
-            name={themeMeta().is_dark ? "sun" : "moon"}
-            size={15}
-            color={colors.muted}
-          />
-        </Button>
+        </View>
+
+        <View class="flex-row items-center gap-1">
+          <If when={totalRunningCount() > 0}>
+            <Button
+              variant="icon"
+              testID="nav-stop-all"
+              class="w-6 h-6 rounded"
+              onPress={stopAllActive}
+            >
+              <Icon name="stop" size={11} color={colors.danger} />
+            </Button>
+          </If>
+          <Button
+            variant="icon"
+            testID="nav-settings-btn"
+            class="w-6 h-6 rounded"
+            onPress={() => run("frame.open", { screen: "settings" })}
+          >
+            <Icon name="sliders" size={13} color={colors.muted} />
+          </Button>
+        </View>
       </View>
     </View>
   );

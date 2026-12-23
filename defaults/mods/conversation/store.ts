@@ -1,5 +1,5 @@
 import { host, signal } from "nsh";
-import { agent } from "ewe";
+import { agent, workspace } from "ewe";
 import type {
   AgentAttachmentInput,
   AgentEffortOption,
@@ -17,7 +17,7 @@ import type {
   ProjectItem,
   QueuedMessage,
   ResolvedModelProvenance,
-  SubagentOrigin,
+  SubagentRunSummary,
   TaskCheckpointEntry,
 } from "./types";
 
@@ -59,7 +59,8 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
         as[j].target !== bs[j].target ||
         as[j].command !== bs[j].command ||
         as[j].output !== bs[j].output ||
-        as[j].detail !== bs[j].detail
+        as[j].detail !== bs[j].detail ||
+        JSON.stringify(as[j].link ?? null) !== JSON.stringify(bs[j].link ?? null)
       ) {
         return false;
       }
@@ -101,11 +102,10 @@ export function resolveProfileModels(
   return Array.isArray(matched?.available_models) ? matched.available_models : [];
 }
 
-export function createConversationStore(options: { studio?: boolean } = {}) {
-  const scope: "chat" | "studio" = options.studio ? "studio" : "chat";
+export function createConversationStore(options: { sideSlotId?: string } = {}) {
+  const sideSlotId = options.sideSlotId || "workspace-side";
+  const currentScope = (): "chat" | "studio" => workspace.mode();
   const navigatorHidden = signal(false);
-  const toolboxHidden = signal(true);
-  const inspectorOpen = signal(true);
 
   const conversationId = signal<string>((host.params?.conversationId as string) || "session-1");
   const title = signal<string>("");
@@ -120,9 +120,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   const cacheReadTokens = signal<number>(0);
   const cacheWriteTokens = signal<number>(0);
   const contextWindow = signal<number>(200_000);
-  const roleLabel = signal<string | null>(null);
-  const subagentOrigin = signal<SubagentOrigin | null>(null);
-  const parentConversationId = signal<string | null>(null);
+  const subagentRuns = signal<SubagentRunSummary[]>([]);
   const sessionsList = signal<Conversation[]>([]);
   const cancelNotice = signal<string | null>(null);
   const diffAdded = signal<number>(0);
@@ -432,11 +430,9 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         ? conv.context_window
         : 200_000,
     );
-    setIfChanged(roleLabel, conv.role_label ?? null);
-    setIfChanged(parentConversationId, conv.parent_conversation_id ?? null);
-    const nextOrigin = conv.subagent_origin ?? null;
-    if (!sameJson(subagentOrigin(), nextOrigin)) {
-      subagentOrigin.set(nextOrigin);
+    const nextRuns = conv.subagent_runs ?? [];
+    if (!sameJson(subagentRuns(), nextRuns)) {
+      subagentRuns.set(nextRuns);
     }
     setIfChanged(diffAdded, conv.diff_added ?? 0);
     setIfChanged(diffRemoved, conv.diff_removed ?? 0);
@@ -586,9 +582,6 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
       if (typeof shellState?.navigator_hidden === "boolean") {
         setIfChanged(navigatorHidden, shellState.navigator_hidden);
       }
-      if (typeof shellState?.toolbox_hidden === "boolean") {
-        setIfChanged(toolboxHidden, shellState.toolbox_hidden);
-      }
     } catch {}
     try {
       const list = await host.call<ProjectItem[]>("v1.projects.list", {});
@@ -651,9 +644,6 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
   host.on("v1.state.changed", (s: any) => {
     if (typeof s?.navigator_hidden === "boolean") {
       setIfChanged(navigatorHidden, s.navigator_hidden);
-    }
-    if (typeof s?.toolbox_hidden === "boolean") {
-      setIfChanged(toolboxHidden, s.toolbox_hidden);
     }
   });
 
@@ -839,7 +829,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     const atts = explicitAttachments ?? pendingAttachments();
     if (!raw && atts.length === 0) return;
     if (raw === "/clear") {
-      await agent.setActive({ conversationId: null, scope });
+      await agent.setActive({ conversationId: null, scope: currentScope() });
       return;
     }
     if (raw === "/mode") {
@@ -864,7 +854,7 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
         pendingAttachments.set([]);
       }
       const payload = {
-        scope,
+        scope: currentScope(),
         conversationId: conversationId(),
         projectId: selectedProjectId() || undefined,
         machineId: selectedMachineId() || undefined,
@@ -1080,53 +1070,29 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     await refresh();
   };
 
-  const isEmbeddedReadOnly = () => subagentOrigin()?.kind === "embedded_readonly";
+  const subagentRunById = (runId: string): SubagentRunSummary | undefined =>
+    subagentRuns().find((r) => r.id === runId);
 
-  const canCancel = () => {
-    const o = subagentOrigin();
-    if (o?.kind === "embedded_readonly") return Boolean(o.can_cancel);
-    return true;
+  const openSubagentPane = async (runId?: string) => {
+    await workspace.openPanel({
+      slot: sideSlotId,
+      panelId: "subagent-pane",
+      ...(runId ? { payload: { runId } } : {}),
+    });
   };
 
-  const subagentDescription = () => {
-    const o = subagentOrigin();
-    return o?.kind === "embedded_readonly" ? (o.description ?? null) : null;
-  };
-
-  const subagentCwd = () => {
-    const o = subagentOrigin();
-    return (o?.kind === "embedded_readonly" ? o.cwd : null) ?? selectedCwd();
-  };
-
-  const subagentError = () => {
-    const o = subagentOrigin();
-    return o?.kind === "embedded_readonly" ? (o.error_message ?? null) : null;
-  };
-
-  const subagentBackground = () => {
-    const o = subagentOrigin();
-    return o?.kind === "embedded_readonly" ? Boolean(o.background) : false;
+  const approveSubagent = async (runId: string, requestId: string, allow: boolean) => {
+    await agent.approveSubagent({
+      conversationId: conversationId(),
+      runId,
+      requestId,
+      allow,
+    });
+    await refresh();
   };
 
   const sessionById = (id: string): Conversation | undefined =>
     sessionsList().find((s) => s.id === id);
-
-  const parentChain = (): Array<{ id: string; title: string }> => {
-    const byId = new Map<string, Conversation>();
-    for (const s of sessionsList()) byId.set(s.id, s);
-    const chain: Array<{ id: string; title: string }> = [];
-    const seen = new Set<string>([conversationId()]);
-    let pid = parentConversationId();
-    for (let depth = 0; depth < 8 && pid; depth++) {
-      if (seen.has(pid)) break;
-      seen.add(pid);
-      const p = byId.get(pid);
-      const label = (p?.title || p?.role_label || pid).trim();
-      chain.unshift({ id: pid, title: label });
-      pid = p?.parent_conversation_id ?? null;
-    }
-    return chain;
-  };
 
   const openConversation = async (id: string) => {
     if (!id) return;
@@ -1194,8 +1160,6 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
 
   return {
     navigatorHidden,
-    toolboxHidden,
-    inspectorOpen,
     conversationId,
     title,
     branch,
@@ -1209,16 +1173,10 @@ export function createConversationStore(options: { studio?: boolean } = {}) {
     cacheReadTokens,
     cacheWriteTokens,
     contextWindow,
-    roleLabel,
-    subagentOrigin,
-    parentConversationId,
-    isEmbeddedReadOnly,
-    canCancel,
-    subagentDescription,
-    subagentCwd,
-    subagentError,
-    subagentBackground,
-    parentChain,
+    subagentRuns,
+    subagentRunById,
+    openSubagentPane,
+    approveSubagent,
     sessionById,
     openConversation,
     cancelNotice,

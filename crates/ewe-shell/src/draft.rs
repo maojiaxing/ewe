@@ -1,7 +1,8 @@
 //! 会话统计草稿的纯内存模板与校验。文件清单、磁盘冲突和基线由宿主检查。
 
 use crate::layout::{
-    BlockContent, LayoutDocument, LayoutNode, LayoutOptionDef, NodePatch, NodeSize, node_id,
+    BlockContent, LayoutDocument, LayoutNode, LayoutOptionDef, NodePatch, NodeSize,
+    PanelSlotPanelRef, node_id,
 };
 use anyhow::{Result, anyhow, ensure};
 use nsh_core::access::Capabilities;
@@ -10,7 +11,7 @@ use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 
 pub const SCENARIO: &str = "session-count-reactivity";
-const SLOT: &str = "toolbox";
+pub const SLOT: &str = "workspace-side";
 const HOST: [&str; 2] = ["v1.agent.active.get", "v1.theme.get"];
 
 /// 宿主能力的风险分级（用于泛化 Mod 草稿与正式启用时的权限校验与审批分层）。
@@ -35,12 +36,17 @@ pub fn classify_host_capability(method: &str) -> CapabilityTier {
         "v1.theme.get"
         | "v1.agent.active.get"
         | "v1.shell.state.get"
+        | "v1.state.get"
         | "v1.layout.get"
         | "v1.projects.list"
-        | "v1.bots.list" => CapabilityTier::Tier0SafeRead,
-        "v1.agent.sessions.list" | "v1.agent.session.get" | "v1.terminal.list" => {
-            CapabilityTier::Tier1BusinessRead
-        }
+        | "v1.bots.list"
+        | "v1.workspace.mode.get"
+        | "v1.workspace.panels.list" => CapabilityTier::Tier0SafeRead,
+        "v1.agent.sessions.list"
+        | "v1.agent.session.get"
+        | "v1.agent.subagent.get"
+        | "v1.activity.list"
+        | "v1.terminal.list" => CapabilityTier::Tier1BusinessRead,
         m if m.starts_with("v1.") => CapabilityTier::Tier2WriteExec,
         _ => CapabilityTier::Denied,
     }
@@ -229,6 +235,37 @@ impl Candidate<'_> {
     ) -> Result<bool> {
         self.check_id(node_id(node))?;
         let (children, active, hidden, size) = match node {
+            LayoutNode::PanelSlot {
+                id,
+                slot,
+                hidden,
+                size,
+                profiles,
+                ..
+            } => {
+                for profile in profiles.values() {
+                    for pref in &profile.panels {
+                        self.check_id(&pref.mod_name)?;
+                    }
+                }
+                if id != SLOT && slot != SLOT {
+                    return Ok(false);
+                }
+                check_visibility(id, *size, options)?;
+                *hidden = false;
+                let default_profile = profiles.entry("default".to_string()).or_default();
+                default_profile.default_open = true;
+                default_profile.default_panel = Some(self.name.to_string());
+                default_profile.panels.insert(
+                    0,
+                    PanelSlotPanelRef {
+                        mod_name: self.name.to_string(),
+                        when: None,
+                        props: Value::Null,
+                    },
+                );
+                return Ok(true);
+            }
             LayoutNode::Block {
                 id,
                 content,
@@ -280,6 +317,7 @@ impl Candidate<'_> {
                 (children, None, *hidden, *size)
             }
             LayoutNode::Stack {
+                id,
                 children,
                 active,
                 hidden,
@@ -290,6 +328,18 @@ impl Candidate<'_> {
                     children.iter().any(|c| node_id(c) == active.as_str()),
                     "布局堆叠容器未选中有效子节点"
                 );
+                if id == SLOT {
+                    for child in children.iter_mut() {
+                        self.check_id(node_id(child))?;
+                        if let LayoutNode::Block { content, .. } = child
+                            && let Some(key) = content.mod_name()
+                        {
+                            self.check_id(key)?;
+                        }
+                    }
+                    check_visibility(id, *size, options)?;
+                    return Ok(true);
+                }
                 (children, Some(active.as_str()), *hidden, *size)
             }
         };
@@ -398,6 +448,32 @@ fn patch_block_node(
     replaced_existing: &mut bool,
 ) -> Result<bool> {
     let (children, active, hidden, size) = match node {
+        LayoutNode::PanelSlot {
+            id,
+            slot,
+            hidden,
+            size,
+            profiles,
+            ..
+        } => {
+            if id != target_block && slot != target_block {
+                return Ok(false);
+            }
+            check_visibility(id, *size, options)?;
+            *hidden = false;
+            let default_profile = profiles.entry("default".to_string()).or_default();
+            default_profile.default_open = true;
+            default_profile.default_panel = Some(mod_name_new.to_string());
+            default_profile.panels.insert(
+                0,
+                PanelSlotPanelRef {
+                    mod_name: mod_name_new.to_string(),
+                    when: None,
+                    props: Value::Null,
+                },
+            );
+            return Ok(true);
+        }
         LayoutNode::Block {
             id,
             content,
@@ -437,6 +513,7 @@ fn patch_block_node(
             ..
         } => (children, None, *hidden, *size),
         LayoutNode::Stack {
+            id,
             children,
             active,
             hidden,
@@ -447,6 +524,10 @@ fn patch_block_node(
                 children.iter().any(|c| node_id(c) == active.as_str()),
                 "布局堆叠容器未选中有效子节点"
             );
+            if id == target_block {
+                check_visibility(id, *size, options)?;
+                return Ok(true);
+            }
             (children, Some(active.as_str()), *hidden, *size)
         }
     };
@@ -556,18 +637,22 @@ mod tests {
     }
 
     #[test]
-    fn derived_layout_changes_only_name_and_placeholder() {
+    fn derived_layout_attaches_draft_to_workspace_side_panel_slot() {
         let doc = main_layout();
         let mut effective = doc.clone();
         effective.title = "临时标题".into();
         let derived = derive_layout(&doc, &effective, NAME, SLOT).unwrap();
-        let mut expected = json!(&doc);
-        expected["name"] = json!("main-session-stats");
-        expected["root"]["children"][2]["hidden"] = json!(false);
-        expected["root"]["children"][2]["content"]["mod"] = json!(NAME);
-        assert_eq!(json!(derived), expected);
+        assert_eq!(derived.name, "main-session-stats");
+        assert_eq!(derived.find_node_hidden(SLOT), Some(false));
+        let Some(LayoutNode::PanelSlot { profiles, .. }) = derived.find_panel_slot(SLOT) else {
+            panic!("expected workspace-side panel_slot");
+        };
+        let def = &profiles["default"];
+        assert!(def.default_open);
+        assert_eq!(def.default_panel.as_deref(), Some(NAME));
+        assert_eq!(def.panels[0].mod_name, NAME);
         assert_eq!(doc.find_node_hidden(SLOT), Some(true));
-        for name in ["main", "navigator", "root-row", SLOT] {
+        for name in ["main", "navigator", "app-root", SLOT] {
             assert!(derive_layout(&doc, &doc, name, SLOT).is_err());
         }
         assert!(derive_layout(&doc, &doc, NAME, "navigator").is_err());
@@ -578,19 +663,17 @@ mod tests {
         let doc = main_layout();
         for (pointer, replacement) in [
             ("/name", json!("other")),
-            ("/root/children/2/content/mod", json!("custom")),
-            ("/root/children/2/content/props", json!({"custom": true})),
             ("/root/children/0/content/mod", json!(NAME)),
             ("/root/children/0/id", json!(SLOT)),
             ("/root/hidden", json!(true)),
-            ("/root/children/2/size", json!(0)),
+            ("/root/children/1/children/2/size", json!(0)),
             (
                 "/options",
                 json!({"hide": {"kind":"switch", "label":"隐藏", "set":{SLOT:{"hidden":true}}}}),
             ),
             (
                 "/options",
-                json!({"mode": {"kind":"choice", "label":"模式", "values":["a"], "default":"a", "set":{"a":{"root-row":{"hidden":true}}}}}),
+                json!({"mode": {"kind":"choice", "label":"模式", "values":["a"], "default":"a", "set":{"a":{"app-root":{"hidden":true}}}}}),
             ),
         ] {
             let mut changed = json!(&doc);
@@ -611,10 +694,10 @@ mod tests {
     fn stack_must_select_the_target_branch_in_both_layouts() {
         let mut doc = json!(main_layout());
         doc["root"]["type"] = json!("stack");
-        doc["root"]["active"] = json!(SLOT);
+        doc["root"]["active"] = json!("workspace");
         let authored: LayoutDocument = serde_json::from_value(doc.clone()).unwrap();
         derive_layout(&authored, &authored, NAME, SLOT).unwrap();
-        for active in ["conversation", "missing"] {
+        for active in ["navigator", "missing"] {
             doc["root"]["active"] = json!(active);
             let effective = serde_json::from_value(doc.clone()).unwrap();
             assert!(derive_layout(&authored, &effective, NAME, SLOT).is_err());

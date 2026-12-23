@@ -179,7 +179,10 @@ fn check_draft_imports(source: &str, source_type: SourceType) -> Result<()> {
                     let spec = import.source.value.as_str();
                     import.phase.is_some()
                         || import.with_clause.is_some()
-                        || !(matches!(spec, "ewe" | "ewe/ui" | "ewe/agent" | "ewe/theme" | "nsh")
+                        || !(matches!(
+                            spec,
+                            "ewe" | "ewe/ui" | "ewe/agent" | "ewe/theme" | "ewe/workspace" | "nsh"
+                        )
                             || self.compiled && spec == "nsh:rt")
                 }
                 AstKind::ImportExpression(_)
@@ -250,7 +253,7 @@ fn check_draft_imports(source: &str, source_type: SourceType) -> Result<()> {
     imports.visit_program(&parsed.program);
     ensure!(
         !imports.forbidden,
-        "草稿仅允许静态导入 ewe、ewe/ui、ewe/agent、ewe/theme 和 nsh，不支持外部资源"
+        "草稿仅允许静态导入 ewe、ewe/ui、ewe/agent、ewe/theme、ewe/workspace 和 nsh，不支持外部资源"
     );
     Ok(())
 }

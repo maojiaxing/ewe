@@ -1,5 +1,5 @@
 import { signal, Text } from "nsh";
-import { theme, themeMeta } from "ewe";
+import { theme, themeMeta, workspace, type SubagentRunSummary } from "ewe";
 import { agent } from "ewe/agent";
 import { Button, Icon, TextView, View } from "ewe/ui";
 import { Spinner } from "./activity";
@@ -28,6 +28,9 @@ export interface MessageRowProps {
   turnElapsedMs?: () => number;
   studio?: boolean;
   resolveChildSession?: (id: string) => Conversation | undefined;
+  resolveSubagentRun?: (runId: string) => SubagentRunSummary | undefined;
+  onOpenSubagent?: (runId: string) => void;
+  onApproveSubagent?: (runId: string, requestId: string, allow: boolean) => void;
   onConfirmDecision?: (text: string) => void;
   onFillDecisionDraft?: (text: string) => void;
 }
@@ -458,36 +461,54 @@ export function MessageRow(props: MessageRowProps) {
             const raw = (step() as any).substeps;
             return Array.isArray(raw) ? raw : [];
           };
-          const childConvId = () => {
-            const raw = (step() as any).child_conversation_id;
-            return typeof raw === "string" && raw.trim() ? raw.trim() : null;
+          const stepLink = () => step().link ?? null;
+          const linkedSubagentId = () =>
+            stepLink()?.kind === "subagent" ? (stepLink() as { kind: "subagent"; run_id: string }).run_id : null;
+          const linkedThreadId = () =>
+            stepLink()?.kind === "thread" ? (stepLink() as { kind: "thread"; thread_id: string }).thread_id : null;
+          const linkedRun = () => {
+            const rid = linkedSubagentId();
+            return rid && props.resolveSubagentRun ? props.resolveSubagentRun(rid) : undefined;
           };
           const childConv = () => {
-            const cid = childConvId();
-            return cid && props.resolveChildSession
-              ? props.resolveChildSession(cid)
+            const tid = linkedThreadId();
+            return tid && props.resolveChildSession
+              ? props.resolveChildSession(tid)
               : undefined;
           };
-          const childStatusBadge = (): { text: string; color: string } | null => {
+          const linkedBadge = (): { text: string; color: string } | null => {
+            const run = linkedRun();
+            if (run) {
+              if ((run.pending_permissions?.length ?? 0) > 0 || run.state === "waiting_permission") {
+                return { text: "waits on you", color: colors.warning };
+              }
+              if (run.state === "running") {
+                return { text: run.carrier.background ? "background" : "working", color: colors.accent };
+              }
+              if (run.state === "failed" || run.state === "interrupted") {
+                return { text: run.state, color: colors.danger };
+              }
+              if (run.state === "cancelled") {
+                return { text: "cancelled", color: colors.dim };
+              }
+              if (run.state === "completed") {
+                return { text: "done", color: colors.success };
+              }
+              return null;
+            }
             const c = childConv();
             if (!c) return null;
-            const bg =
-              c.subagent_origin?.kind === "embedded_readonly" &&
-              Boolean(c.subagent_origin.background);
             if ((c.pending_permissions?.length ?? 0) > 0 || c.turn_state === "waiting_permission") {
-              return { text: "waits on you", color: colors.ansi3 };
+              return { text: "waits on you", color: colors.warning };
             }
-            if (c.turn_state === "running" || bg) {
-              return { text: bg ? "background" : "working", color: colors.working };
+            if (c.turn_state === "running") {
+              return { text: "working", color: colors.accent };
             }
-            if (c.turn_state === "failed") {
-              return { text: "failed", color: colors.blocked };
-            }
-            if (c.turn_state === "cancelled") {
-              return { text: "cancelled", color: colors.dim };
+            if (c.turn_state === "failed" || c.turn_state === "interrupted") {
+              return { text: c.turn_state, color: colors.danger };
             }
             if (c.turn_state === "completed") {
-              return { text: "done", color: colors.done };
+              return { text: "done", color: colors.success };
             }
             return null;
           };
@@ -505,9 +526,15 @@ export function MessageRow(props: MessageRowProps) {
                 variant="ghost"
                 class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
                 onPress={() => {
-                  const cid = childConvId();
-                  if (cid) {
-                    void agent.setActive({ conversationId: cid });
+                  const rid = linkedSubagentId();
+                  if (rid) {
+                    if (props.onOpenSubagent) props.onOpenSubagent(rid);
+                    else void workspace.openPanel({ slot: "workspace-side", panelId: "subagent-pane", payload: { runId: rid } });
+                    return;
+                  }
+                  const tid = linkedThreadId();
+                  if (tid) {
+                    void agent.setActive({ conversationId: tid });
                   } else if (hasPanel() || substeps().length > 0) {
                     toggleStep(idx(), stepExpanded());
                   }
@@ -568,7 +595,7 @@ export function MessageRow(props: MessageRowProps) {
                     </Text>
                   </If>
                   <If
-                    when={Boolean(childConvId())}
+                    when={Boolean(linkedSubagentId() || linkedThreadId())}
                     else={
                       <If when={hasPanel() || substeps().length > 0}>
                         <Icon
@@ -580,25 +607,73 @@ export function MessageRow(props: MessageRowProps) {
                     }
                   >
                     <View class="flex-row items-center gap-1.5">
-                      <If when={Boolean(childStatusBadge())}>
+                      <If when={Boolean(linkedBadge())}>
                         <Text
                           class="font-mono"
                           style={{
                             fontSize: 10.5,
-                            color: childStatusBadge()?.color || colors.dim,
+                            color: linkedBadge()?.color || colors.dim,
                           }}
                         >
-                          {childStatusBadge()?.text || ""}
+                          {linkedBadge()?.text || ""}
                         </Text>
                       </If>
                       <Text class="font-mono" style={{ fontSize: 10.5, color: colors.accent }}>
-                        查看对话
+                        {linkedSubagentId() ? "查看过程" : "打开 Thread"}
                       </Text>
                       <Icon name="externalLink" size={11} color={colors.accent} />
                     </View>
                   </If>
                 </View>
               </Button>
+
+              <If when={Boolean(linkedSubagentId() && (linkedRun()?.pending_permissions?.length ?? 0) > 0)}>
+                <View
+                  class="w-full px-3 py-1.5 border-t flex-col gap-1.5"
+                  style={{ borderColor: colors.warning, backgroundColor: colors.chrome }}
+                >
+                  <Each of={linkedRun()?.pending_permissions ?? []} key={(p) => p.request_id}>
+                    {(perm) => (
+                      <View class="w-full flex-row items-center justify-between gap-2">
+                        <Text class="text-xs flex-1" style={{ color: colors.foreground }}>
+                          {perm().summary}
+                        </Text>
+                        <View class="flex-row items-center gap-1">
+                          <Button
+                            variant="accent"
+                            class="px-2 py-0.5 rounded"
+                            onPress={() => {
+                              const rid = linkedSubagentId();
+                              if (rid && props.onApproveSubagent) {
+                                props.onApproveSubagent(rid, perm().request_id, true);
+                              }
+                            }}
+                          >
+                            <Text class="text-xs" style={{ color: "#ffffff" }}>
+                              允许
+                            </Text>
+                          </Button>
+                          <Button
+                            variant="ghost"
+                            class="px-2 py-0.5 rounded border"
+                            style={{ borderColor: colors.border }}
+                            onPress={() => {
+                              const rid = linkedSubagentId();
+                              if (rid && props.onApproveSubagent) {
+                                props.onApproveSubagent(rid, perm().request_id, false);
+                              }
+                            }}
+                          >
+                            <Text class="text-xs" style={{ color: colors.muted }}>
+                              拒绝
+                            </Text>
+                          </Button>
+                        </View>
+                      </View>
+                    )}
+                  </Each>
+                </View>
+              </If>
 
               <If when={substeps().length > 0}>
                 <View

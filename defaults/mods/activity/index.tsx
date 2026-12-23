@@ -4,6 +4,7 @@ import {
   filterSessionsByScope,
   theme,
   themeMeta,
+  workspace,
   type AgentState,
   type Conversation,
   type SessionScope,
@@ -21,13 +22,6 @@ interface ActivityEntry {
   timestampMs: number;
   conversationId?: string;
 }
-
-const RIGHT_STACK_TABS: ReadonlyArray<{ id: string; label: string; icon: IconName }> = [
-  { id: "studio-activity", label: "Activity", icon: "activity" },
-  { id: "studio-memory", label: "Memory", icon: "brain" },
-  { id: "studio-toolbox", label: "Toolbox", icon: "plugins" },
-  { id: "studio-context", label: "Context", icon: "info" },
-];
 
 const FILTER_OPTIONS: readonly ActivityFilter[] = ["all", "landed", "branches", "problems"];
 const RANGE_OPTIONS: readonly ActivityRange[] = ["24h", "7d", "all"];
@@ -107,10 +101,8 @@ function deriveSessionTag(
 function ActivityMod() {
   const colors = theme();
   const params = (host.params ?? {}) as Record<string, unknown>;
-  const embedded = Boolean(params.embedded);
-  const stackId = typeof params.stackId === "string" ? params.stackId : "toolbox";
   const surfaceStackId =
-    typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
+    typeof params.primaryStackId === "string" ? params.primaryStackId : "workspace-primary";
 
   const filter = signal<ActivityFilter>("all");
   const range = signal<ActivityRange>("7d");
@@ -120,22 +112,13 @@ function ActivityMod() {
   const projects = signal<Record<string, string>>({});
   const checkpoints = signal<any[]>([]);
   const nowMs = signal<number>(Date.now());
-  const activeLayout = signal<string>("main");
 
-  // scope 隔离：studio 布局下只展示 studio 活动，其余（含未知布局）按 chat 处理
-  const currentScope = (): SessionScope => (activeLayout() === "studio" ? "studio" : "chat");
-
-  const selectStackTab = (blockId: string) => {
-    void host.call("v1.command.run", {
-      name: "stack.select",
-      args: { stackId, blockId },
-    });
-  };
+  const currentScope = (): SessionScope => workspace.mode();
 
   const openSystemSurface = () => {
     void host.call("v1.command.run", {
       name: "stack.select",
-      args: { stackId: surfaceStackId, blockId: "surface-system" },
+      args: { stackId: surfaceStackId, blockId: "pane-system" },
     });
   };
 
@@ -144,7 +127,7 @@ function ActivityMod() {
     await agent.setActive({ conversationId });
     void host.call("v1.command.run", {
       name: "stack.select",
-      args: { stackId: surfaceStackId, blockId: "surface-agent" },
+      args: { stackId: surfaceStackId, blockId: "pane-chat" },
     });
   };
 
@@ -154,28 +137,11 @@ function ActivityMod() {
     }
   };
 
-  // activity.list 请求代际：布局切换后丢弃旧 scope 的在途响应，防止旧请求返回覆盖新布局数据（跨 scope 暂时泄漏）
   let activityReqGen = 0;
-  let layoutRevision = 0;
-
-  const applyLayout = (layout: unknown) => {
-    if (typeof layout !== "string" || layout === activeLayout()) return;
-    layoutRevision++;
-    activeLayout.set(layout);
-    serverEntries.set(null);
-  };
 
   const refresh = async () => {
     const reqGen = ++activityReqGen;
-    const revisionAtRequest = layoutRevision;
     nowMs.set(Date.now());
-    try {
-      const shellState = await host.call<any>("v1.state.get", {});
-      if (reqGen === activityReqGen && revisionAtRequest === layoutRevision) {
-        applyLayout(shellState?.active_layout);
-      }
-    } catch {}
-    if (reqGen !== activityReqGen) return;
     const scopeAtRequest = currentScope();
     try {
       const feed = await host.call<any>("v1.activity.list", {
@@ -232,12 +198,9 @@ function ActivityMod() {
   host.on("v1.activity.changed", () => {
     void refresh();
   });
-  // 布局切换后重新拉取，刷新到新 scope 的数据
-  host.on("v1.state.changed", (s: any) => {
-    if (typeof s?.active_layout === "string" && s.active_layout !== activeLayout()) {
-      applyLayout(s.active_layout);
-      void refresh();
-    }
+  workspace.onModeChange(() => {
+    serverEntries.set(null);
+    void refresh();
   });
   host.on("v1.tasks.changed", (payload: any) => {
     if (Array.isArray(payload?.items)) checkpoints.set(payload.items);
@@ -363,62 +326,6 @@ function ActivityMod() {
         borderColor: colors.border,
       }}
     >
-      {/* Unified 40px adaptive right-panel tab bar */}
-      <If when={embedded}>
-        <View
-          testID="studio-stack-bar"
-          class="h-10 flex-row items-center justify-between px-2 border-b gap-1"
-          style={{ borderColor: colors.border }}
-        >
-          <View class="flex-row items-center gap-0.5">
-            <Each of={RIGHT_STACK_TABS} key={(t) => t.id}>
-              {(tab) => {
-                const isActive = () => tab().id === "studio-activity";
-                return (
-                  <Button
-                    variant="ghost"
-                    testID={`studio-tab-${tab().id}`}
-                    class="h-6 rounded-md flex-row items-center justify-center gap-1.5"
-                    style={{
-                      paddingLeft: isActive() ? 8 : 6,
-                      paddingRight: isActive() ? 8 : 6,
-                      backgroundColor: isActive() ? colors.raised : "transparent",
-                    }}
-                    onPress={() => selectStackTab(tab().id)}
-                  >
-                    <Icon
-                      name={tab().icon}
-                      size={13}
-                      color={isActive() ? colors.foreground : colors.muted}
-                    />
-                    <If when={isActive()}>
-                      <Text
-                        class="font-mono"
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: "500",
-                          color: colors.foreground,
-                        }}
-                      >
-                        {tab().label}
-                      </Text>
-                    </If>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-          <Button
-            variant="icon"
-            testID="activity-refresh"
-            class="w-6 h-6 rounded-md flex-row items-center justify-center"
-            onPress={refresh}
-          >
-            <Icon name="activity" size={13} color={colors.dim} />
-          </Button>
-        </View>
-      </If>
-
       {/* Section Header */}
       <View class="flex-row items-center justify-between px-3 pt-2.5 pb-1.5">
         <Text

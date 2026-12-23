@@ -49,13 +49,6 @@ const BUILTIN_SCOPES = [
   { value: "ewe", title: "ewe (Studio)" },
 ] as const;
 
-const STUDIO_STACK_TABS: ReadonlyArray<{ id: string; label: string; icon: IconName }> = [
-  { id: "studio-activity", label: "Activity", icon: "activity" },
-  { id: "studio-memory", label: "Memory", icon: "brain" },
-  { id: "studio-toolbox", label: "Toolbox", icon: "plugins" },
-  { id: "studio-context", label: "Context", icon: "info" },
-];
-
 const KIND_FILTERS: Array<{ value: "all" | MemoryKind; label: string }> = [
   { value: "all", label: "All" },
   { value: "decision", label: "Decision" },
@@ -303,7 +296,7 @@ function MemoryMod() {
       const convId = activeConversationId().trim();
       await agent.send({
         ...(convId ? { conversationId: convId } : {}),
-        content: buildDreamPrompt(scope, entries().length),
+        text: buildDreamPrompt(scope, entries().length),
       });
       noticeText.set(`已向当前会话发起 ${scope} 记忆整理（Dream），完成后可切到 Candidate 审阅 Diff`);
     } catch (err: any) {
@@ -401,53 +394,6 @@ function MemoryMod() {
         borderColor: theme().border,
       }}
     >
-      <If when={embedded && stackId !== null}>
-        <View
-          testID="studio-stack-bar"
-          class="h-10 flex-row items-center justify-between px-2 border-b gap-1"
-          style={{ borderColor: theme().border }}
-        >
-          <View class="flex-row items-center gap-0.5">
-            <Each of={STUDIO_STACK_TABS} key={(t) => t.id}>
-              {(tab) => {
-                const isActive = () => tab().id === "studio-memory";
-                return (
-                  <Button
-                    variant="ghost"
-                    testID={`studio-tab-${tab().id}`}
-                    class="h-6 rounded-md flex-row items-center justify-center gap-1.5"
-                    style={{
-                      paddingLeft: isActive() ? 8 : 6,
-                      paddingRight: isActive() ? 8 : 6,
-                      backgroundColor: isActive() ? theme().raised : "transparent",
-                    }}
-                    onPress={() => selectStackTab(tab().id)}
-                  >
-                    <Icon
-                      name={tab().icon}
-                      size={13}
-                      color={isActive() ? theme().foreground : theme().muted}
-                    />
-                    <If when={isActive()}>
-                      <Text
-                        class="font-mono"
-                        style={{
-                          fontSize: 11.5,
-                          fontWeight: "500",
-                          color: theme().foreground,
-                        }}
-                      >
-                        {tab().label}
-                      </Text>
-                    </If>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-        </View>
-      </If>
-
       {/* Header & Scope Selector */}
       <View
         class="flex-col px-3 py-2 border-b gap-2"

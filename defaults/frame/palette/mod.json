@@ -1,14 +1,15 @@
 {
   "id": "frame.ewe.palette",
   "name": "Command Palette",
-  "version": "0.2.0",
-  "build": 2,
+  "version": "0.3.0",
+  "build": 3,
   "entry": "index.tsx",
   "capabilities": {
     "host": [
       "v1.state.get",
       "v1.theme.get",
       "v1.command.run",
+      "v1.workspace.mode.get",
       "v1.agent.active.set"
     ]
   }

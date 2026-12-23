@@ -6,7 +6,7 @@
   <title>ewe — Personal Agent Shell</title>
   <style>
     * { box-sizing: border-box; }
-    html, body, #app {
+    html, body {
       margin: 0;
       width: 100%;
       height: 100%;
@@ -15,7 +15,294 @@
       background: #151515;
       color: #f0efec;
     }
-    #app { position: relative; }
+    #shell-root {
+      display: flex;
+      flex-direction: column;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      position: relative;
+    }
+    /* === 顶层 40px 融合顶栏（Scheme A，与 Desktop renderer.rs 同构） === */
+    #top-chrome {
+      height: 40px;
+      flex: 0 0 40px;
+      display: flex;
+      align-items: center;
+      padding: 0 8px;
+      gap: 6px;
+      border-bottom: 1px solid var(--chrome-border, #2c2c29);
+      background: var(--chrome-bg, #191918);
+      color: var(--chrome-fg, #f0efec);
+      user-select: none;
+      position: relative;
+      z-index: 50;
+    }
+    .chrome-cluster {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .chrome-btn {
+      position: relative;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      height: 28px;
+      min-width: 28px;
+      padding: 0 6px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--chrome-muted, #a7a6a1);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .chrome-btn:hover:not(:disabled) {
+      background: var(--chrome-hover, rgba(255, 255, 255, 0.08));
+      color: var(--chrome-fg, #f0efec);
+    }
+    .chrome-btn.active {
+      background: var(--chrome-active, rgba(217, 119, 87, 0.16));
+      color: var(--chrome-fg, #f0efec);
+    }
+    .chrome-btn:disabled {
+      opacity: 0.35;
+      cursor: default;
+    }
+    .chrome-btn svg {
+      width: 15px;
+      height: 15px;
+      stroke: currentColor;
+      fill: none;
+      stroke-width: 1.75;
+      stroke-linecap: round;
+      stroke-linejoin: round;
+      flex-shrink: 0;
+    }
+    .nav-dot {
+      position: absolute;
+      top: 4px;
+      right: 4px;
+      width: 6px;
+      height: 6px;
+      border-radius: 999px;
+      display: none;
+    }
+    .nav-dot.working { display: block; background: var(--chrome-accent, #d97757); }
+    .nav-dot.waiting { display: block; background: #f59e0b; }
+    .mode-capsule {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px;
+      border-radius: 7px;
+      background: var(--chrome-surface, #222220);
+      border: 1px solid var(--chrome-border, #2c2c29);
+      margin-left: 4px;
+      flex-shrink: 0;
+    }
+    .mode-seg {
+      height: 22px;
+      padding: 0 9px;
+      border: 0;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--chrome-muted, #a7a6a1);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      transition: background 0.12s ease, color 0.12s ease;
+    }
+    .mode-seg.active {
+      background: var(--chrome-bg, #151515);
+      color: var(--chrome-fg, #f0efec);
+      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
+    }
+    #chrome-center {
+      flex: 1 1 auto;
+      min-width: 0;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 4px;
+      padding: 0 8px;
+    }
+    #chrome-title {
+      font-size: 12.5px;
+      font-weight: 500;
+      color: var(--chrome-fg, #f0efec);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      max-width: 360px;
+    }
+    #chrome-right {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .chrome-divider {
+      width: 1px;
+      height: 16px;
+      background: var(--chrome-border, #2c2c29);
+      margin: 0 2px;
+      flex-shrink: 0;
+    }
+    /* === 宽窄双态 PanelTabBar（宽屏嵌在顶栏右段，窄屏下沉到 workspace-side 顶部） === */
+    .panel-tabbar {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+      overflow: hidden;
+    }
+    .panel-tabbar.docked {
+      height: 36px;
+      flex: 0 0 36px;
+      padding: 0 8px;
+      border-bottom: 1px solid var(--chrome-border, #2c2c29);
+      background: var(--chrome-bg, #191918);
+      justify-content: space-between;
+    }
+    .panel-tabs-list {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      min-width: 0;
+      overflow-x: auto;
+      scrollbar-width: none;
+    }
+    .panel-tabs-list::-webkit-scrollbar { display: none; }
+    .panel-tab {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 26px;
+      padding: 0 8px;
+      border-radius: 6px;
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--chrome-muted, #a7a6a1);
+      font-size: 11.5px;
+      cursor: pointer;
+      white-space: nowrap;
+      flex-shrink: 0;
+    }
+    .panel-tab:hover {
+      background: var(--chrome-hover, rgba(255, 255, 255, 0.06));
+      color: var(--chrome-fg, #f0efec);
+    }
+    .panel-tab.active {
+      background: var(--chrome-surface, #242422);
+      border-color: var(--chrome-border, #32322e);
+      color: var(--chrome-fg, #f0efec);
+      font-weight: 500;
+    }
+    .panel-tab-close {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      width: 14px;
+      height: 14px;
+      border-radius: 3px;
+      opacity: 0.6;
+      font-size: 11px;
+      line-height: 1;
+    }
+    .panel-tab-close:hover {
+      opacity: 1;
+      background: rgba(255, 255, 255, 0.14);
+    }
+    .panel-tabbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    /* === 级联弹出菜单（☰ / ··· / +） === */
+    #chrome-menu-backdrop {
+      position: fixed;
+      inset: 0;
+      z-index: 95;
+      display: none;
+    }
+    #chrome-menu-backdrop.open { display: block; }
+    .chrome-menu {
+      position: fixed;
+      min-width: 210px;
+      padding: 4px;
+      border-radius: 9px;
+      background: var(--chrome-popover, #1f1f1d);
+      border: 1px solid var(--chrome-border, #333330);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      color: var(--chrome-fg, #f0efec);
+      font-size: 12px;
+      z-index: 96;
+    }
+    .chrome-menu-item {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      width: 100%;
+      padding: 6px 10px;
+      border: 0;
+      border-radius: 6px;
+      background: transparent;
+      color: inherit;
+      font-size: 12px;
+      text-align: left;
+      cursor: pointer;
+    }
+    .chrome-menu-item:hover:not(:disabled) {
+      background: var(--chrome-hover, rgba(255, 255, 255, 0.08));
+    }
+    .chrome-menu-item:disabled {
+      opacity: 0.4;
+      cursor: default;
+    }
+    .chrome-menu-shortcut {
+      font-size: 11px;
+      color: var(--chrome-muted, #8e8d87);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+    .chrome-menu-sep {
+      height: 1px;
+      margin: 4px 6px;
+      background: var(--chrome-border, #2f2f2c);
+    }
+    .chrome-submenu {
+      display: none;
+      position: absolute;
+      top: -4px;
+      left: calc(100% + 4px);
+      min-width: 210px;
+      padding: 4px;
+      border-radius: 9px;
+      background: var(--chrome-popover, #1f1f1d);
+      border: 1px solid var(--chrome-border, #333330);
+      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
+      z-index: 97;
+    }
+    .chrome-menu-item.has-sub:hover > .chrome-submenu {
+      display: block;
+    }
+
+    /* === y >= 40 布局内容区 === */
+    #app {
+      position: relative;
+      flex: 1 1 auto;
+      min-height: 0;
+      width: 100%;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
     .nsh-row { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
     .nsh-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
     .nsh-slot { position: relative; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
@@ -33,10 +320,6 @@
     body.is-resizing-row, body.is-resizing-row * { cursor: col-resize !important; user-select: none !important; }
     body.is-resizing-col, body.is-resizing-col * { cursor: row-resize !important; user-select: none !important; }
     body.is-resizing-row iframe, body.is-resizing-col iframe { pointer-events: none !important; }
-    .pane-header {
-      display: flex; align-items: center; justify-content: space-between; padding: 0 10px;
-      font-size: 11px; user-select: none; cursor: pointer; flex-shrink: 0;
-    }
     .pane-veil {
       position: absolute; inset: 0; pointer-events: none; transition: opacity 0.15s ease;
     }
@@ -55,42 +338,15 @@
       padding-top: 72px; background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(2px);
     }
     #frame-overlay.open { display: flex; }
-    #frame-overlay.screen-search {
-      align-items: center;
-      padding-top: 0;
-    }
+    #frame-overlay.screen-search { align-items: center; padding-top: 0; }
     #frame-box {
       width: 520px; max-width: 92vw; height: 400px; border-radius: 14px; overflow: hidden;
       box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58);
     }
-    #frame-overlay.screen-search #frame-box {
-      width: 660px;
-      max-width: 92vw;
-      height: 530px;
-      max-height: 82vh;
-      border-radius: 16px;
-    }
-    #frame-overlay.screen-settings #frame-box {
-      width: 840px;
-      max-width: 92vw;
-      height: 600px;
-      max-height: 86vh;
-      border-radius: 16px;
-    }
-    #frame-overlay.screen-palette #frame-box {
-      width: 540px;
-      max-width: 92vw;
-      height: 400px;
-      max-height: 80vh;
-      border-radius: 14px;
-    }
-    #frame-overlay.screen-devtools #frame-box {
-      width: 940px;
-      max-width: 94vw;
-      height: 640px;
-      max-height: 88vh;
-      border-radius: 16px;
-    }
+    #frame-overlay.screen-search #frame-box { width: 660px; max-width: 92vw; height: 530px; max-height: 82vh; border-radius: 16px; }
+    #frame-overlay.screen-settings #frame-box { width: 840px; max-width: 92vw; height: 600px; max-height: 86vh; border-radius: 16px; }
+    #frame-overlay.screen-palette #frame-box { width: 540px; max-width: 92vw; height: 400px; max-height: 80vh; border-radius: 14px; }
+    #frame-overlay.screen-devtools #frame-box { width: 940px; max-width: 94vw; height: 640px; max-height: 88vh; border-radius: 16px; }
     #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
     #boot-overlay {
       --boot-bg: #151515;
@@ -105,59 +361,29 @@
       background: color-mix(in srgb, var(--boot-bg) 58%, transparent);
       backdrop-filter: blur(4px);
     }
-    #boot-overlay.hidden {
-      opacity: 0; pointer-events: none;
-    }
+    #boot-overlay.hidden { opacity: 0; pointer-events: none; }
     .boot-spinner {
       width: 28px; height: 28px; border-radius: 50%;
       border: 2.5px solid rgba(240, 239, 236, 0.14);
       border-top-color: #d97757;
       animation: nsh-spin 0.75s linear infinite;
     }
-    #boot-status {
-      display: inline-flex; align-items: baseline; gap: 1px;
-      font-size: 13px; font-weight: 500; letter-spacing: 0.02em;
-    }
+    #boot-status { display: inline-flex; align-items: baseline; gap: 1px; font-size: 13px; font-weight: 500; letter-spacing: 0.02em; }
     #boot-label {
-      background: linear-gradient(
-        90deg,
-        var(--boot-dim) 0%,
-        var(--boot-dim) 38%,
-        var(--boot-bright) 50%,
-        var(--boot-dim) 62%,
-        var(--boot-dim) 100%
-      );
-      background-size: 240% 100%;
-      background-position: 100% 0;
-      -webkit-background-clip: text;
-      background-clip: text;
-      color: transparent;
+      background: linear-gradient(90deg, var(--boot-dim) 0%, var(--boot-dim) 38%, var(--boot-bright) 50%, var(--boot-dim) 62%, var(--boot-dim) 100%);
+      background-size: 240% 100%; background-position: 100% 0;
+      -webkit-background-clip: text; background-clip: text; color: transparent;
       animation: nsh-spotlight 1.8s ease-in-out infinite;
     }
-    .boot-dots {
-      display: inline-flex;
-      color: var(--boot-bright);
-    }
-    .boot-dots span {
-      display: inline-block;
-      opacity: 0.38;
-      animation: nsh-dot-bounce 1.2s ease-in-out infinite;
-    }
+    .boot-dots { display: inline-flex; color: var(--boot-bright); }
+    .boot-dots span { display: inline-block; opacity: 0.38; animation: nsh-dot-bounce 1.2s ease-in-out infinite; }
     .boot-dots span:nth-child(2) { animation-delay: 0.16s; }
     .boot-dots span:nth-child(3) { animation-delay: 0.32s; }
-    @keyframes nsh-spin {
-      to { transform: rotate(360deg); }
-    }
-    @keyframes nsh-spotlight {
-      0% { background-position: 100% 0; }
-      100% { background-position: 0% 0; }
-    }
-    @keyframes nsh-dot-bounce {
-      0%, 60%, 100% { transform: translateY(0); opacity: 0.38; }
-      30% { transform: translateY(-3px); opacity: 1; }
-    }
+    @keyframes nsh-spin { to { transform: rotate(360deg); } }
+    @keyframes nsh-spotlight { 0% { background-position: 100% 0; } 100% { background-position: 0% 0; } }
+    @keyframes nsh-dot-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.38; } 30% { transform: translateY(-3px); opacity: 1; } }
     #conn-banner {
-      position: fixed; top: 10px; right: 14px; z-index: 120; padding: 5px 11px; border-radius: 999px;
+      position: fixed; top: 48px; right: 14px; z-index: 120; padding: 5px 11px; border-radius: 999px;
       font-size: 11px; background: #20201f; color: #f0efec; border: 1px solid #353532;
       display: none; pointer-events: none;
     }
@@ -183,13 +409,10 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     }
     #auth-token-input:focus { border-color: #d97757; }
-    #auth-submit {
-      padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer;
-      background: #d97757; color: #fff; font-size: 12px; font-weight: 600;
-    }
+    #auth-submit { padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer; background: #d97757; color: #fff; font-size: 12px; font-weight: 600; }
     #auth-error { font-size: 12px; color: #f87171; min-height: 16px; }
     #dev-preview-dock {
-      position: fixed; right: 16px; top: 16px; bottom: 16px; z-index: 90;
+      position: fixed; right: 16px; top: 48px; bottom: 16px; z-index: 90;
       display: none; flex-direction: column; gap: 10px; pointer-events: none;
     }
     #dev-preview-dock.open { display: flex; }
@@ -206,7 +429,7 @@
     }
     .dev-preview-panel iframe { width: 100%; flex: 1; border: 0; display: block; background: transparent; }
     #trusted-approval-bar {
-      position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 110;
+      position: fixed; top: 48px; left: 50%; transform: translateX(-50%); z-index: 110;
       display: none; flex-direction: column; gap: 8px; max-width: min(680px, 92vw);
       padding: 10px 14px; border-radius: 12px; background: #1e1e1c; color: #f0efec;
       border: 1px solid #d97757; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
@@ -223,7 +446,47 @@
   </style>
 </head>
 <body>
-  <div id="app"></div>
+  <div id="shell-root">
+    <header id="top-chrome" data-testid="top-chrome">
+      <div class="chrome-cluster" id="chrome-nav">
+        <button class="chrome-btn" id="btn-app-menu" data-testid="chrome-menu-btn" title="菜单" aria-label="Menu">
+          <svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
+        </button>
+        <button class="chrome-btn" id="btn-sidebar-toggle" data-testid="chrome-sidebar-btn" title="切换侧栏 (Mod+B)" aria-label="Toggle Sidebar">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
+          <span class="nav-dot" id="sidebar-nav-dot"></span>
+        </button>
+        <button class="chrome-btn" id="btn-history-back" data-testid="chrome-back-btn" title="后退 (Alt+Left)" aria-label="Back" disabled>
+          <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <button class="chrome-btn" id="btn-history-forward" data-testid="chrome-forward-btn" title="前进 (Alt+Right)" aria-label="Forward" disabled>
+          <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </div>
+      <div class="mode-capsule" role="tablist" aria-label="Workspace Mode">
+        <button class="mode-seg active" id="btn-mode-chat" data-testid="chrome-mode-chat" role="tab">Chat</button>
+        <button class="mode-seg" id="btn-mode-studio" data-testid="chrome-mode-studio" role="tab">Studio</button>
+      </div>
+      <div id="chrome-center">
+        <span id="chrome-title" data-testid="chrome-title">ewe</span>
+        <button class="chrome-btn" id="btn-title-more" data-testid="chrome-title-more" title="会话操作" aria-label="Session Actions">
+          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
+        </button>
+      </div>
+      <div id="chrome-right">
+        <button class="chrome-btn" id="btn-details-toggle" data-testid="chrome-details-btn" title="Details (Mod+Shift+D)" aria-label="Toggle Details">
+          <svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="8" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/></svg>
+        </button>
+        <div id="chrome-side-divider" class="chrome-divider" style="display:none"></div>
+        <div id="chrome-side-tabs" class="panel-tabbar" data-testid="chrome-side-tabs" style="display:none"></div>
+        <button class="chrome-btn" id="btn-side-toggle" data-testid="chrome-side-btn" title="Side Panel (Mod+\)" aria-label="Toggle Side Panel">
+          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
+        </button>
+      </div>
+    </header>
+    <div id="app"></div>
+  </div>
+  <div id="chrome-menu-backdrop"></div>
   <div id="trusted-approval-bar" data-testid="trusted-approval-bar" role="dialog" aria-label="Host Trusted Approval"></div>
   <div id="dev-preview-dock" aria-label="Isolated Mod Preview"></div>
   <div id="boot-overlay" role="status" aria-live="polite">
@@ -286,12 +549,8 @@
     }
 
     async function fetchModBundle(modName) {
-      if (modBundleCache.has(modName)) {
-        return modBundleCache.get(modName);
-      }
-      if (modFetchInFlight.has(modName)) {
-        return modFetchInFlight.get(modName);
-      }
+      if (modBundleCache.has(modName)) return modBundleCache.get(modName);
+      if (modFetchInFlight.has(modName)) return modFetchInFlight.get(modName);
       const url = `/api/mods/${modName.split("/").map(encodeURIComponent).join("/")}`;
       const headers = {};
       const tok = getAuthToken();
@@ -323,13 +582,21 @@
       const count = Array.isArray(raw?.sessions) ? raw.sessions.length : 0;
       const sessions = [];
       for (let i = 0; i < count; i++) {
-        sessions.push({ id: `session-${i + 1}`, messages: [], pending_permissions: [] });
+        sessions.push({ id: `session-${i + 1}`, messages: [], pending_permissions: [], subagent_runs: [] });
       }
       return { activeConversationId: "", conversation: null, sessions };
     }
 
     function eventPayloadForEntry(entry, name, payload) {
-      if (name === "v1.theme.changed" || name === "v1.keys.changed" || name === "v1.frame.focus" || name === "v1.frame.keydown") {
+      if (
+        name === "v1.theme.changed" ||
+        name === "v1.keys.changed" ||
+        name === "v1.frame.focus" ||
+        name === "v1.frame.keydown" ||
+        name === "v1.workspace.mode.changed" ||
+        name === "v1.workspace.panels.changed" ||
+        name === "v1.window.chrome.changed"
+      ) {
         return { deliver: true, payload };
       }
       const allowed = entry.allowedMethods || [];
@@ -339,6 +606,10 @@
           return { deliver: true, payload: projectAgentSessionCount(payload) };
         }
         return { deliver: scope === "full", payload };
+      }
+      if (name === "v1.agent.subagent.changed") {
+        const scope = entry.agentScope || "none";
+        return { deliver: scope === "full" && isMethodAllowed("v1.agent.subagent.get", allowed), payload };
       }
       const requiredMethod = {
         "v1.state.changed": "v1.state.get",
@@ -350,6 +621,7 @@
         "v1.terminals.changed": "v1.terminal.list",
         "v1.tasks.changed": "v1.task.checkpoint.list",
         "v1.memory.changed": "v1.memory.index",
+        "v1.model_families.changed": "v1.model_families.list",
       }[name];
       if (!requiredMethod) return { deliver: true, payload };
       return { deliver: isMethodAllowed(requiredMethod, allowed), payload };
@@ -412,7 +684,12 @@
       "mod+shift+p": ["frame.open", { screen: "palette" }],
       "mod+,": ["frame.open", { screen: "settings" }],
       "mod+b": ["layout.toggle", { id: "navigator" }],
-      "mod+shift+l": ["layout.toggle_between", { layouts: ["main", "studio"] }]
+      "mod+shift+d": ["workspace.details.toggle", {}],
+      "mod+\\": ["workspace.panel.toggle", { slot: "workspace-side" }],
+      "mod+shift+enter": ["workspace.panel.expand.toggle", { slot: "workspace-side" }],
+      "mod+shift+l": ["workspace.mode.toggle", {}],
+      "alt+arrowleft": ["workspace.history.go", { delta: -1 }],
+      "alt+arrowright": ["workspace.history.go", { delta: 1 }],
     };
 
     const store = {
@@ -422,12 +699,18 @@
       keys: { global: { ...DEFAULT_GLOBAL_KEYS } },
       effectiveLayout: null,
       authoredLayout: null,
+      workspaceMode: { mode: "chat" },
+      workspacePanels: null,
+      chrome: null,
       agent: null,
       agentProfiles: null,
       connection: null,
       terminals: null,
       projects: null,
-      bots: null
+      bots: null,
+      tasks: null,
+      memory: null,
+      modelFamilies: null,
     };
 
     function effectiveGlobalKeys() {
@@ -435,6 +718,7 @@
     }
 
     const iframePool = new Map();
+    const nodeElMap = new Map();
     const previewPool = new Map();
     const wsPending = new Map();
     const wsOutbox = [];
@@ -446,11 +730,12 @@
     let slotIntersection = null;
     let slotStyle = null;
     let renderScheduled = false;
-    let lastStructureSignature = "";
+    let lastLayoutName = null;
     let lastFrameScreen = null;
     let runtimeBuilding = false;
     let hostReconnecting = false;
     let initialBootDone = false;
+    let dockedSideTabBar = null;
 
     function isBootOverlayActive() {
       const overlay = document.getElementById("boot-overlay");
@@ -484,7 +769,7 @@
         revision, state, visible, width, height,
       });
       if (entry.lastReport === raw) return;
-      ws.send(raw); // 回执仅属于当前连接，不能进入 wsOutbox。
+      ws.send(raw);
       entry.lastReport = raw;
     }
 
@@ -509,8 +794,6 @@
         document.addEventListener("visibilitychange", reportSlots);
       } else {
         document.removeEventListener("visibilitychange", reportSlots);
-      }
-      if (!viewId) {
         closeAllPreviews();
       }
       for (const entry of iframePool.values()) {
@@ -542,10 +825,13 @@
         overlay.classList.remove("hidden");
       } else {
         if (!initialBootDone) {
-          const primaryEntries = Array.from(iframePool.entries())
-            .filter(([id]) => !id.startsWith("frame:"))
+          const visibleEntries = Array.from(iframePool.entries())
+            .filter(([id, entry]) => !id.startsWith("frame:") && entry.iframe.offsetParent !== null)
             .map(([, entry]) => entry);
-          if (primaryEntries.length > 0 && primaryEntries.every((e) => e.state !== "loading")) {
+          const checkEntries = visibleEntries.length > 0
+            ? visibleEntries
+            : Array.from(iframePool.entries()).filter(([id]) => !id.startsWith("frame:")).map(([, e]) => e);
+          if (checkEntries.length > 0 && checkEntries.every((e) => e.state !== "loading")) {
             initialBootDone = true;
           }
         }
@@ -583,27 +869,20 @@
       if (!rawState) return null;
       return {
         ...rawState,
-        layout_option_defs: store.effectiveLayout?.options || {}
+        layout_option_defs: store.effectiveLayout?.options || {},
       };
     }
 
     function setConnBanner(text) {
       const el = document.getElementById("conn-banner");
-      if (!text) {
-        el.classList.remove("visible");
-      } else {
-        el.textContent = text;
-        el.classList.add("visible");
-      }
+      if (!text) el.classList.remove("visible");
+      else { el.textContent = text; el.classList.add("visible"); }
     }
 
     function sendWsFrame(frame) {
       const raw = JSON.stringify(frame);
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(raw);
-      } else {
-        wsOutbox.push(raw);
-      }
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(raw);
+      else wsOutbox.push(raw);
     }
 
     function callHost(method, data = {}) {
@@ -627,6 +906,9 @@
       if (store.theme) sendFilteredEvent(entry, "v1.theme.changed", store.theme);
       if (store.settings) sendFilteredEvent(entry, "v1.settings.changed", store.settings);
       sendFilteredEvent(entry, "v1.keys.changed", { global: effectiveGlobalKeys() });
+      if (store.workspaceMode) sendFilteredEvent(entry, "v1.workspace.mode.changed", store.workspaceMode);
+      if (store.workspacePanels) sendFilteredEvent(entry, "v1.workspace.panels.changed", store.workspacePanels);
+      if (store.chrome) sendFilteredEvent(entry, "v1.window.chrome.changed", store.chrome);
       if (store.agent) sendFilteredEvent(entry, "v1.agent.changed", store.agent);
       if (store.projects) sendFilteredEvent(entry, "v1.projects.changed", store.projects);
       if (store.bots) sendFilteredEvent(entry, "v1.bots.changed", store.bots);
@@ -635,6 +917,7 @@
       if (store.terminals) sendFilteredEvent(entry, "v1.terminals.changed", store.terminals);
       if (store.tasks) sendFilteredEvent(entry, "v1.tasks.changed", store.tasks);
       if (store.memory) sendFilteredEvent(entry, "v1.memory.changed", store.memory);
+      if (store.modelFamilies) sendFilteredEvent(entry, "v1.model_families.changed", store.modelFamilies);
     }
 
     function broadcastEvent(name, payload) {
@@ -652,8 +935,12 @@
     function getOrCreateFrame(instanceId, modName, props) {
       if (iframePool.has(instanceId)) {
         const existing = iframePool.get(instanceId);
-        existing.props = props || {};
-        return existing.iframe;
+        if (existing.modName === modName) {
+          existing.props = props || {};
+          return existing.iframe;
+        }
+        removeEntry(existing);
+        reportSlot(existing, "parked");
       }
       const iframe = document.createElement("iframe");
       iframe.sandbox = "allow-scripts";
@@ -684,7 +971,6 @@
 
     async function reloadEntry(entry, prefetch = false) {
       const { instanceId, iframe, modName, props } = entry;
-      // 编译失败时保留仍在运行的旧帧和它的挂载证据。
       if (prefetch && devViewId && ["mounted", "runtime_error"].includes(entry.state)) {
         const socket = ws;
         let bundle;
@@ -714,7 +1000,358 @@
       return null;
     }
 
-    function createResizer(dir, prevNode, nextNode) {
+    /* === 级联菜单系统（☰ / ··· / +） === */
+    function closeChromeMenu() {
+      const backdrop = document.getElementById("chrome-menu-backdrop");
+      if (!backdrop) return;
+      backdrop.classList.remove("open");
+      backdrop.innerHTML = "";
+    }
+
+    function buildMenuNode(items) {
+      const frag = document.createDocumentFragment();
+      for (const item of items) {
+        if (item.separator) {
+          const sep = document.createElement("div");
+          sep.className = "chrome-menu-sep";
+          frag.appendChild(sep);
+          continue;
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chrome-menu-item" + (item.submenu ? " has-sub" : "");
+        if (item.disabled) btn.disabled = true;
+        const label = document.createElement("span");
+        label.textContent = item.label;
+        btn.appendChild(label);
+        if (item.submenu) {
+          const arrow = document.createElement("span");
+          arrow.className = "chrome-menu-shortcut";
+          arrow.textContent = "▸";
+          btn.appendChild(arrow);
+          const sub = document.createElement("div");
+          sub.className = "chrome-submenu";
+          sub.appendChild(buildMenuNode(item.submenu));
+          btn.appendChild(sub);
+        } else {
+          if (item.shortcut) {
+            const sc = document.createElement("span");
+            sc.className = "chrome-menu-shortcut";
+            sc.textContent = item.shortcut;
+            btn.appendChild(sc);
+          }
+          btn.addEventListener("click", (ev) => {
+            ev.stopPropagation();
+            closeChromeMenu();
+            if (typeof item.action === "function") item.action();
+          });
+        }
+        frag.appendChild(btn);
+      }
+      return frag;
+    }
+
+    function openChromeMenu(anchorEl, items, alignRight = false) {
+      const backdrop = document.getElementById("chrome-menu-backdrop");
+      if (!backdrop) return;
+      backdrop.innerHTML = "";
+      const menu = document.createElement("div");
+      menu.className = "chrome-menu";
+      menu.appendChild(buildMenuNode(items));
+      backdrop.appendChild(menu);
+      backdrop.classList.add("open");
+
+      const rect = anchorEl.getBoundingClientRect();
+      const menuRect = menu.getBoundingClientRect();
+      let left = alignRight ? rect.right - menuRect.width : rect.left;
+      left = Math.max(8, Math.min(window.innerWidth - menuRect.width - 8, left));
+      const top = Math.min(window.innerHeight - menuRect.height - 8, rect.bottom + 4);
+      menu.style.left = `${Math.round(left)}px`;
+      menu.style.top = `${Math.round(top)}px`;
+    }
+
+    document.getElementById("chrome-menu-backdrop").addEventListener("click", (ev) => {
+      if (ev.target.id === "chrome-menu-backdrop") closeChromeMenu();
+    });
+
+    /* === PanelTabBar 渲染（宽屏合并进顶栏右段 vs 窄屏下沉至 workspace-side 顶部） === */
+    function renderPanelTabBarInto(container, chrome, isDocked) {
+      container.innerHTML = "";
+      if (!chrome || !chrome.sideOpen) {
+        container.style.display = "none";
+        return;
+      }
+      container.style.display = "flex";
+      const list = document.createElement("div");
+      list.className = "panel-tabs-list";
+      const panelMap = new Map((chrome.panels || []).map((p) => [p.id, p]));
+      const openTabs = chrome.openTabs || [];
+
+      for (const tabId of openTabs) {
+        const meta = panelMap.get(tabId) || { id: tabId, title: tabId };
+        const tabBtn = document.createElement("button");
+        tabBtn.type = "button";
+        tabBtn.className = "panel-tab" + (chrome.activePanelId === tabId ? " active" : "");
+        tabBtn.dataset.testid = `side-tab-${tabId}`;
+        const label = document.createElement("span");
+        label.textContent = meta.title || tabId;
+        tabBtn.appendChild(label);
+        const closeBtn = document.createElement("span");
+        closeBtn.className = "panel-tab-close";
+        closeBtn.textContent = "×";
+        closeBtn.title = "关闭标签页";
+        closeBtn.addEventListener("click", (ev) => {
+          ev.stopPropagation();
+          callHost("v1.workspace.panel.close", { slot: "workspace-side", panelId: tabId }).catch(() => {});
+        });
+        tabBtn.appendChild(closeBtn);
+        tabBtn.addEventListener("click", () => {
+          callHost("v1.workspace.panel.open", { slot: "workspace-side", panelId: tabId }).catch(() => {});
+        });
+        list.appendChild(tabBtn);
+      }
+
+      if (openTabs.length === 0) {
+        const emptyLabel = document.createElement("span");
+        emptyLabel.style.fontSize = "11.5px";
+        emptyLabel.style.color = "var(--chrome-muted, #a7a6a1)";
+        emptyLabel.style.padding = "0 6px";
+        emptyLabel.textContent = "Panels";
+        list.appendChild(emptyLabel);
+      }
+      container.appendChild(list);
+
+      const actions = document.createElement("div");
+      actions.className = "panel-tabbar-actions";
+
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.className = "chrome-btn";
+      addBtn.dataset.testid = "side-tab-add";
+      addBtn.title = "打开面板";
+      addBtn.innerHTML = `<svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
+      addBtn.addEventListener("click", () => {
+        const items = (chrome.panels || []).map((p) => ({
+          label: p.title || p.id,
+          shortcut: p.shortcut || "",
+          action: () => callHost("v1.workspace.panel.open", { slot: "workspace-side", panelId: p.id }).catch(() => {}),
+        }));
+        if (items.length === 0) {
+          items.push({ label: "暂无可用面板", disabled: true });
+        }
+        openChromeMenu(addBtn, items, true);
+      });
+      actions.appendChild(addBtn);
+
+      if (chrome.canExpand) {
+        const expandBtn = document.createElement("button");
+        expandBtn.type = "button";
+        expandBtn.className = "chrome-btn" + (chrome.expanded ? " active" : "");
+        expandBtn.dataset.testid = "side-tab-expand";
+        expandBtn.title = chrome.expanded ? "还原分栏 (Esc)" : "铺满工作区 (Mod+Shift+Enter)";
+        expandBtn.innerHTML = chrome.expanded
+          ? `<svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
+          : `<svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
+        expandBtn.addEventListener("click", () => {
+          callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: !chrome.expanded }).catch(() => {});
+        });
+        actions.appendChild(expandBtn);
+      }
+
+      if (isDocked) {
+        const closeDockBtn = document.createElement("button");
+        closeDockBtn.type = "button";
+        closeDockBtn.className = "chrome-btn";
+        closeDockBtn.title = "收起侧栏";
+        closeDockBtn.innerHTML = `<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`;
+        closeDockBtn.addEventListener("click", () => {
+          callHost("v1.workspace.panel.close", { slot: "workspace-side" }).catch(() => {});
+        });
+        actions.appendChild(closeDockBtn);
+      }
+
+      container.appendChild(actions);
+    }
+
+    function renderTopChrome() {
+      const chrome = store.chrome;
+      if (!chrome) return;
+
+      const sidebarBtn = document.getElementById("btn-sidebar-toggle");
+      const navDot = document.getElementById("sidebar-nav-dot");
+      const backBtn = document.getElementById("btn-history-back");
+      const fwdBtn = document.getElementById("btn-history-forward");
+      const modeChat = document.getElementById("btn-mode-chat");
+      const modeStudio = document.getElementById("btn-mode-studio");
+      const titleEl = document.getElementById("chrome-title");
+      const titleMoreBtn = document.getElementById("btn-title-more");
+      const detailsBtn = document.getElementById("btn-details-toggle");
+      const sideDivider = document.getElementById("chrome-side-divider");
+      const headerTabs = document.getElementById("chrome-side-tabs");
+      const sideBtn = document.getElementById("btn-side-toggle");
+
+      sidebarBtn.classList.toggle("active", !chrome.sidebarHidden);
+      navDot.className = "nav-dot";
+      if (chrome.sidebarHidden && chrome.navDot === "waiting") navDot.classList.add("waiting");
+      else if (chrome.sidebarHidden && chrome.navDot === "working") navDot.classList.add("working");
+
+      backBtn.disabled = !chrome.canGoBack;
+      fwdBtn.disabled = !chrome.canGoForward;
+
+      modeChat.classList.toggle("active", chrome.mode !== "studio");
+      modeStudio.classList.toggle("active", chrome.mode === "studio");
+
+      titleEl.textContent = chrome.activeTitle || "ewe";
+      const isChatSurface = chrome.activeSurface === "pane-chat";
+      titleMoreBtn.style.display = isChatSurface ? "inline-flex" : "none";
+      detailsBtn.style.display = isChatSurface ? "inline-flex" : "none";
+      sideBtn.style.display = isChatSurface ? "inline-flex" : "none";
+
+      detailsBtn.classList.toggle("active", Boolean(chrome.detailsOpen));
+      sideBtn.classList.toggle("active", Boolean(chrome.sideOpen));
+
+      const merge = Boolean(chrome.mergeSideTabsInHeader && chrome.sideOpen && isChatSurface);
+      sideDivider.style.display = merge ? "block" : "none";
+      if (merge) {
+        renderPanelTabBarInto(headerTabs, chrome, false);
+      } else {
+        headerTabs.style.display = "none";
+        headerTabs.innerHTML = "";
+      }
+
+      if (dockedSideTabBar) {
+        if (chrome.sideOpen && isChatSurface && !merge) {
+          renderPanelTabBarInto(dockedSideTabBar, chrome, true);
+        } else {
+          dockedSideTabBar.style.display = "none";
+          dockedSideTabBar.innerHTML = "";
+        }
+      }
+    }
+
+    // 顶栏静态事件绑定
+    document.getElementById("btn-app-menu").addEventListener("click", (ev) => {
+      const btn = ev.currentTarget;
+      const mode = store.chrome?.mode || "chat";
+      openChromeMenu(btn, [
+        {
+          label: "File",
+          submenu: [
+            {
+              label: "New Session",
+              shortcut: "Mod+N",
+              action: () => {
+                runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
+                callHost("v1.agent.active.set", { scope: mode }).catch(() => {});
+              },
+            },
+            {
+              label: "New Project...",
+              action: () => runCommand("frame.open", { screen: "settings", tab: "projects" }),
+            },
+            { separator: true },
+            { label: "Settings", shortcut: "Mod+,", action: () => runCommand("frame.open", { screen: "settings" }) },
+          ],
+        },
+        {
+          label: "Edit",
+          submenu: [
+            { label: "Search", shortcut: "Mod+K", action: () => runCommand("frame.open", { screen: "search" }) },
+          ],
+        },
+        {
+          label: "View",
+          submenu: [
+            { label: "Toggle Sidebar", shortcut: "Mod+B", action: () => runCommand("layout.toggle", { id: "navigator" }) },
+            { label: "Toggle Details", shortcut: "Mod+Shift+D", action: () => callHost("v1.workspace.details.toggle", {}).catch(() => {}) },
+            { label: "Toggle Side Panel", shortcut: "Mod+\\", action: () => runCommand("workspace.panel.toggle", { slot: "workspace-side" }) },
+            { label: "Expand Side Panel", shortcut: "Mod+Shift+Enter", action: () => runCommand("workspace.panel.expand.toggle", { slot: "workspace-side" }) },
+            { separator: true },
+            { label: "Command Palette", shortcut: "Mod+Shift+P", action: () => runCommand("frame.open", { screen: "palette" }) },
+            { label: "Toggle Theme", action: () => runCommand("theme.toggle", {}) },
+            { label: "System / DevTools", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }) },
+          ],
+        },
+        {
+          label: "Go",
+          submenu: [
+            { label: "Back", shortcut: "Alt+Left", disabled: !store.chrome?.canGoBack, action: () => callHost("v1.workspace.history.go", { delta: -1 }).catch(() => {}) },
+            { label: "Forward", shortcut: "Alt+Right", disabled: !store.chrome?.canGoForward, action: () => callHost("v1.workspace.history.go", { delta: 1 }).catch(() => {}) },
+            { separator: true },
+            { label: "Chat", action: () => { callHost("v1.workspace.mode.set", { mode: "chat" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
+            { label: "Studio", action: () => { callHost("v1.workspace.mode.set", { mode: "studio" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
+            { label: "Inbox", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-review" }) },
+            { label: "Tasks", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-tasks" }) },
+          ],
+        },
+        {
+          label: "Help",
+          submenu: [
+            { label: "Keyboard Shortcuts", action: () => runCommand("frame.open", { screen: "palette" }) },
+            { label: "About ewe", disabled: true },
+          ],
+        },
+      ]);
+    });
+
+    document.getElementById("btn-sidebar-toggle").addEventListener("click", () => {
+      runCommand("layout.toggle", { id: "navigator" });
+    });
+    document.getElementById("btn-history-back").addEventListener("click", () => {
+      callHost("v1.workspace.history.go", { delta: -1 }).catch(() => {});
+    });
+    document.getElementById("btn-history-forward").addEventListener("click", () => {
+      callHost("v1.workspace.history.go", { delta: 1 }).catch(() => {});
+    });
+    document.getElementById("btn-mode-chat").addEventListener("click", () => {
+      callHost("v1.workspace.mode.set", { mode: "chat" }).catch(() => {});
+    });
+    document.getElementById("btn-mode-studio").addEventListener("click", () => {
+      callHost("v1.workspace.mode.set", { mode: "studio" }).catch(() => {});
+    });
+    document.getElementById("btn-details-toggle").addEventListener("click", () => {
+      callHost("v1.workspace.details.toggle", {}).catch(() => {});
+    });
+    document.getElementById("btn-side-toggle").addEventListener("click", () => {
+      runCommand("workspace.panel.toggle", { slot: "workspace-side" });
+    });
+    document.getElementById("btn-title-more").addEventListener("click", (ev) => {
+      const conv = store.agent?.conversation;
+      const cid = conv?.id || store.chrome?.activeConversationId;
+      if (!cid) return;
+      const concluded = Boolean(conv?.concluded);
+      openChromeMenu(ev.currentTarget, [
+        {
+          label: "重命名会话...",
+          action: () => {
+            const nextTitle = window.prompt("输入新会话标题", conv?.title || "");
+            if (nextTitle && nextTitle.trim()) {
+              callHost("v1.agent.update", { conversationId: cid, title: nextTitle.trim() }).catch(() => {});
+            }
+          },
+        },
+        {
+          label: concluded ? "恢复进行中" : "归档 (Conclude)",
+          action: () => callHost("v1.agent.update", { conversationId: cid, concluded: !concluded }).catch(() => {}),
+        },
+        {
+          label: store.chrome?.detailsOpen ? "隐藏 Details" : "显示 Details",
+          action: () => callHost("v1.workspace.details.toggle", {}).catch(() => {}),
+        },
+        { separator: true },
+        {
+          label: "删除会话",
+          action: () => {
+            if (window.confirm("确定删除此会话？（仅删除当前会话，不级联删除独立子线程）")) {
+              callHost("v1.agent.delete", { conversationId: cid }).catch(() => {});
+            }
+          },
+        },
+      ]);
+    });
+
+    /* === 增量 DOM 调和布局渲染（按 node.id 复用节点与 iframe，零重载） === */
+    function createResizer(dir, prevId, nextId) {
       const isRow = dir === "row";
       const prop = isRow ? "width" : "height";
       const minPane = isRow ? 160 : 120;
@@ -723,14 +1360,13 @@
       handle.className = `nsh-resizer ${isRow ? "row" : "col"}`;
       handle.setAttribute("role", "separator");
       handle.setAttribute("aria-orientation", isRow ? "vertical" : "horizontal");
-      handle.dataset.resizerPrev = prevNode.id;
-      handle.dataset.resizerNext = nextNode.id;
-      if (prevNode.hidden || nextNode.hidden) handle.style.display = "none";
+      handle.dataset.resizerPrev = prevId;
+      handle.dataset.resizerNext = nextId;
 
       const getTargets = () => {
         const root = store.effectiveLayout?.root;
-        const pNode = findNodeById(root, prevNode.id) || prevNode;
-        const nNode = findNodeById(root, nextNode.id) || nextNode;
+        const pNode = findNodeById(root, prevId);
+        const nNode = findNodeById(root, nextId);
         return {
           prevFixed: readSizePx(pNode) != null,
           nextFixed: readSizePx(nNode) != null,
@@ -741,12 +1377,12 @@
         const authoredRoot = store.authoredLayout?.root;
         const { prevFixed, nextFixed } = getTargets();
         if (prevFixed) {
-          const authoredPx = readSizePx(findNodeById(authoredRoot, prevNode.id));
-          if (authoredPx != null) runCommand("layout.resize", { id: prevNode.id, px: Math.round(authoredPx) });
+          const authoredPx = readSizePx(findNodeById(authoredRoot, prevId));
+          if (authoredPx != null) runCommand("layout.resize", { id: prevId, px: Math.round(authoredPx) });
         }
         if (nextFixed) {
-          const authoredPx = readSizePx(findNodeById(authoredRoot, nextNode.id));
-          if (authoredPx != null) runCommand("layout.resize", { id: nextNode.id, px: Math.round(authoredPx) });
+          const authoredPx = readSizePx(findNodeById(authoredRoot, nextId));
+          if (authoredPx != null) runCommand("layout.resize", { id: nextId, px: Math.round(authoredPx) });
         }
       });
 
@@ -754,8 +1390,8 @@
         if (ev.button !== 0) return;
         const container = handle.parentElement;
         if (!container) return;
-        const prevEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(prevNode.id)}"]`);
-        const nextEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(nextNode.id)}"]`);
+        const prevEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(prevId)}"]`);
+        const nextEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(nextId)}"]`);
         if (!prevEl || !nextEl) return;
 
         const { prevFixed, nextFixed } = getTargets();
@@ -801,14 +1437,12 @@
           handle.removeEventListener("pointermove", onMove);
           handle.removeEventListener("pointerup", finish);
           handle.removeEventListener("pointercancel", finish);
-          if (handle.hasPointerCapture(endEv.pointerId)) {
-            handle.releasePointerCapture(endEv.pointerId);
-          }
+          if (handle.hasPointerCapture(endEv.pointerId)) handle.releasePointerCapture(endEv.pointerId);
           handle.classList.remove("dragging");
           document.body.classList.remove(bodyClass);
           if (!moved) return;
-          if (prevFixed) runCommand("layout.resize", { id: prevNode.id, px: Math.round(curPrev) });
-          if (nextFixed) runCommand("layout.resize", { id: nextNode.id, px: Math.round(curNext) });
+          if (prevFixed) runCommand("layout.resize", { id: prevId, px: Math.round(curPrev) });
+          if (nextFixed) runCommand("layout.resize", { id: nextId, px: Math.round(curNext) });
         };
 
         handle.addEventListener("pointermove", onMove);
@@ -819,140 +1453,171 @@
       return handle;
     }
 
-    function renderNode(node, parentDir, tokens, parentPaneFrame = null) {
-      if (!node) return null;
+    function applyNodeGeometry(el, node, parentDir, tokens, forceHidden = false) {
+      const hidden = Boolean(node.hidden) || forceHidden;
+      el.style.display = hidden ? "none" : "flex";
       const pxSize = readSizePx(node);
+      if (pxSize != null) {
+        el.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
+        el.style[parentDir === "row" ? "height" : "width"] = "";
+        el.style.flex = node.flex ? String(node.flex) : "";
+        el.style.flexShrink = "0";
+      } else {
+        // 铺满态（size -> null, flex -> 1）时必须显式清除旧内联 width/height！
+        el.style.width = "";
+        el.style.height = "";
+        el.style.flexShrink = "";
+        el.style.flex = node.flex != null ? String(node.flex) : "1";
+      }
+      if (node.background) el.style.background = resolveColor(tokens, node.background);
+      if (node.padding) el.style.padding = `${node.padding}px`;
       if (node.type === "row" || node.type === "column") {
-        const div = document.createElement("div");
-        div.className = node.type === "row" ? "nsh-row" : "nsh-col";
-        div.dataset.nodeId = node.id;
-        div.dataset.parentDir = parentDir;
-        if (node.hidden) div.style.display = "none";
-        if (node.flex) div.style.flex = String(node.flex);
-        if (pxSize) div.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
         const effGap = node.pane ? node.pane.gap : node.gap;
-        if (effGap) div.style.gap = `${effGap}px`;
-        if (node.padding) div.style.padding = `${node.padding}px`;
-        if (node.background) div.style.background = resolveColor(tokens, node.background);
+        el.style.gap = effGap ? `${effGap}px` : "";
+      }
+    }
+
+    function reconcileNode(node, parentDir, tokens, liveIds, parentPaneFrame = null, forceHidden = false) {
+      if (!node) return null;
+      liveIds.add(node.id);
+      let el = nodeElMap.get(node.id);
+
+      if (node.type === "row" || node.type === "column") {
+        const expectedClass = node.type === "row" ? "nsh-row" : "nsh-col";
+        if (!el || !el.classList.contains(expectedClass)) {
+          el = document.createElement("div");
+          el.className = expectedClass;
+          el.dataset.nodeId = node.id;
+          nodeElMap.set(node.id, el);
+        }
+        el.dataset.parentDir = parentDir;
+        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
+
         const childPf = node.pane || parentPaneFrame;
         const children = node.children || [];
         const allowResize = node.resizable !== false;
+        const desired = [];
         let prevChild = null;
         for (const ch of children) {
-          const childEl = renderNode(ch, node.type, tokens, childPf);
+          const childEl = reconcileNode(ch, node.type, tokens, liveIds, childPf, false);
           if (!childEl) continue;
-          if (allowResize && prevChild && (readSizePx(prevChild) != null || readSizePx(ch) != null)) {
-            div.appendChild(createResizer(node.type, prevChild, ch));
+          if (allowResize && prevChild) {
+            let resizer = el.querySelector(
+              `:scope > .nsh-resizer[data-resizer-prev="${CSS.escape(prevChild.id)}"][data-resizer-next="${CSS.escape(ch.id)}"]`
+            );
+            if (!resizer) resizer = createResizer(node.type, prevChild.id, ch.id);
+            const showResizer =
+              !prevChild.hidden &&
+              !ch.hidden &&
+              (readSizePx(prevChild) != null || readSizePx(ch) != null);
+            resizer.style.display = showResizer ? "block" : "none";
+            desired.push(resizer);
           }
-          div.appendChild(childEl);
+          desired.push(childEl);
           prevChild = ch;
         }
-        return div;
+        reconcileChildrenOrder(el, desired);
+        return el;
       }
+
       if (node.type === "stack") {
-        const div = document.createElement("div");
-        div.className = "nsh-col";
-        div.dataset.nodeId = node.id;
-        div.dataset.parentDir = parentDir;
-        if (node.hidden) div.style.display = "none";
-        if (node.flex) div.style.flex = String(node.flex);
-        if (pxSize) {
-          div.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
-          div.style.flexShrink = "0";
+        if (!el || !el.classList.contains("nsh-col")) {
+          el = document.createElement("div");
+          el.className = "nsh-col";
+          el.dataset.nodeId = node.id;
+          nodeElMap.set(node.id, el);
         }
-        if (node.background) div.style.background = resolveColor(tokens, node.background);
-        const activeChild = (node.children || []).find((c) => c.id === node.active) || node.children?.[0];
-        if (activeChild) {
-          const childEl = renderNode(activeChild, "column", tokens, parentPaneFrame);
+        el.dataset.parentDir = parentDir;
+        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
+
+        const desired = [];
+        // 为 workspace-side 内置可下沉 PanelTabBar（宽屏自动 display:none，零破坏 iframe）
+        if (node.id === "workspace-side") {
+          if (!dockedSideTabBar) {
+            dockedSideTabBar = document.createElement("div");
+            dockedSideTabBar.className = "panel-tabbar docked";
+            dockedSideTabBar.dataset.testid = "docked-side-tabs";
+            dockedSideTabBar.style.display = "none";
+          }
+          desired.push(dockedSideTabBar);
+        }
+
+        const children = node.children || [];
+        const activeId = children.some((c) => c.id === node.active)
+          ? node.active
+          : children[0]?.id;
+
+        for (const ch of children) {
+          const isActive = ch.id === activeId;
+          const childEl = reconcileNode(ch, "column", tokens, liveIds, parentPaneFrame, !isActive);
           if (childEl) {
             childEl.style.flex = "1";
-            div.appendChild(childEl);
+            childEl.style.minHeight = "0";
+            desired.push(childEl);
           }
         }
-        return div;
+        reconcileChildrenOrder(el, desired);
+        return el;
       }
-      if (node.type === "block") {
-        const slot = document.createElement("div");
-        slot.className = "nsh-slot";
-        slot.dataset.nodeId = node.id;
-        slot.dataset.parentDir = parentDir;
-        if (node.hidden) slot.style.display = "none";
-        if (node.flex) slot.style.flex = String(node.flex);
-        if (pxSize) {
-          slot.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
-          slot.style.flexShrink = "0";
-        }
-        if (node.background) slot.style.background = resolveColor(tokens, node.background);
 
-        if (parentPaneFrame) {
-          const focused = store.state?.focused_pane_id === node.id;
-          const borderSpec = focused ? parentPaneFrame.focus : parentPaneFrame.border;
-          if (borderSpec) slot.style.border = `${borderSpec.width}px solid ${resolveColor(tokens, borderSpec.color)}`;
-          if (parentPaneFrame.radius) slot.style.borderRadius = `${parentPaneFrame.radius}px`;
-          slot.appendChild(getOrCreateFrame(node.id, node.content.mod, node.content.props));
-          if (!focused && parentPaneFrame.veil > 0) {
-            const veil = document.createElement("div");
-            veil.className = "pane-veil";
-            veil.style.background = tokens.background;
-            veil.style.opacity = String(parentPaneFrame.veil);
-            slot.appendChild(veil);
-          }
-        } else {
-          slot.appendChild(getOrCreateFrame(node.id, node.content.mod, node.content.props));
+      if (node.type === "block") {
+        if (!el || !el.classList.contains("nsh-slot")) {
+          el = document.createElement("div");
+          el.className = "nsh-slot";
+          el.dataset.nodeId = node.id;
+          nodeElMap.set(node.id, el);
         }
-        return slot;
+        el.dataset.parentDir = parentDir;
+        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
+
+        // 仅当该槽位可见或已经创建过 iframe 时挂载 iframe（避免未打开的面板提前占用大量 WASM 内存）
+        const isActuallyHidden = Boolean(node.hidden) || forceHidden;
+        if (!isActuallyHidden || iframePool.has(node.id)) {
+          const frame = getOrCreateFrame(node.id, node.content.mod, node.content.props);
+          if (frame.parentElement !== el) {
+            el.appendChild(frame);
+          }
+        }
+        return el;
       }
+
       return null;
     }
 
-    function structureSignatureOf(node) {
-      if (!node) return null;
-      return {
-        type: node.type,
-        id: node.id,
-        active: node.active || null,
-        mod: node.content?.mod || null,
-        hasPane: Boolean(node.pane),
-        children: (node.children || []).map(structureSignatureOf)
-      };
-    }
-
-    function syncLayoutNodesInPlace(container, node, parentDir, tokens) {
-      if (!node || !container) return;
-      const el = container.querySelector(`[data-node-id="${CSS.escape(node.id)}"]`);
-      if (el) {
-        el.style.display = node.hidden ? "none" : "flex";
-        const pxSize = readSizePx(node);
-        if (pxSize) {
-          el.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
-        }
-        if (node.background) {
-          el.style.background = resolveColor(tokens, node.background);
+    function reconcileChildrenOrder(parent, desired) {
+      const desiredSet = new Set(desired);
+      for (const existing of Array.from(parent.children)) {
+        if (!desiredSet.has(existing)) {
+          existing.remove();
         }
       }
-      const nextDir = node.type === "row" ? "row" : "column";
-      const children = node.children || [];
-      for (let i = 0; i < children.length; i++) {
-        syncLayoutNodesInPlace(container, children[i], nextDir, tokens);
-        if (i > 0 && el) {
-          const prev = children[i - 1];
-          const curr = children[i];
-          const resizer = el.querySelector(
-            `:scope > .nsh-resizer[data-resizer-prev="${CSS.escape(prev.id)}"][data-resizer-next="${CSS.escape(curr.id)}"]`
-          );
-          if (resizer) {
-            resizer.style.display = (prev.hidden || curr.hidden) ? "none" : "block";
-          }
+      // 尽量原地移动/插入，避免移动已包含 iframe 的元素导致浏览器重载 iframe
+      for (let i = 0; i < desired.length; i++) {
+        const target = desired[i];
+        const current = parent.children[i];
+        if (current === target) continue;
+        if (target.parentElement !== parent) {
+          parent.insertBefore(target, current || null);
         }
       }
     }
 
     function applyThemeColorsToShell(tokens) {
       if (!tokens) return;
-      document.documentElement.style.background = tokens.background;
+      const rootStyle = document.documentElement.style;
+      rootStyle.background = tokens.background;
       document.body.style.background = tokens.background;
       document.body.style.color = tokens.foreground;
-      if (tokens.accent) document.documentElement.style.setProperty("--resizer-accent", tokens.accent);
+      rootStyle.setProperty("--chrome-bg", tokens.chrome || tokens.surface || tokens.background);
+      rootStyle.setProperty("--chrome-surface", tokens.surface || tokens.chrome || "#222220");
+      rootStyle.setProperty("--chrome-popover", tokens.popover || tokens.surface || "#1f1f1d");
+      rootStyle.setProperty("--chrome-border", tokens.border || "#2c2c29");
+      rootStyle.setProperty("--chrome-fg", tokens.foreground || "#f0efec");
+      rootStyle.setProperty("--chrome-muted", tokens.muted || "#a7a6a1");
+      rootStyle.setProperty("--chrome-accent", tokens.accent || "#d97757");
+      rootStyle.setProperty("--chrome-hover", store.theme?.is_dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)");
+      rootStyle.setProperty("--chrome-active", store.theme?.is_dark ? "rgba(217,119,87,0.18)" : "rgba(198,97,63,0.14)");
+      if (tokens.accent) rootStyle.setProperty("--resizer-accent", tokens.accent);
       const box = document.getElementById("frame-box");
       if (box) box.style.border = `1px solid ${tokens.border}`;
       const bootOverlay = document.getElementById("boot-overlay");
@@ -968,21 +1633,6 @@
           sp.style.borderColor = tokens.border || "rgba(240, 239, 236, 0.14)";
           sp.style.borderTopColor = tokens.accent || tokens.foreground || "#d97757";
         }
-      }
-      const app = document.getElementById("app");
-      if (app && store.effectiveLayout) {
-        updateNodeBackgrounds(app, store.effectiveLayout.root, tokens);
-      }
-    }
-
-    function updateNodeBackgrounds(container, node, tokens) {
-      if (!node || !container) return;
-      const el = container.querySelector(`[data-node-id="${CSS.escape(node.id)}"]`);
-      if (el && node.background) {
-        el.style.background = resolveColor(tokens, node.background);
-      }
-      for (const ch of node.children || []) {
-        updateNodeBackgrounds(container, ch, tokens);
       }
     }
 
@@ -1022,43 +1672,44 @@
       const tokens = store.theme.tokens;
       applyThemeColorsToShell(tokens);
 
-      const structSig = JSON.stringify({
-        name: store.effectiveLayout.name,
-        root: structureSignatureOf(store.effectiveLayout.root),
-        floating: (store.effectiveLayout.floating || []).map((f) => ({ id: f.id, mod: f.content?.mod })),
-        focused: store.state.focused_pane_id
-      });
-
       const app = document.getElementById("app");
-      if (structSig !== lastStructureSignature) {
-        lastStructureSignature = structSig;
-        // 移动 iframe 会销毁其文档；恢复槽位时必须使用新的加载代次。
+      if (lastLayoutName !== null && lastLayoutName !== store.effectiveLayout.name) {
         app.innerHTML = "";
+        nodeElMap.clear();
+        dockedSideTabBar = null;
         for (const [id, entry] of iframePool) {
           if (id.startsWith("frame:")) continue;
           removeEntry(entry);
           reportSlot(entry, "parked");
         }
+      }
+      lastLayoutName = store.effectiveLayout.name;
 
-        const rootEl = renderNode(store.effectiveLayout.root, "column", tokens);
-        if (rootEl) {
-          rootEl.style.width = "100%";
-          rootEl.style.height = "100%";
+      const liveIds = new Set();
+      const rootEl = reconcileNode(store.effectiveLayout.root, "column", tokens, liveIds);
+      if (rootEl) {
+        rootEl.style.width = "100%";
+        rootEl.style.height = "100%";
+        if (rootEl.parentElement !== app) {
+          app.innerHTML = "";
           app.appendChild(rootEl);
         }
-
-        for (const fl of store.effectiveLayout.floating || []) {
-          const wrap = document.createElement("div");
-          wrap.className = `nsh-floating edge-${fl.edge || "right"}`;
-          wrap.style.setProperty("--peek", `${fl.peek || 28}px`);
-          wrap.style.border = `1px solid ${tokens.border}`;
-          wrap.appendChild(getOrCreateFrame(fl.id, fl.content.mod, fl.content.props));
-          app.appendChild(wrap);
-        }
-      } else {
-        syncLayoutNodesInPlace(app, store.effectiveLayout.root, "column", tokens);
       }
 
+      // 回收布局中彻底移除的旧槽位
+      for (const [id, el] of nodeElMap) {
+        if (!liveIds.has(id)) {
+          el.remove();
+          nodeElMap.delete(id);
+          const entry = iframePool.get(id);
+          if (entry) {
+            removeEntry(entry);
+            reportSlot(entry, "parked");
+          }
+        }
+      }
+
+      renderTopChrome();
       renderFrameOverlay(tokens);
       reportSlots();
       broadcastState();
@@ -1073,6 +1724,7 @@
       });
     }
 
+    /* === Isolated Dev Preview Dock === */
     function syncPreviewDockVisibility() {
       const dock = document.getElementById("dev-preview-dock");
       if (!dock) return;
@@ -1229,35 +1881,17 @@
       if (!devViewId || typeof msg.requestId !== "string" || typeof msg.previewId !== "string") return;
       const entry = previewPool.get(msg.previewId);
       if (!entry) {
-        sendPreviewUiReply({
-          requestId: msg.requestId,
-          previewId: msg.previewId,
-          loadId: msg.loadId,
-          ok: false,
-          error: "target_unavailable",
-        });
+        sendPreviewUiReply({ requestId: msg.requestId, previewId: msg.previewId, loadId: msg.loadId, ok: false, error: "target_unavailable" });
         return;
       }
       if (entry.loadId !== msg.loadId || entry.state !== "mounted" || !entry.iframe.contentWindow) {
-        sendPreviewUiReply({
-          requestId: msg.requestId,
-          previewId: entry.previewId,
-          loadId: msg.loadId,
-          ok: false,
-          error: "stale",
-        });
+        sendPreviewUiReply({ requestId: msg.requestId, previewId: entry.previewId, loadId: entry.loadId, ok: false, error: "stale" });
         return;
       }
       reportPreview(entry);
       if ((msg.action === "click" || msg.action === "input" || msg.action === "scroll") &&
           !isElementInteractiveInShell(entry.iframe)) {
-        sendPreviewUiReply({
-          requestId: msg.requestId,
-          previewId: entry.previewId,
-          loadId: entry.loadId,
-          ok: true,
-          result: { status: "failed", reason: "obscured" },
-        });
+        sendPreviewUiReply({ requestId: msg.requestId, previewId: entry.previewId, loadId: entry.loadId, ok: true, result: { status: "failed", reason: "obscured" } });
         return;
       }
       entry.pendingUi.add(msg.requestId);
@@ -1283,9 +1917,7 @@
       if (typeof m.instanceId !== "string" || !m.instanceId.startsWith("preview:")) return false;
       const previewId = m.instanceId.slice("preview:".length);
       const entry = previewPool.get(previewId);
-      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modKey) {
-        return true;
-      }
+      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modKey) return true;
       if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return true;
       if (m.type === "nsh:mod:ready") {
         entry.ready = true;
@@ -1303,16 +1935,8 @@
         }
         reportPreview(entry);
         if (entry.state === "mounted") {
-          if (entry.themeState) {
-            entry.iframe.contentWindow?.postMessage(
-              { type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState },
-              "*"
-            );
-          }
-          entry.iframe.contentWindow?.postMessage(
-            { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
-            "*"
-          );
+          if (entry.themeState) entry.iframe.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState }, "*");
+          entry.iframe.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState }, "*");
         }
         return true;
       }
@@ -1321,26 +1945,17 @@
         entry.pendingUi.delete(m.requestId);
         reportPreview(entry);
         sendPreviewUiReply({
-          requestId: m.requestId,
-          previewId: entry.previewId,
-          loadId: entry.loadId,
-          ok: Boolean(m.ok),
-          result: m.result ?? null,
-          error: typeof m.error === "string" ? m.error : null,
+          requestId: m.requestId, previewId: entry.previewId, loadId: entry.loadId,
+          ok: Boolean(m.ok), result: m.result ?? null, error: typeof m.error === "string" ? m.error : null,
         });
         return true;
       }
       if (m.type === "nsh:host:call") {
-        // 严格隔离：仅响应白名单模拟宿主查询，绝不转发至生产 WS 或 HostRegistry。
         const reply = (payload) =>
           entry.iframe.contentWindow?.postMessage({ type: "nsh:host:reply", callId: m.callId, ...payload }, "*");
-        if (m.method === "v1.agent.active.get") {
-          reply({ ok: true, data: entry.agentState });
-        } else if (m.method === "v1.theme.get") {
-          reply({ ok: true, data: entry.themeState });
-        } else {
-          reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
-        }
+        if (m.method === "v1.agent.active.get") reply({ ok: true, data: entry.agentState });
+        else if (m.method === "v1.theme.get") reply({ ok: true, data: entry.themeState });
+        else reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
         return true;
       }
       return true;
@@ -1352,22 +1967,11 @@
         setDevView(msg.viewId);
         return;
       }
-      if (msg.type === "ewe:dev:preview:open") {
-        openPreview(msg);
-        return;
-      }
-      if (msg.type === "ewe:dev:preview:fixture") {
-        applyPreviewFixture(msg);
-        return;
-      }
-      if (msg.type === "ewe:dev:preview:close" && typeof msg.previewId === "string") {
-        closePreview(msg.previewId, false);
-        return;
-      }
-      if (msg.type === "ewe:dev:preview:ui") {
-        handlePreviewUiRequest(msg);
-        return;
-      }
+      if (msg.type === "ewe:dev:preview:open") { openPreview(msg); return; }
+      if (msg.type === "ewe:dev:preview:fixture") { applyPreviewFixture(msg); return; }
+      if (msg.type === "ewe:dev:preview:close" && typeof msg.previewId === "string") { closePreview(msg.previewId, false); return; }
+      if (msg.type === "ewe:dev:preview:ui") { handlePreviewUiRequest(msg); return; }
+
       if (msg.type === "nsh:host:event") {
         if (msg.name === "v1.layout.changed" && msg.payload) {
           store.effectiveLayout = msg.payload.effective;
@@ -1377,7 +1981,6 @@
           store.theme = msg.payload;
           applyThemeColorsToShell(store.theme?.tokens);
           broadcastEvent("v1.theme.changed", store.theme);
-          // 主题就绪后，向已就绪但尚未挂载的 iframe 注入首帧 Mod bundle
           for (const entry of iframePool.values()) deliverModToEntry(entry);
           scheduleRender();
         } else if (msg.name === "v1.settings.changed") {
@@ -1389,9 +1992,21 @@
         } else if (msg.name === "v1.state.changed") {
           store.state = msg.payload;
           scheduleRender();
+        } else if (msg.name === "v1.workspace.mode.changed") {
+          store.workspaceMode = msg.payload;
+          broadcastEvent("v1.workspace.mode.changed", store.workspaceMode);
+        } else if (msg.name === "v1.workspace.panels.changed") {
+          store.workspacePanels = msg.payload;
+          broadcastEvent("v1.workspace.panels.changed", store.workspacePanels);
+        } else if (msg.name === "v1.window.chrome.changed") {
+          store.chrome = msg.payload;
+          renderTopChrome();
+          broadcastEvent("v1.window.chrome.changed", store.chrome);
         } else if (msg.name === "v1.agent.changed") {
           store.agent = msg.payload;
           broadcastEvent("v1.agent.changed", store.agent);
+        } else if (msg.name === "v1.agent.subagent.changed") {
+          broadcastEvent("v1.agent.subagent.changed", msg.payload);
         } else if (msg.name === "v1.projects.changed") {
           store.projects = msg.payload;
           broadcastEvent("v1.projects.changed", store.projects);
@@ -1413,6 +2028,9 @@
         } else if (msg.name === "v1.memory.changed") {
           store.memory = msg.payload;
           broadcastEvent("v1.memory.changed", store.memory);
+        } else if (msg.name === "v1.model_families.changed") {
+          store.modelFamilies = msg.payload;
+          broadcastEvent("v1.model_families.changed", store.modelFamilies);
         } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
           const reloadedKey = msg.payload.key;
           modBundleCache.delete(reloadedKey);
@@ -1421,7 +2039,6 @@
             if (entry.modName === reloadedKey) reloadEntry(entry, true);
           }
         } else if (msg.name === "v1.web_runtime.ready") {
-          // 后台自动构建 Web WASM 运行时完成后，自动刷新所有槽位以挂载 Mod
           runtimeBuilding = false;
           initialBootDone = false;
           for (const entry of [...iframePool.values()]) reloadEntry(entry);
@@ -1436,13 +2053,7 @@
         const data = pending.method === "v1.state.get" ? enrichedSnapshot(msg.data) : msg.data;
         if (pending.iframe) {
           pending.iframe.contentWindow?.postMessage(
-            {
-              type: "nsh:host:reply",
-              callId: pending.origCallId,
-              ok: msg.ok,
-              data,
-              error: msg.error
-            },
+            { type: "nsh:host:reply", callId: pending.origCallId, ok: msg.ok, data, error: msg.error },
             "*"
           );
         } else if (msg.ok) {
@@ -1452,6 +2063,18 @@
         }
       }
     }
+
+    function sendViewportWidth() {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.send(JSON.stringify({ type: "ewe:shell:viewport", width: window.innerWidth }));
+      }
+    }
+
+    let viewportResizeTimer = null;
+    window.addEventListener("resize", () => {
+      if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
+      viewportResizeTimer = setTimeout(sendViewportWidth, 80);
+    });
 
     const AUTH_STORAGE_KEY = "ewe_web_token";
 
@@ -1478,11 +2101,7 @@
     }
 
     function getAuthToken() {
-      try {
-        return (sessionStorage.getItem(AUTH_STORAGE_KEY) || "").trim();
-      } catch {
-        return "";
-      }
+      try { return (sessionStorage.getItem(AUTH_STORAGE_KEY) || "").trim(); } catch { return ""; }
     }
 
     function setAuthOverlay(open, errMsg) {
@@ -1506,10 +2125,7 @@
         e.preventDefault();
         const input = document.getElementById("auth-token-input");
         const tok = (input?.value || "").trim();
-        if (!tok) {
-          setAuthOverlay(true, "请输入有效令牌");
-          return;
-        }
+        if (!tok) { setAuthOverlay(true, "请输入有效令牌"); return; }
         try { sessionStorage.setItem(AUTH_STORAGE_KEY, tok); } catch {}
         setAuthOverlay(false, "");
         connectWs();
@@ -1529,17 +2145,12 @@
     let reconnectTimer = null;
 
     function connectWs() {
-      if (reconnectTimer) {
-        clearTimeout(reconnectTimer);
-        reconnectTimer = null;
-      }
+      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
       const proto = location.protocol === "https:" ? "wss:" : "ws:";
       const token = getAuthToken();
       const qs = token ? `?token=${encodeURIComponent(token)}` : "";
       const url = `${proto}//${location.host}/ws${qs}`;
-      if (!hostReconnecting && initialBootDone) {
-        setConnBanner("Connecting to ewe host…");
-      }
+      if (!hostReconnecting && initialBootDone) setConnBanner("Connecting to ewe host…");
 
       let opened = false;
       const sock = new WebSocket(url);
@@ -1553,6 +2164,7 @@
         setAuthOverlay(false, "");
         setConnBanner("");
         updateBootOverlay();
+        sendViewportWidth();
         while (wsOutbox.length > 0 && sock.readyState === WebSocket.OPEN) {
           sock.send(wsOutbox.shift());
         }
@@ -1560,11 +2172,7 @@
 
       sock.addEventListener("message", (ev) => {
         if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
-        try {
-          handleServerMessage(JSON.parse(ev.data));
-        } catch (err) {
-          console.error("Failed to parse host message:", err);
-        }
+        try { handleServerMessage(JSON.parse(ev.data)); } catch (err) { console.error("Failed to parse host message:", err); }
       });
 
       sock.addEventListener("close", async () => {
@@ -1574,10 +2182,7 @@
         for (const [id, pending] of wsPending.entries()) {
           wsPending.delete(id);
           if (pending.iframe) {
-            pending.iframe.contentWindow?.postMessage(
-              { type: "nsh:host:reply", callId: pending.origCallId, ok: false, error: "Disconnected" },
-              "*"
-            );
+            pending.iframe.contentWindow?.postMessage({ type: "nsh:host:reply", callId: pending.origCallId, ok: false, error: "Disconnected" }, "*");
           } else {
             pending.reject("Disconnected");
           }
@@ -1612,9 +2217,15 @@
 
       if (m.type === "nsh:host:keydown") {
         if (!isKnownIframeSource(ev.source)) return;
-        if (m.chord === "escape" && store.state?.active_frame_screen) {
-          runCommand("frame.close");
-          return;
+        if (m.chord === "escape") {
+          if (store.state?.active_frame_screen) {
+            runCommand("frame.close");
+            return;
+          }
+          if (store.chrome?.expanded) {
+            callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false }).catch(() => {});
+            return;
+          }
         }
         if (m.chord) dispatchGlobalChord(m.chord);
         return;
@@ -1629,13 +2240,11 @@
         deliverModToEntry(entry);
         return;
       }
-
       if (m.type === "nsh:runtime:building") {
         runtimeBuilding = true;
         updateBootOverlay();
         return;
       }
-
       if (m.type === "nsh:mod:error" || m.type === "nsh:mod:mounted" || m.type === "nsh:mod:runtime_error") {
         if (!entry.started || m.revision !== entry.revision) return;
         if (m.type === "nsh:mod:runtime_error") {
@@ -1653,7 +2262,6 @@
 
       if (m.type !== "nsh:host:call") return;
       const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
-
       const allowed = entry.allowedMethods?.length
         ? entry.allowedMethods
         : (modBundleCache.get(entry.modName)?.allowedMethods || []);
@@ -1662,11 +2270,7 @@
       }
 
       const wsCallId = `mod-${++wsSeq}`;
-      wsPending.set(wsCallId, {
-        iframe: entry.iframe,
-        origCallId: m.callId,
-        method: m.method
-      });
+      wsPending.set(wsCallId, { iframe: entry.iframe, origCallId: m.callId, method: m.method });
       sendWsFrame({
         callId: wsCallId,
         method: m.method,
@@ -1681,25 +2285,10 @@
       if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
       if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
       const codeMap = {
-        Comma: ",",
-        Period: ".",
-        Slash: "/",
-        Backslash: "\\",
-        Semicolon: ";",
-        Quote: "'",
-        BracketLeft: "[",
-        BracketRight: "]",
-        Minus: "-",
-        Equal: "=",
-        Backquote: "`",
-        Space: "space",
-        Escape: "escape",
-        Tab: "tab",
-        Enter: "enter",
-        ArrowLeft: "arrowleft",
-        ArrowRight: "arrowright",
-        ArrowUp: "arrowup",
-        ArrowDown: "arrowdown"
+        Comma: ",", Period: ".", Slash: "/", Backslash: "\\", Semicolon: ";", Quote: "'",
+        BracketLeft: "[", BracketRight: "]", Minus: "-", Equal: "=", Backquote: "`",
+        Space: "space", Escape: "escape", Tab: "tab", Enter: "enter",
+        ArrowLeft: "arrowleft", ArrowRight: "arrowright", ArrowUp: "arrowup", ArrowDown: "arrowdown",
       };
       if (codeMap[code]) return codeMap[code];
       const key = (e.key || "").toLowerCase();
@@ -1727,8 +2316,20 @@
     }
 
     function dispatchGlobalChord(chord) {
+      if (chord === "mod+n") {
+        const mode = store.chrome?.mode || "chat";
+        runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
+        callHost("v1.agent.active.set", { scope: mode }).catch(() => {});
+        return true;
+      }
       const globalMap = effectiveGlobalKeys();
-      const matchedKey = Object.keys(globalMap).find((k) => k.toLowerCase() === chord);
+      const matchedKey = Object.keys(globalMap).find((k) => {
+        const kl = k.toLowerCase();
+        if (kl === chord) return true;
+        if (kl === "alt+left" && chord === "alt+arrowleft") return true;
+        if (kl === "alt+right" && chord === "alt+arrowright") return true;
+        return false;
+      });
       if (!matchedKey) return false;
       const cmd = resolveKeyTarget(globalMap[matchedKey]);
       if (!cmd) return false;
@@ -1742,10 +2343,22 @@
 
     window.addEventListener("keydown", (e) => {
       const screen = store.state?.active_frame_screen;
-      if ((e.key === "Escape" || e.code === "Escape") && screen) {
-        e.preventDefault();
-        runCommand("frame.close");
-        return;
+      if (e.key === "Escape" || e.code === "Escape") {
+        if (document.getElementById("chrome-menu-backdrop")?.classList.contains("open")) {
+          e.preventDefault();
+          closeChromeMenu();
+          return;
+        }
+        if (screen) {
+          e.preventDefault();
+          runCommand("frame.close");
+          return;
+        }
+        if (store.chrome?.expanded) {
+          e.preventDefault();
+          callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false }).catch(() => {});
+          return;
+        }
       }
       const chord = formatKeyChord(e);
       if (chord && !e.repeat && dispatchGlobalChord(chord)) {

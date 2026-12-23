@@ -913,7 +913,7 @@ impl Service {
                 scope,
                 "inspect,draft" | "inspect,draft,preview" | "inspect,draft,preview,capture"
             )
-            && block == "toolbox";
+            && (block == drafts::SLOT || block == "panel-toolbox");
         let preview = draft
             && matches!(
                 scope,
@@ -930,7 +930,7 @@ impl Service {
         {
             return Err("denied");
         }
-        if block_path(&self.ctx.shell.lock().unwrap().active_layout().root, block).is_none() {
+        if block_path(&self.ctx.shell.lock().unwrap().effective_layout().root, block).is_none() {
             return Err("target_unavailable");
         }
         let code = Ulid::new().to_string()[18..].to_string();
@@ -1072,15 +1072,21 @@ impl Service {
                 .unwrap_or(30) as usize;
             return Ok(self.telemetry.summary(limit));
         }
-        if p.get("blockId").is_some_and(|b| b != &block) {
+        if p.get("blockId").is_some_and(|b| {
+            b != &block
+                && !(method == "dev.draft.create"
+                    && block == "panel-toolbox"
+                    && b == drafts::SLOT)
+        }) {
             return Err("denied");
         }
         let (name, key, authored, effective, layout_error) = {
             let shell = self.ctx.shell.lock().unwrap();
-            let (key, authored) =
-                block_path(&shell.active_layout().root, &block).ok_or("target_unavailable")?;
-            let (_, effective) =
+            let (key, effective) =
                 block_path(&shell.effective_layout().root, &block).ok_or("target_unavailable")?;
+            let authored = block_path(&shell.active_layout().root, &block)
+                .map(|(_, path)| path)
+                .unwrap_or_else(|| effective.clone());
             (
                 shell.active_layout_name.clone(),
                 key,
@@ -1179,7 +1185,7 @@ impl Service {
                         "granted": granted,
                         "blockId": block,
                         "scenario": ewe_shell::draft::SCENARIO,
-                        "draftBlock": "toolbox",
+                        "draftBlock": drafts::SLOT,
                         "skill": drafts::PRIMARY_SKILL,
                         "skills": drafts::skill_names(),
                         "fixtures": ["two-sessions", "three-sessions", "empty-sessions", "theme-light", "theme-dark"],
@@ -1211,7 +1217,7 @@ impl Service {
                     vec!["capture"]
                 };
                 json!({"platform":"web","methods":([METHODS,drafts::METHODS,preview::METHODS,verify::METHODS,activation::METHODS].concat()),"granted":granted,"blockId":block,
-                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":"toolbox","skill":drafts::PRIMARY_SKILL,"skills":drafts::skill_names(),
+                "scenario":ewe_shell::draft::SCENARIO,"draftBlock":drafts::SLOT,"skill":drafts::PRIMARY_SKILL,"skills":drafts::skill_names(),
                 "fixtures":["two-sessions","three-sessions","empty-sessions","theme-light","theme-dark"],
                 "sdk":sdk,"registeredHostMethods":ctx.registry.method_names(),"modules":ctx.registry.module_names(),
                 "unsupported":unsupported})
@@ -1311,11 +1317,11 @@ impl Service {
         );
         ensure!(
             block_path(
-                &self.ctx.shell.lock().unwrap().active_layout().root,
+                &self.ctx.shell.lock().unwrap().effective_layout().root,
                 block_id
             )
             .is_some(),
-            "target block not found in active layout: {block_id}"
+            "target block not found in effective layout: {block_id}"
         );
         let can_draft_preview = self.supports_draft_and_preview(view_id);
         ensure!(
@@ -1328,7 +1334,7 @@ impl Service {
                 scope,
                 "inspect,draft" | "inspect,draft,preview" | "inspect,draft,preview,capture"
             )
-            && block_id == "toolbox";
+            && (block_id == drafts::SLOT || block_id == "panel-toolbox");
         let preview = draft
             && matches!(
                 scope,
@@ -1642,7 +1648,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
             "desk-view",
             Slot::new(
                 "desk-view".into(),
-                "toolbox".into(),
+                "panel-toolbox".into(),
                 "toolbox".into(),
                 1,
                 Some(rev.clone()),
@@ -1652,7 +1658,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
                 640.0,
             ),
         );
-        assert!(o.confirm_mounted("desk-view", "toolbox", "toolbox", 1, Some(&rev)));
+        assert!(o.confirm_mounted("desk-view", "panel-toolbox", "toolbox", 1, Some(&rev)));
     }
 
     let svc = Service {
@@ -1682,7 +1688,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
             "desk-view".into(),
             Grant {
                 token: "tok-desk".into(),
-                block: "toolbox".into(),
+                block: "panel-toolbox".into(),
                 preview: false,
                 capture: false,
                 workspace: None,
@@ -1693,7 +1699,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
             "web-view".into(),
             Grant {
                 token: "tok-web".into(),
-                block: "toolbox".into(),
+                block: "panel-toolbox".into(),
                 preview: true,
                 capture: false,
                 workspace: Some(Default::default()),
@@ -1993,7 +1999,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
             "web-1".into(),
             Grant {
                 token: "tok-no-cap".into(),
-                block: "toolbox".into(),
+                block: "panel-toolbox".into(),
                 preview: true,
                 capture: false,
                 workspace: Some(workspace.clone()),
@@ -2007,7 +2013,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
             "web-1",
             Some("tok-no-cap"),
             "dev.draft.create",
-            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-create"}),
+            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"workspace-side","operationId":"op-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -2591,7 +2597,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             "web-1".into(),
             Grant {
                 token: "tok-a4".into(),
-                block: "toolbox".into(),
+                block: "panel-toolbox".into(),
                 preview: true,
                 capture: true,
                 workspace: Some(workspace.clone()),
@@ -2605,7 +2611,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             "web-1",
             Some("tok-a4"),
             "dev.draft.create",
-            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-a4-create"}),
+            &json!({"viewId":"web-1","modKey":"session-stats","blockId":"workspace-side","operationId":"op-a4-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -2774,7 +2780,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         "web-1".into(),
         Grant {
             token: "tok-fb".into(),
-            block: "toolbox".into(),
+            block: "panel-toolbox".into(),
             preview: true,
             capture: false,
             workspace: Some(workspace),
@@ -2938,7 +2944,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         view_id.clone(),
         Grant {
             token: "human-cli-secret".into(),
-            block: "toolbox".into(),
+            block: "panel-toolbox".into(),
             preview: false,
             capture: false,
             workspace: None,
@@ -2949,7 +2955,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
         .grant_agent_session(
             "conv-agent-1",
             &view_id,
-            "toolbox",
+            "panel-toolbox",
             "inspect,draft,preview",
             Some(&run_dir),
         )
@@ -3099,7 +3105,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
         "desk-1".into(),
         Grant {
             token: "tok-d1".into(),
-            block: "toolbox".into(),
+            block: "panel-toolbox".into(),
             preview: true,
             capture: false,
             workspace: Some(Arc::new(Mutex::new(drafts::Workspace::default()))),
@@ -3112,7 +3118,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
             "desk-1",
             Some("tok-d1"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-d1-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"workspace-side","operationId":"op-d1-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();

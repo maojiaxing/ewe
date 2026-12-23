@@ -17,6 +17,7 @@ ewe-core = { path = "../ewe-core" }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 notify.workspace = true
 log.workspace = true
 
@@ -26,6 +27,3 @@ nsh-bundler = { workspace = true, features = ["bundle"], optional = true }
 nsh-core = { workspace = true, optional = true }
 nsh-base = { workspace = true, optional = true }
 nsh-package = { workspace = true, optional = true }
-
-[dev-dependencies]
-tokio.workspace = true

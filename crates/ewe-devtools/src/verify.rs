@@ -123,7 +123,7 @@ fn require_preview_grant(
 ) -> Result<(Arc<Mutex<drafts::Workspace>>, bool), &'static str> {
     let ctl = svc.control.lock().unwrap();
     let grant = ctl.grant(view, token, Instant::now())?;
-    if !grant.preview || grant.block != drafts::SLOT {
+    if !grant.preview || !drafts::is_draft_slot(&grant.block) {
         return Err("denied");
     }
     let workspace = grant.workspace.clone().ok_or("denied")?;

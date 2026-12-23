@@ -8,10 +8,12 @@
 //! - `mods`：`installed.json` 指纹同步、`ModInstancePool` 保活池、跨端 Mod 编译审计（可选 `.nshpkg` 签名）
 //! - `engine` & `module`：`ShellEngine` 与 `ShellModule`（向 `ewe-core::HostRegistry` 注册全部 UI 能力）
 
+pub mod chrome;
 pub mod devtools;
 #[cfg(feature = "bundler")]
 pub mod draft;
 pub mod engine;
+pub mod gateway;
 pub mod keys;
 pub mod layout;
 pub mod mods;
@@ -19,3 +21,4 @@ pub mod module;
 pub mod paths;
 pub mod theme;
 pub mod watcher;
+pub mod workspace;

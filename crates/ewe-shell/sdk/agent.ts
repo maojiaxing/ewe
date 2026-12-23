@@ -5,65 +5,24 @@ export type AgentMessageRole = "user" | "assistant" | "system";
 /** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
 export type SessionScope = "chat" | "studio";
 
-/**
- * 判断会话是否归属 Studio 工作台：显式 `scope` 优先；存量无 `scope` 时按
- * `parent_conversation_id` / `subagent_origin` / `role_label` / ewe 系 `active_bot_tag`
- * 兜底，并沿 `allSessions` 中的父链向上追溯（防环上限 16 层）。
- */
-export function isStudioSession(
-  conv: Conversation | null | undefined,
-  allSessions?: readonly Conversation[],
-): boolean {
-  return sessionScopeOf(conv, allSessions) === "studio";
+/** 判断会话是否归属 Studio 工作台。 */
+export function isStudioSession(conv: Conversation | null | undefined): boolean {
+  return sessionScopeOf(conv) === "studio";
 }
 
-/** 返回会话的有效工作台归属（判定逻辑与后端 `effective_scope` 完全对齐）。 */
-export function sessionScopeOf(
-  conv: Conversation | null | undefined,
-  allSessions?: readonly Conversation[],
-): SessionScope {
+/** 返回会话的有效工作台归属。 */
+export function sessionScopeOf(conv: Conversation | null | undefined): SessionScope {
   if (!conv) return "chat";
-  if (conv.scope === "chat" || conv.scope === "studio") return conv.scope;
-  if (hasLegacyStudioMarker(conv)) return "studio";
-  if (Array.isArray(allSessions) && allSessions.length > 0) {
-    const byId = new Map(allSessions.map((s) => [s.id, s]));
-    let current = conv.id;
-    for (let i = 0; i < 16; i++) {
-      const cur = byId.get(current);
-      const pid = cur?.parent_conversation_id;
-      if (!pid || pid === current) break;
-      const parent = byId.get(pid);
-      if (!parent) break;
-      if (parent.scope === "studio" || (parent.scope == null && hasLegacyStudioMarker(parent))) {
-        return "studio";
-      }
-      current = pid;
-    }
-  }
+  if (conv.scope === "studio") return "studio";
   return "chat";
 }
 
-/** 按工作台归属过滤会话列表（显式 `scope` 优先，其余按存量标记兜底判定）。 */
+/** 按工作台归属过滤会话列表。 */
 export function filterSessionsByScope(
   sessions: readonly Conversation[],
   scope: SessionScope,
 ): Conversation[] {
-  return sessions.filter((s) => sessionScopeOf(s, sessions) === scope);
-}
-
-function hasLegacyStudioMarker(conv: Conversation): boolean {
-  return (
-    (typeof conv.parent_conversation_id === "string" && conv.parent_conversation_id.trim().length > 0) ||
-    conv.subagent_origin != null ||
-    (typeof conv.role_label === "string" && conv.role_label.trim().length > 0) ||
-    isStudioBotTag(conv.active_bot_tag)
-  );
-}
-
-function isStudioBotTag(tag?: string | null): boolean {
-  if (typeof tag !== "string") return false;
-  const t = tag.trim().replace(/^@+/, "").toLowerCase();
-  return t === "ewe" || t === "coordinator";
+  return sessions.filter((s) => sessionScopeOf(s) === scope);
 }
 
 export type SystemNoticeLevel = "info" | "warning" | "error";
@@ -74,8 +33,13 @@ export type AgentTurnState =
   | "waiting_permission"
   | "completed"
   | "cancelled"
+  | "interrupted"
   | "failed"
   | "unknown";
+
+export type StepLink =
+  | { kind: "subagent"; run_id: string }
+  | { kind: "thread"; thread_id: string };
 
 export interface ToolSubstep {
   label: string;
@@ -97,26 +61,74 @@ export interface ToolStep {
   started_at?: number | null;
   duration_ms?: number | null;
   substeps?: ToolSubstep[];
-  child_conversation_id?: string | null;
+  link?: StepLink | null;
 }
 
-export type SubagentOrigin =
+export type ThreadOrigin =
+  | { kind: "user" }
   | {
-      kind: "embedded_readonly";
-      parent_turn_id: string;
+      kind: "spawned";
+      parent_thread_id: string;
       parent_tool_call_id?: string | null;
-      native_session_id?: string | null;
-      description?: string | null;
-      cwd?: string | null;
-      can_cancel?: boolean;
-      error_message?: string | null;
-      background?: boolean;
-      background_agent_id?: string | null;
     }
   | {
-      kind: "hosted";
-      parent_tool_call_id?: string | null;
+      kind: "promoted";
+      parent_thread_id: string;
+      subagent_run_id: string;
     };
+
+export type SubagentCarrier =
+  | {
+      kind: "hosted";
+      backend_session_id: string;
+      active_turn_id?: string | null;
+      machine_id?: string | null;
+      profile_id?: string | null;
+      access?: string | null;
+      projected_seq?: number;
+      active_channel?: number | null;
+      history_incomplete?: boolean;
+      background?: boolean;
+    }
+  | {
+      kind: "embedded";
+      native_session_id?: string | null;
+      can_cancel?: boolean;
+      background?: boolean;
+    };
+
+export interface SubagentUsage {
+  input_tokens?: number;
+  output_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  diff_added?: number;
+  diff_removed?: number;
+}
+
+export interface SubagentRunSummary {
+  id: string;
+  parent_turn_id: string;
+  parent_tool_call_id?: string | null;
+  title: string;
+  role_label?: string | null;
+  cwd?: string | null;
+  carrier: SubagentCarrier;
+  state: AgentTurnState;
+  model_provenance?: ResolvedModelProvenance | null;
+  started_at: number;
+  finished_at?: number | null;
+  error_message?: string | null;
+  summary?: string | null;
+  usage?: SubagentUsage | null;
+  pending_permissions?: PendingPermission[];
+  promoted_thread_id?: string | null;
+  transcript_count?: number;
+}
+
+export interface SubagentRun extends SubagentRunSummary {
+  transcript?: ChatMessage[] | null;
+}
 
 export interface SessionMessageMeta {
   direction: "incoming" | "outgoing" | string;
@@ -136,10 +148,7 @@ export interface ChatMessage {
   bot_tag?: string | null;
   turn_id?: string | null;
   steps?: ToolStep[];
-  /** 随消息附带的文件附件（宿主已落盘的路径引用）。
-   */
   attachments?: ChatAttachment[];
-  /** 会话间消息元信息（ACP `session_message`）。 */
   session_message?: SessionMessageMeta | null;
 }
 
@@ -228,8 +237,10 @@ export interface Conversation {
   title?: string;
   updated_at?: number;
   project_id?: string | null;
-  /** 会话工作台归属（存量历史会话可能缺失，缺失时按存量标记兜底判定）。 */
   scope?: SessionScope | null;
+  thread_type?: string;
+  capability_tags?: string[];
+  origin?: ThreadOrigin | null;
   active_bot_tag?: string | null;
   model_family?: string | null;
   pinned_model?: string | null;
@@ -247,12 +258,8 @@ export interface Conversation {
   cache_read_tokens?: number;
   cache_write_tokens?: number;
   context_window?: number | null;
-  tokens_per_sec?: number | null;
   diff_added?: number;
   diff_removed?: number;
-  parent_conversation_id?: string | null;
-  subagent_origin?: SubagentOrigin | null;
-  role_label?: string | null;
   concluded?: boolean;
   turn_state?: AgentTurnState | null;
   awaiting_children_resume?: boolean;
@@ -264,6 +271,7 @@ export interface Conversation {
   cwd?: string | null;
   messages: ChatMessage[];
   pending_permissions: PendingPermission[];
+  subagent_runs?: SubagentRunSummary[];
 }
 
 export interface AgentState {
@@ -290,19 +298,14 @@ export interface AgentProfilesResponse {
 export interface AgentSetActiveParams {
   conversationId?: string | null;
   projectId?: string | null;
-  /** 新建空白会话时的工作台归属；切到已存在会话时不覆写其已有归属。 */
   scope?: SessionScope;
+  threadType?: string;
+  botTag?: string | null;
 }
 
 export interface AgentAttachmentInput {
-  /** 原始文件名（如 `shot.png`）。
-   */
   name?: string;
-  /** MIME 类型（如 `image/png`）。
-   */
   mimeType?: string;
-  /** 文件字节：标准 base64 或 data URL（`data:image/png;base64,…`）。
-   */
   data: string;
 }
 
@@ -318,10 +321,8 @@ export interface AgentSendParams {
   modelFamily?: string;
   effort?: string;
   delivery?: "steer" | "queue";
-  /** 归属固化：仅当会话尚未有显式 `scope` 时写入；已有则不覆写。 */
   scope?: SessionScope;
-  /** 随消息附带的文件（宿主写盘后经 `local_file` prompt 块透传给 harness）。
-   */
+  threadType?: string;
   attachments?: AgentAttachmentInput[];
 }
 
@@ -345,11 +346,9 @@ export interface AgentUpdateParams {
   machineId?: string | null;
   profileId?: string | null;
   cwd?: string | null;
-  parentConversationId?: string | null;
-  roleLabel?: string | null;
   concluded?: boolean;
-  /** 显式设置会话工作台归属。 */
   scope?: SessionScope | null;
+  threadType?: string | null;
 }
 
 export interface AgentUpdateResult {
@@ -388,6 +387,37 @@ export interface AgentCancelResult {
   message?: string;
 }
 
+export interface AgentSubagentGetParams {
+  conversationId: string;
+  runId: string;
+}
+
+export interface AgentSubagentCancelParams {
+  conversationId: string;
+  runId: string;
+  reason?: string;
+}
+
+export interface AgentSubagentApproveParams {
+  conversationId: string;
+  runId: string;
+  requestId: string;
+  allow: boolean;
+  optionId?: string;
+  remember?: boolean;
+}
+
+export interface AgentSubagentPromoteParams {
+  conversationId: string;
+  runId: string;
+}
+
+export interface SubagentChangeEvent {
+  conversationId: string;
+  runId: string;
+  run?: SubagentRun | null;
+}
+
 export interface AgentProfilesListParams {
   machine?: string;
   machineId?: string;
@@ -395,42 +425,30 @@ export interface AgentProfilesListParams {
 }
 
 export interface AgentClient {
-  /** Reactive snapshot of the active conversation and session list. */
   state(): AgentState;
-  /** Reactive active conversation id. */
   activeConversationId(): string;
-  /** Reactive active conversation, or `null` before initial load. */
   conversation(): Conversation | null;
-  /** Reactive list of sessions ordered by most recently updated. */
   sessions(): Conversation[];
-  /** Reactive list of discovered agent profiles. */
   profiles(): AgentProfile[];
 
-  /** Subscribe to `v1.agent.changed` state updates. Returns an unsubscribe callback. */
   onChange(listener: (state: AgentState) => void): () => void;
-  /** Subscribe to `v1.agent.profiles.changed` updates. Returns an unsubscribe callback. */
   onProfilesChange(listener: (profiles: AgentProfile[]) => void): () => void;
+  onSubagentChange(listener: (ev: SubagentChangeEvent) => void): () => void;
 
-  /** Fetch the current active agent state (`v1.agent.active.get`). */
   getActive(): Promise<AgentState>;
-  /** Switch to an existing session or start a new one (`v1.agent.active.set`). */
   setActive(params?: AgentSetActiveParams): Promise<AgentState>;
-  /** Fetch a single conversation or all sessions (`v1.agent.history`). */
   history(conversationId: string): Promise<Conversation>;
   history(): Promise<Conversation[]>;
-  /** Send a user message to the agent (`v1.agent.send`). */
   send(params: AgentSendParams): Promise<AgentSendResult>;
-  /** Steer an in-flight turn with new user input (`v1.agent.steer`). */
   steer(params: AgentSendParams): Promise<AgentSendResult>;
-  /** Update conversation metadata such as title, model, effort, cwd, or mode (`v1.agent.update`). */
   update(params: AgentUpdateParams): Promise<AgentUpdateResult>;
-  /** Delete a conversation (`v1.agent.delete`). */
   delete(conversationId: string): Promise<AgentDeleteResult>;
-  /** Respond to a pending permission request (`v1.agent.approve`). */
   approve(params: AgentApproveParams): Promise<AgentApproveResult>;
-  /** Cancel the active turn (`v1.agent.cancel`). */
   cancel(params?: AgentCancelParams): Promise<AgentCancelResult>;
-  /** List available agent profiles on the local or target machine (`v1.agent.profiles.list`). */
+  getSubagent(params: AgentSubagentGetParams): Promise<SubagentRun>;
+  cancelSubagent(params: AgentSubagentCancelParams): Promise<AgentCancelResult>;
+  approveSubagent(params: AgentSubagentApproveParams): Promise<AgentApproveResult>;
+  promoteSubagent(params: AgentSubagentPromoteParams): Promise<AgentState>;
   listProfiles(params?: AgentProfilesListParams): Promise<AgentProfilesResponse>;
 }
 
@@ -443,10 +461,12 @@ const profilesSignal = signal<AgentProfile[]>([]);
 
 const stateListeners = new Set<(state: AgentState) => void>();
 const profileListeners = new Set<(profiles: AgentProfile[]) => void>();
+const subagentListeners = new Set<(ev: SubagentChangeEvent) => void>();
 
 let stateSubscribed = false;
 let stateFetched = false;
 let profilesSubscribed = false;
+let subagentSubscribed = false;
 
 function normalizeAgentState(raw: any): AgentState | null {
   if (!raw || typeof raw !== "object") return null;
@@ -491,7 +511,6 @@ function applyProfiles(raw: any, notifyListeners: boolean): AgentProfile[] | nul
 function ensureStateSubscribed(eagerFetch: boolean): void {
   if (!stateSubscribed) {
     stateSubscribed = true;
-    // 通过 queueMicrotask 脱离当前响应式 Owner，避免组件内首次读取把全局订阅绑在子 effect 生命周期上被误清。
     queueMicrotask(() => {
       host.on("v1.agent.changed", (payload: any) => {
         applyState(payload, true);
@@ -521,6 +540,19 @@ function ensureProfilesSubscribed(): void {
   });
 }
 
+function ensureSubagentSubscribed(): void {
+  if (subagentSubscribed) return;
+  subagentSubscribed = true;
+  queueMicrotask(() => {
+    host.on("v1.agent.subagent.changed", (payload: any) => {
+      if (!payload || typeof payload !== "object") return;
+      for (const listener of subagentListeners) {
+        listener(payload as SubagentChangeEvent);
+      }
+    });
+  });
+}
+
 function history(conversationId: string): Promise<Conversation>;
 function history(): Promise<Conversation[]>;
 function history(conversationId?: string): Promise<Conversation | Conversation[]> {
@@ -530,12 +562,6 @@ function history(conversationId?: string): Promise<Conversation | Conversation[]
   );
 }
 
-/**
- * Typed client for ewe's host agent capabilities (`v1.agent.*`).
- *
- * Reactive readers (`state`, `activeConversationId`, `conversation`, `sessions`, `profiles`)
- * subscribe lazily to host events and update automatically inside NSH JSX expressions.
- */
 export const agent: AgentClient = {
   state(): AgentState {
     ensureStateSubscribed(true);
@@ -575,6 +601,14 @@ export const agent: AgentClient = {
     profileListeners.add(listener);
     return () => {
       profileListeners.delete(listener);
+    };
+  },
+
+  onSubagentChange(listener: (ev: SubagentChangeEvent) => void): () => void {
+    ensureSubagentSubscribed();
+    subagentListeners.add(listener);
+    return () => {
+      subagentListeners.delete(listener);
     };
   },
 
@@ -628,6 +662,23 @@ export const agent: AgentClient = {
 
   cancel(params: AgentCancelParams = {}): Promise<AgentCancelResult> {
     return host.call<AgentCancelResult>("v1.agent.cancel", params);
+  },
+
+  getSubagent(params: AgentSubagentGetParams): Promise<SubagentRun> {
+    return host.call<SubagentRun>("v1.agent.subagent.get", params);
+  },
+
+  cancelSubagent(params: AgentSubagentCancelParams): Promise<AgentCancelResult> {
+    return host.call<AgentCancelResult>("v1.agent.subagent.cancel", params);
+  },
+
+  approveSubagent(params: AgentSubagentApproveParams): Promise<AgentApproveResult> {
+    return host.call<AgentApproveResult>("v1.agent.subagent.approve", params);
+  },
+
+  async promoteSubagent(params: AgentSubagentPromoteParams): Promise<AgentState> {
+    const res = await host.call<AgentState>("v1.agent.subagent.promote", params);
+    return applyState(res, false) ?? res;
   },
 
   async listProfiles(

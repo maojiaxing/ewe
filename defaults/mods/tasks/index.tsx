@@ -55,20 +55,12 @@ type TaskCheckpointEntry = {
   audit: RecoveryAudit;
 };
 
-const STUDIO_STACK_TABS = [
-  { id: "studio-devtools", label: "DevTools" },
-  { id: "studio-tasks", label: "Tasks" },
-  { id: "studio-memory", label: "Memory" },
-  { id: "studio-toolbox", label: "Toolbox" },
-] as const;
-
 function TasksMod() {
   const colors = theme();
   const params = (host.params ?? {}) as Record<string, unknown>;
   const embedded = Boolean(params.embedded);
-  const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const surfaceStackId =
-    typeof params.surfaceStackId === "string" ? params.surfaceStackId : "studio-surface";
+    typeof params.primaryStackId === "string" ? params.primaryStackId : "workspace-primary";
 
   const entries = signal<TaskCheckpointEntry[]>([]);
   const selectedTaskId = signal<string | null>(null);
@@ -82,22 +74,7 @@ function TasksMod() {
     await agent.setActive({ conversationId });
     void host.call("v1.command.run", {
       name: "stack.select",
-      args: { stackId: surfaceStackId, blockId: "surface-agent" },
-    });
-  };
-
-  const selectStackTab = (blockId: string) => {
-    if (!stackId) return;
-    host.call("v1.command.run", {
-      name: "stack.select",
-      args: { stackId, blockId },
-    });
-  };
-
-  const collapsePanel = () => {
-    host.call("v1.command.run", {
-      name: "layout.toggle",
-      args: { id: stackId ?? "toolbox" },
+      args: { stackId: surfaceStackId, blockId: "pane-chat" },
     });
   };
 
@@ -158,7 +135,7 @@ function TasksMod() {
       }
       await host.call("v1.task.checkpoint.dismiss", { taskId });
       entries.update((list) => list.filter((it) => it.checkpoint.taskId !== taskId));
-      await agent.send({ conversationId, content: prompt });
+      await agent.send({ conversationId, text: prompt });
     } catch (err: any) {
       errorText.set(String(err?.message ?? err ?? "Resume failed"));
     } finally {
@@ -251,7 +228,7 @@ function TasksMod() {
               onPress={() =>
                 host.call("v1.command.run", {
                   name: "stack.select",
-                  args: { stackId: surfaceStackId, blockId: "surface-agent" },
+                  args: { stackId: surfaceStackId, blockId: "pane-chat" },
                 })
               }
             >
@@ -526,43 +503,6 @@ function TasksMod() {
         borderColor: colors.border,
       }}
     >
-      <If when={embedded && stackId !== null}>
-        <View
-          testID="studio-stack-bar"
-          class="flex-row items-center justify-between px-2 py-1.5 border-b gap-1"
-          style={{ borderColor: colors.border }}
-        >
-          <View class="flex-row items-center gap-1">
-            <Each of={STUDIO_STACK_TABS} key={(t) => t.id}>
-              {(tab) => {
-                const isActive = () => tab().id === "studio-tasks";
-                return (
-                  <Button
-                    variant="ghost"
-                    testID={`studio-tab-${tab().id}`}
-                    class="px-2 py-1 rounded-md"
-                    style={{
-                      backgroundColor: isActive() ? colors.selected : "transparent",
-                    }}
-                    onPress={() => selectStackTab(tab().id)}
-                  >
-                    <Text
-                      class="text-xs font-medium"
-                      style={{ color: isActive() ? colors.foreground : colors.muted }}
-                    >
-                      {tab().label}
-                    </Text>
-                  </Button>
-                );
-              }}
-            </Each>
-          </View>
-          <Button variant="icon" testID="studio-collapse-panel" onPress={collapsePanel}>
-            <Icon name="panelRight" size={15} color={colors.muted} />
-          </Button>
-        </View>
-      </If>
-
       {/* Header */}
       <View
         class="flex-row items-center justify-between px-3 py-2 border-b gap-2"

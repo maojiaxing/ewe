@@ -26,12 +26,14 @@ pub enum TerminalStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentTurnState {
-    /// 空闲/待命态（例如父回合被动中断后，因仍有活跃 Hosted 子会话而在后台等待其完成后自动唤醒）。
+    /// 空闲/待命态（例如父回合被动中断后，因仍有活跃 Hosted 子任务而在后台等待其完成后自动唤醒）。
     Idle,
     Running,
     WaitingPermission,
     Completed,
     Cancelled,
+    /// 宿主或 Worker 失联/重启导致执行被中断（区别于用户主动 Cancelled 与运行异常 Failed）。
+    Interrupted,
     Failed,
     /// Worker 崩溃或离线历史不可得导致终态不明，需人工核对实际文件/产物，绝不自动重发。
     Unknown,
