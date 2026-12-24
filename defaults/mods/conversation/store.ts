@@ -844,6 +844,7 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
     sending.set(true);
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
+    const targetConvId = conversationId();
     try {
       const attachments: AgentAttachmentInput[] | undefined =
         atts.length > 0
@@ -855,7 +856,7 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
       }
       const payload = {
         scope: currentScope(),
-        conversationId: conversationId(),
+        conversationId: targetConvId,
         projectId: selectedProjectId() || undefined,
         machineId: selectedMachineId() || undefined,
         profileId: selectedProfileId() || undefined,
@@ -871,13 +872,17 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
       if (res?.conversation) applyAgentState(res);
       scrollToBottom(false);
     } catch (err) {
-      // 发送期间可能已切换会话：仅在仍在原会话时才恢复附件/弹提示；
+      // 发送期间可能已切换会话：仅在仍在原会话时才恢复草稿/附件/弹提示；
       // 排队项的放回无条件执行（保原会话队列不丢项），弹窗受会话校验约束。
-      const stillOnSameConv = conversationId() === payload.conversationId;
+      const stillOnSameConv = conversationId() === targetConvId;
       if (fromDraft) {
         if (!stillOnSameConv) {
-          // 附件属新会话的输入框，不能把旧会话失败附件带过去；静默丢弃。
+          // 输入框与附件属新会话，不能把旧会话失败内容带过去；静默丢弃。
           return;
+        }
+        // 仅在输入框仍为空时恢复草稿文本，避免覆盖用户在发送期间新输入的内容。
+        if (raw && !draft()) {
+          setDraftText(raw, true);
         }
         // 恢复本次发送的附件到待发列表头部，保留发送期间新贴的图。
         if (atts.length > 0) {

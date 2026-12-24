@@ -624,6 +624,10 @@ impl WorkspaceState {
         let key = self.conv_key();
         let mem = self.persisted.conversations.entry(key).or_default();
         if let Some(pid) = panel_id.filter(|s| !s.trim().is_empty()) {
+            // 显式关闭侧栏内标签页视为已操作过侧栏，避免后续 panels_snapshot 重新补回默认面板
+            if mem.side_open.is_none() {
+                mem.side_open = Some(true);
+            }
             mem.open_tabs.retain(|t| t != pid);
             self.payloads.remove(&(slot_id.to_string(), pid.to_string()));
             if mem.active_panel_id.as_deref() == Some(pid) {
@@ -714,8 +718,8 @@ impl WorkspaceState {
             .filter(|id| valid_ids.contains(*id))
             .map(str::to_string);
 
-        // 若该会话尚未显式操作过侧栏，且配方声明了 defaultPanel，则初始化为 defaultPanel
-        if mem.is_none()
+        // 若该会话尚未显式操作过侧栏（side_open 为 None，即使此前开关过 Details），且配方声明了 defaultPanel，则初始化为 defaultPanel
+        if mem.and_then(|m| m.side_open).is_none()
             && let Some(def_panel) = profile.default_panel.as_deref()
             && valid_ids.contains(def_panel)
         {
@@ -858,4 +862,73 @@ pub fn scan_panel_catalog(mods_dirs: &[&Path]) -> HashMap<String, PanelMetadata>
         }
     }
     catalog
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn toggling_details_preserves_default_side_panel_in_ewe_session() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "ewe-ws-details-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let authored: LayoutDocument =
+            serde_json::from_str(include_str!("../../../defaults/layouts/main.json")).unwrap();
+        let defaults_mods = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../defaults/mods");
+        let catalog = scan_panel_catalog(&[defaults_mods.as_path()]);
+
+        let mut ws = WorkspaceState::load(&state_dir, catalog);
+        ws.update_context(
+            WorkspaceContextSnapshot {
+                active_conversation_id: Some("conv-ewe-1".into()),
+                thread_type: "ewe".into(),
+                active_bot_tag: Some("ewe".into()),
+                ..Default::default()
+            },
+            "pane-chat",
+        );
+
+        // 1. 进入未操作过侧栏的 @ewe 会话：默认打开侧栏且激活 activity 面板
+        let initial = ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        assert!(initial.open);
+        assert_eq!(initial.active_panel_id.as_deref(), Some("activity"));
+        assert_eq!(initial.open_tabs, vec!["activity"]);
+
+        // 2. 打开再关闭 Details：不得覆盖或清空侧栏默认的 activity 面板
+        ws.set_details_open(true);
+        let after_open_details = ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        assert!(after_open_details.open);
+        assert_eq!(
+            after_open_details.active_panel_id.as_deref(),
+            Some("activity"),
+            "toggling Details must not reset default side panel to blank launcher"
+        );
+        assert_eq!(after_open_details.open_tabs, vec!["activity"]);
+
+        ws.set_details_open(false);
+        let after_close_details =
+            ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        assert_eq!(
+            after_close_details.active_panel_id.as_deref(),
+            Some("activity")
+        );
+
+        // 3. 显式关闭默认 activity 标签页后，应停留在空白启动器，不被自动补回
+        ws.close_panel("workspace-side", Some("activity"));
+        let after_close_tab = ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        assert!(after_close_tab.open);
+        assert!(after_close_tab.active_panel_id.is_none());
+        assert!(after_close_tab.open_tabs.is_empty());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
 }

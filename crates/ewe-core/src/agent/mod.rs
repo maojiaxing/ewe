@@ -11,10 +11,9 @@ mod tests;
 
 pub use module::AgentModule;
 pub use streams::{
-    ActiveStreamMap, SessionStreamMap, TerminalCatchupQueue, ensure_session_stream,
-    execute_idle_parent_auto_resume, handle_hosted_domain_event, lazy_attach_conversation,
-    spawn_session_stream_consumer, spawn_subagent_stream_consumer, spawn_turn_stream_consumer,
-    spawn_turn_stream_consumer_with_bridge, spawn_turn_stream_consumer_with_session_streams,
+    ActiveStreamMap, SessionStreamMap, ensure_session_stream, execute_idle_parent_auto_resume,
+    handle_hosted_domain_event, spawn_session_stream_consumer, spawn_subagent_stream_consumer,
+    spawn_turn_stream_consumer_with_session_streams,
 };
 
 use crate::{
@@ -805,6 +804,70 @@ pub struct Conversation {
     pub pending_permissions: Vec<PendingPermission>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub subagent_runs: Vec<SubagentRun>,
+    /// 增量估算最后一条流式消息字符数，避免每个 `text_delta` 重扫全量历史。
+    #[serde(skip)]
+    last_delta_msg_chars: Option<(usize, u64)>,
+}
+
+/// 供 `v1.agent.changed` 全局广播使用的零拷贝借用投影：直接序列化 `SubagentRunSummary`，
+/// 避免先全量序列化所有子代理 `transcript` 再丢弃。
+#[derive(Serialize)]
+struct ConversationBroadcast<'a> {
+    id: &'a str,
+    scope: SessionScope,
+    thread_type: &'a str,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    capability_tags: &'a Vec<String>,
+    origin: &'a ThreadOrigin,
+    title: &'a str,
+    updated_at: u64,
+    project_id: &'a Option<String>,
+    active_bot_tag: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_family: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pinned_model: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    effort_override: &'a Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    last_model_provenance: &'a Option<ResolvedModelProvenance>,
+    model: &'a Option<String>,
+    available_models: &'a [AgentModelOption],
+    effort: &'a Option<String>,
+    available_efforts: &'a [AgentEffortOption],
+    permission_mode: &'a str,
+    branch: &'a Option<String>,
+    context_tokens: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
+    diff_added: u64,
+    diff_removed: u64,
+    concluded: bool,
+    turn_state: Option<AgentTurnState>,
+    #[serde(skip_serializing_if = "is_false")]
+    awaiting_subagents_resume: bool,
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    auto_resume_count: u8,
+    active_turn_id: &'a Option<String>,
+    projected_seq: u64,
+    session_projected_seq: u64,
+    history_incomplete: bool,
+    active_channel: Option<u32>,
+    backend_session_id: &'a Option<String>,
+    machine_id: &'a Option<String>,
+    profile_id: &'a Option<String>,
+    cwd: &'a Option<String>,
+    #[serde(skip_serializing_if = "is_zero_u8")]
+    orchestration_depth: u8,
+    #[serde(skip_serializing_if = "is_false")]
+    preserve_existing_mcp_on_reuse: bool,
+    messages: &'a [ChatMessage],
+    pending_permissions: &'a [PendingPermission],
+    subagent_runs: Vec<SubagentRunSummary>,
 }
 
 impl Conversation {
@@ -856,18 +919,62 @@ impl Conversation {
             messages: Vec::new(),
             pending_permissions: Vec::new(),
             subagent_runs: Vec::new(),
+            last_delta_msg_chars: None,
         }
     }
 
-    /// 供 `v1.agent.changed` 全局广播使用的轻量 JSON 投影（将 `subagent_runs` 剥离 `transcript`）。
+    /// 供 `v1.agent.changed` 全局广播使用的轻量 JSON 投影（直接序列化 `SubagentRunSummary`，不序列化 `transcript`）。
     pub fn to_broadcast_json(&self) -> Value {
-        let mut val = serde_json::to_value(self).unwrap_or(Value::Null);
-        if let Some(obj) = val.as_object_mut() {
-            let summaries: Vec<SubagentRunSummary> =
-                self.subagent_runs.iter().map(SubagentRun::to_summary).collect();
-            obj.insert("subagent_runs".to_string(), json!(summaries));
-        }
-        val
+        let summaries: Vec<SubagentRunSummary> =
+            self.subagent_runs.iter().map(SubagentRun::to_summary).collect();
+        let view = ConversationBroadcast {
+            id: &self.id,
+            scope: self.scope,
+            thread_type: &self.thread_type,
+            capability_tags: &self.capability_tags,
+            origin: &self.origin,
+            title: &self.title,
+            updated_at: self.updated_at,
+            project_id: &self.project_id,
+            active_bot_tag: &self.active_bot_tag,
+            model_family: &self.model_family,
+            pinned_model: &self.pinned_model,
+            effort_override: &self.effort_override,
+            last_model_provenance: &self.last_model_provenance,
+            model: &self.model,
+            available_models: &self.available_models,
+            effort: &self.effort,
+            available_efforts: &self.available_efforts,
+            permission_mode: &self.permission_mode,
+            branch: &self.branch,
+            context_tokens: self.context_tokens,
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            context_window: self.context_window,
+            diff_added: self.diff_added,
+            diff_removed: self.diff_removed,
+            concluded: self.concluded,
+            turn_state: self.turn_state,
+            awaiting_subagents_resume: self.awaiting_subagents_resume,
+            auto_resume_count: self.auto_resume_count,
+            active_turn_id: &self.active_turn_id,
+            projected_seq: self.projected_seq,
+            session_projected_seq: self.session_projected_seq,
+            history_incomplete: self.history_incomplete,
+            active_channel: self.active_channel,
+            backend_session_id: &self.backend_session_id,
+            machine_id: &self.machine_id,
+            profile_id: &self.profile_id,
+            cwd: &self.cwd,
+            orchestration_depth: self.orchestration_depth,
+            preserve_existing_mcp_on_reuse: self.preserve_existing_mcp_on_reuse,
+            messages: &self.messages,
+            pending_permissions: &self.pending_permissions,
+            subagent_runs: summaries,
+        };
+        serde_json::to_value(&view).unwrap_or(Value::Null)
     }
 }
 
@@ -965,11 +1072,121 @@ fn default_bot_policies() -> HashMap<String, (Vec<String>, bool)> {
     map
 }
 
+struct PersistJob {
+    seq: u64,
+    path: PathBuf,
+    items: Vec<Conversation>,
+    done: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+/// 单一串行 `conversations.json` 写入队列：
+/// - 每次快照携带严格递增的 `seq`，通过单一串行 IO 锁与后台单写线程保证旧快照绝不覆盖新快照；
+/// - 并发高频异步 checkpoint 自动合并到最新 `seq`，同步 `save_to_disk` 与异步流落盘共享同一串行顺序。
+#[derive(Debug)]
+struct ConversationPersistQueue {
+    io_lock: Arc<Mutex<u64>>,
+    worker_tx: Mutex<Option<std::sync::mpsc::Sender<PersistJob>>>,
+}
+
+impl Default for ConversationPersistQueue {
+    fn default() -> Self {
+        Self {
+            io_lock: Arc::new(Mutex::new(0)),
+            worker_tx: Mutex::new(None),
+        }
+    }
+}
+
+impl ConversationPersistQueue {
+    fn write_sync(&self, seq: u64, path: &Path, items: &[Conversation]) {
+        write_snapshot_serialized(&self.io_lock, seq, path, items);
+    }
+
+    fn ensure_worker(&self) -> std::sync::mpsc::Sender<PersistJob> {
+        let mut guard = self.worker_tx.lock().unwrap();
+        if let Some(ref tx) = *guard {
+            return tx.clone();
+        }
+        let (tx, rx) = std::sync::mpsc::channel::<PersistJob>();
+        let io_lock = Arc::clone(&self.io_lock);
+        let spawn_res = std::thread::Builder::new()
+            .name("ewe-conv-persist".to_string())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut latest = first;
+                    let mut waiters = Vec::new();
+                    if let Some(done) = latest.done.take() {
+                        waiters.push(done);
+                    }
+                    while let Ok(mut next) = rx.try_recv() {
+                        if let Some(done) = next.done.take() {
+                            waiters.push(done);
+                        }
+                        if next.seq >= latest.seq {
+                            latest = next;
+                        }
+                    }
+                    write_snapshot_serialized(&io_lock, latest.seq, &latest.path, &latest.items);
+                    for waiter in waiters {
+                        let _ = waiter.send(());
+                    }
+                }
+            });
+        if spawn_res.is_ok() {
+            *guard = Some(tx.clone());
+        }
+        tx
+    }
+
+    fn enqueue_async(
+        &self,
+        seq: u64,
+        path: PathBuf,
+        items: Vec<Conversation>,
+    ) -> tokio::sync::oneshot::Receiver<()> {
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let tx = self.ensure_worker();
+        if let Err(err) = tx.send(PersistJob {
+            seq,
+            path,
+            items,
+            done: Some(done_tx),
+        }) {
+            let job = err.0;
+            write_snapshot_serialized(&self.io_lock, job.seq, &job.path, &job.items);
+            if let Some(done) = job.done {
+                let _ = done.send(());
+            }
+        }
+        done_rx
+    }
+}
+
+/// 绑定单调序号与串行落盘队列的会话磁盘快照。
+pub struct ConversationDiskSnapshot {
+    seq: u64,
+    path: PathBuf,
+    items: Vec<Conversation>,
+    queue: Arc<ConversationPersistQueue>,
+}
+
+impl ConversationDiskSnapshot {
+    pub fn persist_sync(self) {
+        self.queue.write_sync(self.seq, &self.path, &self.items);
+    }
+
+    pub fn persist_async(self) -> tokio::sync::oneshot::Receiver<()> {
+        self.queue.enqueue_async(self.seq, self.path, self.items)
+    }
+}
+
 #[derive(Debug)]
 pub struct AgentManager {
     pub(crate) conversations: BTreeMap<String, Conversation>,
     active_conversation_id: String,
     persist_path: Option<PathBuf>,
+    persist_seq: AtomicU64,
+    persist_queue: Arc<ConversationPersistQueue>,
     backend_routes: HashMap<String, BackendSessionRoute>,
     dev_sessions: HashMap<String, DevSessionPromptContext>,
     session_access: HashMap<String, String>,
@@ -987,6 +1204,8 @@ impl Default for AgentManager {
             conversations: BTreeMap::new(),
             active_conversation_id: "session-1".to_string(),
             persist_path: None,
+            persist_seq: AtomicU64::new(0),
+            persist_queue: Arc::new(ConversationPersistQueue::default()),
             backend_routes: HashMap::new(),
             dev_sessions: HashMap::new(),
             session_access: HashMap::new(),
@@ -1021,8 +1240,8 @@ impl AgentManager {
             persist_path: Some(path.clone()),
             ..Self::default()
         };
-        if let Ok(raw) = std::fs::read_to_string(&path) {
-            match serde_json::from_str::<ConversationsFileV2>(&raw) {
+        match std::fs::read_to_string(&path) {
+            Ok(raw) => match serde_json::from_str::<ConversationsFileV2>(&raw) {
                 Ok(mut file) if file.schema_version == CONVERSATIONS_SCHEMA_VERSION => {
                     let mut max_seq = 1u64;
                     let mut max_run = 0u64;
@@ -1071,7 +1290,11 @@ impl AgentManager {
                         CONVERSATIONS_SCHEMA_VERSION,
                         backup
                     );
-                    mgr.save_to_disk();
+                    if backup.is_some() {
+                        mgr.save_to_disk();
+                    } else {
+                        mgr.persist_path = None;
+                    }
                 }
                 Err(err) => {
                     let backup = if raw.trim_start().starts_with('[') {
@@ -1084,8 +1307,33 @@ impl AgentManager {
                         path.display(),
                         backup
                     );
-                    mgr.save_to_disk();
+                    if backup.is_some() {
+                        mgr.save_to_disk();
+                    } else {
+                        mgr.persist_path = None;
+                    }
                 }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                let backup = backup_corrupt_file(&path);
+                log::error!(
+                    "[agent] 历史会话文件 {} 包含损坏字节 ({err})，已备份至 {:?}",
+                    path.display(),
+                    backup
+                );
+                if backup.is_some() {
+                    mgr.save_to_disk();
+                } else {
+                    mgr.persist_path = None;
+                }
+            }
+            Err(err) => {
+                log::error!(
+                    "[agent] 读取历史会话文件 {} 失败 ({err})，已暂停写回以避免覆盖已有历史",
+                    path.display()
+                );
+                mgr.persist_path = None;
             }
         }
         mgr
@@ -1273,7 +1521,7 @@ impl AgentManager {
             .insert(conversation_id.into(), path);
     }
 
-    pub fn prepare_disk_snapshot(&self) -> Option<(PathBuf, Vec<Conversation>)> {
+    pub fn prepare_disk_snapshot(&self) -> Option<ConversationDiskSnapshot> {
         let path = self.persist_path.clone()?;
         let items: Vec<Conversation> = self
             .conversations
@@ -1286,14 +1534,20 @@ impl AgentManager {
             })
             .cloned()
             .collect();
-        Some((path, items))
+        let seq = self.persist_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        Some(ConversationDiskSnapshot {
+            seq,
+            path,
+            items,
+            queue: Arc::clone(&self.persist_queue),
+        })
     }
 
     pub fn save_to_disk(&self) {
-        let Some((path, items)) = self.prepare_disk_snapshot() else {
+        let Some(snapshot) = self.prepare_disk_snapshot() else {
             return;
         };
-        write_conversations_snapshot(&path, &items);
+        snapshot.persist_sync();
     }
 
     pub fn set_backend_binding(
@@ -3005,6 +3259,7 @@ impl AgentManager {
             model_provenance: None,
             session_message: None,
         });
+        conv.last_delta_msg_chars = None;
         conv.context_tokens = estimate_tokens(&conv.messages);
         let cloned = conv.clone();
         self.save_to_disk();
@@ -3034,6 +3289,7 @@ impl AgentManager {
             model_provenance: None,
             session_message: None,
         });
+        conv.last_delta_msg_chars = None;
         conv.context_tokens = estimate_tokens(&conv.messages);
         self.save_to_disk();
     }
@@ -3053,7 +3309,35 @@ impl AgentManager {
         conv.updated_at = next_update_seq();
         let bot_tag = conv.active_bot_tag.clone();
         let prov = conv.last_model_provenance.clone();
-        append_assistant_delta_in_messages(&mut conv.messages, turn_id, bot_tag, prov, delta);
+        let appended_existing = conv.messages.last().is_some_and(|last| {
+            last.role == MessageRole::Assistant && last.turn_id.as_deref() == Some(turn_id)
+        });
+        let delta_chars = delta.chars().count() as u64;
+        if appended_existing {
+            let idx = conv.messages.len() - 1;
+            let prev_chars = match conv.last_delta_msg_chars {
+                Some((i, c)) if i == idx => c,
+                _ => conv.messages[idx].content.chars().count() as u64,
+            };
+            let att_chars = conv.messages[idx].estimate_attachments_chars();
+            let old_tokens = ((prev_chars + att_chars) / 3).max(1);
+            append_assistant_delta_in_messages(&mut conv.messages, turn_id, bot_tag, prov, delta);
+            let new_chars = prev_chars + delta_chars;
+            conv.last_delta_msg_chars = Some((idx, new_chars));
+            let new_tokens = ((new_chars + att_chars) / 3).max(1);
+            conv.context_tokens = conv
+                .context_tokens
+                .saturating_sub(old_tokens)
+                .saturating_add(new_tokens);
+        } else {
+            append_assistant_delta_in_messages(&mut conv.messages, turn_id, bot_tag, prov, delta);
+            if let Some(idx) = conv.messages.len().checked_sub(1) {
+                conv.last_delta_msg_chars = Some((idx, delta_chars));
+                conv.context_tokens = conv
+                    .context_tokens
+                    .saturating_add((delta_chars / 3).max(1));
+            }
+        }
         if !steps.is_empty()
             && let Some(last) = conv.messages.last_mut()
             && last.role == MessageRole::Assistant
@@ -3061,7 +3345,6 @@ impl AgentManager {
         {
             last.steps.extend(steps);
         }
-        conv.context_tokens = estimate_tokens(&conv.messages);
     }
 
     pub fn replace_assistant_text(&mut self, conversation_id: &str, turn_id: &str, text: &str) {
@@ -3088,6 +3371,7 @@ impl AgentManager {
                 session_message: None,
             });
         }
+        conv.last_delta_msg_chars = None;
         conv.context_tokens = estimate_tokens(&conv.messages);
     }
 
@@ -3928,6 +4212,20 @@ pub(crate) fn truncate_resume_excerpt(text: &str, max_chars: usize) -> String {
     } else {
         head
     }
+}
+
+fn write_snapshot_serialized(
+    io_lock: &Mutex<u64>,
+    seq: u64,
+    path: &Path,
+    items: &[Conversation],
+) {
+    let mut last_written = io_lock.lock().unwrap();
+    if seq <= *last_written {
+        return;
+    }
+    write_conversations_snapshot(path, items);
+    *last_written = seq;
 }
 
 pub(crate) fn write_conversations_snapshot(path: &Path, items: &[Conversation]) {

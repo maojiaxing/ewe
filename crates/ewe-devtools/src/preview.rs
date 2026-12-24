@@ -975,16 +975,32 @@ impl Service {
         }) {
             return Err("invalid_params");
         }
-        let workspace: Arc<Mutex<drafts::Workspace>> = {
+        let workspace: Option<Arc<Mutex<drafts::Workspace>>> = {
             let ctl = self.control.lock().unwrap();
             let grant = ctl.grant(view, token, std::time::Instant::now())?;
-            if !grant.preview || !drafts::is_draft_slot(&grant.block) {
+            if grant.preview && drafts::is_draft_slot(&grant.block) {
+                Some(grant.workspace.clone().ok_or("denied")?)
+            } else if self.ctx.dev_defaults
+                && matches!(method, "dev.preview.status" | "dev.preview.close")
+            {
+                None
+            } else {
                 return Err("denied");
             }
-            grant.workspace.clone().ok_or("denied")?
         };
         if !self.obs.lock().unwrap().connected(view) {
             return Err("target_unavailable");
+        }
+
+        // `--dev-defaults` 的 inspect-only 授权仅允许查询/关闭 worktree 预览，不允许触碰草稿预览。
+        if workspace.is_none() {
+            let preview_id = p["previewId"].as_str().ok_or("invalid_params")?;
+            let previews = self.previews.previews.lock().unwrap();
+            if let Some(entry) = previews.get(preview_id).filter(|e| e.view_id == view)
+                && entry.worktree_path.is_none()
+            {
+                return Err("denied");
+            }
         }
 
         let op_id = if method == "dev.preview.status" {
@@ -994,23 +1010,28 @@ impl Service {
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 64)
                 .ok_or("invalid_params")?;
-            let sig = drafts::operation_signature(method, p)?;
-            if let Some(prior) = drafts::begin_operation(&workspace, id, sig)? {
-                return prior;
+            if let Some(ref ws) = workspace {
+                let sig = drafts::operation_signature(method, p)?;
+                if let Some(prior) = drafts::begin_operation(ws, id, sig)? {
+                    return prior;
+                }
             }
             Some(id)
         };
 
         let result = match method {
-            "dev.preview.open" => self.preview_open(&workspace, view, p),
+            "dev.preview.open" => {
+                let ws = workspace.as_ref().ok_or("denied")?;
+                self.preview_open(ws, view, p)
+            }
             "dev.preview.status" => self.preview_status(view, p),
             "dev.preview.close" => self.preview_close(view, p),
             "dev.fixture.apply" => self.fixture_apply(view, p),
             _ => Err("unsupported"),
         };
 
-        if let Some(id) = op_id {
-            drafts::finish_operation(&workspace, id, &result);
+        if let (Some(ws), Some(id)) = (workspace.as_ref(), op_id) {
+            drafts::finish_operation(ws, id, &result);
         }
         result
     }
@@ -1882,5 +1903,233 @@ mod tests {
         assert!(resolve_worktree_mod_dir(&repo_root, "../Cargo.toml").is_none());
         assert!(resolve_worktree_mod_dir(&repo_root, "frame/../mods/tasks").is_none());
         assert!(resolve_worktree_mod_dir(&repo_root, "nonexistent-mod").is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dev_defaults_inspect_grant_can_status_and_close_worktree_previews_beyond_cap() {
+        use crate::{
+            activation::ActivationHub,
+            headless::cdp,
+            runtime_hooks::{DevContext, WebRuntimeHook},
+            service::{Grant, Service},
+            telemetry, verify,
+        };
+        use ewe_core::{agent::AgentManager, host::HostRegistry, snapshot::LiveSnapshotStore};
+        use ewe_shell::{devtools::Observations, engine::ShellEngine};
+        use std::net::SocketAddr;
+        use std::path::PathBuf;
+
+        struct ReadyWebRuntime;
+
+        impl WebRuntimeHook for ReadyWebRuntime {
+            fn runtime_search_dirs(
+                &self,
+                cache_dir: &std::path::Path,
+                public_dir: Option<&std::path::Path>,
+            ) -> Vec<PathBuf> {
+                let mut dirs = Vec::new();
+                if let Some(d) = public_dir {
+                    dirs.push(d.join("nsh"));
+                }
+                dirs.push(cache_dir.join("nsh-web"));
+                dirs
+            }
+
+            fn browser_js_files(&self) -> &'static [&'static str] {
+                &["host.js"]
+            }
+
+            fn is_ready(
+                &self,
+                _cache_dir: &std::path::Path,
+                _public_dir: Option<&std::path::Path>,
+            ) -> bool {
+                true
+            }
+        }
+
+        let repo_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let defaults_dir = repo_root.join("defaults");
+        let root = std::env::temp_dir().join(format!("ewe-wt-close-{}", Ulid::new()));
+        let state_dir = root.join("state");
+        let data_dir = root.join("data");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(
+                &defaults_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots,
+            )
+            .unwrap(),
+        ));
+        let registry = Arc::new(HostRegistry::new());
+        let (state_tx, _) = tokio::sync::broadcast::channel(8);
+        let obs = Arc::new(Mutex::new(Observations::new(
+            Ulid::new().to_string(),
+            registry.method_names(),
+        )));
+        obs.lock().unwrap().connect_with_platform("web-1", "web");
+
+        let id = obs.lock().unwrap().instance_id().to_owned();
+        let svc = Arc::new(Service {
+            id,
+            host_platform: "web",
+            ctx: DevContext {
+                shell,
+                agents: Arc::new(Mutex::new(AgentManager::new())),
+                registry,
+                dev_defaults: true,
+                config_dir: defaults_dir.clone(),
+                data_dir,
+                state_dir,
+                cache_dir,
+                user_mods_dir: defaults_dir.join("mods"),
+                user_frame_dir: defaults_dir.join("frame"),
+                state_tx,
+            },
+            public: Mutex::new(None),
+            obs,
+            previews: Arc::new(PreviewHub::default()),
+            cdp: Arc::new(cdp::CdpManager::new(None, cdp::CdpTimeouts::default())),
+            verifies: verify::VerifyStore::default(),
+            activations: ActivationHub::default(),
+            web_mods: Mutex::new(None),
+            web_runtime: Mutex::new(Some(Arc::new(ReadyWebRuntime))),
+            web_addr: Mutex::new(Some(SocketAddr::from(([127, 0, 0, 1], 18080)))),
+            preview_worker: Mutex::new(None),
+            desktop_mods: Mutex::new(None),
+            control: Mutex::default(),
+            telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
+        });
+
+        // `--dev-defaults` 模式下的典型 inspect-only 授权：grant.preview == false，workspace == None，block == "conversation"
+        svc.control.lock().unwrap().grants.insert(
+            "web-1".into(),
+            Grant {
+                token: "tok-inspect".into(),
+                block: "conversation".into(),
+                preview: false,
+                capture: false,
+                workspace: None,
+                expires: Instant::now() + Duration::from_secs(600),
+            },
+        );
+
+        // 1. 连续打开、查询并关闭 10 次 worktree 预览（超过 MAX_PREVIEWS_PER_GRANT = 8），绝不再锁死报 busy
+        let svc_run = Arc::clone(&svc);
+        let repo_str = repo_root.to_string_lossy().into_owned();
+        tokio::task::spawn_blocking(move || {
+            for i in 0..(MAX_PREVIEWS_PER_GRANT + 2) {
+                let opened = svc_run
+                    .preview(
+                        "web-1",
+                        Some("tok-inspect"),
+                        "dev.preview.worktree",
+                        &json!({
+                            "viewId": "web-1",
+                            "worktreePath": repo_str,
+                            "modKey": "toolbox",
+                            "operationId": format!("op-open-{i}"),
+                        }),
+                    )
+                    .unwrap_or_else(|e| panic!("worktree preview #{i} should open, got {e}"));
+                let pid = opened["previewId"].as_str().unwrap().to_owned();
+
+                let status = svc_run
+                    .preview(
+                        "web-1",
+                        Some("tok-inspect"),
+                        "dev.preview.status",
+                        &json!({
+                            "viewId": "web-1",
+                            "previewId": pid,
+                        }),
+                    )
+                    .expect("inspect grant in --dev-defaults must allow dev.preview.status for worktree preview");
+                assert_eq!(status["state"], "ready");
+
+                let closed = svc_run
+                    .preview(
+                        "web-1",
+                        Some("tok-inspect"),
+                        "dev.preview.close",
+                        &json!({
+                            "viewId": "web-1",
+                            "previewId": pid,
+                            "operationId": format!("op-close-{i}"),
+                        }),
+                    )
+                    .expect("inspect grant in --dev-defaults must allow dev.preview.close for worktree preview");
+                assert_eq!(closed["state"], "closed");
+            }
+
+            // 2. inspect-only 授权仍拒绝打开草稿预览或操作非 worktree 预览
+            let draft_open_err = svc_run
+                .preview(
+                    "web-1",
+                    Some("tok-inspect"),
+                    "dev.preview.open",
+                    &json!({
+                        "viewId": "web-1",
+                        "draftId": "d1",
+                        "revision": "r1",
+                        "operationId": "op-draft",
+                    }),
+                )
+                .unwrap_err();
+            assert_eq!(draft_open_err, "denied");
+
+            svc_run.previews.previews.lock().unwrap().insert(
+                "p-draft-1".into(),
+                PreviewState {
+                    preview_id: "p-draft-1".into(),
+                    view_id: "web-1".into(),
+                    draft_id: "d1".into(),
+                    mod_key: "session-stats".into(),
+                    revision: "r1".into(),
+                    load_id: 1,
+                    state: "ready".into(),
+                    visible: true,
+                    width: 320.0,
+                    height: 600.0,
+                    fixture: "two-sessions".into(),
+                    fixture_seq: 1,
+                    theme_mode: "theme-dark".into(),
+                    headless: false,
+                    preview_url: None,
+                    interactive_ticket: None,
+                    worktree_path: None,
+                    error: None,
+                    closed: false,
+                },
+            );
+            assert_eq!(
+                svc_run
+                    .preview(
+                        "web-1",
+                        Some("tok-inspect"),
+                        "dev.preview.close",
+                        &json!({
+                            "viewId": "web-1",
+                            "previewId": "p-draft-1",
+                            "operationId": "op-close-draft",
+                        }),
+                    )
+                    .unwrap_err(),
+                "denied"
+            );
+        })
+        .await
+        .unwrap();
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

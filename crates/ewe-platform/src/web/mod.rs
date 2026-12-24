@@ -32,7 +32,7 @@ use ewe_core::{
 };
 use ewe_shell::{
     devtools::{HostCallOutcome, Observations, Slot, block_path},
-    gateway::{DevToolsPanelProvider, GatewayCallRequest, ModSessionGateway},
+    gateway::{DevToolsPanelProvider, GatewayCallRequest, ModSessionGateway, WebEventCursor},
 };
 use flate2::read::GzDecoder;
 use serde::Deserialize;
@@ -338,25 +338,6 @@ fn build_router(
     };
 
     app.layer(cors).with_state(state)
-}
-
-pub async fn serve(
-    addr: SocketAddr,
-    ctx: PlatformContext,
-    web_dir: Option<PathBuf>,
-    auth_token: Option<String>,
-) -> Result<()> {
-    serve_with_devtools(addr, ctx, web_dir, auth_token, false).await
-}
-
-pub async fn serve_with_devtools(
-    addr: SocketAddr,
-    ctx: PlatformContext,
-    web_dir: Option<PathBuf>,
-    auth_token: Option<String>,
-    devtools: bool,
-) -> Result<()> {
-    serve_inner(addr, ctx, web_dir, auth_token, devtools, None, None).await
 }
 
 pub async fn serve_with_devtools_and_ready(
@@ -1486,10 +1467,16 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
     let (reply_tx, mut reply_rx) = tokio::sync::mpsc::channel::<String>(32);
     let rpc_sem = Arc::new(tokio::sync::Semaphore::new(16));
     let mut conn_viewport_width: Option<f32> = None;
+    let mut sync_cursor = WebEventCursor::default();
 
-    if send_full_state(&mut socket, &state.gateway, conn_viewport_width)
-        .await
-        .is_err()
+    if send_dirty_state(
+        &mut socket,
+        &state.gateway,
+        conn_viewport_width,
+        &mut sync_cursor,
+    )
+    .await
+    .is_err()
     {
         return;
     }
@@ -1503,13 +1490,18 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
             }
             changed = state_rx.recv() => {
                 match changed {
-                    Ok(()) => {
-                        if send_full_state(&mut socket, &state.gateway, conn_viewport_width).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        if send_full_state(&mut socket, &state.gateway, conn_viewport_width).await.is_err() {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                        // 合并同批次突发状态通知，只下发真正变更的脏事件。
+                        while state_rx.try_recv().is_ok() {}
+                        if send_dirty_state(
+                            &mut socket,
+                            &state.gateway,
+                            conn_viewport_width,
+                            &mut sync_cursor,
+                        )
+                        .await
+                        .is_err()
+                        {
                             break;
                         }
                     }
@@ -1581,9 +1573,14 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
                             let w = width as f32;
                             if conn_viewport_width.is_none_or(|prev| (prev - w).abs() > 1.0) {
                                 conn_viewport_width = Some(w);
-                                if send_full_state(&mut socket, &state.gateway, conn_viewport_width)
-                                    .await
-                                    .is_err()
+                                if send_dirty_state(
+                                    &mut socket,
+                                    &state.gateway,
+                                    conn_viewport_width,
+                                    &mut sync_cursor,
+                                )
+                                .await
+                                .is_err()
                                 {
                                     break;
                                 }
@@ -1649,12 +1646,13 @@ async fn handle_ws(mut socket: WebSocket, state: WebState) {
     }
 }
 
-async fn send_full_state(
+async fn send_dirty_state(
     socket: &mut WebSocket,
     gateway: &ModSessionGateway,
     viewport_width: Option<f32>,
+    cursor: &mut WebEventCursor,
 ) -> Result<(), axum::Error> {
-    for (name, payload) in gateway.initial_events_for_viewport(None, true, viewport_width) {
+    for (name, payload) in gateway.dirty_web_events(cursor, viewport_width) {
         let frame = json!({
             "type": "nsh:host:event",
             "name": name,
@@ -1688,8 +1686,28 @@ fn record_ws_call(
         .host_call(view_id, block, key, &req.method, outcome, elapsed_ms)
 }
 
+/// 可信顶层 Web 外壳（`mod_key: None`，已通过 `ws_handler` 的 Host/鉴权/同源校验，
+/// 沙箱 Mod iframe 因 `Origin: null` 无法直连 `/ws`）允许直接调用的宿主方法白名单。
+/// 与 Desktop 顶栏 (`desktop/renderer.rs`) 所需能力对齐，不包含 `v1.terminal.*`、
+/// `v1.agent.send`、`v1.agent.active.get`、`v1.devtools.panel.get` 等其他特权方法。
+const WEB_SHELL_ALLOWED_METHODS: &[&str] = &[
+    host_methods::COMMAND_RUN,
+    host_methods::WORKSPACE_MODE_GET,
+    host_methods::WORKSPACE_MODE_SET,
+    host_methods::WORKSPACE_DETAILS_SET,
+    host_methods::WORKSPACE_DETAILS_TOGGLE,
+    host_methods::WORKSPACE_PANELS_LIST,
+    host_methods::WORKSPACE_PANEL_OPEN,
+    host_methods::WORKSPACE_PANEL_EXPAND,
+    host_methods::WORKSPACE_PANEL_CLOSE,
+    host_methods::WORKSPACE_HISTORY_GO,
+    host_methods::AGENT_ACTIVE_SET,
+    host_methods::AGENT_UPDATE,
+    host_methods::AGENT_DELETE,
+];
+
 async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCallOutcome) {
-    // 无 mod_key 的顶层壳层仅允许 v1.command.run，空字符串 mod_key 一律拒绝。
+    // 无 mod_key 的顶层 Web 外壳仅允许 WEB_SHELL_ALLOWED_METHODS 白名单，空字符串 mod_key 一律拒绝。
     let allowed_methods: Vec<String> = match req.mod_key.as_deref() {
         Some(raw) if raw.trim().is_empty() => {
             return (
@@ -1716,7 +1734,10 @@ async fn dispatch_ws_call(state: &WebState, req: &WsCallFrame) -> (Value, HostCa
                 );
             }
         },
-        None => vec![host_methods::COMMAND_RUN.to_string()],
+        None => WEB_SHELL_ALLOWED_METHODS
+            .iter()
+            .map(|method| (*method).to_string())
+            .collect(),
     };
 
     let copy_key = req
@@ -2530,6 +2551,526 @@ mod tests {
         let mut ok_headers = HeaderMap::new();
         ok_headers.insert(header::HOST, HeaderValue::from_static("localhost:8080"));
         assert!(is_request_host_allowed(&state, &ok_headers));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ws_dispatch_allows_web_shell_chrome_methods_and_denies_other_privileged_calls() {
+        use ewe_core::{
+            agent::{AgentManager, AgentModule},
+            bot::BotStore,
+            bridge::{BridgeMode, ConnectionSnapshot},
+            copy_store::CopyCommandRouter,
+            host::HostRegistry,
+            project::ProjectStore,
+            snapshot::LiveSnapshotStore,
+            terminal::TerminalManager,
+        };
+        use ewe_shell::{engine::ShellEngine, module::ShellModule, paths::EwePaths};
+
+        let root = std::env::temp_dir().join(format!("ewe-web-shell-rpc-{}", ulid::Ulid::new()));
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+
+        let paths = EwePaths {
+            config_dir: config_dir.clone(),
+            data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(
+                &config_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots.clone(),
+            )
+            .unwrap(),
+        ));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let agents = Arc::new(Mutex::new(AgentManager::new()));
+
+        let mut registry = HostRegistry::new();
+        let shell_module = ShellModule::new(Arc::clone(&shell), Arc::new(|| {}));
+        registry.register_module(&shell_module);
+        let agent_module = AgentModule::new(
+            Arc::clone(&agents),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            None,
+            Arc::new(|| {}),
+        );
+        registry.register_module(&agent_module);
+
+        let (state_tx, _) = tokio::sync::broadcast::channel(4);
+        let ctx = PlatformContext {
+            shell: Arc::clone(&shell),
+            snapshots,
+            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
+            projects,
+            bots,
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
+            terminals: Arc::new(Mutex::new(TerminalManager::new())),
+            agents: Arc::clone(&agents),
+            connection: Arc::new(Mutex::new(ConnectionSnapshot {
+                mode: BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: String::new(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!([]))),
+            registry: Arc::new(registry),
+            paths,
+            dev_defaults: false,
+            config_dir,
+            data_dir,
+            state_dir,
+            cache_dir: cache_dir.clone(),
+            user_mods_dir: defaults_dir.join("mods"),
+            user_frame_dir: defaults_dir.join("frame"),
+            state_tx,
+        };
+        let mods = WebModRegistry::new(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            cache_dir,
+        );
+        let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, None);
+        let state = WebState {
+            ctx,
+            gateway,
+            mods,
+            web_dir: None,
+            bound_addr: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            required_token: None,
+            runtime_ready_tx,
+            dev: None,
+        };
+
+        let shell_call = |method: &str, data: Value| WsCallFrame {
+            call_id: format!("shell-{method}"),
+            method: method.into(),
+            data,
+            mod_key: None,
+            copy_id: None,
+        };
+
+        // 1. Workspace 模式切换、Details 开关、PanelTabBar 操作、历史前进/后退
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(host_methods::WORKSPACE_MODE_SET, json!({ "mode": "studio" })),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["mode"], "studio");
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(host_methods::WORKSPACE_MODE_GET, json!({})),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["data"]["mode"], "studio");
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(host_methods::WORKSPACE_DETAILS_TOGGLE, json!({})),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+        let details_after_toggle = resp["data"]["open"].as_bool().unwrap();
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::WORKSPACE_DETAILS_SET,
+                json!({ "open": !details_after_toggle }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["data"]["open"], !details_after_toggle);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::WORKSPACE_PANELS_LIST,
+                json!({ "slot": "workspace-side" }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::WORKSPACE_PANEL_OPEN,
+                json!({ "slot": "workspace-side" }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::WORKSPACE_PANEL_EXPAND,
+                json!({ "slot": "workspace-side", "expanded": true }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::WORKSPACE_PANEL_CLOSE,
+                json!({ "slot": "workspace-side" }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(host_methods::WORKSPACE_HISTORY_GO, json!({ "delta": -1 })),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+
+        // 2. 顶栏与 Mod+N 的会话操作：新建、重命名/归档、删除
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(host_methods::AGENT_ACTIVE_SET, json!({ "scope": "studio" })),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+        let new_cid = resp["data"]["activeConversationId"]
+            .as_str()
+            .expect("new activeConversationId")
+            .to_string();
+        assert!(!new_cid.is_empty());
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::AGENT_UPDATE,
+                json!({ "conversationId": new_cid, "title": "Renamed Session", "concluded": true }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+        assert_eq!(resp["data"]["conversation"]["title"], "Renamed Session");
+        assert_eq!(resp["data"]["conversation"]["concluded"], true);
+
+        let (resp, outcome) = dispatch_ws_call(
+            &state,
+            &shell_call(
+                host_methods::AGENT_DELETE,
+                json!({ "conversationId": new_cid }),
+            ),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(resp["ok"], true);
+        assert!(agents.lock().unwrap().get(&new_cid).is_none());
+
+        // 3. 白名单外的特权方法仍被无 modKey 拒绝
+        for denied_method in [
+            host_methods::TERMINAL_RUN,
+            host_methods::AGENT_SEND,
+            host_methods::AGENT_ACTIVE_GET,
+            host_methods::SETTINGS_SET,
+            "v1.devtools.panel.get",
+        ] {
+            let (resp, outcome) =
+                dispatch_ws_call(&state, &shell_call(denied_method, json!({}))).await;
+            assert_eq!(
+                outcome,
+                HostCallOutcome::Denied,
+                "unkeyed call to {denied_method} must remain denied"
+            );
+            assert_eq!(resp["ok"], false);
+        }
+
+        // 4. 空字符串 / 空白 modKey 对白名单方法也一律拒绝
+        for method in [
+            host_methods::WORKSPACE_MODE_SET,
+            host_methods::AGENT_DELETE,
+        ] {
+            let (_, empty_outcome) =
+                dispatch_ws_call(&state, &call_frame(method, Some("   "), None)).await;
+            assert_eq!(empty_outcome, HostCallOutcome::Denied);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_index_html_shell_rpc_methods_are_all_whitelisted() {
+        let mut discovered = std::collections::BTreeSet::new();
+        for prefix in ["callHost(\"", "callShell(\""] {
+            let mut rest = EMBEDDED_INDEX_HTML;
+            while let Some(idx) = rest.find(prefix) {
+                rest = &rest[idx + prefix.len()..];
+                if let Some(end) = rest.find('"') {
+                    let method = &rest[..end];
+                    if method.starts_with("v1.") {
+                        discovered.insert(method.to_string());
+                    }
+                    rest = &rest[end + 1..];
+                }
+            }
+        }
+        assert!(
+            !discovered.is_empty(),
+            "expected embedded index.html to invoke v1.* shell RPCs"
+        );
+        for method in &discovered {
+            assert!(
+                WEB_SHELL_ALLOWED_METHODS.contains(&method.as_str()),
+                "index.html calls `{method}` without modKey, but it is missing from WEB_SHELL_ALLOWED_METHODS"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn details_mod_reads_unredacted_active_conversation_over_gateway_and_ws() {
+        use ewe_core::{
+            agent::{AgentManager, AgentModule, SubagentCarrier, SubagentRun, SubagentUsage},
+            bot::BotStore,
+            bridge::{AgentTurnState, BridgeMode, ConnectionSnapshot},
+            copy_store::CopyCommandRouter,
+            host::{HostRegistry, authorize_snapshot_topic, host_events},
+            project::ProjectStore,
+            snapshot::{LiveSnapshotStore, topics},
+            terminal::TerminalManager,
+        };
+        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
+
+        let root = std::env::temp_dir().join(format!("ewe-details-cap-{}", ulid::Ulid::new()));
+        let config_dir = root.join("config");
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+
+        let paths = EwePaths {
+            config_dir: config_dir.clone(),
+            data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(
+                &config_dir,
+                &state_dir,
+                &defaults_dir.join("frame"),
+                snapshots.clone(),
+            )
+            .unwrap(),
+        ));
+        let projects = Arc::new(Mutex::new(ProjectStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let agents = Arc::new(Mutex::new(AgentManager::new()));
+        let active_id = {
+            let mut guard = agents.lock().unwrap();
+            let id = guard.active_conversation_id().to_string();
+            let conv = guard.get_or_create(&id);
+            conv.machine_id = Some("worker-prod-1".into());
+            conv.cwd = Some("/workspace/demo".into());
+            conv.branch = Some("feat/details".into());
+            conv.context_tokens = 42_000;
+            conv.context_window = Some(128_000);
+            conv.diff_added = 12;
+            conv.diff_removed = 3;
+            conv.subagent_runs.push(SubagentRun {
+                id: "run-details-1".into(),
+                parent_turn_id: "turn-1".into(),
+                parent_tool_call_id: None,
+                title: "Code Reviewer".into(),
+                role_label: Some("reviewer".into()),
+                cwd: Some("/workspace/demo".into()),
+                carrier: SubagentCarrier::Embedded {
+                    native_session_id: None,
+                    can_cancel: false,
+                    background: false,
+                },
+                state: AgentTurnState::Running,
+                model_provenance: None,
+                started_at: 1,
+                finished_at: None,
+                error_message: None,
+                summary: None,
+                usage: SubagentUsage::default(),
+                pending_permissions: Vec::new(),
+                promoted_thread_id: None,
+                transcript: Vec::new(),
+            });
+            id
+        };
+
+        let mut registry = HostRegistry::new();
+        let agent_module = AgentModule::new(
+            Arc::clone(&agents),
+            Arc::clone(&projects),
+            Arc::clone(&bots),
+            Arc::clone(&snapshots),
+            None,
+            Arc::new(|| {}),
+        );
+        registry.register_module(&agent_module);
+
+        let (state_tx, _) = tokio::sync::broadcast::channel(4);
+        let ctx = PlatformContext {
+            shell,
+            snapshots,
+            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
+            projects,
+            bots,
+            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
+            terminals: Arc::new(Mutex::new(TerminalManager::new())),
+            agents: Arc::clone(&agents),
+            connection: Arc::new(Mutex::new(ConnectionSnapshot {
+                mode: BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: String::new(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(json!([]))),
+            registry: Arc::new(registry),
+            paths,
+            dev_defaults: false,
+            config_dir,
+            data_dir,
+            state_dir,
+            cache_dir: cache_dir.clone(),
+            user_mods_dir: defaults_dir.join("mods"),
+            user_frame_dir: defaults_dir.join("frame"),
+            state_tx,
+        };
+        let mods = WebModRegistry::new(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            cache_dir,
+        );
+        let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, None);
+        let state = WebState {
+            ctx,
+            gateway,
+            mods,
+            web_dir: None,
+            bound_addr: Some(SocketAddr::from(([127, 0, 0, 1], 8080))),
+            required_token: None,
+            runtime_ready_tx,
+            dev: None,
+        };
+
+        // 1. 加载真实的 defaults/mods/details 清单并编译，确认不触发脱敏投影（Web agentScope = full）
+        let bundle = state.mods.get_or_compile("details").await.unwrap();
+        assert!(
+            !uses_redacted_agent_projection(&bundle.allowed_methods),
+            "details mod must not fall into count-only redacted projection: {:?}",
+            bundle.allowed_methods
+        );
+
+        // 2. Desktop 侧 HostGateway::initial_events 必须推送完整的当前会话详情
+        let init_events = state
+            .gateway
+            .initial_events(Some(&bundle.allowed_methods), false);
+        let agent_event = init_events
+            .iter()
+            .find(|(event, _)| *event == host_events::AGENT_CHANGED)
+            .map(|(_, payload)| payload)
+            .expect("initial_events should include v1.agent.changed");
+        assert_eq!(agent_event["activeConversationId"], active_id);
+        assert_eq!(agent_event["conversation"]["id"], active_id);
+        assert_eq!(agent_event["conversation"]["machine_id"], "worker-prod-1");
+        assert_eq!(agent_event["conversation"]["cwd"], "/workspace/demo");
+        assert_eq!(agent_event["conversation"]["branch"], "feat/details");
+        assert_eq!(agent_event["conversation"]["context_tokens"], 42_000);
+        assert_eq!(agent_event["conversation"]["context_window"], 128_000);
+        assert_eq!(
+            agent_event["conversation"]["subagent_runs"][0]["id"],
+            "run-details-1"
+        );
+
+        // 3. Web 侧 WS RPC 调用 v1.agent.active.get 返回未脱敏的当前会话与子代理列表
+        let (ws_resp, outcome) = dispatch_ws_call(
+            &state,
+            &call_frame(host_methods::AGENT_ACTIVE_GET, Some("details"), None),
+        )
+        .await;
+        assert_eq!(outcome, HostCallOutcome::Ok);
+        assert_eq!(ws_resp["ok"], true);
+        assert_eq!(ws_resp["data"]["activeConversationId"], active_id);
+        assert_eq!(ws_resp["data"]["conversation"]["id"], active_id);
+        assert_eq!(
+            ws_resp["data"]["conversation"]["machine_id"],
+            "worker-prod-1"
+        );
+        assert_eq!(ws_resp["data"]["conversation"]["context_tokens"], 42_000);
+        assert_eq!(ws_resp["data"]["conversation"]["context_window"], 128_000);
+        assert_eq!(
+            ws_resp["data"]["conversation"]["subagent_runs"][0]["title"],
+            "Code Reviewer"
+        );
+
+        // 4. Snapshot 主题授权也返回未脱敏的会话，同时 Details 仍无写权限（v1.agent.send 被拒）
+        let raw_agent = agents.lock().unwrap().active_state_json();
+        let authorized =
+            authorize_snapshot_topic(topics::AGENTS, &bundle.allowed_methods, raw_agent).unwrap();
+        assert_eq!(authorized["conversation"]["id"], active_id);
+
+        let (_, send_outcome) = dispatch_ws_call(
+            &state,
+            &call_frame(host_methods::AGENT_SEND, Some("details"), None),
+        )
+        .await;
+        assert_eq!(send_outcome, HostCallOutcome::Denied);
 
         let _ = fs::remove_dir_all(&root);
     }

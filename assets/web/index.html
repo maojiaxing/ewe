@@ -893,6 +893,12 @@
       });
     }
 
+    function callShell(method, data = {}) {
+      return callHost(method, data).catch((err) => {
+        console.error("Shell host call failed:", method, err);
+      });
+    }
+
     function runCommand(name, args = {}) {
       return callHost("v1.command.run", { name, args }).catch((err) => {
         console.error("Command failed:", name, err);
@@ -1102,11 +1108,11 @@
         closeBtn.title = "关闭标签页";
         closeBtn.addEventListener("click", (ev) => {
           ev.stopPropagation();
-          callHost("v1.workspace.panel.close", { slot: "workspace-side", panelId: tabId }).catch(() => {});
+          callShell("v1.workspace.panel.close", { slot: "workspace-side", panelId: tabId });
         });
         tabBtn.appendChild(closeBtn);
         tabBtn.addEventListener("click", () => {
-          callHost("v1.workspace.panel.open", { slot: "workspace-side", panelId: tabId }).catch(() => {});
+          callShell("v1.workspace.panel.open", { slot: "workspace-side", panelId: tabId });
         });
         list.appendChild(tabBtn);
       }
@@ -1134,7 +1140,7 @@
         const items = (chrome.panels || []).map((p) => ({
           label: p.title || p.id,
           shortcut: p.shortcut || "",
-          action: () => callHost("v1.workspace.panel.open", { slot: "workspace-side", panelId: p.id }).catch(() => {}),
+          action: () => callShell("v1.workspace.panel.open", { slot: "workspace-side", panelId: p.id }),
         }));
         if (items.length === 0) {
           items.push({ label: "暂无可用面板", disabled: true });
@@ -1153,7 +1159,7 @@
           ? `<svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
           : `<svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
         expandBtn.addEventListener("click", () => {
-          callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: !chrome.expanded }).catch(() => {});
+          callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: !chrome.expanded });
         });
         actions.appendChild(expandBtn);
       }
@@ -1165,7 +1171,7 @@
         closeDockBtn.title = "收起侧栏";
         closeDockBtn.innerHTML = `<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`;
         closeDockBtn.addEventListener("click", () => {
-          callHost("v1.workspace.panel.close", { slot: "workspace-side" }).catch(() => {});
+          callShell("v1.workspace.panel.close", { slot: "workspace-side" });
         });
         actions.appendChild(closeDockBtn);
       }
@@ -1242,7 +1248,7 @@
               shortcut: "Mod+N",
               action: () => {
                 runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-                callHost("v1.agent.active.set", { scope: mode }).catch(() => {});
+                callShell("v1.agent.active.set", { scope: mode });
               },
             },
             {
@@ -1263,7 +1269,7 @@
           label: "View",
           submenu: [
             { label: "Toggle Sidebar", shortcut: "Mod+B", action: () => runCommand("layout.toggle", { id: "navigator" }) },
-            { label: "Toggle Details", shortcut: "Mod+Shift+D", action: () => callHost("v1.workspace.details.toggle", {}).catch(() => {}) },
+            { label: "Toggle Details", shortcut: "Mod+Shift+D", action: () => callShell("v1.workspace.details.toggle", {}) },
             { label: "Toggle Side Panel", shortcut: "Mod+\\", action: () => runCommand("workspace.panel.toggle", { slot: "workspace-side" }) },
             { label: "Expand Side Panel", shortcut: "Mod+Shift+Enter", action: () => runCommand("workspace.panel.expand.toggle", { slot: "workspace-side" }) },
             { separator: true },
@@ -1275,11 +1281,11 @@
         {
           label: "Go",
           submenu: [
-            { label: "Back", shortcut: "Alt+Left", disabled: !store.chrome?.canGoBack, action: () => callHost("v1.workspace.history.go", { delta: -1 }).catch(() => {}) },
-            { label: "Forward", shortcut: "Alt+Right", disabled: !store.chrome?.canGoForward, action: () => callHost("v1.workspace.history.go", { delta: 1 }).catch(() => {}) },
+            { label: "Back", shortcut: "Alt+Left", disabled: !store.chrome?.canGoBack, action: () => callShell("v1.workspace.history.go", { delta: -1 }) },
+            { label: "Forward", shortcut: "Alt+Right", disabled: !store.chrome?.canGoForward, action: () => callShell("v1.workspace.history.go", { delta: 1 }) },
             { separator: true },
-            { label: "Chat", action: () => { callHost("v1.workspace.mode.set", { mode: "chat" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
-            { label: "Studio", action: () => { callHost("v1.workspace.mode.set", { mode: "studio" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
+            { label: "Chat", action: () => { callShell("v1.workspace.mode.set", { mode: "chat" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
+            { label: "Studio", action: () => { callShell("v1.workspace.mode.set", { mode: "studio" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
             { label: "Inbox", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-review" }) },
             { label: "Tasks", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-tasks" }) },
           ],
@@ -1298,19 +1304,19 @@
       runCommand("layout.toggle", { id: "navigator" });
     });
     document.getElementById("btn-history-back").addEventListener("click", () => {
-      callHost("v1.workspace.history.go", { delta: -1 }).catch(() => {});
+      callShell("v1.workspace.history.go", { delta: -1 });
     });
     document.getElementById("btn-history-forward").addEventListener("click", () => {
-      callHost("v1.workspace.history.go", { delta: 1 }).catch(() => {});
+      callShell("v1.workspace.history.go", { delta: 1 });
     });
     document.getElementById("btn-mode-chat").addEventListener("click", () => {
-      callHost("v1.workspace.mode.set", { mode: "chat" }).catch(() => {});
+      callShell("v1.workspace.mode.set", { mode: "chat" });
     });
     document.getElementById("btn-mode-studio").addEventListener("click", () => {
-      callHost("v1.workspace.mode.set", { mode: "studio" }).catch(() => {});
+      callShell("v1.workspace.mode.set", { mode: "studio" });
     });
     document.getElementById("btn-details-toggle").addEventListener("click", () => {
-      callHost("v1.workspace.details.toggle", {}).catch(() => {});
+      callShell("v1.workspace.details.toggle", {});
     });
     document.getElementById("btn-side-toggle").addEventListener("click", () => {
       runCommand("workspace.panel.toggle", { slot: "workspace-side" });
@@ -1326,24 +1332,24 @@
           action: () => {
             const nextTitle = window.prompt("输入新会话标题", conv?.title || "");
             if (nextTitle && nextTitle.trim()) {
-              callHost("v1.agent.update", { conversationId: cid, title: nextTitle.trim() }).catch(() => {});
+              callShell("v1.agent.update", { conversationId: cid, title: nextTitle.trim() });
             }
           },
         },
         {
           label: concluded ? "恢复进行中" : "归档 (Conclude)",
-          action: () => callHost("v1.agent.update", { conversationId: cid, concluded: !concluded }).catch(() => {}),
+          action: () => callShell("v1.agent.update", { conversationId: cid, concluded: !concluded }),
         },
         {
           label: store.chrome?.detailsOpen ? "隐藏 Details" : "显示 Details",
-          action: () => callHost("v1.workspace.details.toggle", {}).catch(() => {}),
+          action: () => callShell("v1.workspace.details.toggle", {}),
         },
         { separator: true },
         {
           label: "删除会话",
           action: () => {
             if (window.confirm("确定删除此会话？（仅删除当前会话，不级联删除独立子线程）")) {
-              callHost("v1.agent.delete", { conversationId: cid }).catch(() => {});
+              callShell("v1.agent.delete", { conversationId: cid });
             }
           },
         },
@@ -1712,7 +1718,8 @@
       renderTopChrome();
       renderFrameOverlay(tokens);
       reportSlots();
-      broadcastState();
+      const snap = enrichedSnapshot(store.state);
+      if (snap) broadcastEvent("v1.state.changed", snap);
     }
 
     function scheduleRender() {
@@ -2223,7 +2230,7 @@
             return;
           }
           if (store.chrome?.expanded) {
-            callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false }).catch(() => {});
+            callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false });
             return;
           }
         }
@@ -2319,7 +2326,7 @@
       if (chord === "mod+n") {
         const mode = store.chrome?.mode || "chat";
         runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-        callHost("v1.agent.active.set", { scope: mode }).catch(() => {});
+        callShell("v1.agent.active.set", { scope: mode });
         return true;
       }
       const globalMap = effectiveGlobalKeys();
@@ -2356,7 +2363,7 @@
         }
         if (store.chrome?.expanded) {
           e.preventDefault();
-          callHost("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false }).catch(() => {});
+          callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false });
           return;
         }
       }

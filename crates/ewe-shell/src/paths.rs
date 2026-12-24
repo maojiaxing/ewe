@@ -224,14 +224,7 @@ pub fn seed_config_from_defaults(shipped_dir: &Path, config_dir: &Path) -> Resul
 }
 
 fn fnv1a_hex(bytes: &[u8]) -> String {
-    const OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const PRIME: u64 = 0x100000001b3;
-    let mut hash = OFFSET_BASIS;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(PRIME);
-    }
-    format!("{hash:016x}")
+    format!("{:016x}", ewe_core::copy_store::fnv1a64(bytes))
 }
 
 fn sync_config_file(

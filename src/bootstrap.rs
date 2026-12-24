@@ -10,17 +10,19 @@ use ewe_core::{
     bridge::{Bridge, BridgeMode, ConnectionSnapshot, DomainEvent},
     copy_store::CopyCommandRouter,
     host::{HostRegistry, host_methods},
-    memory::{MemoryModule, MemoryStore, sync_memory_snapshot},
+    memory::{MemoryModule, MemoryStore, build_memory_snapshot},
     model_families::{
         ModelCatalogStore, ModelFamilyModule, ModelFamilyStore, new_settings_file_lock,
     },
     orchestrator::OrchestratorEndpoint,
     project::{ProjectModule, ProjectStore},
     snapshot::{LiveSnapshotStore, topics},
-    task::{TaskCheckpointStore, TaskModule, sync_tasks_snapshot},
+    task::{TaskCheckpointStore, TaskModule, build_tasks_snapshot},
     terminal::{TerminalManager, TerminalModule},
     trust::ProjectTrustStore,
 };
+#[cfg(feature = "bridge-sheepcote")]
+use ewe_core::task::refresh_tasks_snapshot;
 #[cfg(feature = "bridge-sheepcote")]
 use ewe_core::{
     agent::{
@@ -448,12 +450,14 @@ impl AppContext {
             json!({ "items": [] })
         };
         let agent_profiles = Arc::new(Mutex::new(initial_profiles.clone()));
+        let initial_tasks_snap = build_tasks_snapshot(&tasks, init_conn.worker_version.as_deref());
+        let initial_memory_snap = build_memory_snapshot(&memory);
         {
             let mut snap_guard = snapshots.lock().unwrap();
             snap_guard.publish(topics::CONNECTION, json!(init_conn));
             snap_guard.publish(topics::AGENT_PROFILES, initial_profiles);
-            sync_tasks_snapshot(&tasks, init_conn.worker_version.as_deref(), &mut snap_guard);
-            sync_memory_snapshot(&memory, &mut snap_guard);
+            snap_guard.publish(topics::TASKS, initial_tasks_snap);
+            snap_guard.publish(topics::MEMORY, initial_memory_snap);
         }
 
         // 4.5 在无外部 Bridge 的本地模式下，初始化示例会话与项目/Bot 以便直观预览全部 Conversation 细节
@@ -1137,6 +1141,7 @@ impl AppContext {
                                     let sub_target = {
                                         let manager = agents.lock().unwrap();
                                         manager.get_subagent_run(&parent_cid, &run_id).and_then(|r| {
+                                            let is_active = r.is_active();
                                             let SubagentCarrier::Hosted {
                                                 active_turn_id,
                                                 projected_seq,
@@ -1152,7 +1157,7 @@ impl AppContext {
                                             let tid = item["active_turn_id"]
                                                 .as_str()
                                                 .map(str::to_string)
-                                                .or(active_turn_id.filter(|_| r.is_active()))?;
+                                                .or(active_turn_id.filter(|_| is_active))?;
                                             Some((tid, projected_seq))
                                         })
                                     };
@@ -1376,12 +1381,13 @@ impl AppContext {
                             .await;
                         });
                     }
-                    // 5) P3：对账完成后刷新未完成任务检查点的只读现实审计（结合当前实测 Worker 版本）
-                    sync_tasks_snapshot(
-                        &tasks,
-                        snap.worker_version.as_deref(),
-                        &mut snapshots.lock().unwrap(),
-                    );
+                    // 5) P3：对账完成后在 spawn_blocking 中刷新未完成任务检查点的只读现实审计（绝不在 snapshots 锁内跑磁盘/git）
+                    let _ = refresh_tasks_snapshot(
+                        Arc::clone(&tasks),
+                        snap.worker_version.clone(),
+                        Arc::clone(&snapshots),
+                    )
+                    .await;
                     reconciling_flag.store(false, Ordering::Release);
                     let _ = state_tx.send(());
                 }

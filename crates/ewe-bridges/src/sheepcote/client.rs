@@ -35,6 +35,77 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 
+const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(10);
+const BUSINESS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// 通道清理守卫：退出流泵时统一向对端发送 Close（若对端未先关）并反注册通道表，防止长连接泄漏。
+struct ChannelCleanupGuard {
+    sess: SessionHandle,
+    channel: u32,
+    peer_closed: bool,
+}
+
+impl ChannelCleanupGuard {
+    fn new(sess: SessionHandle, channel: u32) -> Self {
+        Self {
+            sess,
+            channel,
+            peer_closed: false,
+        }
+    }
+
+    fn mark_peer_closed(&mut self) {
+        self.peer_closed = true;
+    }
+}
+
+impl Drop for ChannelCleanupGuard {
+    fn drop(&mut self) {
+        if !self.peer_closed {
+            self.sess.send_close(self.channel, None);
+        }
+        self.sess.unregister_channel(self.channel);
+    }
+}
+
+async fn call_rpc_with_timeout(
+    sess: &SessionHandle,
+    method: &str,
+    params: Value,
+    timeout: Duration,
+) -> Result<sheepcote_proto::rpc::RpcResponse> {
+    match tokio::time::timeout(timeout, sess.call_rpc(method, params)).await {
+        Ok(res) => res.map_err(Into::into),
+        Err(_) => bail!("RPC `{method}` 超时（{}s）", timeout.as_secs()),
+    }
+}
+
+async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
+    if *cancel_rx.borrow() {
+        return;
+    }
+    while cancel_rx.changed().await.is_ok() {
+        if *cancel_rx.borrow() {
+            return;
+        }
+    }
+    // 发送端已关闭视为取消
+}
+
+async fn run_cancellable<T, F>(
+    cancel_rx: &mut watch::Receiver<bool>,
+    fut: F,
+) -> Result<T>
+where
+    F: std::future::Future<Output = Result<T>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => bail!("Cloud 连接已取消"),
+        res = fut => res,
+    }
+}
+
 /// 构造 `Sheepcote` 本地连接时的可选配置（支持 Mode A 托管与 Mode B 嵌入式 detached Worker）。
 #[derive(Debug, Clone)]
 pub struct LocalWorkerOptions {
@@ -453,6 +524,7 @@ impl Sheepcote {
                         &url,
                         bearer_token.as_deref(),
                         tls_fingerprint.as_deref(),
+                        cancel_rx.clone(),
                     )
                     .await
                 {
@@ -463,22 +535,28 @@ impl Sheepcote {
                         ticker.tick().await;
                         loop {
                             tokio::select! {
-                                _ = cancel_rx.changed() => {
-                                    if *cancel_rx.borrow() {
-                                        sess.close();
-                                        return;
-                                    }
+                                _ = wait_cancelled(&mut cancel_rx) => {
+                                    sess.close();
+                                    return;
                                 }
                                 _ = ticker.tick() => {
-                                    let ping_ok = !sess.is_closed()
-                                        && matches!(
-                                            tokio::time::timeout(
-                                                Duration::from_secs(10),
-                                                sess.call_rpc("system.ping", json!({})),
-                                            )
-                                            .await,
-                                            Ok(Ok(_))
-                                        );
+                                    let ping_ok = if sess.is_closed() {
+                                        false
+                                    } else {
+                                        tokio::select! {
+                                            biased;
+                                            _ = wait_cancelled(&mut cancel_rx) => {
+                                                sess.close();
+                                                return;
+                                            }
+                                            res = call_rpc_with_timeout(
+                                                &sess,
+                                                "system.ping",
+                                                json!({}),
+                                                CONTROL_RPC_TIMEOUT,
+                                            ) => res.is_ok(),
+                                        }
+                                    };
                                     if !ping_ok {
                                         if *cancel_rx.borrow() {
                                             sess.close();
@@ -543,13 +621,17 @@ impl Sheepcote {
         url: &str,
         bearer_token: Option<&str>,
         tls_fingerprint: Option<&str>,
+        mut cancel_rx: watch::Receiver<bool>,
     ) -> Result<SessionHandle> {
-        let transport = tokio::time::timeout(
-            Duration::from_secs(10),
-            connect_cloud_websocket(url, bearer_token, tls_fingerprint),
-        )
-        .await
-        .context("连接 Cloud WebSocket 超时")??;
+        let transport = run_cancellable(&mut cancel_rx, async {
+            tokio::time::timeout(
+                CONTROL_RPC_TIMEOUT,
+                connect_cloud_websocket(url, bearer_token, tls_fingerprint),
+            )
+            .await
+            .context("连接 Cloud WebSocket 超时")?
+        })
+        .await?;
         let sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
             transport,
@@ -557,40 +639,49 @@ impl Sheepcote {
             self.cloud_registry.clone(),
             SessionConfig::client_default(),
         );
-        let hello = match tokio::time::timeout(
-            Duration::from_secs(10),
-            self.perform_hello(&sess, "ewe-cloud"),
-        )
-        .await
-        {
-            Ok(Ok(hello)) => hello,
-            Ok(Err(err)) => {
+        let setup_res: Result<HelloResult> = async {
+            let hello = run_cancellable(&mut cancel_rx, self.perform_hello(&sess, "ewe-cloud"))
+                .await
+                .context("Cloud 握手失败或超时")?;
+            sess.set_negotiated_features(hello.features.clone());
+
+            // 重连前按 cloud_cursor 补拉遗漏事件（带超时与取消监听，避免卡死在 CloudConnecting）
+            let saved_cursor = self.cloud_cursor.lock().unwrap().clone();
+            match run_cancellable(
+                &mut cancel_rx,
+                call_rpc_with_timeout(
+                    &sess,
+                    "events.poll",
+                    json!({ "cursor": saved_cursor }),
+                    CONTROL_RPC_TIMEOUT,
+                ),
+            )
+            .await
+            {
+                Ok(resp) => {
+                    if let Some(res) = resp.result {
+                        self.ingest_poll_result(&res, true);
+                    }
+                }
+                Err(err) if *cancel_rx.borrow() => return Err(err),
+                Err(err) => {
+                    log::warn!("[sheepcote] Cloud 重连补拉 events.poll 失败，继续订阅事件流: {err}");
+                }
+            }
+
+            run_cancellable(&mut cancel_rx, self.spawn_event_pump(sess.clone(), true)).await?;
+            Ok(hello)
+        }
+        .await;
+        let hello = match setup_res {
+            Ok(hello) => hello,
+            Err(err) => {
                 sess.close();
                 return Err(err);
             }
-            Err(_) => {
-                sess.close();
-                bail!("Cloud 握手超时");
-            }
         };
-        sess.set_negotiated_features(hello.features.clone());
-
-        // 重连前按 cloud_cursor 补拉遗漏事件
-        let saved_cursor = self.cloud_cursor.lock().unwrap().clone();
-        if let Ok(resp) = sess
-            .call_rpc("events.poll", json!({ "cursor": saved_cursor }))
-            .await
-        {
-            if let Some(res) = resp.result {
-                self.ingest_poll_result(&res, true);
-            }
-        }
-
-        if let Err(err) = self.spawn_event_pump(sess.clone(), true).await {
-            sess.close();
-            return Err(err);
-        }
         if self.shutdown_requested.load(Ordering::Acquire)
+            || *cancel_rx.borrow()
             || self.cloud_url().as_deref() != Some(url)
         {
             sess.close();
@@ -617,9 +708,13 @@ impl Sheepcote {
             ],
             ..HelloParams::default()
         };
-        let resp = sess
-            .call_rpc("system.hello", serde_json::to_value(params)?)
-            .await?;
+        let resp = call_rpc_with_timeout(
+            sess,
+            "system.hello",
+            serde_json::to_value(params)?,
+            CONTROL_RPC_TIMEOUT,
+        )
+        .await?;
         if let Some(err) = resp.error {
             bail!("system.hello 失败: {} ({})", err.message, err.code);
         }
@@ -667,23 +762,28 @@ impl Sheepcote {
         } else {
             self.local_cursor.lock().unwrap().clone()
         };
-        let resp = sess
-            .call_rpc("events.subscribe", json!({ "cursor": cursor }))
-            .await?;
+        let resp = call_rpc_with_timeout(
+            &sess,
+            "events.subscribe",
+            json!({ "cursor": cursor }),
+            CONTROL_RPC_TIMEOUT,
+        )
+        .await?;
         if let Some(err) = resp.error {
             bail!("events.subscribe: {}", err.message);
         }
         let ch = resp
             .result
             .and_then(|v| v["channel"].as_u64())
-            .context("缺少事件通道")?;
-        let mut rx = sess.register_channel(ch as u32, 64);
+            .context("缺少事件通道")? as u32;
+        let mut rx = sess.register_channel(ch, 64);
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
+            let mut guard = ChannelCleanupGuard::new(sess.clone(), ch);
             while let Some(frame) = rx.recv().await {
                 let Some(this) = weak.upgrade() else { break };
                 if frame.kind == FrameKind::Data {
-                    sess.send_credit(ch as u32, frame.payload.len() as u32);
+                    sess.send_credit(ch, frame.payload.len() as u32);
                     if let Ok(env) = serde_json::from_slice::<EventEnvelope>(&frame.payload) {
                         this.record_cursor(is_cloud, &env);
                         // 防重放规则：CloudConnected 时暂停消费本地通道事件
@@ -696,6 +796,7 @@ impl Sheepcote {
                             .send(event_envelope_to_domain_event(env));
                     }
                 } else if frame.kind == FrameKind::Close {
+                    guard.mark_peer_closed();
                     break;
                 }
             }
@@ -767,7 +868,7 @@ impl Sheepcote {
 
     pub async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let (sess, _) = self.active_session_for_request(&params).await?;
-        let resp = sess.call_rpc(method, params).await?;
+        let resp = call_rpc_with_timeout(&sess, method, params, BUSINESS_RPC_TIMEOUT).await?;
         if let Some(err) = resp.error {
             bail!("RPC 错误 {}: {}", err.code, err.message);
         }
@@ -777,7 +878,7 @@ impl Sheepcote {
     /// 在同一底层 `SessionHandle` 上原子执行流式 RPC 并返回会话绑定的 `BridgeStream`。
     pub async fn open_stream_rpc(&self, method: &str, params: Value) -> Result<BridgeStream> {
         let (sess, _) = self.active_session_for_request(&params).await?;
-        let resp = sess.call_rpc(method, params).await?;
+        let resp = call_rpc_with_timeout(&sess, method, params, BUSINESS_RPC_TIMEOUT).await?;
         if let Some(err) = resp.error {
             bail!("流式 RPC `{method}` 失败 {}: {}", err.code, err.message);
         }
@@ -795,9 +896,10 @@ impl Sheepcote {
         let (in_tx, in_rx) = mpsc::unbounded_channel::<BridgeStreamFrame>();
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
 
-        // 下行泵：绑定到本次 `sess`
+        // 下行泵：绑定到本次 `sess`，退出时统一 send_close（若对端未关）并 unregister_channel
         let sess_in = sess.clone();
         tokio::spawn(async move {
+            let mut guard = ChannelCleanupGuard::new(sess_in.clone(), channel);
             while let Some(frame) = framed_rx.recv().await {
                 match frame.kind {
                     FrameKind::Data => {
@@ -815,16 +917,17 @@ impl Sheepcote {
                             .send(BridgeStreamFrame::Stderr(frame.payload.to_vec()))
                             .is_err()
                         {
-                            sess_in.send_close(channel, None);
                             break;
                         }
                     }
                     FrameKind::Close => {
+                        guard.mark_peer_closed();
                         break;
                     }
                     _ => {}
                 }
             }
+            drop(guard);
             let _ = in_tx.send(BridgeStreamFrame::Closed);
         });
 
@@ -887,9 +990,13 @@ impl Sheepcote {
         } else {
             self.local_cursor.lock().unwrap().clone()
         };
-        let resp = sess
-            .call_rpc("events.poll", json!({ "cursor": cursor }))
-            .await?;
+        let resp = call_rpc_with_timeout(
+            &sess,
+            "events.poll",
+            json!({ "cursor": cursor }),
+            CONTROL_RPC_TIMEOUT,
+        )
+        .await?;
         if let Some(err) = resp.error {
             bail!("RPC 错误 {}: {}", err.code, err.message);
         }
@@ -1029,39 +1136,6 @@ impl Bridge for Sheepcote {
             self.send_turn_frame(channel, turn_decision_to_client_frame(decision))
                 .await
         })
-    }
-
-    fn attach_stream(&self, channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let sess_opt = if self.mode() == BridgeMode::CloudConnected {
-            self.cloud_session.lock().unwrap().clone()
-        } else {
-            self.local_session.lock().unwrap().clone()
-        };
-        if let Some(sess) = sess_opt {
-            let mut framed_rx = sess.register_channel(channel, 64);
-            tokio::spawn(async move {
-                while let Some(frame) = framed_rx.recv().await {
-                    match frame.kind {
-                        FrameKind::Data => {
-                            sess.send_credit(channel, frame.payload.len() as u32);
-                            if tx.send((false, frame.payload.to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        FrameKind::Stderr => {
-                            sess.send_credit(channel, frame.payload.len() as u32);
-                            if tx.send((true, frame.payload.to_vec())).is_err() {
-                                break;
-                            }
-                        }
-                        FrameKind::Close => break,
-                        _ => {}
-                    }
-                }
-            });
-        }
-        rx
     }
 
     fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {

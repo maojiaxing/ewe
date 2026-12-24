@@ -300,11 +300,8 @@ impl ProjectTrustStore {
         }
         let records: Vec<&TrustedProjectRecord> = self.trusted.values().collect();
         let data = serde_json::to_vec_pretty(&records)?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, &data)
-            .with_context(|| format!("写入临时信任文件失败: {}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .with_context(|| format!("原子替换信任文件失败: {}", path.display()))?;
+        crate::copy_store::write_atomic(path, &data)
+            .with_context(|| format!("原子写入信任文件失败: {}", path.display()))?;
         Ok(())
     }
 }

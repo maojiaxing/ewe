@@ -46,29 +46,21 @@ pub fn fingerprint_dir(dir: &Path) -> Result<String> {
     files.sort();
 
     // 逐文件流式更新 FNV-1a，避免把整目录文件拼进单个 Vec<u8> 造成峰值内存飙升。
-    const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
-    const FNV_PRIME: u64 = 0x100000001b3;
-    let mut hash = FNV_OFFSET_BASIS;
-    let mut feed = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(FNV_PRIME);
-        }
-    };
+    let mut hasher = ewe_core::copy_store::Fnv1a64::new();
 
     for rel in files {
         let rel_str = rel.to_string_lossy().replace('\\', "/");
-        feed(rel_str.as_bytes());
-        feed(&[0]);
+        hasher.update(rel_str.as_bytes());
+        hasher.update(&[0]);
         let path = dir.join(&rel);
         let bytes = fs::read(&path)
             .with_context(|| format!("读取文件失败: {}", path.display()))?;
-        feed(&(bytes.len() as u64).to_le_bytes());
-        feed(&bytes);
-        feed(&[0xff]);
+        hasher.update(&(bytes.len() as u64).to_le_bytes());
+        hasher.update(&bytes);
+        hasher.update(&[0xff]);
     }
 
-    Ok(format!("{hash:016x}"))
+    Ok(format!("{:016x}", hasher.finish()))
 }
 
 fn collect_files(root: &Path, current: &Path, out: &mut Vec<PathBuf>) -> Result<()> {

@@ -10,10 +10,12 @@ use ewe_core::orchestrator::OrchestratorHandleFile;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
+/// 单条 NDJSON 帧 / 单 HTTP chunk / 单次响应的最大允许字节数（16 MiB）。
+const MAX_NDJSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
 pub fn run(args: &[String]) -> i32 {
     let handle_path = args
@@ -217,73 +219,22 @@ async fn call_endpoint(
     }
 
     if is_chunked {
-        loop {
-            let mut size_line = String::new();
-            if reader.read_line(&mut size_line).await? == 0 {
-                break;
-            }
-            let size_hex = size_line.split(';').next().unwrap_or("").trim();
-            if size_hex.is_empty() {
-                continue;
-            }
-            let chunk_len = usize::from_str_radix(size_hex, 16)
-                .with_context(|| format!("无效 chunk 长度: {size_hex}"))?;
-            if chunk_len == 0 {
-                break;
-            }
-            let mut chunk = vec![0u8; chunk_len];
-            reader.read_exact(&mut chunk).await?;
-            // 消耗 chunk 尾部的 CRLF
-            let mut crlf = [0u8; 2];
-            let _ = reader.read_exact(&mut crlf).await;
-
-            for raw_line in String::from_utf8_lossy(&chunk).lines() {
-                let trimmed = raw_line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
-                let Ok(frame) = serde_json::from_str::<Value>(trimmed) else {
-                    continue;
-                };
-                match frame.get("type").and_then(Value::as_str) {
-                    Some("progress") => {
-                        if let Some(ptok) = progress_token {
-                            let notif = json!({
-                                "jsonrpc": "2.0",
-                                "method": "notifications/progress",
-                                "params": {
-                                    "progressToken": ptok,
-                                    "progress": frame.get("progress").cloned().unwrap_or(json!(1)),
-                                    "message": frame.get("message").cloned().unwrap_or(json!("running")),
-                                }
-                            });
-                            let _ = write_stdout_json(stdout, &notif);
-                        }
-                    }
-                    Some("result") => {
-                        if frame.get("ok").and_then(Value::as_bool) == Some(true) {
-                            return Ok(frame.get("data").cloned().unwrap_or(Value::Null));
-                        }
-                        let msg = frame
-                            .get("error")
-                            .and_then(|e| e.get("message"))
-                            .and_then(Value::as_str)
-                            .unwrap_or("orchestrator error");
-                        bail!("{msg}");
-                    }
-                    _ => {}
-                }
-            }
-        }
-        bail!("Orchestrator Endpoint 流结束但未返回结果");
+        return read_chunked_ndjson_result(&mut reader, progress_token, stdout).await;
     }
 
     let mut raw = Vec::new();
     if let Some(len) = content_length {
+        if len > MAX_NDJSON_FRAME_BYTES {
+            bail!("Orchestrator Endpoint 响应超过上限 ({MAX_NDJSON_FRAME_BYTES} bytes)");
+        }
         raw.resize(len, 0);
         reader.read_exact(&mut raw).await?;
     } else {
-        reader.read_to_end(&mut raw).await?;
+        let mut limited = reader.take((MAX_NDJSON_FRAME_BYTES as u64) + 1);
+        limited.read_to_end(&mut raw).await?;
+        if raw.len() > MAX_NDJSON_FRAME_BYTES {
+            bail!("Orchestrator Endpoint 响应超过上限 ({MAX_NDJSON_FRAME_BYTES} bytes)");
+        }
     }
     let frame: Value = serde_json::from_slice(&raw)?;
     if frame.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -297,6 +248,146 @@ async fn call_endpoint(
                 .unwrap_or("orchestrator error")
         ))
     }
+}
+
+async fn read_chunked_ndjson_result<R, W>(
+    reader: &mut R,
+    progress_token: Option<&Value>,
+    stdout: &mut W,
+) -> Result<Value>
+where
+    R: AsyncBufRead + Unpin,
+    W: Write,
+{
+    read_chunked_ndjson_result_with_limit(reader, progress_token, stdout, MAX_NDJSON_FRAME_BYTES)
+        .await
+}
+
+/// 跨 HTTP chunk 的字节级行缓冲解析器（按 `\n` 切帧），保留多字节 UTF-8 完整性并限制单帧最大长度。
+async fn read_chunked_ndjson_result_with_limit<R, W>(
+    reader: &mut R,
+    progress_token: Option<&Value>,
+    stdout: &mut W,
+    max_frame_bytes: usize,
+) -> Result<Value>
+where
+    R: AsyncBufRead + Unpin,
+    W: Write,
+{
+    let mut line_buf: Vec<u8> = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if reader.read_line(&mut size_line).await? == 0 {
+            break;
+        }
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        if size_hex.is_empty() {
+            continue;
+        }
+        let chunk_len = usize::from_str_radix(size_hex, 16)
+            .with_context(|| format!("无效 chunk 长度: {size_hex}"))?;
+        if chunk_len == 0 {
+            break;
+        }
+        if chunk_len > max_frame_bytes {
+            bail!("Orchestrator chunk 长度超出上限 ({max_frame_bytes} bytes)");
+        }
+        let mut chunk = vec![0u8; chunk_len];
+        reader.read_exact(&mut chunk).await?;
+        // 消耗 chunk 尾部的 CRLF（兼容 LF）
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf).await;
+
+        let mut slice = chunk.as_slice();
+        while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+            let head = &slice[..nl_pos];
+            if line_buf.len().saturating_add(head.len()) > max_frame_bytes {
+                bail!("Orchestrator NDJSON 单帧长度超过上限 ({max_frame_bytes} bytes)");
+            }
+            line_buf.extend_from_slice(head);
+            slice = &slice[nl_pos + 1..];
+            if let Some(result) = process_ndjson_frame(&line_buf, progress_token, stdout)? {
+                return Ok(result);
+            }
+            line_buf.clear();
+        }
+        if !slice.is_empty() {
+            if line_buf.len().saturating_add(slice.len()) > max_frame_bytes {
+                bail!("Orchestrator NDJSON 单帧长度超过上限 ({max_frame_bytes} bytes)");
+            }
+            line_buf.extend_from_slice(slice);
+        }
+    }
+
+    if !line_buf.is_empty()
+        && let Some(result) = process_ndjson_frame(&line_buf, progress_token, stdout)?
+    {
+        return Ok(result);
+    }
+
+    bail!("Orchestrator Endpoint 流结束但未返回结果");
+}
+
+fn process_ndjson_frame<W: Write>(
+    raw: &[u8],
+    progress_token: Option<&Value>,
+    stdout: &mut W,
+) -> Result<Option<Value>> {
+    let trimmed = trim_ascii_bytes(raw);
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(trimmed).context("Orchestrator NDJSON 帧包含非法 UTF-8")?;
+    let frame: Value =
+        serde_json::from_str(text).context("解析 Orchestrator NDJSON 帧 JSON 失败")?;
+    match frame.get("type").and_then(Value::as_str) {
+        Some("progress") => {
+            if let Some(ptok) = progress_token {
+                let notif = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": {
+                        "progressToken": ptok,
+                        "progress": frame.get("progress").cloned().unwrap_or(json!(1)),
+                        "message": frame.get("message").cloned().unwrap_or(json!("running")),
+                    }
+                });
+                let _ = write_json_line(stdout, &notif);
+            }
+            Ok(None)
+        }
+        Some("result") => {
+            if frame.get("ok").and_then(Value::as_bool) == Some(true) {
+                Ok(Some(frame.get("data").cloned().unwrap_or(Value::Null)))
+            } else {
+                let msg = frame
+                    .get("error")
+                    .and_then(|e| e.get("message"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("orchestrator error");
+                bail!("{msg}");
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+fn trim_ascii_bytes(mut bytes: &[u8]) -> &[u8] {
+    while let Some((first, rest)) = bytes.split_first() {
+        if first.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((last, rest)) = bytes.split_last() {
+        if last.is_ascii_whitespace() {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
 }
 
 fn parse_loopback_endpoint(url: &str) -> Result<String> {
@@ -318,10 +409,168 @@ fn rpc_err(id: Value, code: i64, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-fn write_stdout_json(stdout: &mut std::io::Stdout, val: &Value) -> Result<()> {
+fn write_json_line<W: Write>(out: &mut W, val: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(val)?;
     line.push(b'\n');
-    stdout.write_all(&line)?;
-    stdout.flush()?;
+    out.write_all(&line)?;
+    out.flush()?;
     Ok(())
+}
+
+fn write_stdout_json(stdout: &mut std::io::Stdout, val: &Value) -> Result<()> {
+    write_json_line(stdout, val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_chunks(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            out.extend_from_slice(c);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn chunked_ndjson_reassembles_cross_chunk_utf8_and_progress_frames() {
+        let progress_line =
+            r#"{"type":"progress","progress":1,"message":"正在验收中"}"#.as_bytes();
+        let mut stream_bytes = Vec::new();
+        stream_bytes.extend_from_slice(progress_line);
+        stream_bytes.push(b'\n');
+        let result_line =
+            r#"{"type":"result","ok":true,"data":{"summary":"中文编排响应完整保留"}}"#.as_bytes();
+        stream_bytes.extend_from_slice(result_line);
+        stream_bytes.push(b'\n');
+
+        // 故意在中文 3 字节 UTF-8 字符中间切分多个 chunk
+        let zh_pos = stream_bytes
+            .windows("中".len())
+            .position(|w| w == "中".as_bytes())
+            .expect("contains 中文");
+        let second_zh = stream_bytes[zh_pos + 3..]
+            .windows("中".len())
+            .position(|w| w == "中".as_bytes())
+            .map(|p| zh_pos + 3 + p)
+            .expect("contains second 中文");
+        let chunk1 = &stream_bytes[..zh_pos + 1]; // 切断第一个“中”的第 1 字节
+        let chunk2 = &stream_bytes[zh_pos + 1..second_zh + 2]; // 切断第二个“中”的第 2 字节
+        let chunk3 = &stream_bytes[second_zh + 2..];
+        let body = encode_chunks(&[chunk1, chunk2, chunk3]);
+
+        let mut reader = BufReader::new(std::io::Cursor::new(body));
+        let mut out = Vec::new();
+        let ptok = json!("tok-1");
+        let data = read_chunked_ndjson_result(&mut reader, Some(&ptok), &mut out)
+            .await
+            .unwrap();
+        assert_eq!(data["summary"], "中文编排响应完整保留");
+
+        let progress_out = String::from_utf8(out).unwrap();
+        let notif: Value = serde_json::from_str(progress_out.trim()).unwrap();
+        assert_eq!(notif["method"], "notifications/progress");
+        assert_eq!(notif["params"]["progressToken"], "tok-1");
+        assert_eq!(notif["params"]["message"], "正在验收中");
+    }
+
+    #[tokio::test]
+    async fn chunked_ndjson_rejects_oversized_frame_and_handles_missing_trailing_newline() {
+        // 1a. 单个 chunk 未超限，但跨 chunk 累积单帧超过上限必须报错
+        let big = format!(
+            "{{\"type\":\"result\",\"ok\":true,\"data\":\"{}\"}}\n",
+            "x".repeat(80)
+        );
+        let chunks: Vec<&[u8]> = big.as_bytes().chunks(32).collect();
+        let body_big = encode_chunks(&chunks);
+        let mut reader = BufReader::new(std::io::Cursor::new(body_big));
+        let mut out = Vec::new();
+        let err = read_chunked_ndjson_result_with_limit(&mut reader, None, &mut out, 64)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("单帧长度超过上限"), "err={err}");
+
+        // 1b. 单个 chunk 自身超过上限必须立即拒绝，避免先分配超大缓冲
+        let body_huge_chunk = encode_chunks(&[big.as_bytes()]);
+        let mut reader_chunk = BufReader::new(std::io::Cursor::new(body_huge_chunk));
+        let mut out_chunk = Vec::new();
+        let err_chunk =
+            read_chunked_ndjson_result_with_limit(&mut reader_chunk, None, &mut out_chunk, 64)
+                .await
+                .unwrap_err();
+        assert!(
+            err_chunk.to_string().contains("chunk 长度超出上限"),
+            "err_chunk={err_chunk}"
+        );
+
+        // 2. 末尾帧无尾随 \n 时在 0-chunk 结束时同样可正确解析
+        let no_nl = br#"{"type":"result","ok":true,"data":{"ok":1}}"#;
+        let body_no_nl = encode_chunks(&[&no_nl[..15], &no_nl[15..]]);
+        let mut reader2 = BufReader::new(std::io::Cursor::new(body_no_nl));
+        let mut out2 = Vec::new();
+        let data = read_chunked_ndjson_result(&mut reader2, None, &mut out2)
+            .await
+            .unwrap();
+        assert_eq!(data["ok"], 1);
+    }
+
+    #[tokio::test]
+    async fn loopback_validation_chunk_extensions_and_error_frames() {
+        // 1. 仅放行 http://127.0.0.1:<port> 与 http://[::1]:<port>
+        assert_eq!(
+            parse_loopback_endpoint("http://127.0.0.1:4321/rpc").unwrap(),
+            "127.0.0.1:4321"
+        );
+        assert_eq!(
+            parse_loopback_endpoint("http://[::1]:4321/rpc").unwrap(),
+            "[::1]:4321"
+        );
+        assert!(parse_loopback_endpoint("https://127.0.0.1:4321/rpc").is_err());
+        assert!(parse_loopback_endpoint("http://192.168.1.10:4321/rpc").is_err());
+        assert!(parse_loopback_endpoint("http://localhost:4321/rpc").is_err());
+
+        // 2. 兼容 RFC 9112 chunk extension（;ext=val），并正确传播 ok=false 的业务错误
+        let err_frame = br#"{"type":"result","ok":false,"error":{"message":"permission denied"}}"#;
+        let mut ext_body = Vec::new();
+        ext_body.extend_from_slice(format!("{:x};ext=keep\r\n", err_frame.len()).as_bytes());
+        ext_body.extend_from_slice(err_frame);
+        ext_body.extend_from_slice(b"\r\n0;last=1\r\n\r\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(ext_body));
+        let mut out = Vec::new();
+        let err = read_chunked_ndjson_result(&mut reader, None, &mut out)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("permission denied"), "err={err}");
+
+        // 3. 非法十六进制 chunk 长度必须报错
+        let mut bad_hex = BufReader::new(std::io::Cursor::new(b"zz\r\nhello\r\n0\r\n\r\n".to_vec()));
+        let mut out2 = Vec::new();
+        assert!(
+            read_chunked_ndjson_result(&mut bad_hex, None, &mut out2)
+                .await
+                .is_err()
+        );
+
+        // 4. 非法 UTF-8 帧必须报错
+        let bad_utf8 = encode_chunks(&[&[0xff, 0xfe, b'\n']]);
+        let mut bad_utf8_reader = BufReader::new(std::io::Cursor::new(bad_utf8));
+        let mut out3 = Vec::new();
+        let utf8_err = read_chunked_ndjson_result(&mut bad_utf8_reader, None, &mut out3)
+            .await
+            .unwrap_err();
+        assert!(utf8_err.to_string().contains("UTF-8"), "err={utf8_err}");
+
+        // 5. 流提前结束且无 result 帧必须报错
+        let progress_only = encode_chunks(&[br#"{"type":"progress","progress":1,"message":"hi"}"#]);
+        let mut eof_reader = BufReader::new(std::io::Cursor::new(progress_only));
+        let mut out4 = Vec::new();
+        let eof_err = read_chunked_ndjson_result(&mut eof_reader, None, &mut out4)
+            .await
+            .unwrap_err();
+        assert!(eof_err.to_string().contains("未返回结果"), "err={eof_err}");
+    }
 }

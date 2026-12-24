@@ -7,8 +7,8 @@
 
 use super::{
     AgentEffortOption, AgentManager, AgentModelOption, BackendSessionRoute, ChatMessage,
-    Conversation, IdleParentResumePlan, MessageRole, PendingPermission, StepLink, SubagentCarrier,
-    SystemNoticeLevel, ToolStep, module, turn_state_to_step_status, write_conversations_snapshot,
+    ConversationDiskSnapshot, IdleParentResumePlan, MessageRole, PendingPermission, StepLink,
+    SubagentCarrier, SystemNoticeLevel, ToolStep, module, turn_state_to_step_status,
 };
 use crate::{
     bridge::{
@@ -20,9 +20,12 @@ use crate::{
 };
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::sync::mpsc;
+
+/// 流式 `text_delta` / `thought_delta` 合并推送时间窗（50–100ms 区间，兼顾跟手度与低 CPU 占用）。
+const STREAM_PUBLISH_INTERVAL: Duration = Duration::from_millis(75);
 
 pub type ActiveStreamMap = Arc<Mutex<HashMap<String, mpsc::UnboundedSender<BridgeStreamOutgoing>>>>;
 
@@ -1152,55 +1155,6 @@ fn project_stream_envelope(
     outcome
 }
 
-/// 启动 Thread 后台流消费任务（兼容旧 7 参数签名）。
-pub fn spawn_turn_stream_consumer(
-    conversation_id: String,
-    turn_id: String,
-    stream: BridgeStream,
-    manager: Arc<Mutex<AgentManager>>,
-    snapshots: Arc<Mutex<LiveSnapshotStore>>,
-    active_streams: ActiveStreamMap,
-    on_changed: Arc<dyn Fn() + Send + Sync>,
-) {
-    spawn_turn_stream_consumer_with_session_streams(
-        conversation_id,
-        turn_id,
-        stream,
-        None,
-        manager,
-        snapshots,
-        active_streams,
-        None,
-        None,
-        on_changed,
-    );
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn spawn_turn_stream_consumer_with_bridge(
-    conversation_id: String,
-    turn_id: String,
-    stream: BridgeStream,
-    bridge: Option<Arc<dyn Bridge>>,
-    manager: Arc<Mutex<AgentManager>>,
-    snapshots: Arc<Mutex<LiveSnapshotStore>>,
-    active_streams: ActiveStreamMap,
-    on_changed: Arc<dyn Fn() + Send + Sync>,
-) {
-    spawn_turn_stream_consumer_with_session_streams(
-        conversation_id,
-        turn_id,
-        stream,
-        bridge,
-        manager,
-        snapshots,
-        active_streams,
-        None,
-        None,
-        on_changed,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_turn_stream_consumer_with_session_streams(
     conversation_id: String,
@@ -1235,11 +1189,43 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
 
     tokio::spawn(async move {
         let mut last_checkpoint: Option<std::time::Instant> = None;
-        let mut last_publish: Option<std::time::Instant> = None;
-        let mut pending_save: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_publish: Option<tokio::time::Instant> = None;
+        let mut dirty_publish = false;
+        let mut flush_timer = Box::pin(tokio::time::sleep(STREAM_PUBLISH_INTERVAL));
+        let mut pending_save: Option<tokio::sync::oneshot::Receiver<()>> = None;
         let mut proj_state = StreamProjectState::new();
         let mut session_attach_requested = false;
-        while let Some(frame) = rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = &mut flush_timer, if dirty_publish => {
+                    let flushed = {
+                        let guard = manager.lock().unwrap();
+                        if !active_streams
+                            .lock()
+                            .unwrap()
+                            .get(&conversation_id)
+                            .is_some_and(|current| current.same_channel(&tx))
+                        {
+                            return;
+                        }
+                        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                        true
+                    };
+                    dirty_publish = false;
+                    last_publish = Some(tokio::time::Instant::now());
+                    if flushed {
+                        on_changed();
+                    }
+                    continue;
+                }
+                maybe_frame = rx.recv() => {
+                    match maybe_frame {
+                        Some(f) => f,
+                        None => break,
+                    }
+                }
+            };
             match frame {
                 BridgeStreamFrame::Data(bytes) => {
                     let Ok(env) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1249,7 +1235,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                     let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
                         continue;
                     };
-                    let mut disk_snapshot: Option<(PathBuf, Vec<Conversation>)> = None;
+                    let mut disk_snapshot: Option<ConversationDiskSnapshot> = None;
                     let saw_terminal;
                     let mut should_notify_now;
                     let saw_subagent_activity;
@@ -1308,28 +1294,34 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                                 ev_type,
                                 "text_delta" | "thought_delta" | "thinking_delta"
                             );
-                            let burst_pending = is_delta
+                            let now = tokio::time::Instant::now();
+                            let within_window = is_delta
                                 && !saw_terminal
-                                && !rx.is_empty()
-                                && last_publish.is_some_and(|t| t.elapsed().as_millis() < 50);
-                            if !burst_pending {
+                                && !should_notify_now
+                                && last_publish
+                                    .is_some_and(|t| now.saturating_duration_since(t) < STREAM_PUBLISH_INTERVAL);
+                            if within_window {
+                                if !dirty_publish {
+                                    let elapsed = now.saturating_duration_since(last_publish.unwrap());
+                                    let remaining = STREAM_PUBLISH_INTERVAL.saturating_sub(elapsed);
+                                    flush_timer.as_mut().reset(now + remaining);
+                                    dirty_publish = true;
+                                }
+                            } else {
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                last_publish = Some(std::time::Instant::now());
+                                dirty_publish = false;
+                                last_publish = Some(now);
                                 should_notify_now = true;
                             }
                         }
                     }
-                    if let Some((path, items)) = disk_snapshot {
-                        if let Some(prev) = pending_save.take() {
-                            let _ = prev.await;
-                        }
-                        let handle = tokio::task::spawn_blocking(move || {
-                            write_conversations_snapshot(&path, &items);
-                        });
+                    if let Some(snapshot) = disk_snapshot {
+                        let done_rx = snapshot.persist_async();
                         if ev_type.starts_with("permission_") {
-                            let _ = handle.await;
+                            let _ = done_rx.await;
+                            pending_save = None;
                         } else {
-                            pending_save = Some(handle);
+                            pending_save = Some(done_rx);
                         }
                     }
                     if saw_subagent_activity
@@ -1890,10 +1882,34 @@ pub fn spawn_session_stream_consumer(
 
     tokio::spawn(async move {
         let mut last_checkpoint: Option<std::time::Instant> = None;
-        let mut last_publish: Option<std::time::Instant> = None;
-        let mut pending_save: Option<tokio::task::JoinHandle<()>> = None;
+        let mut last_publish: Option<tokio::time::Instant> = None;
+        let mut dirty_publish = false;
+        let mut flush_timer = Box::pin(tokio::time::sleep(STREAM_PUBLISH_INTERVAL));
+        let mut pending_save: Option<tokio::sync::oneshot::Receiver<()>> = None;
         let mut proj_state = StreamProjectState::new();
-        while let Some(frame) = rx.recv().await {
+        loop {
+            let frame = tokio::select! {
+                biased;
+                _ = &mut flush_timer, if dirty_publish => {
+                    {
+                        let guard = manager.lock().unwrap();
+                        if !session_streams.is_current(&conversation_id, &tx) {
+                            return;
+                        }
+                        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                    }
+                    dirty_publish = false;
+                    last_publish = Some(tokio::time::Instant::now());
+                    on_changed();
+                    continue;
+                }
+                maybe_frame = rx.recv() => {
+                    match maybe_frame {
+                        Some(f) => f,
+                        None => break,
+                    }
+                }
+            };
             match frame {
                 BridgeStreamFrame::Data(bytes) => {
                     let Ok(env) = serde_json::from_slice::<Value>(&bytes) else {
@@ -1903,7 +1919,7 @@ pub fn spawn_session_stream_consumer(
                     let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
                         continue;
                     };
-                    let mut disk_snapshot: Option<(PathBuf, Vec<Conversation>)> = None;
+                    let mut disk_snapshot: Option<ConversationDiskSnapshot> = None;
                     let mut should_notify_now;
                     {
                         let mut guard = manager.lock().unwrap();
@@ -1950,27 +1966,33 @@ pub fn spawn_session_stream_consumer(
                                 ev_type,
                                 "text_delta" | "thought_delta" | "thinking_delta"
                             );
-                            let burst_pending = is_delta
-                                && !rx.is_empty()
-                                && last_publish.is_some_and(|t| t.elapsed().as_millis() < 50);
-                            if !burst_pending {
+                            let now = tokio::time::Instant::now();
+                            let within_window = is_delta
+                                && !should_notify_now
+                                && last_publish
+                                    .is_some_and(|t| now.saturating_duration_since(t) < STREAM_PUBLISH_INTERVAL);
+                            if within_window {
+                                if !dirty_publish {
+                                    let elapsed = now.saturating_duration_since(last_publish.unwrap());
+                                    let remaining = STREAM_PUBLISH_INTERVAL.saturating_sub(elapsed);
+                                    flush_timer.as_mut().reset(now + remaining);
+                                    dirty_publish = true;
+                                }
+                            } else {
                                 guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                last_publish = Some(std::time::Instant::now());
+                                dirty_publish = false;
+                                last_publish = Some(now);
                                 should_notify_now = true;
                             }
                         }
                     }
-                    if let Some((path, items)) = disk_snapshot {
-                        if let Some(prev) = pending_save.take() {
-                            let _ = prev.await;
-                        }
-                        let handle = tokio::task::spawn_blocking(move || {
-                            write_conversations_snapshot(&path, &items);
-                        });
+                    if let Some(snapshot) = disk_snapshot {
+                        let done_rx = snapshot.persist_async();
                         if ev_type.starts_with("permission_") {
-                            let _ = handle.await;
+                            let _ = done_rx.await;
+                            pending_save = None;
                         } else {
-                            pending_save = Some(handle);
+                            pending_save = Some(done_rx);
                         }
                     }
                     if should_notify_now {
@@ -2164,9 +2186,21 @@ pub async fn execute_idle_parent_auto_resume(
         }
     }
 
-    // 唤醒前先签发新的 Orchestrator Turn Token（若支持编排）
+    // 唤醒前先基于持久保留的编排策略重新签发一次性 Orchestrator Turn Token
+    let mut issued_resume_token = false;
     if let Some(ref orch) = orchestrator {
-        let _ = orch.refresh_turn_token_for_resume(&plan.parent_conversation_id, "auto-resume");
+        match orch.refresh_turn_token_for_resume(&plan.parent_conversation_id, "auto-resume") {
+            Ok(Some(_)) => {
+                issued_resume_token = true;
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(
+                    "[agent-auto-resume] conv={} 唤醒前签发编排令牌失败: {err}",
+                    plan.parent_conversation_id
+                );
+            }
+        }
     }
 
     let mut start_params = json!({
@@ -2189,6 +2223,9 @@ pub async fn execute_idle_parent_auto_resume(
             .and_then(Value::as_str)
             .map(str::to_string),
         Err(err) => {
+            if issued_resume_token && let Some(ref orch) = orchestrator {
+                orch.revoke_turn_token(&plan.parent_conversation_id, Some("auto-resume"));
+            }
             log::warn!(
                 "[agent-auto-resume] conv={} turn_start 失败: {err}",
                 plan.parent_conversation_id
@@ -2210,11 +2247,26 @@ pub async fn execute_idle_parent_auto_resume(
     };
 
     let Some(new_turn_id) = new_turn_id else {
+        if issued_resume_token && let Some(ref orch) = orchestrator {
+            orch.revoke_turn_token(&plan.parent_conversation_id, Some("auto-resume"));
+        }
         return;
     };
 
     if let Some(ref orch) = orchestrator {
-        let _ = orch.refresh_turn_token_for_resume(&plan.parent_conversation_id, &new_turn_id);
+        let sync_res = if issued_resume_token {
+            orch.update_token_turn_id(&plan.parent_conversation_id, &new_turn_id)
+        } else {
+            orch.refresh_turn_token_for_resume(&plan.parent_conversation_id, &new_turn_id)
+                .map(|_| ())
+        };
+        if let Err(err) = sync_res {
+            log::warn!(
+                "[agent-auto-resume] conv={} turn={} 同步编排令牌失败: {err}",
+                plan.parent_conversation_id,
+                new_turn_id
+            );
+        }
     }
 
     match bridge
@@ -2247,101 +2299,6 @@ pub async fn execute_idle_parent_auto_resume(
                 plan.parent_conversation_id,
                 new_turn_id
             );
-        }
-    }
-}
-
-pub async fn lazy_attach_conversation(
-    conversation_id: String,
-    bridge: Arc<dyn Bridge>,
-    manager: Arc<Mutex<AgentManager>>,
-    snapshots: Arc<Mutex<LiveSnapshotStore>>,
-    active_streams: ActiveStreamMap,
-    on_changed: Arc<dyn Fn() + Send + Sync>,
-) -> bool {
-    let attach_target = {
-        let guard = manager.lock().unwrap();
-        let Some(conv) = guard.get(&conversation_id) else {
-            return false;
-        };
-        if conv.active_channel.is_some() {
-            return false;
-        }
-        let (Some(sid), Some(tid)) = (conv.backend_session_id, conv.active_turn_id) else {
-            return false;
-        };
-        (sid, tid, conv.projected_seq)
-    };
-    let (session_id, turn_id, after_seq) = attach_target;
-    match bridge
-        .open_stream(
-            "agent.turn_attach",
-            json!({
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "after_seq": after_seq,
-            }),
-        )
-        .await
-    {
-        Ok(stream) => {
-            spawn_turn_stream_consumer_with_bridge(
-                conversation_id,
-                turn_id,
-                stream,
-                Some(bridge),
-                manager,
-                snapshots,
-                active_streams,
-                on_changed,
-            );
-            true
-        }
-        Err(err) => {
-            log::warn!("[agent-lazy-attach] conv={conversation_id} turn={turn_id} 失败: {err}");
-            false
-        }
-    }
-}
-
-#[derive(Clone)]
-pub struct TerminalCatchupQueue {
-    tx: mpsc::UnboundedSender<String>,
-    queued: Arc<Mutex<HashSet<String>>>,
-}
-
-impl TerminalCatchupQueue {
-    pub fn spawn(
-        bridge: Arc<dyn Bridge>,
-        manager: Arc<Mutex<AgentManager>>,
-        snapshots: Arc<Mutex<LiveSnapshotStore>>,
-        active_streams: ActiveStreamMap,
-        on_changed: Arc<dyn Fn() + Send + Sync>,
-    ) -> Self {
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
-        let queued = Arc::new(Mutex::new(HashSet::new()));
-        let queued_worker = Arc::clone(&queued);
-        tokio::spawn(async move {
-            while let Some(conv_id) = rx.recv().await {
-                let _ = lazy_attach_conversation(
-                    conv_id.clone(),
-                    Arc::clone(&bridge),
-                    Arc::clone(&manager),
-                    Arc::clone(&snapshots),
-                    Arc::clone(&active_streams),
-                    Arc::clone(&on_changed),
-                )
-                .await;
-                queued_worker.lock().unwrap().remove(&conv_id);
-            }
-        });
-        Self { tx, queued }
-    }
-
-    pub fn enqueue(&self, conversation_id: String) {
-        let mut set = self.queued.lock().unwrap();
-        if set.insert(conversation_id.clone()) {
-            let _ = self.tx.send(conversation_id);
         }
     }
 }
@@ -2483,5 +2440,512 @@ pub fn handle_hosted_domain_event(
             true
         }
         None => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bot::BotStore;
+    use crate::orchestrator::TurnTokenSpec;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn stream_deduper_dedups_mirrored_deltas_in_either_order_and_preserves_distinct_chunks() {
+        let mut dedup = StreamDeduper::default();
+        let key = MirroredDeltaKey {
+            scope_sid: Some("sub-1".into()),
+            scope_tc: Some("tc-1".into()),
+            ev_type: "text_delta".into(),
+            text: "hello".into(),
+        };
+
+        // Turn 流先到达 -> 放行；Session 流随后镜像到达 -> 去重跳过
+        assert!(!dedup.should_skip(false, key.clone()));
+        assert!(dedup.should_skip(true, key.clone()));
+
+        // 同一个 text 在两条流上第二次合法出现 -> 先到放行、后到跳过
+        assert!(!dedup.should_skip(true, key.clone()));
+        assert!(dedup.should_skip(false, key.clone()));
+
+        // clear_session_pending 清空未配对记录
+        assert!(!dedup.should_skip(false, key.clone()));
+        dedup.clear_session_pending();
+        assert!(!dedup.should_skip(true, key));
+    }
+
+    #[test]
+    fn session_stream_map_tracks_replacement_close_and_reopen() {
+        let map = SessionStreamMap::new();
+        let (tx1, mut rx1) = mpsc::unbounded_channel();
+        let (tx2, mut rx2) = mpsc::unbounded_channel();
+
+        assert!(map.insert_sender("conv-1".into(), tx1.clone()).is_none());
+        assert!(map.is_attached("conv-1"));
+        assert!(map.is_current("conv-1", &tx1));
+
+        // 替换为新流后，旧流的 remove_if_same 不得误删新流
+        let prev = map.insert_sender("conv-1".into(), tx2.clone());
+        assert!(prev.is_some());
+        assert!(!map.remove_if_same("conv-1", &tx1));
+        assert!(map.is_current("conv-1", &tx2));
+
+        // close 会向当前活跃流发送 Close 并标记 closed，reopen 清除 closed 标记
+        map.close("conv-1");
+        assert!(map.is_closed("conv-1"));
+        assert!(!map.is_attached("conv-1"));
+        assert!(matches!(rx2.try_recv(), Ok(BridgeStreamOutgoing::Close)));
+        assert!(rx1.try_recv().is_err());
+
+        map.reopen("conv-1");
+        assert!(!map.is_closed("conv-1"));
+    }
+
+    #[test]
+    fn helpers_map_subagent_states_normalize_tools_and_exclude_orchestrator_mcp_from_embedded() {
+        assert_eq!(
+            map_subagent_state(Some("running"), None, None),
+            Some(AgentTurnState::Running)
+        );
+        assert_eq!(
+            map_subagent_state(Some("completed"), Some("cancelled"), None),
+            Some(AgentTurnState::Cancelled)
+        );
+        assert_eq!(
+            map_subagent_state(Some("completed"), None, Some("boom")),
+            Some(AgentTurnState::Failed)
+        );
+        assert_eq!(
+            map_subagent_state(Some("waiting_permission"), None, None),
+            Some(AgentTurnState::WaitingPermission)
+        );
+
+        assert_eq!(normalize_tool_kind(Some("bash")), "command");
+        assert_eq!(normalize_tool_kind(Some("read_file")), "read");
+        assert_eq!(normalize_tool_kind(Some("patch")), "edit");
+        assert_eq!(normalize_tool_kind(Some("task")), "subagent");
+        assert_eq!(normalize_tool_status("completed"), "done");
+        assert_eq!(normalize_tool_status("waiting_permission"), "blocked");
+        assert_eq!(normalize_tool_status("aborted"), "cancelled");
+
+        // 内生 ACP 子代理工具应识别为 embedded subagent
+        assert!(is_embedded_subagent_tool_call("subagent", "Task: inspect", None));
+        assert!(is_embedded_subagent_tool_call(
+            "other",
+            "custom",
+            Some(r#"{"subagent_type":"explorer"}"#)
+        ));
+        // ewe-orchestrator MCP 工具绝不能误判为内生 ACP subagent
+        assert!(!is_embedded_subagent_tool_call(
+            "subagent",
+            "ewe-orchestrator/subagent_run",
+            None
+        ));
+        assert!(!is_embedded_subagent_tool_call("other", "thread_spawn", None));
+    }
+
+    #[tokio::test]
+    async fn turn_stream_projects_tools_embedded_subagent_permissions_and_revokes_token_on_complete()
+    {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-streams-turn-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let (turn_id, _) = {
+            let mut g = manager.lock().unwrap();
+            let pair = g.record_user_turn("conv-1", None, None, "run check".into());
+            g.set_backend_binding("conv-1", "bs-root".into(), None, None, None);
+            pair
+        };
+
+        let orch = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            bots,
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            None,
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let handle_path = orch
+            .issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: "conv-1".into(),
+                turn_id: turn_id.clone(),
+                caller_depth: 0,
+                caller_bot_tag: None,
+                caller_read_only: false,
+                allow_thread_tools: true,
+                allow_subagent_tools: true,
+                require_allowlisted_bot_tag_for_thread_spawn: false,
+                child_max_access: "workspace".into(),
+                allowed_bots: vec![],
+                default_profile_id: None,
+                default_cwd: None,
+                default_machine_id: None,
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            })
+            .unwrap();
+        assert!(handle_path.is_file());
+
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let stream = BridgeStream::new(11, out_tx, in_rx);
+
+        spawn_turn_stream_consumer_with_session_streams(
+            "conv-1".into(),
+            turn_id.clone(),
+            stream,
+            None,
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            None,
+            Some(Arc::clone(&orch)),
+            Arc::new(|| {}),
+        );
+
+        let send = |v: Value| {
+            in_tx
+                .send(BridgeStreamFrame::Data(serde_json::to_vec(&v).unwrap()))
+                .unwrap();
+        };
+
+        // 1. 根思考、根工具调用、ACP 子代理拍平投影、scoped 文本、待审批请求、最终完成
+        send(json!({ "seq": 1, "event": { "type": "thought_delta", "text": "analyzing" } }));
+        send(json!({
+            "seq": 2,
+            "event": {
+                "type": "tool_call",
+                "tool_call_id": "tc-cmd-1",
+                "kind": "bash",
+                "title": "cargo test",
+                "status": "running",
+                "input_summary": "cargo test"
+            }
+        }));
+        send(json!({
+            "seq": 3,
+            "event": {
+                "type": "subagent_updated",
+                "session_id": "bs-embedded-1",
+                "title": "Code Reviewer",
+                "description": "reviewer",
+                "state": "running",
+                "meta": { "parentToolCallId": "tc-cmd-1" }
+            }
+        }));
+        send(json!({
+            "seq": 4,
+            "scope_session_id": "bs-embedded-1",
+            "scope_tool_call_id": "tc-cmd-1",
+            "event": { "type": "text_delta", "text": "looks good" }
+        }));
+        send(json!({
+            "seq": 5,
+            "event": {
+                "type": "permission_requested",
+                "request_id": "perm-99",
+                "title": "Allow write",
+                "options": ["allow", "deny"]
+            }
+        }));
+        send(json!({ "seq": 6, "event": { "type": "text_delta", "text": "All done." } }));
+        send(json!({ "seq": 7, "event": { "type": "turn_completed" } }));
+
+        for _ in 0..80 {
+            if !handle_path.exists()
+                && manager
+                    .lock()
+                    .unwrap()
+                    .get("conv-1")
+                    .is_some_and(|c| c.active_channel.is_none())
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 回合结束后：句柄吊销、无孤儿侧栏会话、内容/思考/工具/内生子代理完整投影、待审批已清空
+        assert!(!handle_path.exists());
+        let g = manager.lock().unwrap();
+        assert_eq!(g.sessions().len(), 1, "embedded subagent must not create sidebar thread");
+        let conv = g.get("conv-1").unwrap();
+        assert_eq!(conv.turn_state, Some(AgentTurnState::Completed));
+        assert!(conv.active_channel.is_none());
+        assert!(conv.pending_permissions.is_empty());
+        assert_eq!(conv.subagent_runs.len(), 1);
+        assert_eq!(conv.subagent_runs[0].title, "Code Reviewer");
+        assert!(
+            conv.subagent_runs[0]
+                .transcript
+                .iter()
+                .any(|m| m.content.contains("looks good"))
+        );
+        let assistant = conv.messages.last().unwrap();
+        assert_eq!(assistant.content, "All done.");
+        assert_eq!(assistant.thinking.as_deref(), Some("analyzing"));
+        assert!(assistant.steps.iter().any(|s| s.kind == "command"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn hosted_subagent_stream_handoffs_seamlessly_to_promoted_thread_without_dropping_frames()
+    {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+
+        let run_id = {
+            let mut g = manager.lock().unwrap();
+            let (tid, _) = g.record_user_turn("conv-parent", None, None, "delegate".into());
+            let run = g.register_hosted_subagent_run(
+                "conv-parent",
+                &tid,
+                Some("tc-sub".into()),
+                "Investigate".into(),
+                Some("explorer".into()),
+                None,
+                "bs-sub-promote".into(),
+                Some("bt-sub-1".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("read_only".into()),
+                false,
+                None,
+                Some("check issue".into()),
+            );
+            run.id
+        };
+
+        let (out_tx, _out_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let stream = BridgeStream::new(22, out_tx, in_rx);
+
+        spawn_subagent_stream_consumer(
+            "conv-parent".into(),
+            run_id.clone(),
+            "bs-sub-promote".into(),
+            "bt-sub-1".into(),
+            stream,
+            None,
+            Arc::clone(&manager),
+            Arc::clone(&snapshots),
+            Arc::clone(&active_streams),
+            None,
+            Arc::new(|| {}),
+        );
+
+        // 1. Promote 前的帧写入 SubagentRun
+        in_tx
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&json!({
+                    "seq": 1,
+                    "event": { "type": "text_delta", "text": "part-1 " }
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+
+        for _ in 0..50 {
+            let seen = manager
+                .lock()
+                .unwrap()
+                .get_subagent_run("conv-parent", &run_id)
+                .is_some_and(|r| r.transcript.iter().any(|m| m.content.contains("part-1")));
+            if seen {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 2. 运行中一键 Promote：路由原子切到新 Thread
+        let promoted_id = manager
+            .lock()
+            .unwrap()
+            .promote_subagent_run("conv-parent", &run_id)
+            .unwrap()
+            .promoted_thread
+            .id;
+
+        // 3. 同一条流继续吐出的帧必须零丢失投影到新 Thread
+        in_tx
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&json!({
+                    "seq": 2,
+                    "event": { "type": "text_delta", "text": "part-2" }
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+        in_tx
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&json!({
+                    "seq": 3,
+                    "event": { "type": "turn_completed" }
+                }))
+                .unwrap(),
+            ))
+            .unwrap();
+
+        for _ in 0..80 {
+            let done = manager
+                .lock()
+                .unwrap()
+                .get(&promoted_id)
+                .is_some_and(|c| c.turn_state == Some(AgentTurnState::Completed));
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let g = manager.lock().unwrap();
+        let promoted = g.get(&promoted_id).unwrap();
+        assert_eq!(promoted.turn_state, Some(AgentTurnState::Completed));
+        let full_text: String = promoted
+            .messages
+            .iter()
+            .filter(|m| m.role == MessageRole::Assistant)
+            .map(|m| m.content.as_str())
+            .collect();
+        assert!(
+            full_text.contains("part-1") && full_text.contains("part-2"),
+            "promoted thread must retain pre-promote and post-promote deltas, got: {full_text:?}"
+        );
+    }
+
+    #[test]
+    fn handle_hosted_domain_event_routes_by_backend_session_and_respects_active_stream() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let on_changed: Arc<dyn Fn() + Send + Sync> = Arc::new(|| {});
+
+        let (turn_id, run_id) = {
+            let mut g = manager.lock().unwrap();
+            let (tid, _) = g.record_user_turn("conv-a", None, None, "hi".into());
+            g.set_backend_binding("conv-a", "bs-thread-a".into(), None, None, None);
+            g.set_active_turn_and_channel("conv-a", Some(tid.clone()), None);
+            let run = g.register_hosted_subagent_run(
+                "conv-a",
+                &tid,
+                None,
+                "Worker".into(),
+                None,
+                None,
+                "bs-sub-a".into(),
+                Some("bt-sub-a".into()),
+                None,
+                None,
+                None,
+                false,
+                None,
+                None,
+            );
+            (tid, run.id)
+        };
+
+        // 1. 匹配 Thread 路由且未处于 active_channel 时，追加 delta 并更新状态
+        let ev_thread = DomainEvent::AgentTurnUpdated {
+            conversation_id: "bs-thread-a".into(),
+            turn_id: turn_id.clone(),
+            state: AgentTurnState::Running,
+            delta: Some("hello ".into()),
+            parent_session_id: None,
+        };
+        assert!(handle_hosted_domain_event(
+            &ev_thread,
+            None,
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &on_changed,
+        ));
+        assert_eq!(
+            manager
+                .lock()
+                .unwrap()
+                .get("conv-a")
+                .unwrap()
+                .messages
+                .last()
+                .unwrap()
+                .content,
+            "hello "
+        );
+
+        // 2. 已挂载 active_channel 时忽略重复广播事件，避免双写
+        manager
+            .lock()
+            .unwrap()
+            .set_active_turn_and_channel("conv-a", Some(turn_id.clone()), Some(9));
+        assert!(!handle_hosted_domain_event(
+            &ev_thread,
+            None,
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &on_changed,
+        ));
+
+        // 3. 匹配 Hosted Subagent 路由时直接更新 SubagentRun 的内容与终态
+        let ev_sub = DomainEvent::AgentTurnUpdated {
+            conversation_id: "bs-sub-a".into(),
+            turn_id: "bt-sub-a".into(),
+            state: AgentTurnState::Completed,
+            delta: Some("sub-result".into()),
+            parent_session_id: None,
+        };
+        assert!(handle_hosted_domain_event(
+            &ev_sub,
+            None,
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &on_changed,
+        ));
+        {
+            let g = manager.lock().unwrap();
+            let sub = g.get_subagent_run("conv-a", &run_id).unwrap();
+            assert_eq!(sub.state, AgentTurnState::Completed);
+            assert!(sub.transcript.iter().any(|m| m.content == "sub-result"));
+        }
+
+        // 4. 未知 backend_session_id 返回 false
+        let ev_unknown = DomainEvent::AgentTurnUpdated {
+            conversation_id: "bs-unknown".into(),
+            turn_id: "bt-x".into(),
+            state: AgentTurnState::Completed,
+            delta: None,
+            parent_session_id: None,
+        };
+        assert!(!handle_hosted_domain_event(
+            &ev_unknown,
+            None,
+            &manager,
+            &snapshots,
+            &active_streams,
+            None,
+            &on_changed,
+        ));
     }
 }

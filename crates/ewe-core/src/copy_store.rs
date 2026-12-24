@@ -6,7 +6,8 @@
 use anyhow::{Context, Result};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,10 +25,14 @@ pub fn next_copy_id() -> CopyId {
     CopyId(COPY_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// 原子写文件（同目录临时文件 + rename）。
-pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+fn write_atomic_inner(path: &Path, content: &[u8], private: bool) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
     }
     let tmp_name = format!(
         ".{}.tmp-{}-{}",
@@ -36,11 +41,36 @@ pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
         TMP_SEQ.fetch_add(1, Ordering::Relaxed),
     );
     let tmp_path = path.with_file_name(tmp_name);
-    if let Err(err) = fs::write(&tmp_path, content).and_then(|_| fs::rename(&tmp_path, path)) {
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        if private {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&tmp_path, path)?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
         return Err(err.into());
     }
     Ok(())
+}
+
+/// 原子写文件（同目录带递增序号的临时文件 + `sync_all` + `rename`）。
+pub fn write_atomic(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_inner(path, content, false)
+}
+
+/// 原子写私有敏感文件（Unix 下目录 `0700`、临时文件创建即 `0600` + `sync_all` + `rename`）。
+pub fn write_atomic_private(path: &Path, content: &[u8]) -> Result<()> {
+    write_atomic_inner(path, content, true)
 }
 
 /// 递归规范化 JSON（对 Object 按 key 排序），避免相同 `props` 因键序不同算出不同哈希。
@@ -62,13 +92,37 @@ fn canonical_json(value: &Value) -> Value {
     }
 }
 
-pub fn fnv1a64(bytes: &[u8]) -> u64 {
-    let mut hash = FNV_OFFSET_BASIS;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
+/// 流式 FNV-1a 64 位哈希器（供单块数据及跨文件目录指纹统一复用）。
+#[derive(Debug, Clone, Copy)]
+pub struct Fnv1a64(u64);
+
+impl Default for Fnv1a64 {
+    fn default() -> Self {
+        Self::new()
     }
-    hash
+}
+
+impl Fnv1a64 {
+    pub const fn new() -> Self {
+        Self(FNV_OFFSET_BASIS)
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= b as u64;
+            self.0 = self.0.wrapping_mul(FNV_PRIME);
+        }
+    }
+
+    pub const fn finish(self) -> u64 {
+        self.0
+    }
+}
+
+pub fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hasher = Fnv1a64::new();
+    hasher.update(bytes);
+    hasher.finish()
 }
 
 /// 为非空 `props` 计算 16 位十六进制 FNV-1a 哈希；空对象或 `null` 返回 `None`。

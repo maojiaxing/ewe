@@ -21,6 +21,71 @@ use ulid::Ulid;
 
 const TTL: Duration = Duration::from_secs(1800);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
+const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+trait IpcAccept {
+    type Stream: Send + 'static;
+
+    fn accept_next(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<Self::Stream>> + Send;
+}
+
+impl IpcAccept for ipc::Listener {
+    type Stream = ipc::Stream;
+
+    async fn accept_next(&mut self) -> std::io::Result<Self::Stream> {
+        self.accept().await.map(|(stream, _)| stream)
+    }
+}
+
+async fn run_ipc_accept_loop<L, F, Fut>(
+    mut listener: L,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut handle_stream: F,
+) where
+    L: IpcAccept,
+    F: FnMut(L::Stream) -> Option<Fut>,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let mut clients = tokio::task::JoinSet::new();
+    let mut backoff = initial_backoff;
+    loop {
+        tokio::select! {
+            accepted = listener.accept_next() => {
+                match accepted {
+                    Ok(stream) => {
+                        backoff = initial_backoff;
+                        while clients.try_join_next().is_some() {}
+                        if clients.len() < 32
+                            && let Some(fut) = handle_stream(stream)
+                        {
+                            clients.spawn(fut);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "[devtools] IPC accept 失败，{}ms 后重试: {err}",
+                            backoff.as_millis()
+                        );
+                        let delay = tokio::time::sleep(backoff);
+                        tokio::pin!(delay);
+                        loop {
+                            tokio::select! {
+                                _ = &mut delay => break,
+                                _ = clients.join_next(), if !clients.is_empty() => {}
+                            }
+                        }
+                        backoff = (backoff * 2).min(max_backoff);
+                    }
+                }
+            }
+            _ = clients.join_next(), if !clients.is_empty() => {}
+        }
+    }
+}
 const METHODS: &[&str] = &[
     "dev.inspect",
     "dev.capabilities",
@@ -549,7 +614,7 @@ fn start_inner(
     public: Option<std::path::PathBuf>,
 ) -> Result<(Server, Arc<Service>)> {
     let id = obs.lock().unwrap().instance_id().to_owned();
-    let (mut listener, endpoint) = ipc::listen(&ipc::runtime_dir(true)?, &id)?;
+    let (listener, endpoint) = ipc::listen(&ipc::runtime_dir(true)?, &id)?;
     let cdp = Arc::new(cdp::CdpManager::default());
     let telemetry_store = Arc::new(telemetry::TelemetryStore::load_or_new(&ctx.state_dir));
     let service = Arc::new(Service {
@@ -667,23 +732,18 @@ fn start_inner(
             })?;
     }
     let server_service = service.clone();
-    let task = tokio::spawn(async move {
-        let mut clients = tokio::task::JoinSet::new();
-        loop {
-            tokio::select! {
-                accepted = listener.accept() => {
-                    let Ok((stream,_)) = accepted else { break };
-                    if clients.len() < 32 && ipc::check_peer(&stream).is_ok() {
-                        let service = server_service.clone();
-                        clients.spawn(async move {
-                            let _ = service.handle(Connection::new(stream)).await;
-                        });
-                    }
-                }
-                _ = clients.join_next(), if !clients.is_empty() => {}
-            }
-        }
-    });
+    let task = tokio::spawn(run_ipc_accept_loop(
+        listener,
+        ACCEPT_ERROR_INITIAL_BACKOFF,
+        ACCEPT_ERROR_MAX_BACKOFF,
+        move |stream| {
+            ipc::check_peer(&stream).ok()?;
+            let service = server_service.clone();
+            Some(async move {
+                let _ = service.handle(Connection::new(stream)).await;
+            })
+        },
+    ));
     Ok((
         Server {
             _endpoint: endpoint,
@@ -815,12 +875,14 @@ impl Service {
                 self.authorized(method, view, auth.as_deref(), p)
             };
             let duration_ms = started.elapsed().as_millis() as u64;
-            self.telemetry.record(
-                method,
-                result.is_ok(),
-                result.as_ref().err().copied(),
-                duration_ms,
-            );
+            if greeted {
+                self.telemetry.record(
+                    method,
+                    result.is_ok(),
+                    result.as_ref().err().copied(),
+                    duration_ms,
+                );
+            }
             let reply = match result {
                 Ok(data) => json!({"jsonrpc":"2.0","id":id,"result":data}),
                 Err(kind) => {
@@ -3163,4 +3225,60 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
     assert!(previews.take_standalone_html(&win.ticket).is_none());
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn ipc_accept_loop_recovers_after_transient_errors() {
+    use std::collections::VecDeque;
+
+    struct FlakyIpc {
+        events: VecDeque<io::Result<usize>>,
+    }
+
+    impl IpcAccept for FlakyIpc {
+        type Stream = usize;
+
+        async fn accept_next(&mut self) -> io::Result<Self::Stream> {
+            match self.events.pop_front() {
+                Some(res) => res,
+                None => std::future::pending().await,
+            }
+        }
+    }
+
+    let flaky = FlakyIpc {
+        events: VecDeque::from([
+            Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+            Err(io::Error::other("EMFILE")),
+            Ok(10),
+            Err(io::Error::other("pipe busy")),
+            Ok(20),
+        ]),
+    };
+
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let task = tokio::spawn(run_ipc_accept_loop(
+        flaky,
+        Duration::from_millis(5),
+        Duration::from_millis(20),
+        move |id| {
+            let tx = tx.clone();
+            Some(async move {
+                let _ = tx.send(id);
+            })
+        },
+    ));
+
+    let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("first client should be served after transient errors")
+        .unwrap();
+    let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+        .await
+        .expect("second client should be served after subsequent error")
+        .unwrap();
+    assert_eq!(first, 10);
+    assert_eq!(second, 20);
+
+    task.abort();
 }

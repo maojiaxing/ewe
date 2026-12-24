@@ -152,9 +152,8 @@ impl TaskCheckpointStore {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let bytes = serde_json::to_vec_pretty(checkpoint)?;
-        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-        fs::write(&tmp, &bytes)?;
-        fs::rename(&tmp, &path)?;
+        crate::copy_store::write_atomic(&path, &bytes)
+            .with_context(|| format!("原子写入检查点失败: {}", path.display()))?;
         Ok(path)
     }
 
@@ -359,11 +358,10 @@ fn verify_file_target(
     blake3::hash(&bytes).to_hex().as_str() == want_hex
 }
 
-/// 将未完成检查点与只读审计摘要同步写入 `LiveSnapshotStore`（`topics::TASKS`）。
-pub fn sync_tasks_snapshot(
+/// 在锁外完成检查点磁盘扫描与只读 git 审计，生成 `topics::TASKS` 快照值。
+pub fn build_tasks_snapshot(
     store: &TaskCheckpointStore,
     observed_worker_version: Option<&str>,
-    snapshots: &mut LiveSnapshotStore,
 ) -> Value {
     let items: Vec<Value> = store
         .list_incomplete()
@@ -376,9 +374,34 @@ pub fn sync_tasks_snapshot(
             })
         })
         .collect();
-    let val = json!({ "items": items });
+    json!({ "items": items })
+}
+
+/// 将未完成检查点与只读审计摘要同步写入 `LiveSnapshotStore`（`topics::TASKS`）。
+/// 注意：同步调用方应优先先调用 `build_tasks_snapshot` 再锁 `snapshots` 发布，避免持锁期间执行磁盘与 git I/O。
+pub fn sync_tasks_snapshot(
+    store: &TaskCheckpointStore,
+    observed_worker_version: Option<&str>,
+    snapshots: &mut LiveSnapshotStore,
+) -> Value {
+    let val = build_tasks_snapshot(store, observed_worker_version);
     snapshots.publish(topics::TASKS, val.clone());
     val
+}
+
+/// 在 `spawn_blocking` 中完成磁盘遍历与 git 只读审计，再短暂获取 `snapshots` 锁发布快照。
+pub async fn refresh_tasks_snapshot(
+    store: Arc<TaskCheckpointStore>,
+    observed_worker_version: Option<String>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+) -> Result<Value> {
+    let val = tokio::task::spawn_blocking(move || {
+        build_tasks_snapshot(&store, observed_worker_version.as_deref())
+    })
+    .await
+    .context("刷新任务检查点快照任务异常中断")?;
+    snapshots.lock().unwrap().publish(topics::TASKS, val.clone());
+    Ok(val)
 }
 
 /// 向统一 `HostRegistry` 暴露 P3 任务检查点 CRUD 与只读审计接口（不含自动重放副作用的恢复命令）。
@@ -426,11 +449,18 @@ impl HostModule for TaskModule {
                     Box::pin(async move {
                         let mut cp: TaskCheckpoint =
                             serde_json::from_value(payload).context("解析 TaskCheckpoint 失败")?;
-                        store.save(&mut cp)?;
                         let ver = worker_version();
-                        sync_tasks_snapshot(&store, ver.as_deref(), &mut snapshots.lock().unwrap());
+                        let store_for_io = Arc::clone(&store);
+                        let (saved_cp, snap_val) = tokio::task::spawn_blocking(move || {
+                            store_for_io.save(&mut cp)?;
+                            let val = build_tasks_snapshot(&store_for_io, ver.as_deref());
+                            Ok::<_, anyhow::Error>((cp, val))
+                        })
+                        .await
+                        .context("保存任务检查点任务异常中断")??;
+                        snapshots.lock().unwrap().publish(topics::TASKS, snap_val);
                         on_changed();
-                        Ok(json!({ "ok": true, "checkpoint": cp }))
+                        Ok(json!({ "ok": true, "checkpoint": saved_cp }))
                     })
                 }),
             );
@@ -447,12 +477,7 @@ impl HostModule for TaskModule {
                     let worker_version = Arc::clone(&worker_version);
                     Box::pin(async move {
                         let ver = worker_version();
-                        let val = sync_tasks_snapshot(
-                            &store,
-                            ver.as_deref(),
-                            &mut snapshots.lock().unwrap(),
-                        );
-                        Ok(val)
+                        refresh_tasks_snapshot(store, ver, snapshots).await
                     })
                 }),
             );
@@ -469,13 +494,19 @@ impl HostModule for TaskModule {
                         let task_id = payload["taskId"]
                             .as_str()
                             .or_else(|| payload["task_id"].as_str())
-                            .context("缺少 taskId")?;
-                        let cp = store
-                            .load(task_id)?
-                            .ok_or_else(|| anyhow::anyhow!("未找到任务检查点 {task_id}"))?;
+                            .context("缺少 taskId")?
+                            .to_string();
                         let ver = worker_version();
-                        let audit = audit_checkpoint_after_interruption(&cp, ver.as_deref());
-                        let resume_prompt = audit.format_resume_prompt(&cp);
+                        let (cp, audit, resume_prompt) = tokio::task::spawn_blocking(move || {
+                            let cp = store
+                                .load(&task_id)?
+                                .ok_or_else(|| anyhow::anyhow!("未找到任务检查点 {task_id}"))?;
+                            let audit = audit_checkpoint_after_interruption(&cp, ver.as_deref());
+                            let resume_prompt = audit.format_resume_prompt(&cp);
+                            Ok::<_, anyhow::Error>((cp, audit, resume_prompt))
+                        })
+                        .await
+                        .context("审计任务检查点任务异常中断")??;
                         Ok(json!({
                             "checkpoint": cp,
                             "audit": audit,
@@ -501,10 +532,17 @@ impl HostModule for TaskModule {
                         let task_id = payload["taskId"]
                             .as_str()
                             .or_else(|| payload["task_id"].as_str())
-                            .context("缺少 taskId")?;
-                        let removed = store.delete(task_id)?;
+                            .context("缺少 taskId")?
+                            .to_string();
                         let ver = worker_version();
-                        sync_tasks_snapshot(&store, ver.as_deref(), &mut snapshots.lock().unwrap());
+                        let (removed, snap_val) = tokio::task::spawn_blocking(move || {
+                            let removed = store.delete(&task_id)?;
+                            let val = build_tasks_snapshot(&store, ver.as_deref());
+                            Ok::<_, anyhow::Error>((removed, val))
+                        })
+                        .await
+                        .context("移除任务检查点任务异常中断")??;
+                        snapshots.lock().unwrap().publish(topics::TASKS, snap_val);
                         on_changed();
                         Ok(json!({ "ok": removed }))
                     })
@@ -692,6 +730,93 @@ mod tests {
         );
         assert!(audit_upg_unresolved.requires_human_confirmation);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_task_checkpoint_saves_do_not_collide() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-task-race-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = std::sync::Arc::new(TaskCheckpointStore::new(&dir));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let s = std::sync::Arc::clone(&store);
+            let ws = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..10usize {
+                    let mut cp = TaskCheckpoint {
+                        task_id: "shared-task".into(),
+                        conversation_id: format!("session-{t}"),
+                        last_turn_id: Some(format!("turn-{i}")),
+                        state: TaskState::Running,
+                        goal: format!("goal-{t}-{i}"),
+                        workspace_root: ws.clone(),
+                        worktree_path: None,
+                        base_commit: None,
+                        target_commit: None,
+                        target_worker_version: None,
+                        verified_steps: vec![],
+                        pending_side_effects: vec![],
+                        remaining_acceptance: vec![],
+                        updated_at: 0,
+                    };
+                    s.save(&mut cp).unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let loaded = store.load("shared-task").unwrap().expect("checkpoint exists");
+        assert_eq!(loaded.task_id, "shared-task");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn refresh_tasks_snapshot_publishes_via_spawn_blocking() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-task-refresh-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(TaskCheckpointStore::new(&dir));
+        let mut cp = TaskCheckpoint {
+            task_id: "task-bg".into(),
+            conversation_id: "session-1".into(),
+            last_turn_id: None,
+            state: TaskState::Running,
+            goal: "verify off-lock refresh".into(),
+            workspace_root: dir.clone(),
+            worktree_path: None,
+            base_commit: None,
+            target_commit: None,
+            target_worker_version: None,
+            verified_steps: vec![],
+            pending_side_effects: vec![],
+            remaining_acceptance: vec![],
+            updated_at: 0,
+        };
+        store.save(&mut cp).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let val = refresh_tasks_snapshot(store, Some("0.2.0".into()), Arc::clone(&snapshots))
+            .await
+            .unwrap();
+        assert_eq!(val["items"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            snapshots.lock().unwrap().get(topics::TASKS).unwrap()["items"][0]["checkpoint"]
+                ["taskId"],
+            "task-bg"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

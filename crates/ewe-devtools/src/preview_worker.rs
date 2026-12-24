@@ -42,6 +42,9 @@ const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
 const MAX_STATE_BODY_BYTES: usize = 4096;
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
+const WORKER_TERMINATE_WAIT: Duration = Duration::from_secs(2);
+const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
 
 /// 通用的磁盘 NSH Web 运行时探测目录顺序（与 `ewe-platform::web::nsh_runtime_search_dirs` 一致）。
 pub fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
@@ -105,7 +108,7 @@ struct RunningWorker {
     pending_acks: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
     pending_receipts: Arc<Mutex<HashMap<String, oneshot::Sender<StandaloneMountReceipt>>>>,
     child: Mutex<Option<Child>>,
-    pid: Mutex<Option<u32>>,
+    rt_handle: tokio::runtime::Handle,
     tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
 }
 
@@ -114,19 +117,9 @@ impl RunningWorker {
         self.alive.load(Ordering::Acquire)
     }
 
-    fn terminate_sync(&self) {
+    fn begin_terminate(&self) -> Option<Child> {
         self.alive.store(false, Ordering::Release);
         let _ = self.stdin_tx.send(json!({"cmd": "shutdown"}).to_string());
-        if let Ok(mut guard) = self.child.lock()
-            && let Some(mut child) = guard.take()
-        {
-            let _ = child.start_kill();
-        }
-        if let Ok(mut guard) = self.pid.lock()
-            && let Some(pid) = guard.take()
-        {
-            kill_pid(pid);
-        }
         if let Ok(mut tasks) = self.tasks.lock() {
             for t in tasks.drain(..) {
                 t.abort();
@@ -138,6 +131,32 @@ impl RunningWorker {
         if let Ok(mut receipts) = self.pending_receipts.lock() {
             receipts.clear();
         }
+        self.child.lock().ok().and_then(|mut guard| guard.take())
+    }
+
+    fn terminate_sync(&self) {
+        if let Some(child) = self.begin_terminate() {
+            reap_child_sync(child, &self.rt_handle);
+        }
+    }
+
+    async fn terminate(&self) {
+        let Some(mut child) = self.begin_terminate() else {
+            return;
+        };
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = child.start_kill();
+        if tokio::time::timeout(WORKER_TERMINATE_WAIT, child.wait())
+            .await
+            .is_err()
+        {
+            log::warn!("[devtools-preview-worker] 等待预览子进程退出超时，转交后台回收");
+            self.rt_handle.spawn(async move {
+                let _ = child.wait().await;
+            });
+        }
     }
 }
 
@@ -147,25 +166,32 @@ impl Drop for RunningWorker {
     }
 }
 
-fn kill_pid(pid: u32) {
-    #[cfg(unix)]
-    if let Ok(raw) = i32::try_from(pid)
-        && let Some(p) = rustix::process::Pid::from_raw(raw)
-    {
-        let _ = rustix::process::kill_process(p, rustix::process::Signal::KILL);
+fn reap_child_sync(mut child: Child, rt_handle: &tokio::runtime::Handle) {
+    // 若子进程已退出，直接通过持有的 Child 句柄回收，不发送任何信号，避免按裸 PID 误杀复用进程。
+    if matches!(child.try_wait(), Ok(Some(_))) {
+        return;
     }
-    #[cfg(windows)]
-    unsafe {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-        };
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            let _ = TerminateProcess(handle, 1);
-            let _ = CloseHandle(handle);
+    let _ = child.start_kill();
+    let deadline = Instant::now() + WORKER_TERMINATE_WAIT;
+    let mut step = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                std::thread::sleep(step.min(deadline - now));
+                step = (step * 2).min(Duration::from_millis(25));
+            }
+            Err(_) => return,
         }
     }
+    log::warn!("[devtools-preview-worker] 同步等待预览子进程退出超时，转交后台回收");
+    rt_handle.spawn(async move {
+        let _ = child.wait().await;
+    });
 }
 
 /// 父进程持有的按需预览子进程管理器。
@@ -259,10 +285,11 @@ impl PreviewWorkerManager {
         if let Some(w) = self.active.lock().unwrap().as_ref().filter(|w| w.is_alive()) {
             return Ok(Arc::clone(w));
         }
-        if let Some(old) = self.active.lock().unwrap().take() {
-            old.terminate_sync();
+        let old = self.active.lock().unwrap().take();
+        if let Some(old) = old {
+            old.terminate().await;
         }
-        let worker = spawn_worker(&self.exe_path, cache_dir, web_dir).await?;
+        let worker = spawn_worker(&self.exe_path, cache_dir, web_dir, self.rt_handle.clone()).await?;
         *self.active.lock().unwrap() = Some(Arc::clone(&worker));
         log::info!(
             "[devtools-preview-worker] 按需启动独立预览子进程: http://127.0.0.1:{}",
@@ -378,6 +405,7 @@ async fn spawn_worker(
     exe_path: &Path,
     cache_dir: &Path,
     web_dir: Option<&Path>,
+    rt_handle: tokio::runtime::Handle,
 ) -> Result<Arc<RunningWorker>> {
     let mut cmd = Command::new(exe_path);
     cmd.arg("_dev-preview")
@@ -394,7 +422,6 @@ async fn spawn_worker(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("拉起预览子进程失败: {}", exe_path.display()))?;
-    let pid = child.id();
     let mut stdin = child
         .stdin
         .take()
@@ -483,7 +510,7 @@ async fn spawn_worker(
         pending_acks,
         pending_receipts,
         child: Mutex::new(Some(child)),
-        pid: Mutex::new(pid),
+        rt_handle,
         tasks: Mutex::new(vec![writer_task, reader_task]),
     }))
 }
@@ -630,15 +657,31 @@ pub async fn run_worker_cli(args: &[String]) -> Result<()> {
         let _ = shutdown_tx.send(());
     });
 
+    let mut backoff = ACCEPT_ERROR_INITIAL_BACKOFF;
     loop {
         tokio::select! {
             _ = &mut shutdown_rx => break,
             accepted = listener.accept() => {
-                let Ok((stream, _)) = accepted else { break };
-                let st = Arc::clone(&state);
-                tokio::spawn(async move {
-                    let _ = handle_http_conn(stream, st).await;
-                });
+                match accepted {
+                    Ok((stream, _)) => {
+                        backoff = ACCEPT_ERROR_INITIAL_BACKOFF;
+                        let st = Arc::clone(&state);
+                        tokio::spawn(async move {
+                            let _ = handle_http_conn(stream, st).await;
+                        });
+                    }
+                    Err(err) => {
+                        log::warn!(
+                            "[devtools-preview-worker] accept 失败，{}ms 后重试: {err}",
+                            backoff.as_millis()
+                        );
+                        tokio::select! {
+                            _ = &mut shutdown_rx => break,
+                            _ = tokio::time::sleep(backoff) => {}
+                        }
+                        backoff = (backoff * 2).min(ACCEPT_ERROR_MAX_BACKOFF);
+                    }
+                }
             }
         }
     }
@@ -1175,4 +1218,141 @@ async fn serve_nsh_text(stream: &mut TcpStream, state: &WorkerState, rel: &str) 
         b"runtime_not_ready",
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_worker_with_child(child: Child) -> RunningWorker {
+        let (stdin_tx, _stdin_rx) = mpsc::unbounded_channel();
+        RunningWorker {
+            port: 0,
+            alive: Arc::new(AtomicBool::new(true)),
+            stdin_tx,
+            pending_acks: Arc::new(Mutex::new(HashMap::new())),
+            pending_receipts: Arc::new(Mutex::new(HashMap::new())),
+            child: Mutex::new(Some(child)),
+            rt_handle: tokio::runtime::Handle::current(),
+            tasks: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn spawn_exiting_child() -> Child {
+        #[cfg(unix)]
+        {
+            Command::new("sh")
+                .args(["-c", "exit 0"])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn short-lived child")
+        }
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "exit", "0"])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn short-lived child")
+        }
+    }
+
+    fn spawn_sleeping_child() -> Child {
+        #[cfg(unix)]
+        {
+            Command::new("sleep")
+                .arg("60")
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleeping child")
+        }
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "ping", "-n", "60", "127.0.0.1"])
+                .kill_on_drop(true)
+                .spawn()
+                .expect("spawn sleeping child")
+        }
+    }
+
+    #[tokio::test]
+    async fn terminate_sync_kills_and_reaps_running_child_via_handle() {
+        let child = spawn_sleeping_child();
+        let pid = child.id().expect("child pid");
+        let worker = make_worker_with_child(child);
+
+        worker.terminate_sync();
+
+        assert!(!worker.is_alive());
+        assert!(worker.child.lock().unwrap().is_none());
+
+        #[cfg(unix)]
+        {
+            let raw = i32::try_from(pid).unwrap();
+            let p = rustix::process::Pid::from_raw(raw).unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(p),
+                Err(rustix::io::Errno::SRCH),
+                "child should be terminated and reaped (no zombie)"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+
+        // 幂等二次调用安全无副作用
+        worker.terminate_sync();
+    }
+
+    #[tokio::test]
+    async fn terminate_sync_reaps_already_exited_child_cleanly() {
+        let child = spawn_exiting_child();
+        let pid = child.id().expect("child pid");
+        // 等待短生命周期子进程自行退出（尚未 wait，保持 zombie / 句柄有效）
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let worker = make_worker_with_child(child);
+        worker.terminate_sync();
+
+        assert!(!worker.is_alive());
+        assert!(worker.child.lock().unwrap().is_none());
+
+        #[cfg(unix)]
+        {
+            let raw = i32::try_from(pid).unwrap();
+            let p = rustix::process::Pid::from_raw(raw).unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(p),
+                Err(rustix::io::Errno::SRCH),
+                "already-exited child should be reaped cleanly"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
+
+    #[tokio::test]
+    async fn terminate_async_kills_and_reaps_running_child_via_handle() {
+        let child = spawn_sleeping_child();
+        let pid = child.id().expect("child pid");
+        let worker = make_worker_with_child(child);
+
+        worker.terminate().await;
+
+        assert!(!worker.is_alive());
+        assert!(worker.child.lock().unwrap().is_none());
+
+        #[cfg(unix)]
+        {
+            let raw = i32::try_from(pid).unwrap();
+            let p = rustix::process::Pid::from_raw(raw).unwrap();
+            assert_eq!(
+                rustix::process::test_kill_process(p),
+                Err(rustix::io::Errno::SRCH),
+                "child should be terminated and reaped"
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = pid;
+    }
 }

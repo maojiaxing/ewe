@@ -6,6 +6,7 @@
 //! - 候选预检使用隔离的临时 `data_dir / state_dir`，只读校验宿主初始化、Mod 加载与目标能力注册，不污染用户配置或抢占原 Turn。
 
 use anyhow::{Context, Result, anyhow, bail};
+use ewe_core::copy_store::write_atomic;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, File, OpenOptions};
@@ -75,9 +76,6 @@ pub struct PreflightReport {
 
 /// 原子写入新版 ewe 在端口/UI 就绪后的健康回执，供 `_handoff` 进程外确认切换成功。
 pub fn write_health_receipt(path: &Path, version: &str, generation: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let payload = json!({
         "ok": true,
         "pid": std::process::id(),
@@ -86,10 +84,7 @@ pub fn write_health_receipt(path: &Path, version: &str, generation: &str) -> Res
         "schemaVersion": DATA_SCHEMA_VERSION,
         "readyAt": now_secs(),
     });
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(&payload)?)?;
-    fs::rename(&tmp, path)?;
-    Ok(())
+    write_atomic(path, &serde_json::to_vec_pretty(&payload)?)
 }
 
 /// 读取 `<data_dir>/schema_version.json` 中记录的数据 Schema 版本（未记录时默认为当前版本）。
@@ -105,21 +100,16 @@ pub fn read_data_schema_version(data_dir: &Path) -> u32 {
 
 /// 原子记录当前数据目录 Schema 版本。
 pub fn write_data_schema_version(data_dir: &Path, version: u32) -> Result<()> {
-    fs::create_dir_all(data_dir)?;
     let path = data_dir.join("schema_version.json");
     let payload = json!({
         "schemaVersion": version,
         "updatedAt": now_secs(),
     });
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(&payload)?)?;
-    fs::rename(&tmp, &path)?;
-    Ok(())
+    write_atomic(&path, &serde_json::to_vec_pretty(&payload)?)
 }
 
 /// 记录上一版可用二进制路径与最大支持 Schema 版本到 `<state_dir>/last_good_bin.json`（不回滚新格式数据）。
 pub fn save_last_good_binary(state_dir: &Path, old_bin: &Path, version: &str) -> Result<PathBuf> {
-    fs::create_dir_all(state_dir)?;
     let path = state_dir.join("last_good_bin.json");
     let payload = json!({
         "binary": old_bin,
@@ -127,9 +117,7 @@ pub fn save_last_good_binary(state_dir: &Path, old_bin: &Path, version: &str) ->
         "maxSupportedSchemaVersion": DATA_SCHEMA_VERSION,
         "recordedAt": now_secs(),
     });
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, serde_json::to_vec_pretty(&payload)?)?;
-    fs::rename(&tmp, &path)?;
+    write_atomic(&path, &serde_json::to_vec_pretty(&payload)?)?;
     Ok(path)
 }
 

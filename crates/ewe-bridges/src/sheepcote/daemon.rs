@@ -289,7 +289,7 @@ fn load_embedded_worker_config(
     Ok(cfg)
 }
 
-/// 为嵌入式 Worker 的 Agent Profile 补齐 `ewe-devtools` / `ewe-subagent` 动态 MCP 名称白名单，
+/// 为嵌入式 Worker 的 Agent Profile 补齐 `ewe-devtools` / `ewe-orchestrator` 动态 MCP 名称白名单，
 /// 避免自动发现生成的空 `allowed_session_mcp_names` 被上游 Sheepcote R6 校验拒绝。
 fn ensure_embedded_session_mcp_allowlist(profile: &mut AgentProfileConfig) {
     for &name in EMBEDDED_SESSION_MCP_NAMES {
@@ -302,7 +302,7 @@ fn ensure_embedded_session_mcp_allowlist(profile: &mut AgentProfileConfig) {
 }
 
 /// 将 `discover_acp_profiles` 产出的 `AgentProfileConfig` 规范化为可通过 `WorkerConfig::validate()`
-/// 且放行 `ewe-devtools` / `ewe-subagent` 的配置。
+/// 且放行 `ewe-devtools` / `ewe-orchestrator` 的配置。
 ///
 /// 上游 `sheepcote-core` `AgentProfileConfig::validate` 目前的已知 `preset` 白名单不含
 /// `"claude"` / `"codex"`，但自动发现已解析出绝对 `binary` 与 `args`，将未知 preset 归一为
@@ -322,7 +322,7 @@ fn normalize_discovered_profile_for_config(mut cfg: AgentProfileConfig) -> Agent
 }
 
 /// 预注册本机已安装的 ACP Agent 到嵌入式 `WorkerConfig.agent_profiles`，确保 `ewe-devtools`
-/// 与 `ewe-subagent` 会话级动态 MCP 通过上游 Sheepcote R6 校验。
+/// 与 `ewe-orchestrator` 会话级动态 MCP 通过上游 Sheepcote R6 校验。
 async fn populate_embedded_agent_profiles(cfg: &mut WorkerConfig) {
     for profile in cfg.agent_profiles.values_mut() {
         ensure_embedded_session_mcp_allowlist(profile);
@@ -394,10 +394,7 @@ fn load_or_create_machine_id(state_dir: &Path) -> Result<String> {
         }
     }
     let id = format!("m_{}", ulid::Ulid::new());
-    let tmp = state_dir.join(format!(".machine_id.tmp.{}", std::process::id()));
-    std::fs::write(&tmp, format!("{id}\n"))
-        .with_context(|| format!("写入临时 machine_id 失败: {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path)
+    ewe_core::copy_store::write_atomic(&path, format!("{id}\n").as_bytes())
         .with_context(|| format!("落盘 machine_id 失败: {}", path.display()))?;
     Ok(id)
 }
@@ -537,17 +534,17 @@ mod tests {
             .into_owned();
         let specs = vec![
             McpServerSpec::Stdio {
-                name: "ewe-subagent".to_string(),
+                name: "ewe-orchestrator".to_string(),
                 command: exe.clone(),
-                args: vec!["subagent".into(), "mcp".into()],
+                args: vec!["orchestrator".into(), "mcp".into()],
                 env: BTreeMap::from([(
-                    "EWE_SUBAGENT_CONTEXT".to_string(),
+                    "EWE_ORCHESTRATOR_HANDLE".to_string(),
                     "/tmp/session-2.json".to_string(),
                 )]),
             },
             McpServerSpec::Stdio {
                 name: "ewe-devtools".to_string(),
-                command: exe,
+                command: exe.clone(),
                 args: vec!["dev".into(), "mcp".into()],
                 env: BTreeMap::new(),
             },
@@ -555,11 +552,25 @@ mod tests {
 
         harness
             .bind_session_mcp_servers("pi", "as_test_1", specs.clone())
-            .expect("pi profile must allow ewe-subagent and ewe-devtools session MCPs");
+            .expect("pi profile must allow ewe-orchestrator and ewe-devtools session MCPs");
         harness
             .bind_session_mcp_servers("claude", "as_test_2", specs)
-            .expect("claude profile must allow ewe-subagent and ewe-devtools session MCPs");
+            .expect("claude profile must allow ewe-orchestrator and ewe-devtools session MCPs");
         assert_eq!(harness.get_session_mcp_servers("as_test_1").len(), 2);
+
+        // 旧名 ewe-subagent 与未在白名单中的命令必须被 R6 校验拒绝
+        let legacy_specs = vec![McpServerSpec::Stdio {
+            name: "ewe-subagent".to_string(),
+            command: exe,
+            args: vec!["subagent".into(), "mcp".into()],
+            env: BTreeMap::new(),
+        }];
+        assert!(
+            harness
+                .bind_session_mcp_servers("pi", "as_test_legacy", legacy_specs)
+                .is_err(),
+            "unlisted legacy ewe-subagent MCP must be rejected by Sheepcote R6"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

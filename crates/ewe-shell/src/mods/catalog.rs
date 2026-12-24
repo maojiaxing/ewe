@@ -524,9 +524,17 @@ impl ModCatalog {
         });
         self.record_web_build(&bundle)?;
 
-        let _ = fs::create_dir_all(cache_dir);
         if let Ok(serialized) = serde_json::to_string(&*bundle) {
-            let _ = fs::write(&cache_file, serialized);
+            if let Err(err) =
+                ewe_core::copy_store::write_atomic(&cache_file, serialized.as_bytes())
+            {
+                log::warn!(
+                    "[web-mods] 原子写入磁盘缓存失败 ({}): {err}",
+                    cache_file.display()
+                );
+            } else {
+                prune_stale_disk_caches(cache_dir, &key, &cache_file);
+            }
         }
         entries.lock().unwrap().insert(key.clone(), bundle.clone());
         self.revision.fetch_add(1, Ordering::AcqRel);
@@ -870,6 +878,38 @@ fn disk_cache_path(cache_dir: &Path, key: &str, fp: &str) -> PathBuf {
     cache_dir.join(format!("{safe}-{fp}.json"))
 }
 
+fn is_disk_cache_for_key(file_name: &str, key: &str) -> bool {
+    let safe = key.replace('/', "__");
+    let Some(fp) = file_name
+        .strip_prefix(&safe)
+        .and_then(|s| s.strip_prefix('-'))
+        .and_then(|s| s.strip_suffix(".json"))
+    else {
+        return false;
+    };
+    fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// 每个 Mod 仅保留最新 1 份磁盘缓存（`keep_file`），清理同 key 的历史指纹文件，避免 `web-bundles/` 无限膨胀。
+fn prune_stale_disk_caches(cache_dir: &Path, key: &str, keep_file: &Path) {
+    let Ok(entries) = fs::read_dir(cache_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep_file {
+            continue;
+        }
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_disk_cache_for_key(name, key))
+        {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
 #[cfg(feature = "nshpkg")]
 fn read_mod_version(dir: &Path) -> String {
     fs::read_to_string(dir.join("mod.json"))
@@ -936,4 +976,111 @@ fn validate_segment(seg: &str) -> Result<()> {
         bail!("非法的 Mod 名称 `{seg}`");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_dir(prefix: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "{prefix}-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn prune_stale_disk_caches_keeps_latest_only_and_preserves_similar_prefix_mods() {
+        let dir = temp_dir("ewe-catalog-prune");
+        let old_foo = disk_cache_path(&dir, "foo", "0123456789abcdef");
+        let new_foo = disk_cache_path(&dir, "foo", "fedcba9876543210");
+        let sibling_prefix = disk_cache_path(&dir, "foo-bar", "1111111111111111");
+        let frame_mod = disk_cache_path(&dir, "frame/settings", "2222222222222222");
+        let old_frame = disk_cache_path(&dir, "frame/settings", "3333333333333333");
+
+        for p in [&old_foo, &new_foo, &sibling_prefix, &frame_mod, &old_frame] {
+            fs::write(p, "{}").unwrap();
+        }
+
+        prune_stale_disk_caches(&dir, "foo", &new_foo);
+        assert!(!old_foo.exists(), "stale cache for same key must be removed");
+        assert!(new_foo.is_file(), "latest cache for same key must remain");
+        assert!(
+            sibling_prefix.is_file(),
+            "mod with shared prefix `foo-bar` must not be touched"
+        );
+        assert!(frame_mod.is_file() && old_frame.is_file());
+
+        prune_stale_disk_caches(&dir, "frame/settings", &frame_mod);
+        assert!(!old_frame.exists());
+        assert!(frame_mod.is_file());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_bundle_disk_cache_uses_atomic_writes_and_keeps_only_latest_bundle_per_mod() {
+        let base = temp_dir("ewe-catalog-web-cache");
+        let mods_dir = base.join("mods");
+        let frame_dir = base.join("frame");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(mods_dir.join("demo")).unwrap();
+        fs::create_dir_all(&frame_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+
+        fs::write(
+            mods_dir.join("demo/mod.json"),
+            r#"{"id":"mod.local.demo","name":"Demo","version":"0.1.0","build":1,"entry":"index.tsx","capabilities":{"host":["v1.theme.get"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mods_dir.join("demo/index.tsx"),
+            "export const marker = 'v1';\n",
+        )
+        .unwrap();
+
+        let catalog = ModCatalog::new_web(mods_dir.clone(), frame_dir, cache_dir.clone());
+        let first = catalog.get_or_compile("demo").await.unwrap();
+        assert!(first.js_code.contains("v1"));
+
+        let bundles_dir = cache_dir.join("web-bundles");
+        let files_v1: Vec<_> = fs::read_dir(&bundles_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files_v1.len(), 1);
+        assert!(files_v1[0].starts_with("demo-") && files_v1[0].ends_with(".json"));
+
+        // 修改源码触发重新编译后，旧指纹缓存必须被清理，仅保留最新 1 份且无残留临时文件
+        fs::write(
+            mods_dir.join("demo/index.tsx"),
+            "export const marker = 'v2';\n",
+        )
+        .unwrap();
+        let second = catalog.get_or_compile("demo").await.unwrap();
+        assert_ne!(first.fingerprint, second.fingerprint);
+        assert!(second.js_code.contains("v2"));
+
+        let files_v2: Vec<_> = fs::read_dir(&bundles_dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            files_v2.len(),
+            1,
+            "expected only 1 cached bundle for demo after rebuild, got {files_v2:?}"
+        );
+        assert_eq!(files_v2[0], format!("demo-{}.json", second.fingerprint));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

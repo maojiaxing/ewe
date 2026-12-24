@@ -7,6 +7,7 @@
 //! - 生成 `manifest.json` 记录版本与体积信息，供 `ewe web build-runtime` / `ewe web upgrade-runtime` 原生调用。
 
 use anyhow::{Context, Result, bail};
+use ewe_core::copy_store::write_atomic;
 use flate2::{Compression, write::GzEncoder};
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -454,7 +455,8 @@ pub fn build_and_sync_web_runtime(opts: &WebRuntimeBuildOptions) -> Result<WebRu
     let wasm_gz_bytes = gz_bytes.len() as u64;
 
     let gz_dst = opts.out_dir.join("nsh.wasm.gz");
-    fs::write(&gz_dst, &gz_bytes).with_context(|| format!("写入 {} 失败", gz_dst.display()))?;
+    write_atomic(&gz_dst, &gz_bytes)
+        .with_context(|| format!("原子写入 {} 失败", gz_dst.display()))?;
     let _ = fs::remove_file(opts.out_dir.join("nsh.wasm"));
 
     let locked_ver = fs::read_to_string(opts.workspace_root.join("Cargo.lock"))
@@ -463,11 +465,11 @@ pub fn build_and_sync_web_runtime(opts: &WebRuntimeBuildOptions) -> Result<WebRu
     let npw_dir = find_cargo_registry_npw_dir(locked_ver.as_deref())
         .context("未在 Cargo registry 中找到 nsh-platform-web 源码目录，无法同步官方 JS 运行时")?;
     let web_src = npw_dir.join("web");
-    fs::copy(web_src.join("nsh.js"), opts.out_dir.join("nsh.js"))?;
+    copy_file_atomic(&web_src.join("nsh.js"), &opts.out_dir.join("nsh.js"))?;
     for file in OFFICIAL_BROWSER_JS_FILES {
-        fs::copy(
-            web_src.join("browser").join(file),
-            opts.out_dir.join("browser").join(file),
+        copy_file_atomic(
+            &web_src.join("browser").join(file),
+            &opts.out_dir.join("browser").join(file),
         )?;
     }
 
@@ -489,10 +491,8 @@ pub fn build_and_sync_web_runtime(opts: &WebRuntimeBuildOptions) -> Result<WebRu
             .unwrap_or_default()
             .as_secs(),
     };
-    fs::write(
-        opts.out_dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)?,
-    )?;
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+    write_atomic(&opts.out_dir.join("manifest.json"), &manifest_bytes)?;
 
     log::info!(
         "[web-runtime] 已生成 Web 运行时 -> {} (nsh-platform-web v{}, raw={:.2} MB, gz={:.2} MB)",
@@ -533,8 +533,30 @@ pub fn is_runtime_dir_complete(dir: &Path) -> bool {
     has_wasm && has_entry && has_browser
 }
 
+fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let bytes = fs::read(src).with_context(|| format!("读取 {} 失败", src.display()))?;
+    write_atomic(dst, &bytes).with_context(|| format!("原子写入 {} 失败", dst.display()))
+}
+
 static RUNTIME_BUILDING: AtomicBool = AtomicBool::new(false);
 static LAST_BUILD_ERROR: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// RAII 守卫：确保无论构建正常返回、报错还是发生 panic，`RUNTIME_BUILDING` 标志都会复位。
+struct RuntimeBuildingGuard<'a>(&'a AtomicBool);
+
+impl<'a> RuntimeBuildingGuard<'a> {
+    fn try_acquire(flag: &'a AtomicBool) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self(flag))
+    }
+}
+
+impl Drop for RuntimeBuildingGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
 
 pub fn is_runtime_building() -> bool {
     RUNTIME_BUILDING.load(Ordering::Acquire)
@@ -624,12 +646,9 @@ pub fn ensure_web_runtime_auto(
             return false;
         };
 
-        if RUNTIME_BUILDING
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
+        let Some(build_guard) = RuntimeBuildingGuard::try_acquire(&RUNTIME_BUILDING) else {
             return false;
-        }
+        };
         *LAST_BUILD_ERROR
             .get_or_init(|| Mutex::new(None))
             .lock()
@@ -647,6 +666,7 @@ pub fn ensure_web_runtime_auto(
             release: true,
         };
         tokio::task::spawn_blocking(move || {
+            let guard = build_guard;
             let res = build_and_sync_web_runtime(&opts);
             match res {
                 Ok(_) => {
@@ -654,7 +674,7 @@ pub fn ensure_web_runtime_auto(
                         .get_or_init(|| Mutex::new(None))
                         .lock()
                         .unwrap() = None;
-                    RUNTIME_BUILDING.store(false, Ordering::Release);
+                    drop(guard);
                     let _ = ready_tx.send(());
                 }
                 Err(err) => {
@@ -663,7 +683,7 @@ pub fn ensure_web_runtime_auto(
                         .get_or_init(|| Mutex::new(None))
                         .lock()
                         .unwrap() = Some(err.to_string());
-                    RUNTIME_BUILDING.store(false, Ordering::Release);
+                    drop(guard);
                 }
             }
         });
@@ -771,5 +791,51 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
             default_web_runtime_dir(&fallback_cache),
             exe_dir.join("nsh")
         );
+    }
+
+    #[test]
+    fn runtime_building_guard_resets_flag_on_panic_and_copy_file_atomic_leaves_no_temps() {
+        let flag = AtomicBool::new(false);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = RuntimeBuildingGuard::try_acquire(&flag).expect("first acquire succeeds");
+            assert!(flag.load(Ordering::Acquire));
+            assert!(
+                RuntimeBuildingGuard::try_acquire(&flag).is_none(),
+                "concurrent acquire must be rejected while active"
+            );
+            panic!("simulated runtime build panic");
+        }));
+        assert!(panicked.is_err());
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "RUNTIME_BUILDING guard must reset flag on panic"
+        );
+        assert!(
+            RuntimeBuildingGuard::try_acquire(&flag).is_some(),
+            "flag must be re-acquirable after panic recovery"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-runtime-atomic-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.js");
+        let dst = dir.join("nsh.js");
+        fs::write(&dst, b"old-content").unwrap();
+        fs::write(&src, b"new-runtime-js").unwrap();
+        copy_file_atomic(&src, &dst).unwrap();
+        assert_eq!(fs::read(&dst).unwrap(), b"new-runtime-js");
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries.len(), 2, "no temp files should remain: {entries:?}");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

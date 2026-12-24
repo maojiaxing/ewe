@@ -279,9 +279,6 @@ pub trait Bridge: Send + Sync + 'static {
         decision: TurnControlDecision,
     ) -> BoxFuture<'_, Result<()>>;
 
-    /// 挂载指定二进制流通道（PTY / Agent Turn / Exec；优先使用 `open_stream`）
-    fn attach_stream(&self, channel: u32) -> mpsc::UnboundedReceiver<(bool, Vec<u8>)>;
-
     /// 订阅规范化后的领域事件
     fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent>;
 

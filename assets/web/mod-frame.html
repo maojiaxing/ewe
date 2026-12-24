@@ -491,9 +491,10 @@
 
         if (m.type === "nsh:host:event") {
           if (m.name === "v1.keys.changed" && m.payload && typeof m.payload.global === "object") {
-            activeGlobalChords = new Set(
-              Object.keys(m.payload.global).map((k) => String(k).trim().toLowerCase())
-            );
+            activeGlobalChords = new Set([
+              "mod+n",
+              ...Object.keys(m.payload.global).map((k) => String(k).trim().toLowerCase()),
+            ]);
           }
           dispatchHostEvent(m.name, m.payload);
         }

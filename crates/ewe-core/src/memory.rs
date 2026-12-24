@@ -15,10 +15,10 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
-use std::fs;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MEMORY_SCHEMA_VERSION: u32 = 1;
@@ -298,6 +298,17 @@ fn validate_entries(entries: &[MemoryEntry]) -> Result<()> {
     Ok(())
 }
 
+fn in_process_scope_mutex(lock_path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    Arc::clone(
+        guard
+            .entry(lock_path.to_path_buf())
+            .or_insert_with(|| Arc::new(Mutex::new(()))),
+    )
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryStore {
     dir: PathBuf,
@@ -324,13 +335,44 @@ impl MemoryStore {
         Ok(self.dir.join(format!("{project_id}.candidate.json")))
     }
 
+    /// 按作用域串行化读写修改：先获取进程内每作用域互斥锁，再获取 OS 级独占文件锁（`flock`/`LockFileEx`），
+    /// 防止多子代理进程或宿主多线程并发写入互相覆盖。
+    fn with_scope_lock<T>(
+        &self,
+        project_id: &str,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        validate_project_id(project_id)?;
+        fs::create_dir_all(&self.dir)
+            .with_context(|| format!("创建 Memory 目录失败: {}", self.dir.display()))?;
+        let canonical_dir = self.dir.canonicalize().unwrap_or_else(|_| self.dir.clone());
+        let lock_path = canonical_dir.join(format!(".{project_id}.lock"));
+        let mutex = in_process_scope_mutex(&lock_path);
+        let _mem_guard = mutex.lock().unwrap();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
+            .with_context(|| format!("打开 Memory 作用域锁失败: {}", lock_path.display()))?;
+        file.lock()
+            .with_context(|| format!("获取 Memory 作用域文件锁失败: {}", lock_path.display()))?;
+        let res = f();
+        let _ = file.unlock();
+        res
+    }
+
     pub fn load(&self, project_id: &str) -> Result<Vec<MemoryEntry>> {
         let path = self.main_path(project_id)?;
-        if !path.is_file() {
-            return Ok(Vec::new());
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("读取项目 Memory 失败: {}", path.display()))?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("读取项目 Memory 失败: {}", path.display()));
+            }
+        };
         let file: MemoryStoreFile = serde_json::from_str(&raw)
             .with_context(|| format!("解析项目 Memory JSON 失败: {}", path.display()))?;
         Ok(file.entries)
@@ -434,69 +476,71 @@ impl MemoryStore {
     pub fn apply_batch(&self, project_id: &str, ops: Vec<MemoryOp>) -> Result<Vec<MemoryEntry>> {
         validate_project_id(project_id)?;
         ensure!(!ops.is_empty(), "ops 不能为空");
-        let mut next = self.load(project_id)?;
-        let ts = now_secs();
+        self.with_scope_lock(project_id, || {
+            let mut next = self.load(project_id)?;
+            let ts = now_secs();
 
-        for op in ops {
-            match op {
-                MemoryOp::Add {
-                    slug,
-                    kind,
-                    line,
-                    body,
-                    source,
-                } => {
-                    ensure!(
-                        !next.iter().any(|e| e.slug == slug),
-                        "slug 已存在，无法重复 add: {slug}"
-                    );
-                    let entry = MemoryEntry {
+            for op in ops {
+                match op {
+                    MemoryOp::Add {
                         slug,
                         kind,
-                        line: line.trim().to_string(),
+                        line,
                         body,
                         source,
-                        updated: ts,
-                    };
-                    validate_entry(&entry)?;
-                    next.push(entry);
-                }
-                MemoryOp::Update {
-                    slug,
-                    kind,
-                    line,
-                    body,
-                    source,
-                } => {
-                    let Some(existing) = next.iter_mut().find(|e| e.slug == slug) else {
-                        bail!("要更新的 slug 不存在: {slug}");
-                    };
-                    if let Some(k) = kind {
-                        existing.kind = k;
+                    } => {
+                        ensure!(
+                            !next.iter().any(|e| e.slug == slug),
+                            "slug 已存在，无法重复 add: {slug}"
+                        );
+                        let entry = MemoryEntry {
+                            slug,
+                            kind,
+                            line: line.trim().to_string(),
+                            body,
+                            source,
+                            updated: ts,
+                        };
+                        validate_entry(&entry)?;
+                        next.push(entry);
                     }
-                    if let Some(l) = line {
-                        existing.line = l.trim().to_string();
+                    MemoryOp::Update {
+                        slug,
+                        kind,
+                        line,
+                        body,
+                        source,
+                    } => {
+                        let Some(existing) = next.iter_mut().find(|e| e.slug == slug) else {
+                            bail!("要更新的 slug 不存在: {slug}");
+                        };
+                        if let Some(k) = kind {
+                            existing.kind = k;
+                        }
+                        if let Some(l) = line {
+                            existing.line = l.trim().to_string();
+                        }
+                        if let Some(b) = body {
+                            existing.body = b;
+                        }
+                        if let Some(s) = source {
+                            existing.source = s;
+                        }
+                        existing.updated = ts;
+                        validate_entry(existing)?;
                     }
-                    if let Some(b) = body {
-                        existing.body = b;
+                    MemoryOp::Delete { slug } => {
+                        let before = next.len();
+                        next.retain(|e| e.slug != slug);
+                        ensure!(next.len() < before, "要删除的 slug 不存在: {slug}");
                     }
-                    if let Some(s) = source {
-                        existing.source = s;
-                    }
-                    existing.updated = ts;
-                    validate_entry(existing)?;
-                }
-                MemoryOp::Delete { slug } => {
-                    let before = next.len();
-                    next.retain(|e| e.slug != slug);
-                    ensure!(next.len() < before, "要删除的 slug 不存在: {slug}");
                 }
             }
-        }
 
-        validate_entries(&next)?;
-        let saved = self.save_entries(project_id, next)?;
-        Ok(saved.entries)
+            validate_entries(&next)?;
+            let saved = self.save_entries(project_id, next)?;
+            Ok(saved.entries)
+        })
     }
 
     // ── Dreaming（重写式候选整理）原语：输入永不修改，产物单独落盘待人工审查 ──
@@ -509,11 +553,14 @@ impl MemoryStore {
 
     pub fn load_candidate(&self, project_id: &str) -> Result<Option<MemoryCandidateFile>> {
         let path = self.candidate_path(project_id)?;
-        if !path.is_file() {
-            return Ok(None);
-        }
-        let raw = fs::read_to_string(&path)
-            .with_context(|| format!("读取候选 Memory 失败: {}", path.display()))?;
+        let raw = match fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("读取候选 Memory 失败: {}", path.display()));
+            }
+        };
         let file: MemoryCandidateFile = serde_json::from_str(&raw)
             .with_context(|| format!("解析候选 Memory JSON 失败: {}", path.display()))?;
         Ok(Some(file))
@@ -536,20 +583,24 @@ impl MemoryStore {
         }
         validate_entries(&entries)?;
 
-        let path = self.candidate_path(project_id)?;
-        fs::create_dir_all(&self.dir)
-            .with_context(|| format!("创建 Memory 目录失败: {}", self.dir.display()))?;
-        let file = MemoryCandidateFile {
-            version: MEMORY_SCHEMA_VERSION,
-            project_id: project_id.to_string(),
-            created_at: ts,
-            summary: summary.trim().to_string(),
-            instructions: instructions.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
-            entries,
-        };
-        let bytes = serde_json::to_vec_pretty(&file)?;
-        write_atomic(&path, &bytes)?;
-        self.diff_candidate(project_id)
+        self.with_scope_lock(project_id, || {
+            let path = self.candidate_path(project_id)?;
+            fs::create_dir_all(&self.dir)
+                .with_context(|| format!("创建 Memory 目录失败: {}", self.dir.display()))?;
+            let file = MemoryCandidateFile {
+                version: MEMORY_SCHEMA_VERSION,
+                project_id: project_id.to_string(),
+                created_at: ts,
+                summary: summary.trim().to_string(),
+                instructions: instructions
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                entries,
+            };
+            let bytes = serde_json::to_vec_pretty(&file)?;
+            write_atomic(&path, &bytes)?;
+            self.diff_candidate(project_id)
+        })
     }
 
     pub fn diff_candidate(&self, project_id: &str) -> Result<MemoryCandidateDiff> {
@@ -616,24 +667,28 @@ impl MemoryStore {
 
     /// 经人工确认后，用候选 store 原子替换主存储，并清理候选文件。
     pub fn apply_candidate(&self, project_id: &str) -> Result<Vec<MemoryEntry>> {
-        let Some(candidate) = self.load_candidate(project_id)? else {
-            bail!("项目 `{project_id}` 不存在待应用的候选 Memory");
-        };
-        let saved = self.save_entries(project_id, candidate.entries)?;
-        let cand_path = self.candidate_path(project_id)?;
-        if cand_path.is_file() {
-            let _ = fs::remove_file(&cand_path);
-        }
-        Ok(saved.entries)
+        self.with_scope_lock(project_id, || {
+            let Some(candidate) = self.load_candidate(project_id)? else {
+                bail!("项目 `{project_id}` 不存在待应用的候选 Memory");
+            };
+            let saved = self.save_entries(project_id, candidate.entries)?;
+            let cand_path = self.candidate_path(project_id)?;
+            if cand_path.is_file() {
+                let _ = fs::remove_file(&cand_path);
+            }
+            Ok(saved.entries)
+        })
     }
 
     pub fn discard_candidate(&self, project_id: &str) -> Result<bool> {
-        let path = self.candidate_path(project_id)?;
-        if !path.is_file() {
-            return Ok(false);
-        }
-        fs::remove_file(&path)?;
-        Ok(true)
+        self.with_scope_lock(project_id, || {
+            let path = self.candidate_path(project_id)?;
+            if !path.is_file() {
+                return Ok(false);
+            }
+            fs::remove_file(&path)?;
+            Ok(true)
+        })
     }
 
     /// 列出已有主存储或候选存储的项目 ID 摘要（供快照广播与 UI 同步使用）。
@@ -672,14 +727,32 @@ impl MemoryStore {
     }
 }
 
-/// 将各项目 Memory 摘要同步写入 `LiveSnapshotStore`（`topics::MEMORY`）。
-pub fn sync_memory_snapshot(store: &MemoryStore, snapshots: &mut LiveSnapshotStore) -> Value {
-    let val = json!({
+/// 在锁外完成 Memory 目录扫描与解析，生成 `topics::MEMORY` 快照值。
+pub fn build_memory_snapshot(store: &MemoryStore) -> Value {
+    json!({
         "projects": store.summary_map(),
         "updatedAt": now_secs(),
-    });
+    })
+}
+
+/// 将各项目 Memory 摘要同步写入 `LiveSnapshotStore`（`topics::MEMORY`）。
+/// 注意：同步调用方应优先先调用 `build_memory_snapshot` 再锁 `snapshots` 发布，避免持锁执行磁盘遍历。
+pub fn sync_memory_snapshot(store: &MemoryStore, snapshots: &mut LiveSnapshotStore) -> Value {
+    let val = build_memory_snapshot(store);
     snapshots.publish(topics::MEMORY, val.clone());
     val
+}
+
+/// 在 `spawn_blocking` 中完成磁盘遍历，再短暂获取 `snapshots` 锁发布快照。
+pub async fn refresh_memory_snapshot(
+    store: Arc<MemoryStore>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+) -> Result<Value> {
+    let val = tokio::task::spawn_blocking(move || build_memory_snapshot(&store))
+        .await
+        .context("刷新 Memory 快照任务异常中断")?;
+    snapshots.lock().unwrap().publish(topics::MEMORY, val.clone());
+    Ok(val)
 }
 
 pub struct MemoryModule {
@@ -783,13 +856,20 @@ impl HostModule for MemoryModule {
                     let snapshots = Arc::clone(&snapshots);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
-                        let project_id = payload_scope(&payload)?;
+                        let project_id = payload_scope(&payload)?.to_string();
                         let ops: Vec<MemoryOp> = serde_json::from_value(payload["ops"].clone())
                             .context("解析 payload.ops 失败")?;
-                        let entries = store.apply_batch(project_id, ops)?;
+                        let pid_io = project_id.clone();
+                        let (entries, snap_val) = tokio::task::spawn_blocking(move || {
+                            let entries = store.apply_batch(&pid_io, ops)?;
+                            let snap = build_memory_snapshot(&store);
+                            Ok::<_, anyhow::Error>((entries, snap))
+                        })
+                        .await
+                        .context("更新 Memory 任务异常中断")??;
                         let items: Vec<MemoryIndexItem> =
                             entries.iter().map(MemoryEntry::to_index_item).collect();
-                        sync_memory_snapshot(&store, &mut snapshots.lock().unwrap());
+                        snapshots.lock().unwrap().publish(topics::MEMORY, snap_val);
                         on_changed();
                         Ok(json!({
                             "scope": project_id,
@@ -815,7 +895,7 @@ impl HostModule for MemoryModule {
                     let snapshots = Arc::clone(&snapshots);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
-                        let project_id = payload_scope(&payload)?;
+                        let project_id = payload_scope(&payload)?.to_string();
                         let entries: Vec<MemoryEntry> =
                             serde_json::from_value(payload["entries"].clone())
                                 .context("解析 payload.entries 失败")?;
@@ -824,8 +904,15 @@ impl HostModule for MemoryModule {
                             .unwrap_or_default()
                             .to_string();
                         let instructions = payload["instructions"].as_str().map(str::to_string);
-                        let diff = store.save_candidate(project_id, entries, summary, instructions)?;
-                        sync_memory_snapshot(&store, &mut snapshots.lock().unwrap());
+                        let (diff, snap_val) = tokio::task::spawn_blocking(move || {
+                            let diff =
+                                store.save_candidate(&project_id, entries, summary, instructions)?;
+                            let snap = build_memory_snapshot(&store);
+                            Ok::<_, anyhow::Error>((diff, snap))
+                        })
+                        .await
+                        .context("保存候选 Memory 任务异常中断")??;
+                        snapshots.lock().unwrap().publish(topics::MEMORY, snap_val);
                         on_changed();
                         Ok(json!(diff))
                     })
@@ -840,8 +927,11 @@ impl HostModule for MemoryModule {
                 Arc::new(move |payload| {
                     let store = Arc::clone(&store);
                     Box::pin(async move {
-                        let project_id = payload_scope(&payload)?;
-                        let diff = store.diff_candidate(project_id)?;
+                        let project_id = payload_scope(&payload)?.to_string();
+                        let diff =
+                            tokio::task::spawn_blocking(move || store.diff_candidate(&project_id))
+                                .await
+                                .context("读取候选 Memory 任务异常中断")??;
                         Ok(json!(diff))
                     })
                 }),
@@ -859,11 +949,18 @@ impl HostModule for MemoryModule {
                     let snapshots = Arc::clone(&snapshots);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
-                        let project_id = payload_scope(&payload)?;
-                        let entries = store.apply_candidate(project_id)?;
+                        let project_id = payload_scope(&payload)?.to_string();
+                        let pid_io = project_id.clone();
+                        let (entries, snap_val) = tokio::task::spawn_blocking(move || {
+                            let entries = store.apply_candidate(&pid_io)?;
+                            let snap = build_memory_snapshot(&store);
+                            Ok::<_, anyhow::Error>((entries, snap))
+                        })
+                        .await
+                        .context("应用候选 Memory 任务异常中断")??;
                         let items: Vec<MemoryIndexItem> =
                             entries.iter().map(MemoryEntry::to_index_item).collect();
-                        sync_memory_snapshot(&store, &mut snapshots.lock().unwrap());
+                        snapshots.lock().unwrap().publish(topics::MEMORY, snap_val);
                         on_changed();
                         Ok(json!({
                             "scope": project_id,
@@ -889,9 +986,16 @@ impl HostModule for MemoryModule {
                     let snapshots = Arc::clone(&snapshots);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
-                        let project_id = payload_scope(&payload)?;
-                        let discarded = store.discard_candidate(project_id)?;
-                        sync_memory_snapshot(&store, &mut snapshots.lock().unwrap());
+                        let project_id = payload_scope(&payload)?.to_string();
+                        let pid_io = project_id.clone();
+                        let (discarded, snap_val) = tokio::task::spawn_blocking(move || {
+                            let discarded = store.discard_candidate(&pid_io)?;
+                            let snap = build_memory_snapshot(&store);
+                            Ok::<_, anyhow::Error>((discarded, snap))
+                        })
+                        .await
+                        .context("丢弃候选 Memory 任务异常中断")??;
+                        snapshots.lock().unwrap().publish(topics::MEMORY, snap_val);
                         on_changed();
                         Ok(json!({
                             "scope": project_id,
@@ -1166,5 +1270,56 @@ mod tests {
         assert!(applied.iter().any(|e| e.slug == "brand-new"));
         assert!(!applied.iter().any(|e| e.slug == "drop-me"));
         assert!(!store.has_candidate("proj-1"));
+    }
+
+    #[test]
+    fn concurrent_apply_batch_preserves_all_entries_under_scope_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-memory-race-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let store = Arc::new(MemoryStore::new(&dir));
+        let mut handles = Vec::new();
+        for t in 0..8usize {
+            let s = Arc::clone(&store);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..5usize {
+                    s.apply_batch(
+                        "proj-race",
+                        vec![MemoryOp::Add {
+                            slug: format!("entry-{t}-{i}"),
+                            kind: MemoryKind::Fact,
+                            line: format!("Concurrent fact {t}-{i}"),
+                            body: format!("Body {t}-{i}"),
+                            source: None,
+                        }],
+                    )
+                    .unwrap();
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let entries = store.load("proj-race").unwrap();
+        assert_eq!(entries.len(), 40);
+        for t in 0..8usize {
+            for i in 0..5usize {
+                let slug = format!("entry-{t}-{i}");
+                assert!(
+                    entries.iter().any(|e| e.slug == slug),
+                    "missing concurrently written entry {slug}"
+                );
+            }
+        }
+        // summary_map 不把 .<scope>.lock 文件误识别为项目 ID
+        let summary = store.summary_map();
+        assert_eq!(summary.len(), 1);
+        assert!(summary.contains_key("proj-race"));
+        let _ = fs::remove_dir_all(&dir);
     }
 }

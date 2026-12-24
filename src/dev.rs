@@ -598,3 +598,279 @@ pub(super) async fn invoke(
     }
     Ok(result)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn parse_mcp_target_parses_flags_and_rejects_invalid_options() {
+        assert_eq!(parse_mcp_target(&s(&["mcp"])), Some(Ok((None, None))));
+        assert_eq!(
+            parse_mcp_target(&s(&["--instance", "inst-1", "mcp", "--view", "view-1"])),
+            Some(Ok((Some("inst-1"), Some("view-1"))))
+        );
+        // 非 mcp 子命令返回 None，交给普通 CLI 路径
+        assert_eq!(parse_mcp_target(&s(&["instances"])), None);
+        assert_eq!(parse_mcp_target(&s(&["inspect", "--block", "b1"])), None);
+
+        // 缺少参数值或附带不支持的选项必须返回 invalid_params
+        assert_eq!(
+            parse_mcp_target(&s(&["mcp", "--instance"])),
+            Some(Err("invalid_params".into()))
+        );
+        assert_eq!(
+            parse_mcp_target(&s(&["mcp", "--view"])),
+            Some(Err("invalid_params".into()))
+        );
+        assert_eq!(
+            parse_mcp_target(&s(&["mcp", "--draft", "d1"])),
+            Some(Err("invalid_params".into()))
+        );
+        assert_eq!(
+            parse_mcp_target(&s(&["mcp", "--unknown"])),
+            Some(Err("invalid_params".into()))
+        );
+        // 重复 --instance 会退回普通 CLI 解析并由 execute 拒绝
+        assert_eq!(
+            parse_mcp_target(&s(&["mcp", "--instance", "a", "--instance", "b"])),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_rejects_invalid_cli_arguments_before_ipc() {
+        let invalid_cases: &[&[&str]] = &[
+            &[],
+            &["unknown-cmd"],
+            &["pair", "--scope", "inspect"],
+            &["pair", "--scope", "admin", "--block", "panel-toolbox"],
+            &["draft", "create", "--block", "workspace-side"],
+            &["preview", "open", "--draft", "d1"],
+            &["ui", "click", "--preview", "p1"],
+            &["ui", "click", "--preview", "p1", "--test-id", "btn", "--text", "extra"],
+            &["ui", "scroll", "--preview", "p1", "--test-id", "list", "--delta-y", "NaN"],
+            &["ui", "scroll", "--preview", "p1", "--test-id", "list", "--delta-y", "inf"],
+            &["diagnostics", "--since", "not-a-number"],
+            &["inspect", "--follow"],
+            &["instances", "--draft", "d1"],
+            &["--instance", "a", "--instance", "b", "instances"],
+            &["--unknown-flag", "instances"],
+            &["activate", "request", "--draft", "d1"],
+            &["activate", "status"],
+        ];
+
+        for case in invalid_cases {
+            let err = execute(&s(case))
+                .await
+                .expect_err(&format!("expected invalid_params for {case:?}"));
+            assert_eq!(err, "invalid_params", "unexpected error for {case:?}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn invoke_agent_handle_enforces_binding_blocks_pairing_and_never_falls_back_to_cli_token()
+    {
+        use std::ffi::OsString;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Mutex, OnceLock};
+
+        static ENV_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _env_guard = ENV_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+
+        struct EnvRestore {
+            xdg: Option<OsString>,
+            handle: Option<OsString>,
+            root: std::path::PathBuf,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.xdg {
+                        Some(v) => std::env::set_var("XDG_RUNTIME_DIR", v),
+                        None => std::env::remove_var("XDG_RUNTIME_DIR"),
+                    }
+                    match &self.handle {
+                        Some(v) => std::env::set_var(ipc::AGENT_HANDLE_ENV, v),
+                        None => std::env::remove_var(ipc::AGENT_HANDLE_ENV),
+                    }
+                }
+                let _ = std::fs::remove_dir_all(&self.root);
+            }
+        }
+
+        let instance_id = ipc::operation_id();
+        let view_id = ipc::operation_id();
+        let other_view_id = ipc::operation_id();
+        let root = std::env::temp_dir().join(format!("ewe-dev-cli-{}", instance_id));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _restore = EnvRestore {
+            xdg: std::env::var_os("XDG_RUNTIME_DIR"),
+            handle: std::env::var_os(ipc::AGENT_HANDLE_ENV),
+            root: root.clone(),
+        };
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", &root);
+            std::env::remove_var(ipc::AGENT_HANDLE_ENV);
+        }
+
+        let runtime_dir = ipc::runtime_dir(true).unwrap();
+        // 预先落盘一个人类 CLI token，确保 AgentHandle 模式绝不回退使用它
+        ipc::save_token(&runtime_dir, &instance_id, &view_id, "human-cli-secret").unwrap();
+
+        let (mut listener, _endpoint) = ipc::listen(&runtime_dir, &instance_id).unwrap();
+        let inst_srv = instance_id.clone();
+        let view_srv = view_id.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let inst_c = inst_srv.clone();
+                let view_c = view_srv.clone();
+                tokio::spawn(async move {
+                    let mut conn = ipc::Connection::new(stream);
+                    loop {
+                        let Ok(req) = ipc::read(&mut conn).await else {
+                            break;
+                        };
+                        let id = req["id"].clone();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let resp = match method {
+                            "dev.hello" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocol": 1,
+                                    "instanceId": inst_c,
+                                    "views": [view_c],
+                                }
+                            }),
+                            "dev.auth" => {
+                                let tok = req["params"]["token"].as_str().unwrap_or("");
+                                if tok == "agent-handle-secret" {
+                                    json!({ "jsonrpc": "2.0", "id": id, "result": { "ok": true } })
+                                } else {
+                                    json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32000, "message": "denied", "data": { "kind": "denied" } } })
+                                }
+                            }
+                            "dev.inspect" => json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "status": "ok", "authedAs": "agent" }
+                            }),
+                            _ => json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": "unsupported", "data": { "kind": "unsupported" } } }),
+                        };
+                        if ipc::write(&mut conn, &resp).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        // 1. 无 EWE_DEV_AGENT_HANDLE 时：拒绝且绝不回退人类 CLI token
+        let no_handle_err = invoke(
+            None,
+            None,
+            "dev.inspect",
+            json!({}),
+            &[],
+            false,
+            false,
+            AuthMode::AgentHandle,
+        )
+        .await
+        .err()
+        .expect("missing agent handle must be denied");
+        assert_eq!(no_handle_err.kind, "denied");
+
+        // 写入有效 AgentHandle 文件（dev-agent-<ULID>.handle + 0600 私有权限）
+        let handle_path = root.join(format!("dev-agent-{}.handle", ipc::operation_id()));
+        std::fs::write(
+            &handle_path,
+            serde_json::to_vec(&json!({
+                "instanceId": instance_id,
+                "viewId": view_id,
+                "token": "agent-handle-secret",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::set_permissions(&handle_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        unsafe {
+            std::env::set_var(ipc::AGENT_HANDLE_ENV, &handle_path);
+        }
+
+        // 2. 指定与句柄不匹配的 instance 或 view 时立即拒绝
+        let bad_inst_err = invoke(
+            Some("01OTHER0000000000000000000"),
+            None,
+            "dev.inspect",
+            json!({}),
+            &[],
+            false,
+            false,
+            AuthMode::AgentHandle,
+        )
+        .await
+        .err()
+        .expect("mismatched instance must be denied");
+        assert_eq!(bad_inst_err.kind, "denied");
+
+        let bad_view_err = invoke(
+            None,
+            Some(&other_view_id),
+            "dev.inspect",
+            json!({}),
+            &[],
+            false,
+            false,
+            AuthMode::AgentHandle,
+        )
+        .await
+        .err()
+        .expect("mismatched view must be denied");
+        assert_eq!(bad_view_err.kind, "denied");
+
+        // 3. AgentHandle 模式禁止调用 dev.pair
+        let pair_err = invoke(
+            None,
+            None,
+            "dev.pair",
+            json!({ "scope": "inspect", "blockId": "panel-toolbox" }),
+            &["scope", "blockId"],
+            false,
+            false,
+            AuthMode::AgentHandle,
+        )
+        .await
+        .err()
+        .expect("AgentHandle must never be allowed to call dev.pair");
+        assert_eq!(pair_err.kind, "denied");
+
+        // 4. 有效 AgentHandle 调用 dev.inspect 走独立 agent token 成功
+        let ok = invoke(
+            None,
+            None,
+            "dev.inspect",
+            json!({}),
+            &[],
+            false,
+            false,
+            AuthMode::AgentHandle,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("expected AgentHandle inspect to succeed, got {}", e.kind));
+        assert_eq!(ok["authedAs"], "agent");
+
+        server.abort();
+    }
+}

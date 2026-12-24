@@ -54,6 +54,26 @@ pub(crate) enum ActivationStage {
     RecoveryRequired,
 }
 
+impl ActivationStage {
+    fn has_published_mod(&self) -> bool {
+        matches!(
+            self,
+            Self::ModPublished
+                | Self::LayoutPublished
+                | Self::Switching
+                | Self::Verifying
+                | Self::Completed
+        )
+    }
+
+    fn has_published_layout(&self) -> bool {
+        matches!(
+            self,
+            Self::LayoutPublished | Self::Switching | Self::Verifying | Self::Completed
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ActivationRecord {
@@ -302,16 +322,24 @@ fn file_matches_digest(path: &Path, expected_hex: &str, limit: usize) -> bool {
     read(path, limit).is_ok_and(|bytes| digest(&bytes) == expected_hex)
 }
 
-/// 按 §9.2 / §9.3 安全清理仅由本次创建、内容未改且无其他引用的产物。
+fn cleanup_staging_dir(staging_dir: &Path) {
+    if staging_dir.exists() {
+        let _ = fs::remove_dir_all(staging_dir);
+    }
+}
+
+/// 按 §9.2 / §9.3 与 `record.stage` 安全清理仅由本次已发布阶段创建、内容未改且无其他引用的产物。
 /// 若文件被用户修改、归属不明或存在其他引用，则停止清理并返回 `Err`。
 fn safe_cleanup_artifacts(record: &ActivationRecord) -> Result<()> {
-    // 1. 清理同文件系统暂存目录（如存在）
-    if record.staging_dir.exists() {
-        let _ = fs::remove_dir_all(&record.staging_dir);
+    if record.stage == ActivationStage::RecoveryRequired {
+        bail!("未决记录处于 recovery_required 状态，拒绝自动清理");
     }
 
-    // 2. 先解除并清理本次派生布局（若存在且哈希未变）
-    if record.layout_path.exists() {
+    // 1. 清理同文件系统暂存目录（如存在）
+    cleanup_staging_dir(&record.staging_dir);
+
+    // 2. 仅在本次已发布派生布局后才校验并清理 layout.json，避免误删或因冲突文件卡死回滚
+    if record.stage.has_published_layout() && record.layout_path.exists() {
         let Some(expected) = record.file_digests.get("layout.json") else {
             bail!("未决记录缺少 layout.json 摘要");
         };
@@ -322,8 +350,8 @@ fn safe_cleanup_artifacts(record: &ActivationRecord) -> Result<()> {
         fs::remove_file(&record.layout_path)?;
     }
 
-    // 3. 检查其他布局是否引用了该 Mod
-    if record.mod_dir.exists() {
+    // 3. 仅在本次已发布新 Mod 后才检查引用并清理 mod_dir
+    if record.stage.has_published_mod() && record.mod_dir.exists() {
         ensure!(
             !mod_referenced_by_other_layouts(&record.config_root, &record.mod_key, None)?,
             "新增 Mod 已被其他布局引用，保留目录"
@@ -383,17 +411,8 @@ pub fn recover_pending_activation(state_dir: &Path, config_dir: &Path) -> Recove
     }
 
     match record.stage {
-        ActivationStage::Completed | ActivationStage::RolledBack => {
-            if record.staging_dir.exists() {
-                let _ = fs::remove_dir_all(&record.staging_dir);
-            }
-            let _ = fs::remove_file(&path);
-            RecoveryOutcome::Cleaned
-        }
-        ActivationStage::Prepared => {
-            if record.staging_dir.exists() {
-                let _ = fs::remove_dir_all(&record.staging_dir);
-            }
+        ActivationStage::Completed | ActivationStage::RolledBack | ActivationStage::Prepared => {
+            cleanup_staging_dir(&record.staging_dir);
             let _ = fs::remove_file(&path);
             RecoveryOutcome::Cleaned
         }
@@ -732,7 +751,7 @@ impl Service {
             let ctl = self.control.lock().unwrap();
             let matches_grant = |g: &crate::service::Grant| {
                 g.preview
-                    && g.block == drafts::SLOT
+                    && drafts::is_draft_slot(&g.block)
                     && now < g.expires
                     && g.workspace
                         .as_ref()
@@ -814,7 +833,7 @@ impl Service {
         // 记录意图并在同文件系统暂存目录准备文件
         write_record_atomic(&self.ctx.state_dir, &record).map_err(|_| "recovery_required")?;
         if write_staging_files(&staging_dir, &candidate).is_err() {
-            let _ = safe_cleanup_artifacts(&record);
+            cleanup_staging_dir(&staging_dir);
             clear_record(&self.ctx.state_dir);
             return Err("recovery_required");
         }
@@ -826,7 +845,7 @@ impl Service {
 
         // 2. 先发布新 Mod，按目标平台显式编译/签包并核对权限一致
         if publish_dir_no_overwrite(&staging_dir.join("mod"), &mod_dir).is_err() {
-            let _ = safe_cleanup_artifacts(&record);
+            cleanup_staging_dir(&staging_dir);
             clear_record(&self.ctx.state_dir);
             return Err("base_changed");
         }
@@ -876,25 +895,34 @@ impl Service {
             return self.fail_and_rollback(&mut record, "recovery_required");
         }
 
-        {
+        let verify_block = {
             let mut shell = self.ctx.shell.lock().unwrap();
             shell.reload_layout_file(&layout_path);
             if shell.last_error.is_some() || !shell.layouts.contains_key(&candidate.layout_name) {
                 drop(shell);
                 return self.fail_and_rollback(&mut record, "recovery_required");
             }
-        }
+            if shell
+                .layouts
+                .get(&candidate.layout_name)
+                .is_some_and(|doc| doc.find_panel_slot(drafts::SLOT).is_some())
+            {
+                format!("panel-{}", candidate.mod_key)
+            } else {
+                drafts::SLOT.to_owned()
+            }
+        };
 
         // 记录切换前的诊断游标与旧槽位 loadId，防止复用回退前遗留的旧挂载证据，
         // 并便于复核阶段立即捕获原生/Web 挂载或运行错误（含 record_mount_error）。
         let (diag_since, prev_load_id) = {
             let obs = self.obs.lock().unwrap();
             let since =
-                obs.diagnostics(&proposal.view_id, drafts::SLOT, &candidate.mod_key, 0)["next"]
+                obs.diagnostics(&proposal.view_id, &verify_block, &candidate.mod_key, 0)["next"]
                     .as_u64()
                     .unwrap_or(0);
-            let prev = obs.inspect(&proposal.view_id, drafts::SLOT, &candidate.mod_key)["instance"]
-                ["loadId"]
+            let prev = obs.inspect(&proposal.view_id, &verify_block, &candidate.mod_key)
+                ["instance"]["loadId"]
                 .as_u64();
             (since, prev)
         };
@@ -919,7 +947,7 @@ impl Service {
         }
         self.ctx.notify_state_changed();
 
-        // 5. 正式窗口复核：等待目标 view 上 toolbox 挂载新 Mod 且可见、无运行错误、活动会话未改变
+        // 5. 正式窗口复核：等待目标 view 上对应槽位挂载新 Mod 且可见、无运行错误、活动会话未改变
         record.stage = ActivationStage::Verifying;
         if write_record_atomic(&self.ctx.state_dir, &record).is_err() {
             return self.fail_and_rollback(&mut record, "recovery_required");
@@ -929,10 +957,10 @@ impl Service {
             let (inspect, has_error_diag, connected) = {
                 let obs = self.obs.lock().unwrap();
                 let connected = obs.connected(&proposal.view_id);
-                let inspect = obs.inspect(&proposal.view_id, drafts::SLOT, &candidate.mod_key);
+                let inspect = obs.inspect(&proposal.view_id, &verify_block, &candidate.mod_key);
                 let diags = obs.diagnostics(
                     &proposal.view_id,
-                    drafts::SLOT,
+                    &verify_block,
                     &candidate.mod_key,
                     diag_since,
                 );
@@ -978,9 +1006,7 @@ impl Service {
         // 6. 标记完成、清理暂存与未决记录
         record.stage = ActivationStage::Completed;
         let _ = write_record_atomic(&self.ctx.state_dir, &record);
-        if staging_dir.exists() {
-            let _ = fs::remove_dir_all(&staging_dir);
-        }
+        cleanup_staging_dir(&staging_dir);
         clear_record(&self.ctx.state_dir);
 
         *self.activations.last_completed.lock().unwrap() = Some(CompletedActivation {
@@ -1040,7 +1066,10 @@ impl Service {
     }
 }
 
-/// 仅在当前仍选中本次派生布局时切回原布局，再卸载内存缓存并清理归属明确且未修改的文件。
+/// 按实际已发布阶段（`record.stage`）执行回滚：
+/// - 仅在已发布布局后切回原布局并从 `ShellEngine` 移除派生布局；
+/// - 仅在已发布 Mod 后失效编译缓存；
+/// - 最后按阶段清理归属明确且未修改的文件。
 fn rollback_switch_and_cleanup(
     ctx: &DevContext,
     web_mods: Option<&Arc<dyn ModBuildHook>>,
@@ -1048,7 +1077,7 @@ fn rollback_switch_and_cleanup(
     record: &ActivationRecord,
 ) -> Result<bool> {
     let mut switched_back = false;
-    {
+    if record.stage.has_published_layout() {
         let mut shell = ctx.shell.lock().unwrap();
         if shell.active_layout_name == record.layout_name
             && shell.layouts.contains_key(&record.original_layout)
@@ -1061,13 +1090,17 @@ fn rollback_switch_and_cleanup(
         }
         shell.remove_layout(&record.layout_name);
     }
-    if let Some(mods) = web_mods {
-        mods.invalidate(&record.mod_key);
+    if record.stage.has_published_mod() {
+        if let Some(mods) = web_mods {
+            mods.invalidate(&record.mod_key);
+        }
+        if let Some(mods) = desktop_mods {
+            mods.invalidate(&record.mod_key);
+        }
     }
-    if let Some(mods) = desktop_mods {
-        mods.invalidate(&record.mod_key);
+    if record.stage.has_published_layout() || record.stage.has_published_mod() {
+        ctx.notify_state_changed();
     }
-    ctx.notify_state_changed();
     safe_cleanup_artifacts(record)?;
     Ok(switched_back)
 }
@@ -1232,5 +1265,381 @@ mod tests {
             fs::read_to_string(dst_dir.join("keep.txt")).unwrap(),
             "keep"
         );
+    }
+
+    #[test]
+    fn stage_aware_cleanup_skips_unpublished_artifacts_and_preserves_existing_files() {
+        let tmp = TempDir::new();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+
+        // 1. Prepared 阶段只删 staging_dir，绝不碰已存在的 mod_dir 与 layout_path（即使摘要一致）
+        let prepared = mk_record(tmp.path(), ActivationStage::Prepared);
+        fs::create_dir_all(&prepared.staging_dir).unwrap();
+        fs::create_dir_all(&prepared.mod_dir).unwrap();
+        fs::write(
+            prepared.mod_dir.join("mod.json"),
+            br#"{"id":"mod.local.session-stats"}"#,
+        )
+        .unwrap();
+        fs::write(prepared.mod_dir.join("index.tsx"), b"export default 1;").unwrap();
+        fs::write(
+            &prepared.layout_path,
+            include_bytes!("../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+
+        safe_cleanup_artifacts(&prepared).unwrap();
+        assert!(!prepared.staging_dir.exists());
+        assert!(prepared.mod_dir.join("mod.json").exists());
+        assert!(prepared.layout_path.exists());
+
+        // 2. ModPublished 阶段遇到已存在且内容不同的冲突 layout_path：
+        //    不得校验/删除 layout_path，必须正常清掉本次已发布的 mod_dir 与 staging_dir。
+        let mut mod_pub = mk_record(tmp.path(), ActivationStage::ModPublished);
+        fs::create_dir_all(&mod_pub.staging_dir).unwrap();
+        let conflicting_layout = serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "name": "main-session-stats",
+            "root": { "type": "block", "id": "other", "content": { "mod": "conversation" } }
+        }))
+        .unwrap();
+        fs::write(&mod_pub.layout_path, &conflicting_layout).unwrap();
+
+        safe_cleanup_artifacts(&mod_pub).unwrap();
+        assert!(!mod_pub.staging_dir.exists());
+        assert!(!mod_pub.mod_dir.exists());
+        assert_eq!(fs::read(&mod_pub.layout_path).unwrap(), conflicting_layout);
+
+        // 3. 启动恢复在 ModPublished 阶段同样跳过冲突 layout_path 并清理 mod_dir + activation.json
+        fs::create_dir_all(&mod_pub.staging_dir).unwrap();
+        fs::create_dir_all(&mod_pub.mod_dir).unwrap();
+        fs::write(
+            mod_pub.mod_dir.join("mod.json"),
+            br#"{"id":"mod.local.session-stats"}"#,
+        )
+        .unwrap();
+        fs::write(mod_pub.mod_dir.join("index.tsx"), b"export default 1;").unwrap();
+        write_record_atomic(&state_dir, &mod_pub).unwrap();
+        assert_eq!(
+            recover_pending_activation(&state_dir, &mod_pub.config_root),
+            RecoveryOutcome::Cleaned
+        );
+        assert!(!mod_pub.mod_dir.exists());
+        assert!(!mod_pub.staging_dir.exists());
+        assert!(!record_path(&state_dir).unwrap().exists());
+        assert_eq!(fs::read(&mod_pub.layout_path).unwrap(), conflicting_layout);
+
+        // 4. RecoveryRequired 阶段拒绝自动清理
+        mod_pub.stage = ActivationStage::RecoveryRequired;
+        assert!(safe_cleanup_artifacts(&mod_pub).is_err());
+        assert!(mod_pub.layout_path.exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn execute_activation_accepts_panel_toolbox_grant_and_rolls_back_mod_on_layout_conflict()
+    {
+        use crate::{
+            headless::cdp,
+            preview,
+            runtime_hooks::{BoxFuture, DevContext, ModBuildHook, WebRuntimeHook},
+            service::{Grant, Service},
+            telemetry, verify,
+        };
+        use ewe_core::{agent::AgentManager, host::HostRegistry, snapshot::LiveSnapshotStore};
+        use ewe_shell::{
+            devtools::{Observations, Slot, State},
+            engine::ShellEngine,
+        };
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReadyWebRuntime;
+
+        impl WebRuntimeHook for ReadyWebRuntime {
+            fn runtime_search_dirs(
+                &self,
+                cache_dir: &Path,
+                public_dir: Option<&Path>,
+            ) -> Vec<PathBuf> {
+                let mut dirs = Vec::new();
+                if let Some(d) = public_dir {
+                    dirs.push(d.join("nsh"));
+                }
+                dirs.push(cache_dir.join("nsh-web"));
+                dirs
+            }
+
+            fn browser_js_files(&self) -> &'static [&'static str] {
+                &["host.js"]
+            }
+
+            fn is_ready(&self, _cache_dir: &Path, _public_dir: Option<&Path>) -> bool {
+                true
+            }
+        }
+
+        struct Hook {
+            obs: Arc<Mutex<Observations>>,
+            conflict_layout_path: Option<(PathBuf, Vec<u8>)>,
+            invalidated: Arc<AtomicBool>,
+        }
+
+        impl ModBuildHook for Hook {
+            fn compile_and_verify<'a>(
+                &'a self,
+                mod_key: &'a str,
+                _expected_caps: &'a Value,
+            ) -> BoxFuture<'a, Result<Option<String>>> {
+                let conflict = self.conflict_layout_path.clone();
+                let obs = Arc::clone(&self.obs);
+                let key = mod_key.to_owned();
+                Box::pin(async move {
+                    if let Some((path, bytes)) = conflict {
+                        fs::write(path, bytes)?;
+                    }
+                    let mut guard = obs.lock().unwrap();
+                    let rev = guard.source(&key, "fp-act-1");
+                    let _ = guard.built(&key, &rev, "0.1.0");
+                    Ok(Some(rev))
+                })
+            }
+
+            fn invalidate(&self, _mod_key: &str) {
+                self.invalidated.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let tmp = TempDir::new();
+        let config_dir = tmp.path().join("config");
+        let data_dir = tmp.path().join("data");
+        let state_dir = tmp.path().join("state");
+        let cache_dir = tmp.path().join("cache");
+        let frame_dir = config_dir.join("frame");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::create_dir_all(config_dir.join("mods")).unwrap();
+        fs::create_dir_all(&frame_dir).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&cache_dir.join("nsh-web/browser")).unwrap();
+        fs::write(cache_dir.join("nsh-web/nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
+        fs::write(cache_dir.join("nsh-web/nsh.js"), "").unwrap();
+        fs::write(cache_dir.join("nsh-web/browser/host.js"), "").unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        ewe_shell::mods::sync::sync_shipped_mods(
+            &defaults_dir.join("mods"),
+            &config_dir.join("mods"),
+        )
+        .unwrap();
+        ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
+        ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
+
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ));
+        let agents = Arc::new(Mutex::new(AgentManager::new()));
+        let registry = Arc::new(HostRegistry::new());
+        let (state_tx, _) = tokio::sync::broadcast::channel(16);
+        let obs = Arc::new(Mutex::new(Observations::new(
+            Ulid::new().to_string(),
+            registry.method_names(),
+        )));
+        obs.lock().unwrap().connect_with_platform("web-1", "web");
+
+        let invalidated = Arc::new(AtomicBool::new(false));
+        let svc = Arc::new(Service {
+            id: obs.lock().unwrap().instance_id().to_owned(),
+            host_platform: "web",
+            ctx: DevContext {
+                shell: Arc::clone(&shell),
+                agents,
+                registry,
+                dev_defaults: false,
+                config_dir: config_dir.clone(),
+                data_dir,
+                state_dir: state_dir.clone(),
+                cache_dir,
+                user_mods_dir: config_dir.join("mods"),
+                user_frame_dir: frame_dir,
+                state_tx: state_tx.clone(),
+            },
+            public: Mutex::new(None),
+            obs: Arc::clone(&obs),
+            previews: Arc::new(preview::PreviewHub::default()),
+            cdp: Arc::new(cdp::CdpManager::new(None, cdp::CdpTimeouts::default())),
+            verifies: verify::VerifyStore::default(),
+            activations: ActivationHub::default(),
+            web_mods: Mutex::new(Some(Arc::new(Hook {
+                obs: Arc::clone(&obs),
+                conflict_layout_path: None,
+                invalidated: Arc::clone(&invalidated),
+            }))),
+            web_runtime: Mutex::new(Some(Arc::new(ReadyWebRuntime))),
+            web_addr: Mutex::new(None),
+            preview_worker: Mutex::new(None),
+            desktop_mods: Mutex::new(None),
+            control: Mutex::default(),
+            telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
+        });
+
+        let workspace = Arc::new(Mutex::new(drafts::Workspace::default()));
+        svc.control.lock().unwrap().grants.insert(
+            "web-1".into(),
+            Grant {
+                token: "tok-act".into(),
+                block: "panel-toolbox".into(),
+                preview: true,
+                capture: true,
+                workspace: Some(workspace),
+                expires: Instant::now() + Duration::from_secs(600),
+            },
+        );
+
+        let created = svc
+            .draft(
+                "web-1",
+                Some("tok-act"),
+                "dev.draft.create",
+                &json!({
+                    "viewId": "web-1",
+                    "modKey": "session-stats",
+                    "blockId": "workspace-side",
+                    "operationId": "op-act-create"
+                }),
+            )
+            .unwrap();
+        let draft_id = created["draftId"].as_str().unwrap().to_owned();
+        let svc_check = Arc::clone(&svc);
+        let draft_id_check = draft_id.clone();
+        let checked = tokio::task::spawn_blocking(move || {
+            svc_check
+                .draft(
+                    "web-1",
+                    Some("tok-act"),
+                    "dev.build.check",
+                    &json!({
+                        "viewId": "web-1",
+                        "draftId": draft_id_check,
+                        "operationId": "op-act-check"
+                    }),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        let rev = checked["revision"].as_str().unwrap().to_owned();
+
+        // A. panel-toolbox 授权下确认启用成功（不再误报 denied），且可正常回滚
+        let req1 = svc
+            .activation(
+                "web-1",
+                Some("tok-act"),
+                "dev.activation.request",
+                &json!({
+                    "viewId": "web-1",
+                    "draftId": draft_id,
+                    "revision": rev,
+                    "operationId": "op-act-req-1"
+                }),
+            )
+            .unwrap();
+        let code1 = req1["code"].as_str().unwrap().to_owned();
+
+        let mut rx = state_tx.subscribe();
+        let obs_mount = Arc::clone(&obs);
+        let mount_task = tokio::spawn(async move {
+            let _ = rx.recv().await;
+            let mut guard = obs_mount.lock().unwrap();
+            let built_rev = guard.inspect("web-1", "panel-session-stats", "session-stats")
+                ["builtRevision"]
+                .as_str()
+                .map(str::to_owned);
+            guard.receive(
+                "web-1",
+                Slot::new(
+                    "web-1".into(),
+                    "panel-session-stats".into(),
+                    "session-stats".into(),
+                    1,
+                    built_rev.clone(),
+                    State::Loading,
+                    true,
+                    320.0,
+                    600.0,
+                ),
+            );
+            guard.receive(
+                "web-1",
+                Slot::new(
+                    "web-1".into(),
+                    "panel-session-stats".into(),
+                    "session-stats".into(),
+                    1,
+                    built_rev,
+                    State::Mounted,
+                    true,
+                    320.0,
+                    600.0,
+                ),
+            );
+        });
+
+        let activated = svc.confirm_activation_from_host_tty(&code1).await.unwrap();
+        mount_task.await.unwrap();
+        assert_eq!(activated["status"], "activated");
+        assert_eq!(shell.lock().unwrap().active_layout_name, "main-session-stats");
+        assert!(config_dir.join("mods/session-stats/mod.json").is_file());
+        assert!(config_dir.join("layouts/main-session-stats.json").is_file());
+
+        let rolled = svc.rollback_last_from_host_tty().unwrap();
+        assert_eq!(rolled["status"], "rolled_back");
+        assert_eq!(rolled["switchedBack"], true);
+        assert_eq!(shell.lock().unwrap().active_layout_name, "main");
+        assert!(!config_dir.join("mods/session-stats").exists());
+        assert!(!config_dir.join("layouts/main-session-stats.json").exists());
+
+        // B. ModPublished 后并发出现冲突 layout.json：
+        //    必须返回 base_changed、完整清理半成品 mod_dir 与 activation.json，并保留冲突布局文件。
+        let conflict_path = config_dir.join("layouts/main-session-stats.json");
+        let conflict_bytes = serde_json::to_vec_pretty(&json!({
+            "version": 1,
+            "name": "main-session-stats",
+            "root": { "type": "block", "id": "other", "content": { "mod": "conversation" } }
+        }))
+        .unwrap();
+        invalidated.store(false, Ordering::SeqCst);
+        *svc.web_mods.lock().unwrap() = Some(Arc::new(Hook {
+            obs: Arc::clone(&obs),
+            conflict_layout_path: Some((conflict_path.clone(), conflict_bytes.clone())),
+            invalidated: Arc::clone(&invalidated),
+        }));
+
+        let req2 = svc
+            .activation(
+                "web-1",
+                Some("tok-act"),
+                "dev.activation.request",
+                &json!({
+                    "viewId": "web-1",
+                    "draftId": draft_id,
+                    "revision": rev,
+                    "operationId": "op-act-req-2"
+                }),
+            )
+            .unwrap();
+        let code2 = req2["code"].as_str().unwrap().to_owned();
+
+        let conflict_res = svc.confirm_activation_from_host_tty(&code2).await;
+        assert_eq!(conflict_res, Err("base_changed"));
+        assert!(invalidated.load(Ordering::SeqCst));
+        assert!(!config_dir.join("mods/session-stats").exists());
+        assert!(!record_path(&state_dir).unwrap().exists());
+        assert_eq!(fs::read(&conflict_path).unwrap(), conflict_bytes);
+        assert_eq!(shell.lock().unwrap().active_layout_name, "main");
     }
 }

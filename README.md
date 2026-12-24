@@ -24,9 +24,14 @@ ewe 是基于 `longbridge/nsh 0.10.1` 的跨平台个人工作台与 Mod 宿主�
 
 ## Sheepcote 本机节点
 
-本机 Agent 和终端需要独立安装新版 Sheepcote Launcher（`sheepcote`）及已初始化的 Runtime。ewe 不再内置 Worker/Holder。首次本地连接可通过用户级标准 Launcher 执行 `sheepcote supervisor start`；已由系统服务托管时请用相应服务管理器启动。默认按用户级安装路径连接，系统级部署使用 `SHEEPCOTE_INSTALL_MODE=system` 连接已启动的服务。只指定远端 `--cloud-url` 时不主动启动本地服务。
+ewe 支持两种本机 Sheepcote 连接模式，可通过 `EWE_CONNECTION_MODE=auto|managed|embedded`（默认 `auto`）控制：
 
-**旧版迁移**：结束或明确处理旧后台任务与终端，停止旧节点并备份其数据。旧目录通常为 `$XDG_STATE_HOME/ewe/sheepcote`（默认 `~/.local/state/ewe/sheepcote`）。核对 Sheepcote 的 `sheepcote.toml` 中 `[worker].state_dir`、目录权限、沙箱白名单与节点凭据后手动启动 Supervisor。ewe 不自动搬迁数据，不再接受 `--worker-state-dir`。详见[集成与迁移说明](docs/designs/sheepcote_integration_design.md)。
+- **Mode A（外部受管 Supervisor，`managed`）**：连接本机独立安装的 Sheepcote Launcher（`sheepcote supervisor start`；系统级部署可设置 `SHEEPCOTE_INSTALL_MODE=system`）。
+- **Mode B（内置嵌入式独立进程，`embedded`）**：通过 `EmbeddedSupervisor` 按需拉起 detached `ewe _run-worker` / `ewe _run-holder` 进程承载本机 Agent 与终端（正常退出 ewe 不强杀后台 Worker/Holder）。`auto` 模式下优先复用已运行的受管 Sheepcote，未检测到时自动回退至内置嵌入式 Worker/Holder。
+
+只指定远端 `--cloud-url` 时不主动启动本地服务。
+
+**旧版迁移**：若切换至独立托管的 Sheepcote Supervisor，请先结束或处理旧后台任务与终端，停止旧节点并备份旧目录（通常为 `$XDG_STATE_HOME/ewe/sheepcote`，默认 `~/.local/state/ewe/sheepcote`），核对 `sheepcote.toml` 中 `[worker].state_dir`、目录权限、沙箱白名单与节点凭据后手动启动 Supervisor。ewe 不自动搬迁数据，不再接受 `--worker-state-dir`。详见[集成与迁移说明](docs/designs/sheepcote_integration_design.md)。
 
 ## 快速使用
 

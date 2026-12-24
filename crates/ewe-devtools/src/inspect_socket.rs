@@ -985,8 +985,17 @@ mod win_impl {
 
     impl Listener {
         pub async fn accept(&mut self) -> io::Result<(Stream, ())> {
-            self.next.connect().await?;
-            let replacement = create_pipe_instance(&self.pipe_name, false)?;
+            if let Err(err) = self.next.connect().await {
+                let _ = self.next.disconnect();
+                return Err(err);
+            }
+            let replacement = match create_pipe_instance(&self.pipe_name, false) {
+                Ok(pipe) => pipe,
+                Err(err) => {
+                    let _ = self.next.disconnect();
+                    return Err(err);
+                }
+            };
             let connected = std::mem::replace(&mut self.next, replacement);
             Ok((PipeStream::Server(connected), ()))
         }

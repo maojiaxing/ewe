@@ -35,6 +35,52 @@ pub const SUBAGENT_PERMISSION_TIMEOUT_MS: u64 = 600_000;
 pub const DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS: u64 = 300_000;
 pub const MAX_SUBAGENT_WAIT_TIMEOUT_MS: u64 = 600_000;
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
+const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
+const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+trait AcceptSource {
+    type Item: Send + 'static;
+
+    fn accept_next(
+        &mut self,
+    ) -> impl std::future::Future<Output = std::io::Result<Self::Item>> + Send;
+}
+
+impl AcceptSource for TcpListener {
+    type Item = (TcpStream, SocketAddr);
+
+    async fn accept_next(&mut self) -> std::io::Result<Self::Item> {
+        self.accept().await
+    }
+}
+
+async fn run_accept_loop<A, F>(
+    mut listener: A,
+    initial_backoff: Duration,
+    max_backoff: Duration,
+    mut on_accept: F,
+) where
+    A: AcceptSource,
+    F: FnMut(A::Item),
+{
+    let mut backoff = initial_backoff;
+    loop {
+        match listener.accept_next().await {
+            Ok(item) => {
+                backoff = initial_backoff;
+                on_accept(item);
+            }
+            Err(err) => {
+                log::warn!(
+                    "[orchestrator] accept 失败，{}ms 后重试: {err}",
+                    backoff.as_millis()
+                );
+                tokio::time::sleep(backoff).await;
+                backoff = (backoff * 2).min(max_backoff);
+            }
+        }
+    }
+}
 
 /// 写入 `state_dir/orchestrator/<conversation_id>.json` 的短期会话句柄（Unix 0600）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -120,12 +166,19 @@ struct IssuedToken {
     spec: TurnTokenSpec,
 }
 
+#[derive(Default)]
+struct TokenRegistry {
+    /// `conversation_id -> TurnTokenSpec`（长期策略配置；回合结束吊销令牌时不清除，供父会话自动唤醒重签发）
+    specs_by_conv: HashMap<String, TurnTokenSpec>,
+    /// `conversation_id -> IssuedToken`（同一 Thread 仅允许最新一轮生效的一次性 Turn Token）
+    tokens_by_conv: HashMap<String, IssuedToken>,
+}
+
 /// 宿主常开编排端点（与 `AgentManager` 同生命周期）。
 pub struct OrchestratorEndpoint {
     addr: SocketAddr,
     state_dir: PathBuf,
-    /// `conversation_id -> IssuedToken`（同一 Thread 仅允许最新一轮 Turn Token 生效）
-    tokens_by_conv: Mutex<HashMap<String, IssuedToken>>,
+    token_registry: Mutex<TokenRegistry>,
     /// `run_id -> watch::Sender<SubagentWaitEvent>`
     waiters: Mutex<HashMap<String, watch::Sender<SubagentWaitEvent>>>,
     manager: Arc<Mutex<AgentManager>>,
@@ -160,7 +213,7 @@ impl OrchestratorEndpoint {
         let endpoint = Arc::new(Self {
             addr,
             state_dir,
-            tokens_by_conv: Mutex::new(HashMap::new()),
+            token_registry: Mutex::new(TokenRegistry::default()),
             waiters: Mutex::new(HashMap::new()),
             manager,
             bots,
@@ -173,20 +226,7 @@ impl OrchestratorEndpoint {
             on_changed,
         });
 
-        let server = Arc::clone(&endpoint);
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    break;
-                };
-                let srv = Arc::clone(&server);
-                tokio::spawn(async move {
-                    if let Err(err) = srv.handle_connection(stream).await {
-                        log::debug!("[orchestrator] 连接处理结束: {err}");
-                    }
-                });
-            }
-        });
+        endpoint.spawn_accept_loop(listener);
 
         log::info!("[orchestrator] 常开编排端点已就绪: http://{}", addr);
         Ok(endpoint)
@@ -213,7 +253,7 @@ impl OrchestratorEndpoint {
         let endpoint = Arc::new(Self {
             addr,
             state_dir,
-            tokens_by_conv: Mutex::new(HashMap::new()),
+            token_registry: Mutex::new(TokenRegistry::default()),
             waiters: Mutex::new(HashMap::new()),
             manager,
             bots,
@@ -231,23 +271,29 @@ impl OrchestratorEndpoint {
     /// 在 Tokio 运行时中启动已预绑定的监听循环。
     pub fn spawn_listener(self: &Arc<Self>, std_listener: std::net::TcpListener) -> Result<()> {
         let listener = TcpListener::from_std(std_listener)?;
-        let server = Arc::clone(self);
-        let addr = self.addr;
-        tokio::spawn(async move {
-            loop {
-                let Ok((stream, _peer)) = listener.accept().await else {
-                    break;
-                };
-                let srv = Arc::clone(&server);
-                tokio::spawn(async move {
-                    if let Err(err) = srv.handle_connection(stream).await {
-                        log::debug!("[orchestrator] 连接处理结束: {err}");
-                    }
-                });
-            }
-        });
-        log::info!("[orchestrator] 常开编排端点已就绪: http://{}", addr);
+        self.spawn_accept_loop(listener);
+        log::info!("[orchestrator] 常开编排端点已就绪: http://{}", self.addr);
         Ok(())
+    }
+
+    fn spawn_accept_loop(self: &Arc<Self>, listener: TcpListener) {
+        let server = Arc::clone(self);
+        tokio::spawn(async move {
+            run_accept_loop(
+                listener,
+                ACCEPT_ERROR_INITIAL_BACKOFF,
+                ACCEPT_ERROR_MAX_BACKOFF,
+                move |(stream, _peer)| {
+                    let srv = Arc::clone(&server);
+                    tokio::spawn(async move {
+                        if let Err(err) = srv.handle_connection(stream).await {
+                            log::debug!("[orchestrator] 连接处理结束: {err}");
+                        }
+                    });
+                },
+            )
+            .await;
+        });
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -266,7 +312,8 @@ impl OrchestratorEndpoint {
         self.bridge.lock().unwrap().clone()
     }
 
-    /// 签发新一轮 Turn Token 并原子覆写 `state_dir/orchestrator/<conversation_id>.json`。
+    /// 签发新一轮 Turn Token 并原子覆写 `state_dir/orchestrator/<conversation_id>.json`，
+    /// 同时持久化更新该会话的长期编排策略（`specs_by_conv`）。
     pub fn issue_turn_token(&self, spec: TurnTokenSpec) -> Result<PathBuf> {
         let token = generate_bearer_token()?;
         let conv_id = spec.parent_conversation_id.clone();
@@ -279,17 +326,21 @@ impl OrchestratorEndpoint {
             token: token.clone(),
         };
         write_private_json(&path, &handle)?;
-        self.tokens_by_conv
-            .lock()
-            .unwrap()
+        let mut guard = self.token_registry.lock().unwrap();
+        guard.specs_by_conv.insert(conv_id.clone(), spec.clone());
+        guard
+            .tokens_by_conv
             .insert(conv_id, IssuedToken { token, spec });
         Ok(path)
     }
 
-    /// 拿到后端真实 `turn_id` 后同步更新已签发 Token 的 `turn_id` 并覆写句柄文件。
+    /// 拿到后端真实 `turn_id` 后同步更新已签发 Token 的 `turn_id` 并覆写句柄文件（不轮换令牌本身）。
     pub fn update_token_turn_id(&self, conversation_id: &str, turn_id: &str) -> Result<()> {
-        let mut guard = self.tokens_by_conv.lock().unwrap();
-        let Some(entry) = guard.get_mut(conversation_id) else {
+        let mut guard = self.token_registry.lock().unwrap();
+        if let Some(spec) = guard.specs_by_conv.get_mut(conversation_id) {
+            spec.turn_id = turn_id.to_string();
+        }
+        let Some(entry) = guard.tokens_by_conv.get_mut(conversation_id) else {
             return Ok(());
         };
         entry.spec.turn_id = turn_id.to_string();
@@ -304,18 +355,19 @@ impl OrchestratorEndpoint {
         write_private_json(&path, &handle)
     }
 
-    /// 自动唤醒父 Thread 前基于历史策略签发新 Token（若该 Thread 曾有签发记录则复用并刷新 turn_id）。
+    /// 自动唤醒父 Thread 前基于长期保留的策略重新签发一次性 Token（刷新 `turn_id` 并原子覆写句柄文件）。
     pub fn refresh_turn_token_for_resume(
         &self,
         conversation_id: &str,
         turn_id: &str,
     ) -> Result<Option<PathBuf>> {
         let existing_spec = self
-            .tokens_by_conv
+            .token_registry
             .lock()
             .unwrap()
+            .specs_by_conv
             .get(conversation_id)
-            .map(|t| t.spec.clone());
+            .cloned();
         let Some(mut spec) = existing_spec else {
             return Ok(None);
         };
@@ -323,29 +375,48 @@ impl OrchestratorEndpoint {
         self.issue_turn_token(spec).map(Some)
     }
 
-    /// 回合结束、取消或删除时立即吊销 Token 并删除句柄文件。
+    /// 回合结束或取消时立即吊销当前一次性 Token 并删除句柄文件，保留长期策略供后续自动唤醒重签发。
     pub fn revoke_turn_token(&self, conversation_id: &str, expected_turn_id: Option<&str>) {
-        let mut guard = self.tokens_by_conv.lock().unwrap();
-        let should_remove = match (guard.get(conversation_id), expected_turn_id) {
+        let mut guard = self.token_registry.lock().unwrap();
+        let should_remove = match (guard.tokens_by_conv.get(conversation_id), expected_turn_id) {
             (Some(entry), Some(tid)) => entry.spec.turn_id == tid,
             (Some(_), None) => true,
             (None, _) => false,
         };
         if should_remove {
-            guard.remove(conversation_id);
+            guard.tokens_by_conv.remove(conversation_id);
             let path = orchestrator_handle_path(&self.state_dir, conversation_id);
             let _ = std::fs::remove_file(path);
         }
     }
 
+    /// 删除会话时吊销当前令牌、删除句柄文件并清除该会话的长期编排策略。
+    pub fn forget_conversation(&self, conversation_id: &str) {
+        let mut guard = self.token_registry.lock().unwrap();
+        guard.specs_by_conv.remove(conversation_id);
+        guard.tokens_by_conv.remove(conversation_id);
+        let path = orchestrator_handle_path(&self.state_dir, conversation_id);
+        let _ = std::fs::remove_file(path);
+    }
+
     pub fn notify_subagent_waiter(&self, run_id: &str, event: SubagentWaitEvent) {
-        if let Some(tx) = self.waiters.lock().unwrap().get(run_id) {
+        let is_final = matches!(
+            event,
+            SubagentWaitEvent::Terminal { .. } | SubagentWaitEvent::Promoted { .. }
+        );
+        let mut map = self.waiters.lock().unwrap();
+        if is_final {
+            if let Some(tx) = map.remove(run_id) {
+                let _ = tx.send(event);
+            }
+        } else if let Some(tx) = map.get(run_id) {
             let _ = tx.send(event);
         }
     }
 
     fn subscribe_waiter(&self, run_id: &str) -> watch::Receiver<SubagentWaitEvent> {
         let mut map = self.waiters.lock().unwrap();
+        map.retain(|k, tx| k == run_id || tx.receiver_count() > 0);
         if let Some(tx) = map.get(run_id) {
             return tx.subscribe();
         }
@@ -354,9 +425,20 @@ impl OrchestratorEndpoint {
         rx
     }
 
+    fn cleanup_waiter_if_unused(&self, run_id: &str) {
+        let mut map = self.waiters.lock().unwrap();
+        if map
+            .get(run_id)
+            .is_some_and(|tx| tx.receiver_count() == 0)
+        {
+            map.remove(run_id);
+        }
+    }
+
     fn authenticate(&self, bearer: &str) -> Option<TurnTokenSpec> {
-        let guard = self.tokens_by_conv.lock().unwrap();
+        let guard = self.token_registry.lock().unwrap();
         guard
+            .tokens_by_conv
             .values()
             .find(|entry| ct_eq(&entry.token, bearer))
             .map(|entry| entry.spec.clone())
@@ -1101,7 +1183,7 @@ impl OrchestratorEndpoint {
             r
         };
         let run_id = run.id.clone();
-        let mut wait_rx = self.subscribe_waiter(&run_id);
+        let mut wait_rx = (!background).then(|| self.subscribe_waiter(&run_id));
         (self.on_changed)();
 
         // 5. 发起 turn_start（显式传 permission_timeout_ms = 600_000）并挂载子流
@@ -1122,10 +1204,14 @@ impl OrchestratorEndpoint {
             start_params["effort"] = json!(e);
         }
 
-        let start_val = br
-            .rpc("agent.turn_start", start_params)
-            .await
-            .map_err(|e| ("turn_start_failed", e.to_string()))?;
+        let start_val = match br.rpc("agent.turn_start", start_params).await {
+            Ok(v) => v,
+            Err(e) => {
+                drop(wait_rx);
+                self.cleanup_waiter_if_unused(&run_id);
+                return Err(("turn_start_failed", e.to_string()));
+            }
+        };
         let sub_turn_id = start_val["turn_id"]
             .as_str()
             .unwrap_or("turn-sub")
@@ -1166,8 +1252,15 @@ impl OrchestratorEndpoint {
             .and_then(Value::as_u64)
             .unwrap_or(DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS)
             .clamp(100, MAX_SUBAGENT_WAIT_TIMEOUT_MS);
-        self.wait_for_subagent(&spec.parent_conversation_id, &run_id, &mut wait_rx, timeout_ms, hb_tx)
-            .await
+        let rx = wait_rx
+            .as_mut()
+            .expect("foreground subagent run must have a waiter");
+        let res = self
+            .wait_for_subagent(&spec.parent_conversation_id, &run_id, rx, timeout_ms, hb_tx)
+            .await;
+        drop(wait_rx);
+        self.cleanup_waiter_if_unused(&run_id);
+        res
     }
 
     async fn handle_subagent_wait(
@@ -1210,8 +1303,18 @@ impl OrchestratorEndpoint {
         }
 
         let mut wait_rx = self.subscribe_waiter(&run_id);
-        self.wait_for_subagent(&spec.parent_conversation_id, &run_id, &mut wait_rx, timeout_ms, hb_tx)
-            .await
+        let res = self
+            .wait_for_subagent(
+                &spec.parent_conversation_id,
+                &run_id,
+                &mut wait_rx,
+                timeout_ms,
+                hb_tx,
+            )
+            .await;
+        drop(wait_rx);
+        self.cleanup_waiter_if_unused(&run_id);
+        res
     }
 
     async fn wait_for_subagent(
@@ -1254,7 +1357,28 @@ impl OrchestratorEndpoint {
             tokio::select! {
                 changed = wait_rx.changed() => {
                     if changed.is_err() {
-                        break;
+                        match wait_rx.borrow().clone() {
+                            SubagentWaitEvent::Promoted { promoted_thread_id } => {
+                                return Ok(json!({
+                                    "run_id": run_id,
+                                    "state": "promoted",
+                                    "promoted_thread_id": promoted_thread_id,
+                                }));
+                            }
+                            SubagentWaitEvent::Terminal {
+                                state,
+                                summary,
+                                error,
+                            } => {
+                                return Ok(json!({
+                                    "run_id": run_id,
+                                    "state": state,
+                                    "summary": summary,
+                                    "error_message": error,
+                                }));
+                            }
+                            SubagentWaitEvent::Running => break,
+                        }
                     }
                 }
                 _ = ticker.tick() => {
@@ -1822,24 +1946,8 @@ fn ct_eq(a: &str, b: &str) -> bool {
 }
 
 fn write_private_json<T: Serialize>(path: &Path, value: &T) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
-        }
-    }
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     let bytes = serde_json::to_vec(value)?;
-    std::fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    crate::copy_store::write_atomic_private(path, &bytes)
 }
 
 async fn write_http_json(
@@ -1995,6 +2103,289 @@ mod tests {
         let mut resp2 = String::new();
         conn2.read_to_string(&mut resp2).await.unwrap();
         assert!(resp2.starts_with("HTTP/1.1 401"), "resp2={resp2}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn revoke_preserves_policy_for_auto_resume_and_reissues_working_token() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-resume-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            manager,
+            bots,
+            snapshots,
+            streams,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let post_rpc = |addr: SocketAddr, token: String, payload: Value| async move {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let body = serde_json::to_vec(&payload).unwrap();
+            let req = format!(
+                "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).await.unwrap();
+            conn.write_all(&body).await.unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            resp
+        };
+
+        // 1. 原回合签发令牌并正常工作
+        let handle_path = ep
+            .issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: "conv-parent".into(),
+                turn_id: "turn-1".into(),
+                caller_depth: 0,
+                caller_bot_tag: Some("ewe".into()),
+                caller_read_only: true,
+                allow_thread_tools: true,
+                allow_subagent_tools: false,
+                require_allowlisted_bot_tag_for_thread_spawn: true,
+                child_max_access: "workspace".into(),
+                allowed_bots: vec!["coordinator".into()],
+                default_profile_id: Some("claude".into()),
+                default_cwd: None,
+                default_machine_id: None,
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            })
+            .unwrap();
+        let h1: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+        assert_eq!(h1.turn_id, "turn-1");
+
+        let resp1 = post_rpc(
+            ep.addr(),
+            h1.token.clone(),
+            json!({ "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(resp1.starts_with("HTTP/1.1 200"), "resp1={resp1}");
+
+        // 2. 原回合结束吊销一次性令牌并删文件，但长期策略必须保留
+        ep.revoke_turn_token("conv-parent", Some("turn-1"));
+        assert!(!handle_path.exists());
+        let resp_revoked = post_rpc(
+            ep.addr(),
+            h1.token.clone(),
+            json!({ "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(
+            resp_revoked.starts_with("HTTP/1.1 401"),
+            "resp_revoked={resp_revoked}"
+        );
+
+        // 3. Auto-Resume 唤醒前依据长期策略重签发新令牌，落盘新句柄文件且令牌已轮换
+        let resumed_path = ep
+            .refresh_turn_token_for_resume("conv-parent", "auto-resume")
+            .unwrap()
+            .expect("auto-resume must reissue token from persisted TurnTokenSpec");
+        assert_eq!(resumed_path, handle_path);
+        assert!(handle_path.exists());
+        let h2: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+        assert_eq!(h2.turn_id, "auto-resume");
+        assert_ne!(h2.token, h1.token);
+
+        // 4. 拿到真实 turn_id 后同步 turn_id（保留当前令牌不轮换），新令牌可用且沿用原策略，旧令牌仍 401
+        ep.update_token_turn_id("conv-parent", "turn-2").unwrap();
+        let h2_synced: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+        assert_eq!(h2_synced.turn_id, "turn-2");
+        assert_eq!(h2_synced.token, h2.token);
+
+        let resp_old = post_rpc(
+            ep.addr(),
+            h1.token.clone(),
+            json!({ "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(resp_old.starts_with("HTTP/1.1 401"), "resp_old={resp_old}");
+
+        let resp_new = post_rpc(
+            ep.addr(),
+            h2_synced.token.clone(),
+            json!({
+                "method": "thread_spawn",
+                "params": { "title": "Sneaky", "prompt": "edit" }
+            }),
+        )
+        .await;
+        assert!(resp_new.starts_with("HTTP/1.1 200"), "resp_new={resp_new}");
+        assert!(
+            resp_new.contains("bot_tag_required"),
+            "persisted @ewe policy must still be enforced after auto-resume: {resp_new}"
+        );
+
+        // 5. 不匹配的 turn_id 不会误吊销，匹配 turn-2 时正常吊销，且可再次唤醒
+        ep.revoke_turn_token("conv-parent", Some("turn-1"));
+        assert!(handle_path.exists());
+        ep.revoke_turn_token("conv-parent", Some("turn-2"));
+        assert!(!handle_path.exists());
+
+        let resumed_again = ep
+            .refresh_turn_token_for_resume("conv-parent", "auto-resume-2")
+            .unwrap();
+        assert!(resumed_again.is_some());
+
+        // 6. 删除会话（forget_conversation）同时清除长期策略，此后不再签发
+        ep.forget_conversation("conv-parent");
+        assert!(!handle_path.exists());
+        assert!(
+            ep.refresh_turn_token_for_resume("conv-parent", "auto-resume-3")
+                .unwrap()
+                .is_none()
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn accept_loop_recovers_after_transient_errors() {
+        use std::collections::VecDeque;
+        use std::io;
+
+        struct FlakyAccept {
+            events: VecDeque<io::Result<usize>>,
+        }
+
+        impl AcceptSource for FlakyAccept {
+            type Item = usize;
+
+            async fn accept_next(&mut self) -> io::Result<Self::Item> {
+                match self.events.pop_front() {
+                    Some(res) => res,
+                    None => std::future::pending().await,
+                }
+            }
+        }
+
+        let flaky = FlakyAccept {
+            events: VecDeque::from([
+                Err(io::Error::new(io::ErrorKind::ConnectionAborted, "aborted")),
+                Err(io::Error::other("EMFILE")),
+                Ok(1),
+                Err(io::Error::other("transient")),
+                Ok(2),
+            ]),
+        };
+
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(run_accept_loop(
+            flaky,
+            Duration::from_millis(5),
+            Duration::from_millis(20),
+            move |id| {
+                let _ = tx.send(id);
+            },
+        ));
+
+        let first = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("first accepted item should arrive")
+            .unwrap();
+        let second = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("second accepted item should arrive after later error")
+            .unwrap();
+        assert_eq!(first, 1);
+        assert_eq!(second, 2);
+
+        task.abort();
+    }
+
+    #[tokio::test]
+    async fn waiters_are_removed_on_terminal_promoted_and_unused_cleanup_while_delivering_events() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-waiters-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            manager,
+            bots,
+            snapshots,
+            streams,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let mut rx_term = ep.subscribe_waiter("run-term");
+        let mut rx_promo = ep.subscribe_waiter("run-promo");
+        let rx_idle = ep.subscribe_waiter("run-idle");
+        assert_eq!(ep.waiters.lock().unwrap().len(), 3);
+
+        // 1. Terminal 通知后立即从 waiters 移除，且订阅方仍能完整读到终态结果
+        ep.notify_subagent_waiter(
+            "run-term",
+            SubagentWaitEvent::Terminal {
+                state: AgentTurnState::Completed,
+                summary: Some("done".into()),
+                error: None,
+            },
+        );
+        assert!(!ep.waiters.lock().unwrap().contains_key("run-term"));
+        let _ = rx_term.changed().await;
+        assert!(matches!(
+            rx_term.borrow().clone(),
+            SubagentWaitEvent::Terminal {
+                state: AgentTurnState::Completed,
+                summary: Some(ref s),
+                error: None,
+            } if s == "done"
+        ));
+
+        // 2. Promoted 通知后立即从 waiters 移除，且订阅方仍能读到目标线程 ID
+        ep.notify_subagent_waiter(
+            "run-promo",
+            SubagentWaitEvent::Promoted {
+                promoted_thread_id: "thread-new".into(),
+            },
+        );
+        assert!(!ep.waiters.lock().unwrap().contains_key("run-promo"));
+        let _ = rx_promo.changed().await;
+        assert!(matches!(
+            rx_promo.borrow().clone(),
+            SubagentWaitEvent::Promoted { ref promoted_thread_id } if promoted_thread_id == "thread-new"
+        ));
+
+        // 3. 接收端释放（如超时或 turn_start 失败）后 cleanup_waiter_if_unused 彻底清空残留表项
+        drop(rx_idle);
+        ep.cleanup_waiter_if_unused("run-idle");
+        assert!(ep.waiters.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&base);
     }

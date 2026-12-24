@@ -541,7 +541,7 @@ impl HostModule for AgentModule {
                             .context("缺少 payload.conversationId")?
                             .to_string();
                         if let Some(ref orch) = orchestrator {
-                            orch.revoke_turn_token(&conversation_id, None);
+                            orch.forget_conversation(&conversation_id);
                         }
                         let (outcome, state) = {
                             let mut guard = manager.lock().unwrap();

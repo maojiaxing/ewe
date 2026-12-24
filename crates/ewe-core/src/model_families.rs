@@ -37,6 +37,8 @@ pub fn new_settings_file_lock() -> SettingsFileLock {
 
 /// 持锁执行 Read-Modify-Write 原子修改 `settings.json`：
 /// 保留文件中所有未知字段，仅更新闭包中显式改动的顶层键。
+/// 仅在文件不存在（`NotFound`）时按空对象初始化；遇到读取错误、JSON 语法错误或非对象根节点一律报错，
+/// 避免静默覆盖丢失用户配置。
 pub fn patch_settings_json_atomic<F>(
     path: &Path,
     lock: &SettingsFileLock,
@@ -49,9 +51,21 @@ where
     let mut root: Map<String, Value> = match fs::read_to_string(path) {
         Ok(raw) => match serde_json::from_str::<Value>(&raw) {
             Ok(Value::Object(map)) => map,
-            _ => Map::new(),
+            Ok(_) => bail!(
+                "设置文件 {} 根节点不是 JSON 对象，已中止覆写",
+                path.display()
+            ),
+            Err(err) => bail!(
+                "解析设置文件 {} 失败，已中止覆写以避免丢失配置: {err}",
+                path.display()
+            ),
         },
-        Err(_) => Map::new(),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Map::new(),
+        Err(err) => {
+            return Err(err).with_context(|| {
+                format!("读取设置文件 {} 失败，已中止覆写", path.display())
+            });
+        }
     };
     mutate(&mut root);
     let body = serde_json::to_vec_pretty(&Value::Object(root))?;
@@ -1762,34 +1776,6 @@ impl ModelFamilyStore {
         }
     }
 
-    /// 一次性解析所有家族（供 `SubagentMcpContext` 内联快照与热更新公共快照文件使用）。
-    pub fn resolve_all_for_subagent(
-        &mut self,
-        machine_id: Option<&str>,
-        current_profile_id: Option<&str>,
-        project_root: Option<&Path>,
-        project_key: Option<&str>,
-        is_remote: bool,
-        trust: Option<&ProjectTrustStore>,
-        catalog: &ModelCatalogStore,
-    ) -> BTreeMap<String, ResolvedModelProvenance> {
-        let merged = self.merged_families(project_root, project_key, is_remote, trust);
-        let mut resolved = BTreeMap::new();
-        for family_id in merged.keys() {
-            let item = self.resolve_from_merged(
-                family_id,
-                machine_id,
-                current_profile_id,
-                None,
-                &merged,
-                catalog,
-                false,
-            );
-            resolved.insert(family_id.clone(), item);
-        }
-        resolved
-    }
-
     /// 生成面向对话选择器与 Settings 面板的完整家族选项列表（按内置顺序 + 自定义字母序排列）。
     #[allow(clippy::too_many_arguments)]
     pub fn list_options(
@@ -2267,58 +2253,6 @@ fn apply_layer_patch(
         .or_insert_with(|| (ModelFamilySpec::default(), source));
     patch.apply_to(&mut entry.0);
     entry.1 = source;
-}
-
-/// 生成供子代理（含 depth-0 根会话与 depth-1 `@coordinator`）共享的解析快照路径。
-pub fn subagent_families_snapshot_path(
-    runtime_dir: &Path,
-    machine_key: &str,
-    project_key: Option<&str>,
-) -> PathBuf {
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(machine_key.as_bytes());
-    hasher.update(&[0]);
-    if let Some(pk) = project_key {
-        hasher.update(pk.as_bytes());
-    }
-    let hex = hasher.finalize().to_hex();
-    let short = &hex.as_str()[..16];
-    runtime_dir
-        .join("ewe-subagent-ctx")
-        .join(format!("families-{short}.json"))
-}
-
-/// 原子写入子代理共享的已解析家族快照文件（Unix 下权限 0700 / 0600）。
-pub fn write_subagent_families_snapshot(
-    path: &Path,
-    families: &BTreeMap<String, ResolvedModelProvenance>,
-) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
-        }
-    }
-    let bytes = serde_json::to_vec(families)?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, &bytes)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
-    }
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// 读取子代理共享的已解析家族快照文件。
-pub fn read_subagent_families_snapshot(
-    path: &Path,
-) -> Result<BTreeMap<String, ResolvedModelProvenance>> {
-    let raw = fs::read_to_string(path)?;
-    Ok(serde_json::from_str(&raw)?)
 }
 
 fn now_unix_secs() -> u64 {
@@ -2971,6 +2905,57 @@ mod tests {
 
         let normalized = normalize_project_root(&wt_checkout.join("subdir"));
         assert_eq!(normalized, main_repo.canonicalize().unwrap());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_settings_json_atomic_refuses_corrupt_or_unreadable_settings_without_overwriting() {
+        let dir = temp_dir("ewe-mf-patch");
+        let lock = new_settings_file_lock();
+
+        // 1. 不存在（NotFound）时可初始化新建
+        let new_path = dir.join("new-settings.json");
+        patch_settings_json_atomic(&new_path, &lock, |root| {
+            root.insert("appearance".into(), json!("dark"));
+        })
+        .unwrap();
+        let created: Value =
+            serde_json::from_str(&fs::read_to_string(&new_path).unwrap()).unwrap();
+        assert_eq!(created["appearance"], "dark");
+
+        // 2. JSON 语法损坏（漏逗号）必须报错且原样保留原文件，不覆写为 {}
+        let corrupt_path = dir.join("corrupt.json");
+        let broken_raw = r#"{ "appearance": "dark" "theme": "night" }"#;
+        fs::write(&corrupt_path, broken_raw).unwrap();
+        let err = patch_settings_json_atomic(&corrupt_path, &lock, |root| {
+            root.insert("appearance".into(), json!("light"));
+        })
+        .unwrap_err();
+        assert!(err.to_string().contains("解析设置文件"), "err={err}");
+        assert_eq!(fs::read_to_string(&corrupt_path).unwrap(), broken_raw);
+
+        // 3. 根节点非对象必须报错且原样保留原文件
+        let arr_path = dir.join("array.json");
+        fs::write(&arr_path, "[1, 2, 3]").unwrap();
+        assert!(
+            patch_settings_json_atomic(&arr_path, &lock, |root| {
+                root.insert("k".into(), json!("v"));
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_to_string(&arr_path).unwrap(), "[1, 2, 3]");
+
+        // 4. 非 NotFound 读取失败（目录路径触发 IsADirectory）必须报错
+        let dir_as_file = dir.join("dir-settings.json");
+        fs::create_dir_all(&dir_as_file).unwrap();
+        assert!(
+            patch_settings_json_atomic(&dir_as_file, &lock, |root| {
+                root.insert("k".into(), json!("v"));
+            })
+            .is_err()
+        );
+        assert!(dir_as_file.is_dir());
 
         let _ = fs::remove_dir_all(&dir);
     }
