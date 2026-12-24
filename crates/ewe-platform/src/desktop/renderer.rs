@@ -15,12 +15,13 @@ use ewe_shell::{
     theme::ResolvedTheme,
     workspace::DEFAULT_SIDE_SLOT_ID,
 };
+use nsh_base::title_bar as nsh_title_bar;
 use nsh_core::desktop::{
     MenuRole, TitleBarControls, TitleBarOptions, TitleBarStyle, WindowAttributes,
 };
 use nsh_core::element::{
-    Root,
-    desktop::{self as nsh_desktop, MenuItem, popup_menu_at},
+    ImageSrc, Root,
+    desktop::{self as nsh_desktop, MenuItem, WindowRef, popup_menu_at},
 };
 use nsh_core::prelude::*;
 use serde_json::json;
@@ -652,31 +653,123 @@ impl Component for HostShellComponent {
                 let mods = Arc::clone(&mods);
                 let approval_state = Arc::clone(&approval_state);
                 let chrome_state = Arc::clone(&chrome_state);
-                view()
-                    .relative()
-                    .size_full()
+                let main_win = nsh_desktop::current_window();
+
+                // 将平台实时上报的隐藏标题栏按钮避让区（macOS 左侧红绿灯 / Windows 右侧标题栏按钮）
+                // 同步到 ShellEngine，确保宽窄合并阈值等派生状态与真实窗口一致。
+                {
+                    let win_for_insets = main_win.clone();
+                    let shell_for_insets = Arc::clone(&shell);
+                    effect(move || {
+                        let area = win_for_insets.title_bar();
+                        let should_refresh = sync_title_bar_insets(
+                            &shell_for_insets,
+                            area.left.0.max(0.0),
+                            area.right.0.max(0.0),
+                        );
+                        if should_refresh {
+                            version.set(version.get_untracked().wrapping_add(1));
+                        }
+                    });
+                }
+
+                let shell_for_root_bg = Arc::clone(&shell);
+                let shell_for_chrome_bg = Arc::clone(&shell);
+                let shell_for_chrome_border = Arc::clone(&shell);
+                let shell_for_chrome = Arc::clone(&shell);
+                let shell_for_body = Arc::clone(&shell);
+                let shell_for_overlays = Arc::clone(&shell);
+                let mods_for_body = Arc::clone(&mods);
+                let mods_for_overlays = Arc::clone(&mods);
+                let win_for_chrome = main_win.clone();
+                let chrome_state_for_bar = Arc::clone(&chrome_state);
+                let chrome_state_for_body = Arc::clone(&chrome_state);
+
+                let top_bar = nsh_title_bar()
+                    .w_full()
+                    .h(px(TOP_CHROME_HEIGHT))
+                    .bg(move || {
+                        let _ = version.get();
+                        let guard = shell_for_chrome_bg.lock().unwrap();
+                        let theme = guard.resolve_theme();
+                        AdaptiveColor::from(
+                            parse_hex_color(&theme.tokens.chrome).unwrap_or_else(|| rgb(0x191918)),
+                        )
+                    })
+                    .border_b_1()
+                    .border_color(move || {
+                        let _ = version.get();
+                        let guard = shell_for_chrome_border.lock().unwrap();
+                        let theme = guard.resolve_theme();
+                        AdaptiveColor::from(
+                            parse_hex_color(&theme.tokens.border).unwrap_or_else(|| rgb(0x2c2c29)),
+                        )
+                    })
                     .child(dynamic(move || {
                         let _ = version.get();
-                        let (doc, theme, chrome, focused, frame) = {
-                            let guard = shell.lock().unwrap();
+                        let (theme, chrome) = {
+                            let guard = shell_for_chrome.lock().unwrap();
+                            let view = guard.compute_view();
+                            (view.theme, view.chrome)
+                        };
+                        render_top_chrome_content(
+                            &chrome,
+                            &theme,
+                            &chrome_state_for_bar,
+                            &win_for_chrome,
+                        )
+                    }));
+
+                view()
+                    .relative()
+                    .flex_col()
+                    .size_full()
+                    .bg(move || {
+                        let _ = version.get();
+                        let guard = shell_for_root_bg.lock().unwrap();
+                        let theme = guard.resolve_theme();
+                        AdaptiveColor::from(
+                            parse_hex_color(&theme.tokens.background)
+                                .unwrap_or_else(|| rgb(0x151515)),
+                        )
+                    })
+                    .child(top_bar)
+                    .child(view().flex_1().min_h(px(0.0)).child(dynamic(move || {
+                        let _ = version.get();
+                        let (doc, theme, chrome, focused) = {
+                            let guard = shell_for_body.lock().unwrap();
                             let view = guard.compute_view();
                             (
                                 view.effective_layout,
                                 view.theme,
                                 view.chrome,
                                 guard.focused_pane_id.clone(),
+                            )
+                        };
+                        render_node(
+                            &doc.root,
+                            &theme,
+                            Some(&chrome),
+                            Some(&chrome_state_for_body),
+                            ParentAxis::Column,
+                            None,
+                            focused.as_deref(),
+                            true,
+                            &mods_for_body,
+                        )
+                    })))
+                    .child(dynamic(move || {
+                        let _ = version.get();
+                        let (doc, theme, frame) = {
+                            let guard = shell_for_overlays.lock().unwrap();
+                            let view = guard.compute_view();
+                            (
+                                view.effective_layout,
+                                view.theme,
                                 guard.active_frame_screen.clone(),
                             )
                         };
-                        render_layout_with_chrome(
-                            &doc,
-                            &theme,
-                            &chrome,
-                            focused.as_deref(),
-                            frame.as_deref(),
-                            &mods,
-                            &chrome_state,
-                        )
+                        render_layout_overlays(&doc, &theme, frame.as_deref(), &mods_for_overlays)
                     }))
                     .child(dynamic(move || {
                         let snap = approvals_sig.get();
@@ -785,10 +878,115 @@ fn spawn_cmd(state: &Arc<HostShellState>, name: &'static str, args: serde_json::
     );
 }
 
-fn chrome_button(
-    label: impl Into<String>,
+const TOP_CHROME_BTN_SIZE: f32 = 28.0;
+const TOP_CHROME_ICON_SIZE: f32 = 16.0;
+const TOP_CHROME_TAB_CLOSE_ICON_SIZE: f32 = 12.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChromeIcon {
+    Menu,
+    Sidebar,
+    PanelRight,
+    Details,
+    Back,
+    Forward,
+    Dots,
+    Plus,
+    Maximize,
+    Minimize,
+    Close,
+}
+
+impl ChromeIcon {
+    #[cfg(test)]
+    const ALL: [Self; 11] = [
+        Self::Menu,
+        Self::Sidebar,
+        Self::PanelRight,
+        Self::Details,
+        Self::Back,
+        Self::Forward,
+        Self::Dots,
+        Self::Plus,
+        Self::Maximize,
+        Self::Minimize,
+        Self::Close,
+    ];
+
+    fn svg_markup(self) -> &'static str {
+        match self {
+            Self::Menu => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>"##
+            }
+            Self::Sidebar => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>"##
+            }
+            Self::PanelRight => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>"##
+            }
+            Self::Details => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="9" y1="6" x2="20" y2="6"/><line x1="9" y1="12" x2="20" y2="12"/><line x1="9" y1="18" x2="20" y2="18"/><circle cx="4.5" cy="6" r="1.15" fill="#ffffff" stroke="none"/><circle cx="4.5" cy="12" r="1.15" fill="#ffffff" stroke="none"/><circle cx="4.5" cy="18" r="1.15" fill="#ffffff" stroke="none"/></svg>"##
+            }
+            Self::Back => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6"/></svg>"##
+            }
+            Self::Forward => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>"##
+            }
+            Self::Dots => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="#ffffff"><circle cx="5" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="19" cy="12" r="1.75"/></svg>"##
+            }
+            Self::Plus => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>"##
+            }
+            Self::Maximize => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"##
+            }
+            Self::Minimize => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>"##
+            }
+            Self::Close => {
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>"##
+            }
+        }
+    }
+}
+
+fn sync_title_bar_insets(
+    shell: &Arc<std::sync::Mutex<ShellEngine>>,
+    left: f32,
+    right: f32,
+) -> bool {
+    let Ok(mut guard) = shell.lock() else {
+        return false;
+    };
+    let prev_left = guard.workspace.context.chrome_inset_left;
+    let prev_right = guard.workspace.context.chrome_inset_right;
+    if (prev_left - left).abs() <= 0.5 && (prev_right - right).abs() <= 0.5 {
+        return false;
+    }
+    let prev_merge = guard.chrome_view_model().merge_side_tabs_in_header;
+    guard.workspace.context.chrome_inset_left = left;
+    guard.workspace.context.chrome_inset_right = right;
+    let next_merge = guard.chrome_view_model().merge_side_tabs_in_header;
+    prev_merge != next_merge
+}
+
+fn chrome_icon(icon: ChromeIcon, size: f32, color_hex: &str) -> AnyElement {
+    let mut el = image(ImageSrc::svg_markup(icon.svg_markup()))
+        .w(px(size))
+        .h(px(size));
+    if let Some(c) = parse_hex_color(color_hex) {
+        el = el.tint_color(c);
+    }
+    el.into_element()
+}
+
+fn chrome_icon_button(
+    icon: ChromeIcon,
     active: bool,
     disabled: bool,
+    nav_dot: Option<&str>,
     theme: &ResolvedTheme,
     on_press: impl Fn() + 'static,
 ) -> AnyElement {
@@ -798,16 +996,65 @@ fn chrome_button(
         &theme.tokens.muted
     };
     let mut btn = view()
-        .h(px(26.0))
-        .px(px(7.0))
+        .relative()
+        .w(px(TOP_CHROME_BTN_SIZE))
+        .h(px(TOP_CHROME_BTN_SIZE))
         .rounded(px(6.0))
         .items_center()
-        .justify_center();
+        .justify_center()
+        .window_drag(false);
     if active {
         btn = apply_bg(btn, "surface", theme);
     }
-    if !disabled {
+    if disabled {
+        btn = btn.opacity(0.35);
+    } else {
         btn = btn.on_press(on_press);
+    }
+    btn = btn.child(chrome_icon(icon, TOP_CHROME_ICON_SIZE, fg_hex));
+    if let Some(dot_kind) = nav_dot {
+        let dot_color = match dot_kind {
+            "waiting" => Some(rgb(0xf59e0b)),
+            "working" => parse_hex_color(&theme.tokens.accent).or_else(|| Some(rgb(0xd97757))),
+            _ => None,
+        };
+        if let Some(c) = dot_color {
+            btn = btn.child(
+                view()
+                    .absolute()
+                    .top(px(4.0))
+                    .right(px(4.0))
+                    .w(px(6.0))
+                    .h(px(6.0))
+                    .rounded_full()
+                    .bg(c),
+            );
+        }
+    }
+    btn.into_element()
+}
+
+fn chrome_mode_button(
+    label: impl Into<String>,
+    active: bool,
+    theme: &ResolvedTheme,
+    on_press: impl Fn() + 'static,
+) -> AnyElement {
+    let fg_hex = if active {
+        &theme.tokens.foreground
+    } else {
+        &theme.tokens.muted
+    };
+    let mut btn = view()
+        .h(px(22.0))
+        .px(px(9.0))
+        .rounded(px(5.0))
+        .items_center()
+        .justify_center()
+        .window_drag(false)
+        .on_press(on_press);
+    if active {
+        btn = apply_bg(btn, "background", theme);
     }
     let mut lbl = text(label.into()).text_size(px(12.0));
     if let Some(c) = parse_hex_color(fg_hex) {
@@ -1013,6 +1260,7 @@ fn render_panel_tab_bar(
     theme: &ResolvedTheme,
     state: &Arc<HostShellState>,
     is_docked: bool,
+    window: Option<&WindowRef>,
 ) -> AnyElement {
     let mut row = view().flex_row().items_center().gap(px(4.0));
     if is_docked {
@@ -1043,6 +1291,7 @@ fn render_panel_tab_bar(
             .h(px(26.0))
             .px(px(8.0))
             .rounded(px(6.0))
+            .window_drag(false)
             .on_press(move || {
                 spawn_rpc(
                     &st_open,
@@ -1053,137 +1302,209 @@ fn render_panel_tab_bar(
         if is_active {
             tab_el = apply_bg(tab_el, "surface", theme);
         }
-        let mut title_txt = text(title).text_size(px(11.5));
-        if let Some(c) = parse_hex_color(if is_active {
+        let fg_hex = if is_active {
             &theme.tokens.foreground
         } else {
             &theme.tokens.muted
-        }) {
+        };
+        let mut title_txt = text(title).text_size(px(12.0));
+        if let Some(c) = parse_hex_color(fg_hex) {
             title_txt = title_txt.text_color(c);
         }
-        let close_btn = view().px(px(3.0)).on_press(move || {
-            spawn_rpc(
-                &st_close,
-                host_methods::WORKSPACE_PANEL_CLOSE,
-                json!({ "slot": DEFAULT_SIDE_SLOT_ID, "panelId": pid_close }),
-            );
-        });
-        let close_lbl = text("×").text_size(px(11.0));
-        tabs_row = tabs_row.child(tab_el.child(title_txt).child(close_btn.child(close_lbl)));
+        let close_btn = view()
+            .w(px(18.0))
+            .h(px(18.0))
+            .rounded(px(4.0))
+            .items_center()
+            .justify_center()
+            .window_drag(false)
+            .on_press(move || {
+                spawn_rpc(
+                    &st_close,
+                    host_methods::WORKSPACE_PANEL_CLOSE,
+                    json!({ "slot": DEFAULT_SIDE_SLOT_ID, "panelId": pid_close }),
+                );
+            })
+            .child(chrome_icon(
+                ChromeIcon::Close,
+                TOP_CHROME_TAB_CLOSE_ICON_SIZE,
+                &theme.tokens.muted,
+            ));
+        tabs_row = tabs_row.child(tab_el.child(title_txt).child(close_btn));
     }
 
     let mut actions = view().flex_row().items_center().gap(px(2.0));
     {
         let panels = chrome.panels.clone();
         let st_add = Arc::clone(state);
-        actions = actions.child(chrome_button("+", false, false, theme, move || {
-            let items: Vec<MenuItem> = panels
-                .iter()
-                .map(|p| {
-                    let st = Arc::clone(&st_add);
-                    let pid = p.id.clone();
-                    MenuItem::new(p.title.clone()).on_select(move || {
-                        spawn_rpc(
-                            &st,
-                            host_methods::WORKSPACE_PANEL_OPEN,
-                            json!({ "slot": DEFAULT_SIDE_SLOT_ID, "panelId": pid }),
-                        );
+        let win_for_add = window.cloned();
+        let popup_y = if is_docked {
+            TOP_CHROME_HEIGHT + 36.0
+        } else {
+            TOP_CHROME_HEIGHT
+        };
+        actions = actions.child(chrome_icon_button(
+            ChromeIcon::Plus,
+            false,
+            false,
+            None,
+            theme,
+            move || {
+                let items: Vec<MenuItem> = panels
+                    .iter()
+                    .map(|p| {
+                        let st = Arc::clone(&st_add);
+                        let pid = p.id.clone();
+                        MenuItem::new(p.title.clone()).on_select(move || {
+                            spawn_rpc(
+                                &st,
+                                host_methods::WORKSPACE_PANEL_OPEN,
+                                json!({ "slot": DEFAULT_SIDE_SLOT_ID, "panelId": pid }),
+                            );
+                        })
                     })
-                })
-                .collect();
-            let _ = popup_menu_at(items, Point::new(px(900.0), px(40.0)));
-        }));
+                    .collect();
+                let popup_x = win_for_add
+                    .as_ref()
+                    .and_then(|w| w.state())
+                    .map(|s| (s.content_bounds.size.width.0 - 220.0).max(240.0))
+                    .unwrap_or(900.0);
+                let _ = popup_menu_at(items, Point::new(px(popup_x), px(popup_y)));
+            },
+        ));
     }
 
     if chrome.can_expand {
         let st_exp = Arc::clone(state);
         let next_exp = !chrome.expanded;
-        let label = if chrome.expanded { "⤡" } else { "⤢" };
-        actions = actions.child(chrome_button(label, chrome.expanded, false, theme, move || {
-            spawn_rpc(
-                &st_exp,
-                host_methods::WORKSPACE_PANEL_EXPAND,
-                json!({ "slot": DEFAULT_SIDE_SLOT_ID, "expanded": next_exp }),
-            );
-        }));
+        let icon = if chrome.expanded {
+            ChromeIcon::Minimize
+        } else {
+            ChromeIcon::Maximize
+        };
+        actions = actions.child(chrome_icon_button(
+            icon,
+            chrome.expanded,
+            false,
+            None,
+            theme,
+            move || {
+                spawn_rpc(
+                    &st_exp,
+                    host_methods::WORKSPACE_PANEL_EXPAND,
+                    json!({ "slot": DEFAULT_SIDE_SLOT_ID, "expanded": next_exp }),
+                );
+            },
+        ));
     }
 
     if is_docked {
         let st_close_all = Arc::clone(state);
-        actions = actions.child(chrome_button("×", false, false, theme, move || {
-            spawn_rpc(
-                &st_close_all,
-                host_methods::WORKSPACE_PANEL_CLOSE,
-                json!({ "slot": DEFAULT_SIDE_SLOT_ID }),
-            );
-        }));
+        actions = actions.child(chrome_icon_button(
+            ChromeIcon::Close,
+            false,
+            false,
+            None,
+            theme,
+            move || {
+                spawn_rpc(
+                    &st_close_all,
+                    host_methods::WORKSPACE_PANEL_CLOSE,
+                    json!({ "slot": DEFAULT_SIDE_SLOT_ID }),
+                );
+            },
+        ));
     }
 
     row.child(tabs_row).child(actions).into_element()
 }
 
-fn render_top_chrome(
+fn render_top_chrome_content(
     chrome: &TopChromeViewModel,
     theme: &ResolvedTheme,
     state: &Arc<HostShellState>,
+    window: &WindowRef,
 ) -> AnyElement {
     let is_chat = chrome.active_surface == "pane-chat";
-    let mut bar = apply_bg(
-        view()
-            .flex_row()
-            .items_center()
-            .justify_between()
-            .h(px(TOP_CHROME_HEIGHT))
-            .pl(px(8.0 + chrome.chrome_inset_left))
-            .pr(px(8.0 + chrome.chrome_inset_right))
-            .gap(px(6.0)),
-        "chrome",
-        theme,
-    );
-    if let Some(bc) = parse_hex_color(&theme.tokens.border) {
-        bar = bar.border_b_1().border_color(bc);
-    }
+    let bar = view()
+        .flex_1()
+        .h_full()
+        .min_w(px(0.0))
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .px(px(8.0))
+        .gap(px(6.0));
 
     // 左端 WindowNavCluster（零跳动）+ [Chat | Studio]
     let st_menu = Arc::clone(state);
     let chrome_for_menu = chrome.clone();
-    let menu_btn = chrome_button("☰", false, false, theme, move || {
+    let win_for_menu = window.clone();
+    let menu_btn = chrome_icon_button(ChromeIcon::Menu, false, false, None, theme, move || {
         let items = build_app_menu_items(&chrome_for_menu, &st_menu);
-        let _ = popup_menu_at(items, Point::new(px(12.0 + chrome_for_menu.chrome_inset_left), px(40.0)));
+        let left_inset = win_for_menu.title_bar().left.0.max(0.0);
+        let _ = popup_menu_at(items, Point::new(px(8.0 + left_inset), px(TOP_CHROME_HEIGHT)));
     });
 
     let st_nav = Arc::clone(state);
-    let nav_label = if chrome.sidebar_hidden && chrome.nav_dot != "none" {
-        "[│]•"
-    } else {
-        "[│]"
-    };
-    let nav_btn = chrome_button(nav_label, !chrome.sidebar_hidden, false, theme, move || {
-        spawn_cmd(&st_nav, "layout.toggle", json!({ "id": "navigator" }));
-    });
+    let nav_dot = (chrome.sidebar_hidden && chrome.nav_dot != "none").then_some(chrome.nav_dot.as_str());
+    let nav_btn = chrome_icon_button(
+        ChromeIcon::Sidebar,
+        !chrome.sidebar_hidden,
+        false,
+        nav_dot,
+        theme,
+        move || {
+            spawn_cmd(&st_nav, "layout.toggle", json!({ "id": "navigator" }));
+        },
+    );
 
     let st_back = Arc::clone(state);
-    let back_btn = chrome_button("<", false, !chrome.can_go_back, theme, move || {
-        spawn_rpc(&st_back, host_methods::WORKSPACE_HISTORY_GO, json!({ "delta": -1 }));
-    });
+    let back_btn = chrome_icon_button(
+        ChromeIcon::Back,
+        false,
+        !chrome.can_go_back,
+        None,
+        theme,
+        move || {
+            spawn_rpc(
+                &st_back,
+                host_methods::WORKSPACE_HISTORY_GO,
+                json!({ "delta": -1 }),
+            );
+        },
+    );
     let st_fwd = Arc::clone(state);
-    let fwd_btn = chrome_button(">", false, !chrome.can_go_forward, theme, move || {
-        spawn_rpc(&st_fwd, host_methods::WORKSPACE_HISTORY_GO, json!({ "delta": 1 }));
-    });
+    let fwd_btn = chrome_icon_button(
+        ChromeIcon::Forward,
+        false,
+        !chrome.can_go_forward,
+        None,
+        theme,
+        move || {
+            spawn_rpc(
+                &st_fwd,
+                host_methods::WORKSPACE_HISTORY_GO,
+                json!({ "delta": 1 }),
+            );
+        },
+    );
 
     let st_chat = Arc::clone(state);
     let st_studio = Arc::clone(state);
-    let mode_capsule = apply_bg(
+    let mut mode_capsule = apply_bg(
         view()
             .flex_row()
             .items_center()
             .gap(px(2.0))
             .p(px(2.0))
+            .ml(px(4.0))
             .rounded(px(7.0))
-            .child(chrome_button(
+            .border_1()
+            .window_drag(false)
+            .child(chrome_mode_button(
                 "Chat",
                 chrome.mode != "studio",
-                false,
                 theme,
                 move || {
                     spawn_rpc(
@@ -1193,10 +1514,9 @@ fn render_top_chrome(
                     );
                 },
             ))
-            .child(chrome_button(
+            .child(chrome_mode_button(
                 "Studio",
                 chrome.mode == "studio",
-                false,
                 theme,
                 move || {
                     spawn_rpc(
@@ -1209,11 +1529,14 @@ fn render_top_chrome(
         "surface",
         theme,
     );
+    if let Some(bc) = parse_hex_color(&theme.tokens.border) {
+        mode_capsule = mode_capsule.border_color(bc);
+    }
 
     let left_cluster = view()
         .flex_row()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .child(menu_btn)
         .child(nav_btn)
         .child(back_btn)
@@ -1227,6 +1550,7 @@ fn render_top_chrome(
     }
     let mut center_cluster = view()
         .flex_1()
+        .min_w(px(0.0))
         .flex_row()
         .items_center()
         .justify_center()
@@ -1234,48 +1558,65 @@ fn render_top_chrome(
         .child(title_txt);
     if is_chat && let Some(cid) = chrome.active_conversation_id.clone() {
         let st_more = Arc::clone(state);
-        center_cluster = center_cluster.child(chrome_button("···", false, false, theme, move || {
-            let st_del = Arc::clone(&st_more);
-            let cid_del = cid.clone();
-            let st_det = Arc::clone(&st_more);
-            let items = vec![
-                MenuItem::new("Toggle Details").on_select(move || {
-                    spawn_rpc(&st_det, host_methods::WORKSPACE_DETAILS_TOGGLE, json!({}));
-                }),
-                MenuItem::separator(),
-                MenuItem::new("Delete Session").destructive(true).on_select(move || {
-                    spawn_rpc(
-                        &st_del,
-                        host_methods::AGENT_DELETE,
-                        json!({ "conversationId": cid_del }),
-                    );
-                }),
-            ];
-            let _ = popup_menu_at(items, Point::new(px(640.0), px(40.0)));
-        }));
+        let win_for_more = window.clone();
+        center_cluster = center_cluster.child(chrome_icon_button(
+            ChromeIcon::Dots,
+            false,
+            false,
+            None,
+            theme,
+            move || {
+                let st_del = Arc::clone(&st_more);
+                let cid_del = cid.clone();
+                let st_det = Arc::clone(&st_more);
+                let items = vec![
+                    MenuItem::new("Toggle Details").on_select(move || {
+                        spawn_rpc(&st_det, host_methods::WORKSPACE_DETAILS_TOGGLE, json!({}));
+                    }),
+                    MenuItem::separator(),
+                    MenuItem::new("Delete Session")
+                        .destructive(true)
+                        .on_select(move || {
+                            spawn_rpc(
+                                &st_del,
+                                host_methods::AGENT_DELETE,
+                                json!({ "conversationId": cid_del }),
+                            );
+                        }),
+                ];
+                let popup_x = win_for_more
+                    .state()
+                    .map(|s| s.content_bounds.size.width.0 * 0.5)
+                    .unwrap_or(640.0);
+                let _ = popup_menu_at(items, Point::new(px(popup_x), px(TOP_CHROME_HEIGHT)));
+            },
+        ));
     }
 
-    // 右段：[≡:] Details + 宽屏合并 PanelTabBar + [│] Side
+    // 右段：Details + 宽屏合并 PanelTabBar + Side
     let mut right_cluster = view().flex_row().items_center().gap(px(4.0));
     if is_chat {
         let st_det = Arc::clone(state);
-        right_cluster = right_cluster.child(chrome_button(
-            "≡:",
+        right_cluster = right_cluster.child(chrome_icon_button(
+            ChromeIcon::Details,
             chrome.details_open,
             false,
+            None,
             theme,
             move || {
                 spawn_rpc(&st_det, host_methods::WORKSPACE_DETAILS_TOGGLE, json!({}));
             },
         ));
         if chrome.merge_side_tabs_in_header && chrome.side_open {
-            right_cluster = right_cluster.child(render_panel_tab_bar(chrome, theme, state, false));
+            right_cluster =
+                right_cluster.child(render_panel_tab_bar(chrome, theme, state, false, Some(window)));
         }
         let st_side = Arc::clone(state);
-        right_cluster = right_cluster.child(chrome_button(
-            "[│]",
+        right_cluster = right_cluster.child(chrome_icon_button(
+            ChromeIcon::PanelRight,
             chrome.side_open,
             false,
+            None,
             theme,
             move || {
                 spawn_cmd(
@@ -1293,40 +1634,27 @@ fn render_top_chrome(
         .into_element()
 }
 
-fn render_layout_with_chrome(
+fn render_layout_overlays(
     doc: &LayoutDocument,
     theme: &ResolvedTheme,
-    chrome: &TopChromeViewModel,
-    focused_pane_id: Option<&str>,
     active_frame_screen: Option<&str>,
     mods: &DesktopModRegistry,
-    state: &Arc<HostShellState>,
 ) -> AnyElement {
-    let mut root = apply_bg(view().relative().flex_col().size_full(), "background", theme)
-        .child(render_top_chrome(chrome, theme, state))
-        .child(
-            view().flex_1().min_h(px(0.0)).child(render_node(
-                &doc.root,
-                theme,
-                Some(chrome),
-                Some(state),
-                ParentAxis::Column,
-                None,
-                focused_pane_id,
-                true,
-                mods,
-            )),
-        );
-
+    if doc.floating.is_empty() && active_frame_screen.is_none() {
+        return view().into_element();
+    }
+    let mut layer = view()
+        .absolute()
+        .inset(px(0.0))
+        .z_index(50)
+        .pointer_events(PointerEvents::BoxNone);
     for fl in &doc.floating {
-        root = root.child(render_floating(fl, theme, mods));
+        layer = layer.child(render_floating(fl, theme, mods));
     }
-
     if let Some(screen) = active_frame_screen {
-        root = root.child(render_frame_modal(screen, theme, mods));
+        layer = layer.child(render_frame_modal(screen, theme, mods));
     }
-
-    root.into_element()
+    layer.into_element()
 }
 
 fn render_frame_modal(
@@ -1533,7 +1861,7 @@ fn render_node(
                 && ch.side_open
                 && !ch.merge_side_tabs_in_header
             {
-                el = el.child(render_panel_tab_bar(ch, theme, st, true));
+                el = el.child(render_panel_tab_bar(ch, theme, st, true, None));
             }
             if let Some(active_child) = children.iter().find(|c| node_id(c) == active) {
                 el = el.child(render_node(
@@ -1667,7 +1995,8 @@ fn render_floating(
 #[cfg(test)]
 mod tests {
     use super::{
-        approve_untrusted_project, capture_trusted_approvals, is_valid_loopback_preview_url,
+        ChromeIcon, approve_untrusted_project, capture_trusted_approvals,
+        is_valid_loopback_preview_url, sync_title_bar_insets,
     };
     use crate::context::PlatformContext;
     use crate::desktop::mod_registry::DesktopModRegistry;
@@ -1675,6 +2004,66 @@ mod tests {
     use ewe_shell::mods::signer::LocalSigner;
     use std::fs;
     use std::sync::Arc;
+
+    #[test]
+    fn chrome_icons_produce_valid_svg_data_uris() {
+        for icon in ChromeIcon::ALL {
+            let markup = icon.svg_markup();
+            assert!(
+                nsh_core::svg::sniff(markup.as_bytes()),
+                "ChromeIcon::{icon:?} markup must sniff as SVG"
+            );
+            let raster = nsh_core::svg::rasterize(markup.as_bytes(), 32)
+                .unwrap_or_else(|e| panic!("ChromeIcon::{icon:?} failed to rasterize: {e}"));
+            assert!(
+                raster.width > 0 && raster.height > 0,
+                "ChromeIcon::{icon:?} rasterized to empty bitmap"
+            );
+            let src = nsh_core::element::ImageSrc::svg_markup(markup);
+            assert!(
+                format!("{src:?}").contains("data:image/svg+xml,"),
+                "ChromeIcon::{icon:?} should encode as SVG data URI"
+            );
+        }
+    }
+
+    #[test]
+    fn sync_title_bar_insets_updates_shell_and_tracks_merge_threshold() {
+        let root = std::env::temp_dir().join(format!("ewe-desktop-insets-{}", ulid::Ulid::new()));
+        let (ctx, _mods) = test_platform_ctx(&root);
+
+        // macOS 左侧红绿灯避让：写入 left inset，但未影响右侧 Tab 合并阈值
+        let _ = sync_title_bar_insets(&ctx.shell, 78.0, 0.0);
+        {
+            let guard = ctx.shell.lock().unwrap();
+            assert!((guard.workspace.context.chrome_inset_left - 78.0).abs() < 0.01);
+            assert!((guard.workspace.context.chrome_inset_right - 0.0).abs() < 0.01);
+        }
+        // 相同值幂等跳过
+        assert!(!sync_title_bar_insets(&ctx.shell, 78.0, 0.0));
+
+        // 模拟右侧栏打开，默认宽 400px；当右侧系统按钮占 138px 时，400 - 138 = 262 < 340，
+        // 应从合并态切换为下沉态并返回 true 通知刷新。
+        {
+            let mut guard = ctx.shell.lock().unwrap();
+            let authored = guard.active_layout().clone();
+            guard.workspace.open_panel(
+                &authored,
+                ewe_shell::workspace::DEFAULT_SIDE_SLOT_ID,
+                Some("toolbox"),
+                None,
+                None,
+            );
+            assert!(guard.chrome_view_model().merge_side_tabs_in_header);
+        }
+        assert!(sync_title_bar_insets(&ctx.shell, 0.0, 138.0));
+        {
+            let guard = ctx.shell.lock().unwrap();
+            assert!(!guard.chrome_view_model().merge_side_tabs_in_header);
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 
     fn test_platform_ctx(root: &std::path::Path) -> (PlatformContext, Arc<DesktopModRegistry>) {
         let ctx = PlatformContext::test_fixture(root);
