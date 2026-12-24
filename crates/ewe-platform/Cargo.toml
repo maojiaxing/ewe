@@ -20,7 +20,6 @@ desktop = [
     "dep:nsh-platform-macos",
     "dep:nsh-platform-windows",
     "dep:ulid",
-    "dep:getrandom",
 ]
 web = [
     "ewe-shell/bundler",
@@ -43,8 +42,7 @@ ewe-devtools = { path = "../ewe-devtools", optional = true }
 anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-tokio = { workspace = true, features = ["process"] }
-notify.workspace = true
+tokio.workspace = true
 log.workspace = true
 
 # Desktop 宿主依赖

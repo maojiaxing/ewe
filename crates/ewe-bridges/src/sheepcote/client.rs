@@ -21,7 +21,7 @@ use ewe_core::bridge::{
     DomainEvent, ResolvedConnectionMode, TurnControlDecision,
 };
 use serde_json::{Value, json};
-use sheepcote_core::ports::PrincipalRecord;
+use sheepcote_core::ports::{PrincipalRecord, SessionTransport};
 use sheepcote_runtime::{
     InstallMode, SessionConfig, SessionHandle, SessionHandler, SessionRegistry, StandardPaths,
     spawn_framed_session,
@@ -37,6 +37,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, broadcast, mpsc, watch};
 
 const CONTROL_RPC_TIMEOUT: Duration = Duration::from_secs(10);
 const BUSINESS_RPC_TIMEOUT: Duration = Duration::from_secs(30);
+const STREAM_INBOUND_CAPACITY: usize = 64;
 
 /// 通道清理守卫：退出流泵时统一向对端发送 Close（若对端未先关）并反注册通道表，防止长连接泄漏。
 struct ChannelCleanupGuard {
@@ -181,22 +182,13 @@ pub struct Sheepcote {
     handshake: Mutex<Option<HelloResult>>,
     local_cursor: Mutex<Option<EventCursor>>,
     cloud_cursor: Mutex<Option<EventCursor>>,
+    cloud_lifecycle: Mutex<()>,
     cloud_reconnect_cancel: Mutex<Option<tokio::sync::watch::Sender<bool>>>,
     local_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     shutdown_requested: AtomicBool,
 }
 
 impl Sheepcote {
-    /// ewe 状态目录保存客户端凭据及嵌入式 Worker 状态；外部 Mode A 由 `StandardPaths` 决定。
-    pub fn new_local_ipc(state_dir: &Path, cloud_url: Option<String>) -> Result<Arc<Self>> {
-        let mode = super::daemon::connection_mode_from_env()?;
-        Self::new_with_options(
-            state_dir,
-            cloud_url,
-            LocalWorkerOptions::new(state_dir.to_path_buf(), mode),
-        )
-    }
-
     pub fn new_with_options(
         state_dir: &Path,
         cloud_url: Option<String>,
@@ -258,6 +250,7 @@ impl Sheepcote {
             handshake: Mutex::new(None),
             local_cursor: Mutex::new(None),
             cloud_cursor: Mutex::new(None),
+            cloud_lifecycle: Mutex::new(()),
             cloud_reconnect_cancel: Mutex::new(None),
             local_task: Mutex::new(None),
             shutdown_requested: AtomicBool::new(false),
@@ -462,15 +455,7 @@ impl Sheepcote {
                 .as_str()
                 .filter(|s| !s.is_empty())
                 .context("缺少 Worker machine_id")?;
-            if self
-                .local_cursor
-                .lock()
-                .unwrap()
-                .as_ref()
-                .is_some_and(|c| c.epoch_id != hello.epoch_id)
-            {
-                *self.local_cursor.lock().unwrap() = None;
-            }
+            self.reset_cursor_if_epoch_changed(false, &hello.epoch_id);
             self.spawn_event_pump(sess.clone(), false).await?;
             *self.machine_id.write().unwrap() = Some(id.to_string());
             *self.local_session.lock().unwrap() = Some(sess.clone());
@@ -498,11 +483,13 @@ impl Sheepcote {
         bearer_token: Option<String>,
         tls_fingerprint: Option<String>,
     ) {
-        self.stop_cloud_supervisor();
-        *self.cloud_url.write().unwrap() = Some(url.clone());
-
         let (cancel_tx, mut cancel_rx) = tokio::sync::watch::channel(false);
-        *self.cloud_reconnect_cancel.lock().unwrap() = Some(cancel_tx);
+        {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            self.stop_cloud_supervisor();
+            *self.cloud_url.write().unwrap() = Some(url.clone());
+            *self.cloud_reconnect_cancel.lock().unwrap() = Some(cancel_tx);
+        }
 
         let weak = Arc::downgrade(self);
         tokio::spawn(async move {
@@ -517,7 +504,9 @@ impl Sheepcote {
                     break;
                 };
 
-                this.set_mode(BridgeMode::CloudConnecting);
+                if !this.try_set_cloud_mode(&cancel_rx, BridgeMode::CloudConnecting, false) {
+                    break;
+                }
 
                 match this
                     .establish_cloud_session(
@@ -558,14 +547,15 @@ impl Sheepcote {
                                         }
                                     };
                                     if !ping_ok {
-                                        if *cancel_rx.borrow() {
-                                            sess.close();
+                                        sess.close();
+                                        if !this.try_set_cloud_mode(
+                                            &cancel_rx,
+                                            BridgeMode::CloudDegraded,
+                                            true,
+                                        ) {
                                             return;
                                         }
                                         log::warn!("[sheepcote] Cloud 连接中断，切换至本地降级模式 (CloudDegraded) 并将自动重连");
-                                        sess.close();
-                                        *this.cloud_session.lock().unwrap() = None;
-                                        this.set_mode(BridgeMode::CloudDegraded);
                                         break;
                                     }
                                 }
@@ -573,14 +563,12 @@ impl Sheepcote {
                         }
                     }
                     Err(err) => {
-                        if *cancel_rx.borrow() {
+                        if !this.try_set_cloud_mode(&cancel_rx, BridgeMode::CloudDegraded, true) {
                             break;
                         }
                         log::warn!(
                             "[sheepcote] 连接 Cloud({url}) 失败（保持本地降级模式，稍后重试）: {err}"
                         );
-                        *this.cloud_session.lock().unwrap() = None;
-                        this.set_mode(BridgeMode::CloudDegraded);
                     }
                 }
 
@@ -598,16 +586,24 @@ impl Sheepcote {
     }
 
     pub fn disconnect_cloud(&self) {
-        self.stop_cloud_supervisor();
-        if let Some(sess) = self.cloud_session.lock().unwrap().take() {
+        let (old_sess, should_notify) = {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            self.stop_cloud_supervisor();
+            let old_sess = self.cloud_session.lock().unwrap().take();
+            let had_url = self.cloud_url.write().unwrap().take().is_some();
+            *self.endpoint_label.write().unwrap() = format!(
+                "local://{}",
+                self.machine_id().as_deref().unwrap_or("worker")
+            );
+            let mode_changed = self.set_mode_inner(BridgeMode::LocalOnly);
+            (old_sess, mode_changed || had_url)
+        };
+        if let Some(sess) = old_sess {
             sess.close();
         }
-        *self.cloud_url.write().unwrap() = None;
-        *self.endpoint_label.write().unwrap() = format!(
-            "local://{}",
-            self.machine_id().as_deref().unwrap_or("worker")
-        );
-        self.set_mode(BridgeMode::LocalOnly);
+        if should_notify {
+            self.notify_connection();
+        }
     }
 
     fn stop_cloud_supervisor(&self) {
@@ -632,6 +628,16 @@ impl Sheepcote {
             .context("连接 Cloud WebSocket 超时")?
         })
         .await?;
+        self.establish_cloud_session_on_transport(url, transport, cancel_rx)
+            .await
+    }
+
+    async fn establish_cloud_session_on_transport(
+        self: &Arc<Self>,
+        url: &str,
+        transport: Box<dyn SessionTransport>,
+        mut cancel_rx: watch::Receiver<bool>,
+    ) -> Result<SessionHandle> {
         let sess = spawn_framed_session(
             PrincipalRecord::local_admin(),
             transport,
@@ -645,21 +651,28 @@ impl Sheepcote {
                 .context("Cloud 握手失败或超时")?;
             sess.set_negotiated_features(hello.features.clone());
 
-            // 重连前按 cloud_cursor 补拉遗漏事件（带超时与取消监听，避免卡死在 CloudConnecting）
-            let saved_cursor = self.cloud_cursor.lock().unwrap().clone();
+            // 云端重启后 epoch_id 会变化，旧游标已失效，必须先比对重置后再补拉/订阅事件
+            let saved_cursor = self.reset_cursor_if_epoch_changed(true, &hello.epoch_id);
+            let poll_wait_ms = if saved_cursor.is_some() { 200 } else { 0 };
             match run_cancellable(
                 &mut cancel_rx,
                 call_rpc_with_timeout(
                     &sess,
                     "events.poll",
-                    json!({ "cursor": saved_cursor }),
+                    json!({ "cursor": saved_cursor, "wait_ms": poll_wait_ms }),
                     CONTROL_RPC_TIMEOUT,
                 ),
             )
             .await
             {
                 Ok(resp) => {
-                    if let Some(res) = resp.result {
+                    if let Some(err) = resp.error {
+                        log::warn!(
+                            "[sheepcote] Cloud 重连补拉 events.poll 返回错误（继续订阅事件流）: {} ({})",
+                            err.message,
+                            err.code
+                        );
+                    } else if let Some(res) = resp.result {
                         self.ingest_poll_result(&res, true);
                     }
                 }
@@ -680,18 +693,29 @@ impl Sheepcote {
                 return Err(err);
             }
         };
-        if self.shutdown_requested.load(Ordering::Acquire)
-            || *cancel_rx.borrow()
-            || self.cloud_url().as_deref() != Some(url)
-        {
+        let (committed, mode_changed) = {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            if self.shutdown_requested.load(Ordering::Acquire)
+                || *cancel_rx.borrow()
+                || self.cloud_url().as_deref() != Some(url)
+            {
+                (false, false)
+            } else {
+                *self.handshake.lock().unwrap() = Some(hello);
+                *self.cloud_session.lock().unwrap() = Some(sess.clone());
+                *self.endpoint_label.write().unwrap() = url.to_string();
+                let mode_changed = self.set_mode_inner(BridgeMode::CloudConnected);
+                self.ready.send_replace(());
+                (true, mode_changed)
+            }
+        };
+        if !committed {
             sess.close();
             bail!("Cloud 连接已取消");
         }
-        *self.handshake.lock().unwrap() = Some(hello);
-        *self.cloud_session.lock().unwrap() = Some(sess.clone());
-        *self.endpoint_label.write().unwrap() = url.to_string();
-        self.set_mode(BridgeMode::CloudConnected);
-        self.ready.send_replace(());
+        if mode_changed {
+            self.notify_connection();
+        }
         Ok(sess)
     }
 
@@ -720,6 +744,26 @@ impl Sheepcote {
         }
         let val = resp.result.context("system.hello 返回空 result")?;
         serde_json::from_value(val).context("解析 HelloResult 失败")
+    }
+
+    fn reset_cursor_if_epoch_changed(&self, is_cloud: bool, epoch_id: &str) -> Option<EventCursor> {
+        let mut guard = if is_cloud {
+            self.cloud_cursor.lock().unwrap()
+        } else {
+            self.local_cursor.lock().unwrap()
+        };
+        if let Some(prev) = guard.as_ref() {
+            if prev.epoch_id != epoch_id {
+                log::info!(
+                    "[sheepcote] {} epoch_id 已变更（{} -> {}），重置事件游标",
+                    if is_cloud { "Cloud" } else { "Local" },
+                    prev.epoch_id,
+                    epoch_id
+                );
+                *guard = None;
+            }
+        }
+        guard.clone()
     }
 
     fn record_cursor(&self, is_cloud: bool, env: &EventEnvelope) {
@@ -813,10 +857,10 @@ impl Sheepcote {
             });
     }
 
-    fn set_mode(&self, next: BridgeMode) {
+    fn set_mode_inner(&self, next: BridgeMode) -> bool {
         let previous = std::mem::replace(&mut *self.mode.write().unwrap(), next);
         if previous == next {
-            return;
+            return false;
         }
         if previous == BridgeMode::CloudConnected && next != BridgeMode::CloudConnected {
             *self.endpoint_label.write().unwrap() = format!(
@@ -833,18 +877,47 @@ impl Sheepcote {
                 self.ready.send_replace(());
             }
         }
-        self.notify_connection();
+        true
+    }
+
+    fn try_set_cloud_mode(
+        &self,
+        cancel_rx: &watch::Receiver<bool>,
+        next: BridgeMode,
+        clear_session: bool,
+    ) -> bool {
+        let changed = {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            if self.shutdown_requested.load(Ordering::Acquire) || *cancel_rx.borrow() {
+                return false;
+            }
+            if clear_session {
+                *self.cloud_session.lock().unwrap() = None;
+            }
+            self.set_mode_inner(next)
+        };
+        if changed {
+            self.notify_connection();
+        }
+        true
     }
 
     async fn active_session_for_request(&self, params: &Value) -> Result<(SessionHandle, bool)> {
-        let mode = self.mode();
-        if mode == BridgeMode::CloudConnected {
-            if let Some(cloud) = self.cloud_session.lock().unwrap().clone() {
-                if !cloud.is_closed() {
-                    return Ok((cloud, true));
+        let mut degraded = false;
+        {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            if self.mode() == BridgeMode::CloudConnected {
+                if let Some(cloud) = self.cloud_session.lock().unwrap().clone() {
+                    if !cloud.is_closed() {
+                        return Ok((cloud, true));
+                    }
                 }
+                *self.cloud_session.lock().unwrap() = None;
+                degraded = self.set_mode_inner(BridgeMode::CloudDegraded);
             }
-            self.set_mode(BridgeMode::CloudDegraded);
+        }
+        if degraded {
+            self.notify_connection();
         }
 
         // LocalOnly / CloudConnecting / CloudDegraded：校验是否指定了非本机 machine
@@ -892,29 +965,40 @@ impl Sheepcote {
             bail!("流式 RPC `{method}` 返回非法 channel 0");
         }
 
-        let mut framed_rx = sess.register_channel(channel, 64);
-        let (in_tx, in_rx) = mpsc::unbounded_channel::<BridgeStreamFrame>();
+        let mut framed_rx = sess.register_channel(channel, STREAM_INBOUND_CAPACITY);
+        let (in_tx, in_rx) = mpsc::channel::<BridgeStreamFrame>(STREAM_INBOUND_CAPACITY);
         let (out_tx, mut out_rx) = mpsc::unbounded_channel::<BridgeStreamOutgoing>();
+        let stream_closed = Arc::new(AtomicBool::new(false));
 
-        // 下行泵：绑定到本次 `sess`，退出时统一 send_close（若对端未关）并 unregister_channel
+        // 下行泵：绑定到本次 `sess`，退出时统一 send_close（若对端未关）并 unregister_channel；
+        // 使用有界通道传递帧，流控额度仅在消费端真正取走帧后由回调回补，避免慢消费者 OOM。
         let sess_in = sess.clone();
+        let pump_closed = Arc::clone(&stream_closed);
         tokio::spawn(async move {
             let mut guard = ChannelCleanupGuard::new(sess_in.clone(), channel);
-            while let Some(frame) = framed_rx.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    _ = in_tx.closed() => break,
+                    maybe_frame = framed_rx.recv() => match maybe_frame {
+                        Some(frame) => frame,
+                        None => break,
+                    }
+                };
                 match frame.kind {
                     FrameKind::Data => {
-                        sess_in.send_credit(channel, frame.payload.len() as u32);
                         if in_tx
                             .send(BridgeStreamFrame::Data(frame.payload.to_vec()))
+                            .await
                             .is_err()
                         {
                             break;
                         }
                     }
                     FrameKind::Stderr => {
-                        sess_in.send_credit(channel, frame.payload.len() as u32);
                         if in_tx
                             .send(BridgeStreamFrame::Stderr(frame.payload.to_vec()))
+                            .await
                             .is_err()
                         {
                             break;
@@ -927,8 +1011,17 @@ impl Sheepcote {
                     _ => {}
                 }
             }
+            pump_closed.store(true, Ordering::Release);
             drop(guard);
-            let _ = in_tx.send(BridgeStreamFrame::Closed);
+            let _ = in_tx.send(BridgeStreamFrame::Closed).await;
+        });
+
+        let sess_credit = sess.clone();
+        let credit_closed = Arc::clone(&stream_closed);
+        let on_frame_consumed: Arc<dyn Fn(u32) + Send + Sync> = Arc::new(move |bytes: u32| {
+            if !credit_closed.load(Ordering::Acquire) {
+                sess_credit.send_credit(channel, bytes);
+            }
         });
 
         // 上行泵：严格发送到同一个 `sess` 的 `channel`
@@ -968,7 +1061,12 @@ impl Sheepcote {
             }
         });
 
-        Ok(BridgeStream::new(channel, out_tx, in_rx))
+        Ok(BridgeStream::new_with_credit_callback(
+            channel,
+            out_tx,
+            in_rx,
+            on_frame_consumed,
+        ))
     }
 
     pub async fn send_turn_frame(&self, channel: u32, frame: AgentTurnClientFrame) -> Result<()> {
@@ -1066,7 +1164,10 @@ impl Sheepcote {
 
     pub fn shutdown(&self) {
         self.shutdown_requested.store(true, Ordering::Release);
-        self.stop_cloud_supervisor();
+        {
+            let _guard = self.cloud_lifecycle.lock().unwrap();
+            self.stop_cloud_supervisor();
+        }
         if let Some(task) = self.local_task.lock().unwrap().take() {
             task.abort();
         }
@@ -1286,11 +1387,323 @@ mod tests {
             paths,
             LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
         );
-        // 触发一个会立即连接失败的 Cloud URL，并在失败落地前立即 disconnect_cloud
-        sc.spawn_cloud_supervisor("ws://127.0.0.1:1/ws".to_string(), None, None);
-        sc.disconnect_cloud();
+        // 直接验证已取消的 cancel_rx 不会将模式覆写为 CloudConnecting / CloudDegraded
+        let (cancel_tx, cancel_rx) = watch::channel(true);
+        assert!(!sc.try_set_cloud_mode(&cancel_rx, BridgeMode::CloudConnecting, false));
+        assert!(!sc.try_set_cloud_mode(&cancel_rx, BridgeMode::CloudDegraded, true));
+        assert_eq!(sc.mode(), BridgeMode::LocalOnly);
+        drop(cancel_tx);
+
+        // 反复并发触发 spawn_cloud_supervisor 与 disconnect_cloud，验证绝不卡在 CloudConnecting
+        for i in 0..30 {
+            sc.spawn_cloud_supervisor("ws://127.0.0.1:1/ws".to_string(), None, None);
+            if i % 2 == 1 {
+                tokio::task::yield_now().await;
+            }
+            sc.disconnect_cloud();
+            assert_eq!(sc.mode(), BridgeMode::LocalOnly);
+        }
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert_eq!(sc.mode(), BridgeMode::LocalOnly);
+        sc.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn open_stream_rpc_enforces_backpressure_and_replenishes_credit_on_consume() {
+        use sheepcote_core::ports::TransportKind;
+        use sheepcote_proto::frame::{DEFAULT_STREAM_CHUNK_LEN, INITIAL_CHANNEL_CREDIT};
+        use sheepcote_transport::FramedStreamTransport;
+
+        struct MockStreamServer {
+            opened: Arc<Mutex<Option<(SessionHandle, u32)>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionHandler for MockStreamServer {
+            async fn handle_request(
+                &self,
+                session: SessionHandle,
+                req: sheepcote_proto::rpc::RpcRequest,
+            ) -> sheepcote_proto::rpc::RpcResponse {
+                if req.method == "terminal.attach" {
+                    let ch = session.alloc_channel();
+                    *self.opened.lock().unwrap() = Some((session, ch));
+                    return sheepcote_proto::rpc::RpcResponse::ok(req.id, json!({ "channel": ch }));
+                }
+                sheepcote_proto::rpc::RpcResponse::err(
+                    Some(req.id),
+                    sheepcote_proto::rpc::RpcError::from_kind(
+                        sheepcote_proto::rpc::ErrorKind::NotFound,
+                        "unknown method",
+                    ),
+                )
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ewe-stream-bp-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = StandardPaths::for_custom_root(&dir, InstallMode::User);
+        let sc = Sheepcote::with_paths_and_options(
+            &dir,
+            None,
+            paths,
+            LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
+        );
+
+        let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+        let server_registry = SessionRegistry::new();
+        let opened = Arc::new(Mutex::new(None));
+        let _server_sess = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            Box::new(FramedStreamTransport::new(TransportKind::Local, server_io)),
+            Arc::new(MockStreamServer {
+                opened: Arc::clone(&opened),
+            }),
+            server_registry.clone(),
+            SessionConfig::server_default(16, 16),
+        );
+        let client_sess = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            Box::new(FramedStreamTransport::new(TransportKind::Local, client_io)),
+            Arc::new(ClientSessionHandler(None)),
+            sc.local_registry.clone(),
+            SessionConfig::client_default(),
+        );
+        *sc.local_session.lock().unwrap() = Some(client_sess);
+
+        let mut stream = sc.open_stream_rpc("terminal.attach", json!({})).await.unwrap();
+        let (server_sess, ch) = opened
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("server opened stream channel");
+
+        // 发送超过 2 * INITIAL_CHANNEL_CREDIT (256 KiB 在途 + 256 KiB 发送队列) 的大流量：40 * 16 KiB = 640 KiB
+        let chunk_count = (INITIAL_CHANNEL_CREDIT as usize / DEFAULT_STREAM_CHUNK_LEN) * 2 + 8;
+        let expected_total = chunk_count * DEFAULT_STREAM_CHUNK_LEN;
+        let producer_done = Arc::new(AtomicBool::new(false));
+        let producer_done_flag = Arc::clone(&producer_done);
+        let producer_sess = server_sess.clone();
+        let producer = tokio::spawn(async move {
+            for idx in 0..chunk_count {
+                let byte = (idx % 251) as u8;
+                let payload = vec![byte; DEFAULT_STREAM_CHUNK_LEN];
+                assert!(producer_sess.send_frame_paced(Frame::data(ch, payload)).await);
+            }
+            producer_sess.send_close(ch, None);
+            producer_done_flag.store(true, Ordering::Release);
+        });
+
+        // 下游暂不消费：等待初始信用额度耗尽，服务端必须被背压阻塞，不能提前获得 Credit 回补
+        let stalled = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if server_sess.scheduler().available_credit(ch) == 0
+                    && server_sess.scheduler().stalled_channels_count() >= 1
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(stalled.is_ok(), "server channel should stall when consumer does not read");
+        assert!(
+            !producer_done.load(Ordering::Acquire),
+            "producer must not drain beyond initial credit before consumer reads"
+        );
+
+        // 下游开始消费：每取走一帧才回补对应 Credit，最终完整无损收到全部 384 KiB 与 Closed
+        let mut received = Vec::with_capacity(expected_total);
+        let mut saw_closed = false;
+        let drain_res = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(frame) = stream.recv().await {
+                match frame {
+                    BridgeStreamFrame::Data(bytes) => received.extend_from_slice(&bytes),
+                    BridgeStreamFrame::Stderr(_) => {}
+                    BridgeStreamFrame::Closed => {
+                        saw_closed = true;
+                        break;
+                    }
+                }
+            }
+        })
+        .await;
+        assert!(drain_res.is_ok(), "timed out draining stream after consumer resumed");
+        producer.await.unwrap();
+        assert!(producer_done.load(Ordering::Acquire));
+        assert!(saw_closed);
+        assert_eq!(received.len(), expected_total);
+        for idx in 0..chunk_count {
+            let expected_byte = (idx % 251) as u8;
+            let slice = &received[idx * DEFAULT_STREAM_CHUNK_LEN..(idx + 1) * DEFAULT_STREAM_CHUNK_LEN];
+            assert!(slice.iter().all(|&b| b == expected_byte));
+        }
+
+        sc.shutdown();
+        server_registry.close_all();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn establish_cloud_session_resets_cursor_on_epoch_change_and_preserves_same_epoch() {
+        use sheepcote_core::ports::TransportKind;
+        use sheepcote_transport::FramedStreamTransport;
+
+        struct MockCloudServer {
+            epoch_id: String,
+            poll_cursors: Arc<Mutex<Vec<Option<EventCursor>>>>,
+            subscribe_cursors: Arc<Mutex<Vec<Option<EventCursor>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl SessionHandler for MockCloudServer {
+            async fn handle_request(
+                &self,
+                session: SessionHandle,
+                req: sheepcote_proto::rpc::RpcRequest,
+            ) -> sheepcote_proto::rpc::RpcResponse {
+                match req.method.as_str() {
+                    "system.hello" => sheepcote_proto::rpc::RpcResponse::ok(
+                        req.id,
+                        serde_json::to_value(HelloResult {
+                            server_version: "0.2.3-test".into(),
+                            protocol_generation: 1,
+                            features: vec![FeatureFlag::FramedBinary],
+                            epoch_id: self.epoch_id.clone(),
+                        })
+                        .unwrap(),
+                    ),
+                    "events.poll" => {
+                        let cursor = req
+                            .params
+                            .get("cursor")
+                            .and_then(|v| serde_json::from_value::<Option<EventCursor>>(v.clone()).ok())
+                            .flatten();
+                        self.poll_cursors.lock().unwrap().push(cursor);
+                        sheepcote_proto::rpc::RpcResponse::ok(
+                            req.id,
+                            json!({
+                                "events": [],
+                                "next_cursor": {
+                                    "epoch_id": self.epoch_id,
+                                    "seq": 5
+                                }
+                            }),
+                        )
+                    }
+                    "events.subscribe" => {
+                        let cursor = req
+                            .params
+                            .get("cursor")
+                            .and_then(|v| serde_json::from_value::<Option<EventCursor>>(v.clone()).ok())
+                            .flatten();
+                        self.subscribe_cursors.lock().unwrap().push(cursor);
+                        let ch = session.alloc_channel();
+                        sheepcote_proto::rpc::RpcResponse::ok(req.id, json!({ "channel": ch }))
+                    }
+                    _ => sheepcote_proto::rpc::RpcResponse::ok(req.id, json!({})),
+                }
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("ewe-cloud-epoch-{}", ulid::Ulid::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = StandardPaths::for_custom_root(&dir, InstallMode::User);
+        let sc = Sheepcote::with_paths_and_options(
+            &dir,
+            Some("ws://mock-cloud/ws".into()),
+            paths,
+            LocalWorkerOptions::new(dir.clone(), ConnectionMode::Managed),
+        );
+
+        // 场景 A：服务端重启导致 epoch_id 变化，必须先清空旧 cloud_cursor 再补拉和订阅
+        *sc.cloud_cursor.lock().unwrap() = Some(EventCursor {
+            epoch_id: "epoch-old".into(),
+            seq: 99,
+        });
+        let poll_cursors_a = Arc::new(Mutex::new(Vec::new()));
+        let sub_cursors_a = Arc::new(Mutex::new(Vec::new()));
+        let (client_io_a, server_io_a) = tokio::io::duplex(64 * 1024);
+        let server_reg_a = SessionRegistry::new();
+        let _server_a = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            Box::new(FramedStreamTransport::new(TransportKind::Local, server_io_a)),
+            Arc::new(MockCloudServer {
+                epoch_id: "epoch-new".into(),
+                poll_cursors: Arc::clone(&poll_cursors_a),
+                subscribe_cursors: Arc::clone(&sub_cursors_a),
+            }),
+            server_reg_a.clone(),
+            SessionConfig::server_default(16, 16),
+        );
+        let (_cancel_tx_a, cancel_rx_a) = watch::channel(false);
+        let sess_a = sc
+            .establish_cloud_session_on_transport(
+                "ws://mock-cloud/ws",
+                Box::new(FramedStreamTransport::new(TransportKind::Local, client_io_a)),
+                cancel_rx_a,
+            )
+            .await
+            .unwrap();
+        assert_eq!(sc.mode(), BridgeMode::CloudConnected);
+        assert_eq!(*poll_cursors_a.lock().unwrap(), vec![None]);
+        assert_eq!(
+            *sub_cursors_a.lock().unwrap(),
+            vec![Some(EventCursor {
+                epoch_id: "epoch-new".into(),
+                seq: 5,
+            })]
+        );
+        assert_eq!(
+            *sc.cloud_cursor.lock().unwrap(),
+            Some(EventCursor {
+                epoch_id: "epoch-new".into(),
+                seq: 5,
+            })
+        );
+        sess_a.close();
+        server_reg_a.close_all();
+
+        // 场景 B：同 epoch_id 重连，必须保留已有 cloud_cursor 以补拉遗漏事件
+        *sc.cloud_cursor.lock().unwrap() = Some(EventCursor {
+            epoch_id: "epoch-new".into(),
+            seq: 42,
+        });
+        let poll_cursors_b = Arc::new(Mutex::new(Vec::new()));
+        let sub_cursors_b = Arc::new(Mutex::new(Vec::new()));
+        let (client_io_b, server_io_b) = tokio::io::duplex(64 * 1024);
+        let server_reg_b = SessionRegistry::new();
+        let _server_b = spawn_framed_session(
+            PrincipalRecord::local_admin(),
+            Box::new(FramedStreamTransport::new(TransportKind::Local, server_io_b)),
+            Arc::new(MockCloudServer {
+                epoch_id: "epoch-new".into(),
+                poll_cursors: Arc::clone(&poll_cursors_b),
+                subscribe_cursors: Arc::clone(&sub_cursors_b),
+            }),
+            server_reg_b.clone(),
+            SessionConfig::server_default(16, 16),
+        );
+        let (_cancel_tx_b, cancel_rx_b) = watch::channel(false);
+        let sess_b = sc
+            .establish_cloud_session_on_transport(
+                "ws://mock-cloud/ws",
+                Box::new(FramedStreamTransport::new(TransportKind::Local, client_io_b)),
+                cancel_rx_b,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            *poll_cursors_b.lock().unwrap(),
+            vec![Some(EventCursor {
+                epoch_id: "epoch-new".into(),
+                seq: 42,
+            })]
+        );
+        sess_b.close();
+        server_reg_b.close_all();
+
         sc.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

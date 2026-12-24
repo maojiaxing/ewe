@@ -387,6 +387,15 @@ fn is_executable(path: &Path) -> bool {
     }
 }
 
+fn append_bounded_utf8(dst: &mut String, src: &str, max_bytes: usize) {
+    if dst.len() >= max_bytes {
+        return;
+    }
+    let remain = max_bytes - dst.len();
+    let end = src.floor_char_boundary(src.len().min(remain));
+    dst.push_str(&src[..end]);
+}
+
 fn sanitize_text(input: &str, max_len: usize) -> String {
     let mut out = String::with_capacity(input.len().min(max_len));
     let mut prev_ws = false;
@@ -1373,10 +1382,7 @@ async fn launch_browser(binary: &Path, timeouts: CdpTimeouts) -> Result<BrowserH
                     )));
                 }
                 Ok(_) => {
-                    if collected_stderr.len() < MAX_STDERR_BYTES {
-                        let remain = MAX_STDERR_BYTES - collected_stderr.len();
-                        collected_stderr.push_str(&line[..line.len().min(remain)]);
-                    }
+                    append_bounded_utf8(&mut collected_stderr, &line, MAX_STDERR_BYTES);
                     if let Some(policy_msg) = classify_managed_policy_error(&line) {
                         return Err(CdpError::DebuggingDisabled(policy_msg));
                     }
@@ -2426,5 +2432,25 @@ mod tests {
 
         hang_task.abort();
         ok_task.abort();
+    }
+
+    #[test]
+    fn append_bounded_utf8_truncates_multibyte_chars_at_char_boundary() {
+        // 3 字节中文字符跨过 4096 字节上限时不得触发 UTF-8 切片 Panic
+        let mut buf = "a".repeat(MAX_STDERR_BYTES - 2);
+        append_bounded_utf8(&mut buf, "中文路径启动失败\n", MAX_STDERR_BYTES);
+        assert_eq!(buf.len(), MAX_STDERR_BYTES - 2);
+
+        let mut buf2 = "a".repeat(MAX_STDERR_BYTES - 4);
+        append_bounded_utf8(&mut buf2, "中文路径启动失败\n", MAX_STDERR_BYTES);
+        assert_eq!(buf2.len(), MAX_STDERR_BYTES - 1);
+        assert!(buf2.ends_with('中'));
+
+        // 4 字节 Emoji 跨边界同样安全截断
+        let mut buf3 = String::new();
+        append_bounded_utf8(&mut buf3, "ok🚀中文", 5);
+        assert_eq!(buf3, "ok");
+        append_bounded_utf8(&mut buf3, "🚀中文", 6);
+        assert_eq!(buf3, "ok🚀");
     }
 }

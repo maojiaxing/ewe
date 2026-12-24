@@ -1,6 +1,6 @@
 import { host, mount, Scroll, signal, Text } from "nsh";
 import { theme } from "ewe";
-import { Button, Icon, Input, Select, View } from "ewe/ui";
+import { Button, Icon, View } from "ewe/ui";
 import { ModelFamiliesPanel } from "./model-families-panel";
 
 type NavId =
@@ -31,16 +31,6 @@ const DESKTOP_NAV: { id: NavId; label: string }[] = [
   { id: "desktop-general", label: "General" },
   { id: "extensions", label: "Extensions" },
   { id: "developer", label: "Developer" },
-];
-
-const WORK_FUNCTIONS = [
-  { value: "engineering", title: "Software engineering" },
-  { value: "product", title: "Product management" },
-  { value: "design", title: "Design" },
-  { value: "research", title: "Research & analysis" },
-  { value: "data", title: "Data science" },
-  { value: "operations", title: "Operations" },
-  { value: "other", title: "Other" },
 ];
 
 const COLOR_MODES: { value: "light" | "system" | "dark"; label: string }[] = [
@@ -97,14 +87,6 @@ function SettingsFrameMod() {
   const state = signal<any>({});
   const activeNav = signal<NavId>("general");
 
-  // Local UI state for profile & notifications fields (not yet backed by settings.json)
-  const fullName = signal("");
-  const displayName = signal("");
-  const workFunction = signal<string | null>(null);
-  const preferences = signal("");
-  const notifyCompletions = signal(false);
-  const notifyEmails = signal(false);
-
   const applyStateWithParams = (s: any) => {
     state.set(s);
     const tab = s?.active_frame_params?.tab;
@@ -138,11 +120,6 @@ function SettingsFrameMod() {
     if (f.includes("system")) return "system";
     if (f.includes("dyslexic")) return "dyslexic";
     return "default";
-  };
-
-  const avatarInitial = () => {
-    const src = (fullName().trim() || displayName().trim() || "P").toUpperCase();
-    return src.slice(0, 1);
   };
 
   const renderToggle = (checked: boolean, onToggle: () => void) => (
@@ -256,129 +233,7 @@ function SettingsFrameMod() {
   };
 
   const renderGeneralSection = () => (
-    <View class="flex-col gap-7">
-      {/* Profile */}
-      <View class="flex-col gap-4">
-        <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
-          Profile
-        </Text>
-
-        <View class="flex-row gap-4">
-          <View class="flex-1 flex-col gap-1.5">
-            <Text class="text-xs" style={{ color: colors.muted }}>
-              Full name
-            </Text>
-            <View class="flex-row items-center gap-2.5">
-              <View
-                class="rounded-full items-center justify-center border"
-                style={{
-                  width: 34,
-                  height: 34,
-                  backgroundColor: colors.raised,
-                  borderColor: colors.border,
-                }}
-              >
-                <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
-                  {avatarInitial()}
-                </Text>
-              </View>
-              <View class="flex-1">
-                <Input
-                  value={fullName()}
-                  placeholder="Your full name"
-                  onChangeText={(t: string) => fullName.set(t)}
-                  class="w-full px-3 py-2 rounded-lg border text-sm"
-                  style={{
-                    backgroundColor: colors.surface,
-                    borderColor: colors.border,
-                    color: colors.foreground,
-                  }}
-                />
-              </View>
-            </View>
-          </View>
-
-          <View class="flex-1 flex-col gap-1.5">
-            <Text class="text-xs" style={{ color: colors.muted }}>
-              What should Claude call you?
-            </Text>
-            <Input
-              value={displayName()}
-              placeholder="Preferred name"
-              onChangeText={(t: string) => displayName.set(t)}
-              class="w-full px-3 py-2 rounded-lg border text-sm"
-              style={{
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                color: colors.foreground,
-              }}
-            />
-          </View>
-        </View>
-
-        <View class="flex-col gap-1.5">
-          <Text class="text-xs" style={{ color: colors.muted }}>
-            What best describes your work?
-          </Text>
-          <Select
-            items={WORK_FUNCTIONS}
-            value={workFunction()}
-            placeholder="Select your work function"
-            onChange={(v: string | null) => workFunction.set(v)}
-            class="w-full flex-row items-center justify-between px-3 py-2 rounded-lg border"
-            style={{
-              backgroundColor: colors.surface,
-              borderColor: colors.border,
-            }}
-          />
-        </View>
-
-        <View class="flex-col gap-1.5">
-          <Text class="text-xs" style={{ color: colors.muted }}>
-            What personal preferences should Claude consider in responses?
-          </Text>
-          <Text class="text-xs" style={{ color: colors.dim }}>
-            Your preferences will apply to all conversations, within Claude's guidelines.
-          </Text>
-          <Input
-            multiline
-            value={preferences()}
-            placeholder="e.g. ask clarifying questions before giving detailed answers"
-            onChangeText={(t: string) => preferences.set(t)}
-            class="w-full px-3 py-2.5 rounded-lg border text-sm"
-            style={{
-              minHeight: 84,
-              backgroundColor: colors.surface,
-              borderColor: colors.border,
-              color: colors.foreground,
-            }}
-          />
-        </View>
-      </View>
-
-      <View style={{ height: 1, backgroundColor: colors.border }} />
-
-      {/* Notifications */}
-      <View class="flex-col gap-4">
-        <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
-          Notifications
-        </Text>
-        {renderToggleRow(
-          "Response completions",
-          "Get notified when Claude has finished a response. Most useful for long-running tasks like tool calls and Research.",
-          notifyCompletions(),
-          () => notifyCompletions.set(!notifyCompletions()),
-        )}
-        {renderToggleRow(
-          "Emails from Claude",
-          "Get an email when Claude finishes responding if you're away or have notifications turned off.",
-          notifyEmails(),
-          () => notifyEmails.set(!notifyEmails()),
-        )}
-      </View>
-
-      <View style={{ height: 1, backgroundColor: colors.border }} />
-
+    <View testID="settings-general-panel" class="flex-col gap-7">
       {/* Appearance */}
       <View class="flex-col gap-4">
         <Text class="text-base font-semibold" style={{ color: colors.foreground }}>

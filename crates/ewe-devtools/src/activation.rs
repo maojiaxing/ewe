@@ -559,11 +559,12 @@ impl Service {
             .filter(|id| !id.is_empty() && id.len() <= 64)
             .ok_or("invalid_params")?;
         let sig = drafts::operation_signature("dev.activation.request", p)?;
-        if let Some(prior) = drafts::begin_operation(workspace, op_id, sig)? {
-            return prior;
-        }
+        let op_guard = match drafts::begin_operation_guard(workspace, op_id, sig)? {
+            drafts::OperationStart::Replay(prior) => return prior,
+            drafts::OperationStart::Started(guard) => guard,
+        };
         let result = self.activation_request_inner(workspace, view, p);
-        drafts::finish_operation(workspace, op_id, &result);
+        op_guard.finish(&result);
         result
     }
 

@@ -58,7 +58,7 @@ impl Bridge for MockBridge {
     ) -> crate::bridge::BoxFuture<'_, Result<BridgeStream>> {
         Box::pin(async move {
             let (out_tx, _out_rx) = mpsc::unbounded_channel();
-            let (_in_tx, in_rx) = mpsc::unbounded_channel();
+            let (_in_tx, in_rx) = mpsc::channel(64);
             Ok(BridgeStream::new(1, out_tx, in_rx))
         })
     }
@@ -406,7 +406,7 @@ async fn auto_resume_reissues_and_syncs_orchestrator_token_after_prior_turn_revo
         seen_pre_start_token: Arc<Mutex<Option<String>>>,
         fail_turn_start: bool,
         events_tx: broadcast::Sender<DomainEvent>,
-        stream_hold: Arc<Mutex<Vec<mpsc::UnboundedSender<crate::bridge::BridgeStreamFrame>>>>,
+        stream_hold: Arc<Mutex<Vec<mpsc::Sender<crate::bridge::BridgeStreamFrame>>>>,
     }
 
     impl Bridge for ResumeBridge {
@@ -447,7 +447,7 @@ async fn auto_resume_reissues_and_syncs_orchestrator_token_after_prior_turn_revo
             let hold = Arc::clone(&self.stream_hold);
             Box::pin(async move {
                 let (out_tx, _out_rx) = mpsc::unbounded_channel();
-                let (in_tx, in_rx) = mpsc::unbounded_channel();
+                let (in_tx, in_rx) = mpsc::channel(64);
                 hold.lock().unwrap().push(in_tx);
                 Ok(BridgeStream::new(1, out_tx, in_rx))
             })
@@ -759,7 +759,7 @@ async fn streaming_deltas_coalesce_within_time_window_and_flush_all_text() {
         .unwrap()
         .record_user_turn("conv-stream", None, None, "go".into());
     let (out_tx, _out_rx) = mpsc::unbounded_channel();
-    let (in_tx, in_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = mpsc::channel(64);
     let stream = BridgeStream::new(7, out_tx, in_rx);
 
     spawn_turn_stream_consumer_with_session_streams(
@@ -783,7 +783,7 @@ async fn streaming_deltas_coalesce_within_time_window_and_flush_all_text() {
             "event": { "type": "text_delta", "text": format!("t{seq}-") }
         }))
         .unwrap();
-        in_tx.send(BridgeStreamFrame::Data(frame)).unwrap();
+        in_tx.send(BridgeStreamFrame::Data(frame)).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
 
@@ -805,4 +805,493 @@ async fn streaming_deltas_coalesce_within_time_window_and_flush_all_text() {
     assert_eq!(assistant_text, "t1-t2-t3-t4-t5-t6-t7-t8-t9-t10-");
 
     drop(in_tx);
+}
+
+#[test]
+fn record_spawned_initial_turn_preserves_focus_and_depth_until_user_takeover() {
+    let mut mgr = AgentManager::new();
+    let _ = mgr.record_user_turn("conv-main", None, None, "main chat".into());
+    assert_eq!(mgr.active_conversation_id(), "conv-main");
+
+    let mut child = Conversation::new("conv-child");
+    child.origin = ThreadOrigin::Spawned {
+        parent_thread_id: "conv-main".into(),
+        parent_tool_call_id: Some("tc-spawn".into()),
+    };
+    child.orchestration_depth = 2;
+    mgr.conversations.insert("conv-child".into(), child);
+
+    let (_tid, spawned) = mgr.record_spawned_initial_turn(
+        "conv-child",
+        Some("@coordinator".into()),
+        "initial delegated task".into(),
+    );
+    assert_eq!(mgr.active_conversation_id(), "conv-main");
+    assert_eq!(spawned.orchestration_depth, 2);
+    assert_eq!(spawned.active_bot_tag.as_deref(), Some("coordinator"));
+    assert_eq!(spawned.messages.len(), 1);
+    assert_eq!(spawned.messages[0].content, "initial delegated task");
+
+    let (_tid2, taken_over) =
+        mgr.record_user_turn("conv-child", None, None, "user reply".into());
+    assert_eq!(mgr.active_conversation_id(), "conv-child");
+    assert_eq!(taken_over.orchestration_depth, 0);
+    assert_eq!(taken_over.messages.len(), 2);
+}
+
+#[tokio::test]
+async fn agent_send_and_steer_reject_path_traversal_conversation_id_for_attachments() {
+    use crate::host::HostModule;
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-att-traversal-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let attachments_root = base.join("attachments");
+    let escape_abs = base.join("escaped-abs");
+    let escape_rel = base.join("escaped-rel");
+
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    let projects = Arc::new(Mutex::new(ProjectStore::new()));
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let module = AgentModule::new(
+        Arc::clone(&manager),
+        projects,
+        bots,
+        snapshots,
+        None,
+        Arc::new(|| {}),
+    )
+    .with_attachments_root(attachments_root.clone());
+    let mut reg = HostRegistry::new();
+    module.register(&mut reg);
+
+    // "hello" base64 = "aGVsbG8="
+    let attachment = json!([{
+        "name": "note.txt",
+        "mimeType": "text/plain",
+        "data": "aGVsbG8="
+    }]);
+
+    let bad_ids = [
+        "../escaped-rel".to_string(),
+        "../../.ssh".to_string(),
+        escape_abs.to_string_lossy().into_owned(),
+        "..\\escaped-win".to_string(),
+        "sub/nested".to_string(),
+        "..".to_string(),
+        ".".to_string(),
+        "a".repeat(97),
+    ];
+
+    for method in [host_methods::AGENT_SEND, host_methods::AGENT_STEER] {
+        for bad_id in &bad_ids {
+            let err = reg
+                .call(
+                    method,
+                    json!({
+                        "conversationId": bad_id,
+                        "text": "hi",
+                        "attachments": attachment,
+                    }),
+                )
+                .await
+                .expect_err(&format!("{method} must reject bad conversationId={bad_id:?}"));
+            assert!(
+                err.to_string().contains("conversationId"),
+                "unexpected error for {bad_id:?}: {err}"
+            );
+        }
+    }
+
+    assert!(!escape_abs.exists(), "must not create absolute escaped dir");
+    assert!(!escape_rel.exists(), "must not create relative escaped dir");
+    assert!(
+        !attachments_root.exists(),
+        "must not create attachments_root on rejected requests"
+    );
+
+    // 直接调用 write_attachments 也必须拦截非法 conversation_id
+    let incoming = vec![IncomingAttachment {
+        name: "note.txt".into(),
+        mime: "text/plain".into(),
+        data: b"hello".to_vec(),
+        size: 5,
+    }];
+    assert!(write_attachments(&attachments_root, "../escaped-rel", &incoming).is_err());
+    assert!(
+        write_attachments(
+            &attachments_root,
+            &escape_abs.to_string_lossy(),
+            &incoming
+        )
+        .is_err()
+    );
+    assert!(!escape_abs.exists());
+    assert!(!escape_rel.exists());
+
+    // 合法 conversationId 正常落盘在 attachments_root/<conversation_id>/ 下
+    let ok = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv_ok-123",
+                "text": "legit",
+                "attachments": attachment,
+            }),
+        )
+        .await
+        .expect("valid conversationId should succeed");
+    let saved_path = PathBuf::from(
+        ok["conversation"]["messages"][0]["attachments"][0]["path"]
+            .as_str()
+            .expect("attachment path"),
+    );
+    assert!(saved_path.starts_with(attachments_root.join("conv_ok-123")));
+    assert_eq!(std::fs::read(&saved_path).unwrap(), b"hello");
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn agent_steer_queued_preserves_running_turn_orchestrator_token() {
+    use crate::host::HostModule;
+    use crate::orchestrator::{
+        OrchestratorEndpoint, OrchestratorHandleFile, orchestrator_handle_path,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+
+    struct SteerBridge {
+        steer_response: Arc<Mutex<Value>>,
+        events_tx: broadcast::Sender<DomainEvent>,
+        stream_hold: Arc<Mutex<Vec<mpsc::Sender<crate::bridge::BridgeStreamFrame>>>>,
+    }
+
+    impl Bridge for SteerBridge {
+        fn name(&self) -> &'static str {
+            "steer-mock"
+        }
+
+        fn endpoint(&self) -> String {
+            "mock://steer".into()
+        }
+
+        fn rpc(&self, method: &str, _params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            let m = method.to_string();
+            let steer_resp = self.steer_response.lock().unwrap().clone();
+            Box::pin(async move {
+                match m.as_str() {
+                    "agent.profile_list" => Ok(json!({
+                        "items": [{
+                            "profile_id": "claude",
+                            "available": true,
+                            "auth_status": "ready"
+                        }]
+                    })),
+                    "agent.session_open" => Ok(json!({ "session_id": "backend-steer-1" })),
+                    "agent.turn_start" => Ok(json!({ "turn_id": "turn-running-1" })),
+                    "agent.turn_steer" => Ok(steer_resp),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+
+        fn open_stream(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> crate::bridge::BoxFuture<'_, Result<BridgeStream>> {
+            let hold = Arc::clone(&self.stream_hold);
+            Box::pin(async move {
+                let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                let (in_tx, in_rx) = mpsc::channel(64);
+                hold.lock().unwrap().push(in_tx);
+                Ok(BridgeStream::new(1, out_tx, in_rx))
+            })
+        }
+
+        fn send_turn_decision(
+            &self,
+            _channel: u32,
+            _decision: crate::bridge::TurnControlDecision,
+        ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            Box::pin(async { Ok(json!([])) })
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-agent-steer-token-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    let projects = Arc::new(Mutex::new(ProjectStore::new()));
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let steer_response = Arc::new(Mutex::new(json!({ "mode": "queued" })));
+    let (events_tx, _) = broadcast::channel(8);
+    let bridge: Arc<dyn Bridge> = Arc::new(SteerBridge {
+        steer_response: Arc::clone(&steer_response),
+        events_tx,
+        stream_hold: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let orch = OrchestratorEndpoint::start(
+        base.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&bots),
+        Arc::clone(&snapshots),
+        Arc::clone(&streams),
+        Some(Arc::clone(&bridge)),
+        None,
+        None,
+        None,
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    let module = AgentModule::new(
+        Arc::clone(&manager),
+        projects,
+        bots,
+        snapshots,
+        Some(bridge),
+        Arc::new(|| {}),
+    )
+    .with_orchestrator(Arc::clone(&orch));
+    let mut reg = HostRegistry::new();
+    module.register(&mut reg);
+
+    // 1. 发起第 1 轮对话，签发并绑定 turn-running-1 令牌
+    let send_res = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-steer",
+                "text": "start turn 1"
+            }),
+        )
+        .await
+        .expect("send turn 1");
+    assert_eq!(send_res["turnId"], "turn-running-1");
+
+    let handle_path = orchestrator_handle_path(&base, "conv-steer");
+    let h1: OrchestratorHandleFile =
+        serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+    assert_eq!(h1.turn_id, "turn-running-1");
+
+    let check_tools_list = |token: String| {
+        let addr = orch.addr();
+        async move {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let body = serde_json::to_vec(&json!({ "method": "tools/list", "params": {} })).unwrap();
+            let req = format!(
+                "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).await.unwrap();
+            conn.write_all(&body).await.unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            resp
+        }
+    };
+    assert!(check_tools_list(h1.token.clone()).await.starts_with("HTTP/1.1 200"));
+
+    // 2. AGENT_STEER 命中 queued 模式：不得覆盖正在运行的 turn-running-1 令牌与句柄文件
+    let steer_queued = reg
+        .call(
+            host_methods::AGENT_STEER,
+            json!({
+                "conversationId": "conv-steer",
+                "text": "queued follow-up"
+            }),
+        )
+        .await
+        .expect("steer queued");
+    assert_eq!(steer_queued["mode"], "queued");
+
+    let h1_after_queued: OrchestratorHandleFile =
+        serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+    assert_eq!(h1_after_queued.token, h1.token);
+    assert_eq!(h1_after_queued.turn_id, "turn-running-1");
+    assert!(check_tools_list(h1.token.clone()).await.starts_with("HTTP/1.1 200"));
+
+    // 3. AGENT_STEER 实际开启新轮次（非 queued）：必须为新 turn_id 签发新令牌
+    *steer_response.lock().unwrap() = json!({
+        "mode": "started",
+        "turn_id": "turn-steered-2"
+    });
+    let steer_started = reg
+        .call(
+            host_methods::AGENT_STEER,
+            json!({
+                "conversationId": "conv-steer",
+                "text": "start new turn via steer"
+            }),
+        )
+        .await
+        .expect("steer started");
+    assert_eq!(steer_started["turnId"], "turn-steered-2");
+
+    let h2: OrchestratorHandleFile =
+        serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+    assert_eq!(h2.turn_id, "turn-steered-2");
+    assert_ne!(h2.token, h1.token);
+    assert!(check_tools_list(h2.token.clone()).await.starts_with("HTTP/1.1 200"));
+    assert!(check_tools_list(h1.token).await.starts_with("HTTP/1.1 401"));
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn attachment_size_limits_enforce_pre_decode_single_total_and_count_caps() {
+    use crate::host::HostModule;
+
+    // 1. 精确边界：encoded_base64_exceeds_limit 区分恰等于上限与超出 1 字节
+    // 3 bytes -> 4 base64 chars ("AAAA")；4 bytes -> 8 chars ("AAAAAA==")
+    assert!(!encoded_base64_exceeds_limit("AAAA", 3));
+    assert!(encoded_base64_exceeds_limit("AAAAAA==", 3));
+    assert!(!encoded_base64_exceeds_limit("data:image/png;base64,AAAA", 3));
+    assert!(encoded_base64_exceeds_limit(
+        "data:image/png;base64,AAAAAA==",
+        3
+    ));
+    assert!(!encoded_base64_exceeds_limit("AA\nAA\r\n", 3));
+    assert!(encoded_base64_exceeds_limit("AA\nAAAA==\n", 3));
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-att-limits-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let attachments_root = base.join("attachments");
+
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    let projects = Arc::new(Mutex::new(ProjectStore::new()));
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let module = AgentModule::new(
+        Arc::clone(&manager),
+        projects,
+        bots,
+        snapshots,
+        None,
+        Arc::new(|| {}),
+    )
+    .with_attachments_root(attachments_root.clone());
+    let mut reg = HostRegistry::new();
+    module.register(&mut reg);
+
+    // 2. 单文件超 10 MiB：构造含非法 base64 字符的超大负载，验证在 base64 解码前即被单文件上限拦截
+    let oversize_chars = (MAX_ATTACHMENT_BYTES as usize + 1).div_ceil(3) * 4;
+    let oversize_invalid_b64 = "!".repeat(oversize_chars);
+    let err_single = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-limits",
+                "text": "too big",
+                "attachments": [{
+                    "name": "huge.png",
+                    "mimeType": "image/png",
+                    "data": oversize_invalid_b64
+                }]
+            }),
+        )
+        .await
+        .expect_err("oversize single attachment must be rejected before decoding");
+    assert!(
+        err_single.to_string().contains("超过单文件上限"),
+        "expected pre-decode single-file limit error, got: {err_single}"
+    );
+
+    // 3. 总大小超 20 MiB：两个 8 MiB 合法附件 + 第三个 5 MiB 非法 base64，在解码第三个前即被总大小上限拦截
+    let eight_mb_chars = (8 * 1024 * 1024usize).div_ceil(3) * 4;
+    let eight_mb_b64 = "A".repeat(eight_mb_chars);
+    let five_mb_chars = (5 * 1024 * 1024usize).div_ceil(3) * 4;
+    let five_mb_invalid_b64 = "!".repeat(five_mb_chars);
+    let err_total = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-limits",
+                "text": "too big total",
+                "attachments": [
+                    { "name": "a.png", "mimeType": "image/png", "data": eight_mb_b64 },
+                    { "name": "b.png", "mimeType": "image/png", "data": eight_mb_b64 },
+                    { "name": "c.png", "mimeType": "image/png", "data": five_mb_invalid_b64 }
+                ]
+            }),
+        )
+        .await
+        .expect_err("oversize total attachments must be rejected before decoding");
+    assert!(
+        err_total.to_string().contains("附件总大小超过上限"),
+        "expected pre-decode total limit error, got: {err_total}"
+    );
+
+    // 4. 附件数量超上限（11 > 10）：循环前直接拦截
+    let eleven: Vec<Value> = (0..=MAX_ATTACHMENTS_PER_MESSAGE)
+        .map(|i| json!({ "name": format!("f{i}.png"), "mimeType": "image/png", "data": "!!!" }))
+        .collect();
+    let err_count = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-limits",
+                "text": "too many",
+                "attachments": eleven
+            }),
+        )
+        .await
+        .expect_err("too many attachments must be rejected before decoding");
+    assert!(
+        err_count.to_string().contains("最多附带"),
+        "expected count limit error, got: {err_count}"
+    );
+
+    // 5. 正常 2 MiB 图片（曾超过旧 2 MiB WebSocket 帧上限的典型高清截图）能够正常解码并落盘
+    let two_mb_chars = (2 * 1024 * 1024usize).div_ceil(3) * 4;
+    let two_mb_b64 = "A".repeat(two_mb_chars);
+    let ok = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-limits",
+                "text": "2mb screenshot",
+                "attachments": [{
+                    "name": "screenshot.png",
+                    "mimeType": "image/png",
+                    "data": two_mb_b64
+                }]
+            }),
+        )
+        .await
+        .expect("2 MiB attachment should succeed");
+    let saved_size = ok["conversation"]["messages"][0]["attachments"][0]["size"]
+        .as_u64()
+        .expect("attachment size");
+    assert!(saved_size >= 2 * 1024 * 1024);
+
+    let _ = std::fs::remove_dir_all(&base);
 }

@@ -134,40 +134,6 @@ impl<V> ModInstancePool<V> {
         Ok((inst, prev))
     }
 
-    /// 仅对 `LiveReads` 命中的脏副本执行回调，避免全量广播重绘。
-    pub fn notify_dirty_copies<F>(&self, snapshots: &mut LiveSnapshotStore, emit: F) -> usize
-    where
-        F: Fn(&ModInstance<V>, &[String]),
-    {
-        let instances: Vec<Arc<ModInstance<V>>> =
-            self.items.lock().unwrap().values().cloned().collect();
-        let mut notified = 0;
-        for inst in instances {
-            let dirty = snapshots.changed_topics(inst.copy_id);
-            if !dirty.is_empty() {
-                emit(&inst, &dirty);
-                snapshots.ack_topics(inst.copy_id, &dirty);
-                notified += 1;
-            }
-        }
-        notified
-    }
-
-    /// 卸载实例并同步清理其 `LiveReads` 与命令队列。
-    pub fn remove(
-        &self,
-        instance_id: &str,
-        snapshots: &mut LiveSnapshotStore,
-        router: &mut CopyCommandRouter,
-    ) -> Option<Arc<ModInstance<V>>> {
-        let removed = self.items.lock().unwrap().remove(instance_id);
-        if let Some(inst) = &removed {
-            snapshots.drop_copy(inst.copy_id);
-            router.drop_copy(inst.copy_id);
-        }
-        removed
-    }
-
     pub fn for_each<F: Fn(&ModInstance<V>)>(&self, f: F) {
         for inst in self.items.lock().unwrap().values() {
             f(inst);

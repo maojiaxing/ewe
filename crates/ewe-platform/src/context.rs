@@ -176,3 +176,88 @@ impl PlatformContext {
         }
     }
 }
+
+#[cfg(test)]
+impl PlatformContext {
+    /// 构造基于临时 `root` 目录与仓库 `defaults/` 的标准测试 `PlatformContext` 夹具。
+    pub(crate) fn test_fixture(root: &std::path::Path) -> Self {
+        let config_dir = root.join("config");
+        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        std::fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        Self::test_fixture_with_dirs(
+            root,
+            config_dir,
+            defaults_dir.join("mods"),
+            defaults_dir.join("frame"),
+            false,
+        )
+    }
+
+    /// 构造自定义配置/Mod/Frame 目录的测试 `PlatformContext` 夹具（如 `--dev-defaults` 热重载测试）。
+    pub(crate) fn test_fixture_with_dirs(
+        root: &std::path::Path,
+        config_dir: PathBuf,
+        user_mods_dir: PathBuf,
+        user_frame_dir: PathBuf,
+        dev_defaults: bool,
+    ) -> Self {
+        let data_dir = root.join("data");
+        let state_dir = root.join("state");
+        let cache_dir = root.join("cache");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let paths = EwePaths {
+            config_dir: config_dir.clone(),
+            data_dir: data_dir.clone(),
+            state_dir: state_dir.clone(),
+            cache_dir: cache_dir.clone(),
+        };
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let shell = Arc::new(Mutex::new(
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &user_frame_dir, snapshots.clone())
+                .unwrap(),
+        ));
+        if dev_defaults {
+            shell.lock().unwrap().read_only_config = true;
+        }
+        let (state_tx, _) = broadcast::channel(32);
+        Self {
+            shell,
+            snapshots,
+            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
+            projects: Arc::new(Mutex::new(ProjectStore::new())),
+            bots: Arc::new(Mutex::new(BotStore::new())),
+            trust: Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
+                state_dir.join("trusted_projects.json"),
+            ))),
+            terminals: Arc::new(Mutex::new(TerminalManager::new())),
+            agents: Arc::new(Mutex::new(AgentManager::new())),
+            connection: Arc::new(Mutex::new(ConnectionSnapshot {
+                mode: ewe_core::bridge::BridgeMode::LocalOnly,
+                connection_mode: None,
+                cloud_url: None,
+                endpoint: "standalone".into(),
+                machine_id: None,
+                worker_version: None,
+                worker_update_available: false,
+            })),
+            agent_profiles: Arc::new(Mutex::new(serde_json::json!({ "items": [] }))),
+            registry: Arc::new(HostRegistry::new()),
+            paths,
+            dev_defaults,
+            config_dir,
+            data_dir,
+            state_dir,
+            cache_dir,
+            user_mods_dir,
+            user_frame_dir,
+            state_tx,
+        }
+    }
+}

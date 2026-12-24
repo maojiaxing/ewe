@@ -10,6 +10,7 @@ pub mod activation;
 pub mod headless;
 pub mod inspect_socket;
 pub mod preview;
+pub mod preview_http;
 pub mod preview_worker;
 pub mod service;
 pub mod telemetry;

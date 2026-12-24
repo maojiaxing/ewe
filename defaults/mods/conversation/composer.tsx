@@ -6,6 +6,7 @@ import {
   toBase64,
   MAX_PENDING_ATTACHMENTS,
   MAX_ATTACHMENT_BYTES,
+  MAX_TOTAL_ATTACHMENT_BYTES,
   type ConversationStore,
   type PastedJsFile,
 } from "./store";
@@ -185,6 +186,7 @@ export function Composer(props: ComposerProps) {
     let reported = false;
     // tooLarge（nsh 原生判定超限）与 store 层拒收的超限文件合并去重后统一输出一次。
     const allOversize = [...oversizeNames];
+    const allTotalOversize: string[] = [];
 
     const reportNotice = () => {
       if (reported) return;
@@ -194,6 +196,12 @@ export function Composer(props: ComposerProps) {
       if (allOversize.length > 0) {
         const shown = allOversize.slice(0, 3).join("、");
         parts.push(`已跳过超过 10MB 的文件：${shown}${allOversize.length > 3 ? " 等" : ""}`);
+      }
+      if (allTotalOversize.length > 0) {
+        const shown = allTotalOversize.slice(0, 3).join("、");
+        parts.push(
+          `单条消息附件总大小不能超过 20MB，已跳过：${shown}${allTotalOversize.length > 3 ? " 等" : ""}`,
+        );
       }
       if (nonImage.length > 0) {
         const shown = nonImage.slice(0, 3).join("、");
@@ -242,8 +250,15 @@ export function Composer(props: ComposerProps) {
             if (!allOversize.includes(name)) allOversize.push(name);
             return;
           }
-          if (s.pendingAttachments().length >= MAX_PENDING_ATTACHMENTS) {
+          const currentAtts = s.pendingAttachments();
+          if (currentAtts.length >= MAX_PENDING_ATTACHMENTS) {
             limitHit = true;
+            return;
+          }
+          const currentTotalBytes = currentAtts.reduce((sum, item) => sum + item.size, 0);
+          if (currentTotalBytes + bytes.length > MAX_TOTAL_ATTACHMENT_BYTES) {
+            const name = file.name || "图片";
+            if (!allTotalOversize.includes(name)) allTotalOversize.push(name);
             return;
           }
           const result = s.addPastedFiles([
@@ -257,6 +272,9 @@ export function Composer(props: ComposerProps) {
           if (result.rejectedLimit > 0) limitHit = true;
           for (const name of result.rejectedOversize) {
             if (!allOversize.includes(name)) allOversize.push(name);
+          }
+          for (const name of result.rejectedTotalOversize) {
+            if (!allTotalOversize.includes(name)) allTotalOversize.push(name);
           }
         })
         .catch(() => {

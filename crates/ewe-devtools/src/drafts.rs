@@ -75,6 +75,62 @@ pub(super) fn operation_signature(method: &str, p: &Value) -> Result<String, &'s
     ))
 }
 
+pub(super) enum OperationStart {
+    Started(OperationGuard),
+    Replay(RpcResult),
+}
+
+/// RAII 操作占位守卫：异步取消、提前返回或 panic 未调用 `finish` 时，
+/// `Drop` 自动清理 `Workspace::operations` 中未完成的 `None` 占位，避免永久报 `busy` 或占满 256 上限。
+pub(super) struct OperationGuard {
+    workspace: Arc<Mutex<Workspace>>,
+    id: String,
+    finished: bool,
+}
+
+impl OperationGuard {
+    pub(super) fn finish(mut self, result: &RpcResult) {
+        finish_operation(&self.workspace, &self.id, result);
+        self.finished = true;
+    }
+
+    pub(super) fn cancel(mut self) {
+        abort_operation(&self.workspace, &self.id);
+        self.finished = true;
+    }
+}
+
+impl Drop for OperationGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            abort_operation(&self.workspace, &self.id);
+        }
+    }
+}
+
+pub(super) fn begin_operation_guard(
+    workspace: &Arc<Mutex<Workspace>>,
+    id: &str,
+    signature: String,
+) -> Result<OperationStart, &'static str> {
+    if let Some(prior) = begin_operation(workspace, id, signature)? {
+        return Ok(OperationStart::Replay(prior));
+    }
+    Ok(OperationStart::Started(OperationGuard {
+        workspace: Arc::clone(workspace),
+        id: id.to_owned(),
+        finished: false,
+    }))
+}
+
+fn abort_operation(workspace: &Mutex<Workspace>, id: &str) {
+    let mut ws = workspace.lock().unwrap_or_else(|e| e.into_inner());
+    if ws.operations.get(id).is_some_and(|(_, res)| res.is_none()) {
+        ws.operations.remove(id);
+        ws.operation_order.retain(|k| k != id);
+    }
+}
+
 pub(super) fn begin_operation(
     workspace: &Mutex<Workspace>,
     id: &str,
@@ -653,7 +709,7 @@ impl Service {
         if !authorized() {
             return Err("denied");
         }
-        let op = if method == "dev.draft.status" {
+        let op_guard = if method == "dev.draft.status" {
             None
         } else {
             let id = p["operationId"]
@@ -661,20 +717,20 @@ impl Service {
                 .filter(|id| !id.is_empty() && id.len() <= 64)
                 .ok_or("invalid_params")?;
             let signature = operation_signature(method, p)?;
-            if let Some(prior) = begin_operation(&workspace, id, signature)? {
-                return prior;
+            match begin_operation_guard(&workspace, id, signature)? {
+                OperationStart::Replay(prior) => return prior,
+                OperationStart::Started(guard) => Some(guard),
             }
-            Some(id)
         };
         let result = self.run_draft(&workspace, view, method, p, &authorized);
         if !authorized() {
-            if let Some(id) = op {
-                finish_operation(&workspace, id, &Err("busy"));
+            if let Some(guard) = op_guard {
+                guard.cancel();
             }
             return Err("denied");
         }
-        if let Some(id) = op {
-            finish_operation(&workspace, id, &result);
+        if let Some(guard) = op_guard {
+            guard.finish(&result);
         }
         result
     }
@@ -775,5 +831,49 @@ mod op_tests {
             finish_operation(&ws, &id, &Ok(json!({ "i": i })));
         }
         assert!(ws.lock().unwrap().operations.len() <= 256);
+    }
+
+    #[test]
+    fn operation_guard_clears_unfinished_entry_on_drop_and_preserves_finished() {
+        let ws = Arc::new(Mutex::new(Workspace::default()));
+
+        // 连续取消超过 256 次，Drop 守卫必须释放 None 占位，绝不会占满操作表或卡死 busy
+        for i in 0..300 {
+            let id = format!("cancel-op-{i}");
+            let sig = format!("sig-{i}");
+            let guard = match begin_operation_guard(&ws, &id, sig).unwrap() {
+                OperationStart::Started(g) => g,
+                OperationStart::Replay(_) => panic!("unexpected replay"),
+            };
+            assert!(ws.lock().unwrap().operations.contains_key(&id));
+            drop(guard);
+            assert!(!ws.lock().unwrap().operations.contains_key(&id));
+        }
+        assert!(ws.lock().unwrap().operations.is_empty());
+        assert!(ws.lock().unwrap().operation_order.is_empty());
+
+        // 同一个 operationId 被取消后应可立即重试，且 finish 后支持幂等重放
+        {
+            let guard = match begin_operation_guard(&ws, "retry-op", "sig-r".into()).unwrap() {
+                OperationStart::Started(g) => g,
+                OperationStart::Replay(_) => panic!("unexpected replay"),
+            };
+            // 进行中时同 ID 返回 busy
+            match begin_operation_guard(&ws, "retry-op", "sig-r".into()).unwrap() {
+                OperationStart::Replay(Err("busy")) => {}
+                _ => panic!("expected in-flight operation to return busy"),
+            }
+            drop(guard);
+        }
+        let guard = match begin_operation_guard(&ws, "retry-op", "sig-r".into()).unwrap() {
+            OperationStart::Started(g) => g,
+            OperationStart::Replay(_) => panic!("cancelled op must be cleared for retry"),
+        };
+        guard.finish(&Ok(json!({ "ok": true })));
+
+        match begin_operation_guard(&ws, "retry-op", "sig-r".into()).unwrap() {
+            OperationStart::Replay(Ok(val)) => assert_eq!(val["ok"], true),
+            _ => panic!("finished op should replay cached result"),
+        }
     }
 }

@@ -9,9 +9,8 @@
 #![cfg(target_os = "windows")]
 
 use crate::context::PlatformContext;
-use crate::desktop::bridge::{self, SlotObserver};
+use crate::desktop::bridge::{self, ActiveModChannel, ActiveModChannels, SlotObserver};
 use crate::desktop::mod_registry::DesktopModRegistry;
-use ewe_core::copy_store::CopyId;
 use ewe_shell::devtools::{Observations, Slot, State};
 use ewe_shell::mods::{
     builder::BuiltMod,
@@ -40,7 +39,6 @@ use nsh_platform_windows::{
 };
 use serde_json::Value;
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -49,9 +47,6 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use tokio::runtime::Handle;
-
-/// 跨线程可读的活跃子 Mod `HostChannel` 注册表（供 Tokio 状态广播任务推送增量/全量事件）。
-pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel, Arc<Vec<String>>)>>>;
 
 const SLOT_CONTAINER_CLASS: PCWSTR = w!("EweWinModSlotContainer");
 /// 延迟补刷一次容器可见性：首帧 `mounter.apply()` 先 `adopt` 并布局子槽位，再 `ShowWindow` 顶层主窗口；
@@ -280,6 +275,7 @@ fn park_child_hwnd(parking_hwnd: Option<HWND>, child: HWND) {
 pub struct WinModView {
     pub app_view: Rc<AppView>,
     pub channel: HostChannel,
+    pub approved_methods: Arc<Vec<String>>,
     pub build_number: u64,
     pub revision: Option<String>,
     pub load_id: u64,
@@ -334,6 +330,7 @@ pub struct WinSlotRuntime {
     pub obs: Option<(Arc<Mutex<Observations>>, String)>,
     parking: ParkingWindow,
     next_load_id: AtomicU64,
+    next_slot_token: AtomicU64,
 }
 
 impl WinSlotRuntime {
@@ -358,6 +355,7 @@ impl WinSlotRuntime {
             obs,
             parking: ParkingWindow::new(),
             next_load_id: AtomicU64::new(1),
+            next_slot_token: AtomicU64::new(1),
         }
     }
 
@@ -367,6 +365,10 @@ impl WinSlotRuntime {
 
     fn alloc_load_id(&self) -> u64 {
         self.next_load_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn alloc_slot_token(&self) -> u64 {
+        self.next_slot_token.fetch_add(1, Ordering::Relaxed)
     }
 
     fn report_slot(
@@ -447,6 +449,7 @@ fn approved_host_methods(built: &BuiltMod) -> Vec<String> {
 }
 
 struct WinModSlot {
+    slot_token: u64,
     runtime: Rc<WinSlotRuntime>,
     geometry: Rc<RefCell<SlotGeometryState>>,
     container: Option<HWND>,
@@ -470,7 +473,9 @@ impl WinModSlot {
             ..SlotGeometryState::default()
         }));
         let container = create_slot_container(runtime.parking_hwnd(), Some(Rc::clone(&geometry)));
+        let slot_token = runtime.alloc_slot_token();
         Self {
+            slot_token,
             runtime,
             geometry,
             container,
@@ -537,7 +542,9 @@ impl WinModSlot {
         let runtime = Rc::clone(&self.runtime);
         let props = self.props.clone();
 
+        let mut freshly_spawned = false;
         let spawn_candidate = |copy_id, storage| -> anyhow::Result<WinModView> {
+            freshly_spawned = true;
             let entry = runtime
                 .mods
                 .get(&mod_name)
@@ -608,12 +615,6 @@ impl WinModSlot {
             app_view.load(App::Js(loaded.bundle));
             bridge::push_full_state_for_mod(&channel, &runtime.ctx, Some(&approved));
 
-            runtime
-                .active_channels
-                .lock()
-                .unwrap()
-                .insert(instance_id.clone(), (copy_id, channel.clone(), approved));
-
             log::info!(
                 "[mod-slot] Windows 已请求加载 `{mod_name}` (instanceId={instance_id}, copyId={}, loadId={load_id})",
                 copy_id.0
@@ -622,6 +623,7 @@ impl WinModSlot {
             Ok(WinModView {
                 app_view,
                 channel,
+                approved_methods: approved,
                 build_number: entry.build_number,
                 revision: entry.revision,
                 load_id,
@@ -693,6 +695,24 @@ impl WinModSlot {
             );
         }
 
+        let was_inactive = bridge::register_active_channel(
+            &self.runtime.active_channels,
+            &instance_id,
+            ActiveModChannel {
+                slot_token: self.slot_token,
+                copy_id: inst.copy_id,
+                channel: inst.view.channel.clone(),
+                approved_methods: Arc::clone(&inst.view.approved_methods),
+            },
+        );
+        if !freshly_spawned && was_inactive {
+            bridge::push_full_state_for_mod(
+                &inst.view.channel,
+                &self.runtime.ctx,
+                Some(&inst.view.approved_methods),
+            );
+        }
+
         self.mounted_key = Some(target_key);
         self.mounted_load_id = inst.view.load_id;
         self.mounted_revision = inst.view.revision.clone();
@@ -748,6 +768,13 @@ impl NativeComponent for WinModSlot {
 
 impl Drop for WinModSlot {
     fn drop(&mut self) {
+        if let Some(instance_id) = &self.instance_id {
+            bridge::unregister_active_channel(
+                &self.runtime.active_channels,
+                instance_id,
+                self.slot_token,
+            );
+        }
         // 先清空几何回调身份，避免 DestroyWindow 过程中最后的消息把 Parked 覆盖回去。
         *self.geometry.borrow_mut() = SlotGeometryState::default();
         // 先将池化子 AppView 的 HWND 隐藏并转移至停放窗口，避免 DestroyWindow(container) 连带销毁子引擎。

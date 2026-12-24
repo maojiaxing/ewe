@@ -2603,7 +2603,7 @@ mod tests {
         assert!(handle_path.is_file());
 
         let (out_tx, _out_rx) = mpsc::unbounded_channel();
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::channel(64);
         let stream = BridgeStream::new(11, out_tx, in_rx);
 
         spawn_turn_stream_consumer_with_session_streams(
@@ -2621,7 +2621,7 @@ mod tests {
 
         let send = |v: Value| {
             in_tx
-                .send(BridgeStreamFrame::Data(serde_json::to_vec(&v).unwrap()))
+                .try_send(BridgeStreamFrame::Data(serde_json::to_vec(&v).unwrap()))
                 .unwrap();
         };
 
@@ -2734,7 +2734,7 @@ mod tests {
         };
 
         let (out_tx, _out_rx) = mpsc::unbounded_channel();
-        let (in_tx, in_rx) = mpsc::unbounded_channel();
+        let (in_tx, in_rx) = mpsc::channel(64);
         let stream = BridgeStream::new(22, out_tx, in_rx);
 
         spawn_subagent_stream_consumer(
@@ -2760,6 +2760,7 @@ mod tests {
                 }))
                 .unwrap(),
             ))
+            .await
             .unwrap();
 
         for _ in 0..50 {
@@ -2792,6 +2793,7 @@ mod tests {
                 }))
                 .unwrap(),
             ))
+            .await
             .unwrap();
         in_tx
             .send(BridgeStreamFrame::Data(
@@ -2801,6 +2803,7 @@ mod tests {
                 }))
                 .unwrap(),
             ))
+            .await
             .unwrap();
 
         for _ in 0..80 {

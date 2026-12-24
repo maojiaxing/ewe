@@ -4,7 +4,7 @@
 //! 消除双端平台层重复的目录扫描、FSEvents 规范化路径匹配、防抖监听、并发编译去重与 `Observations` 诊断逻辑。
 
 use crate::devtools::Observations;
-use crate::mods::{builder::bundle_mod_dir, sync::fingerprint_dir};
+use crate::mods::{builder::bundle_mod_dir, sdk::sdk_fingerprint, sync::fingerprint_dir};
 #[cfg(feature = "nshpkg")]
 use crate::mods::{
     builder::{BuiltMod, build_mod_dir},
@@ -50,11 +50,20 @@ pub struct WebModBundle {
     pub name: String,
     pub version: String,
     pub fingerprint: String,
+    #[serde(default)]
+    pub sdk_fingerprint: String,
     pub declared_caps: Value,
     pub allowed_methods: Vec<String>,
     pub js_code: String,
     #[serde(skip)]
     pub revision: Option<String>,
+}
+
+impl WebModBundle {
+    /// 返回绑定插件源码指纹与内置 SDK 指纹的 HTTP ETag 值（含双引号）。
+    pub fn etag(&self) -> String {
+        format!("\"{}-{}\"", self.fingerprint, self.sdk_fingerprint)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -466,6 +475,7 @@ impl ModCatalog {
         let _guard = lock.lock().await;
 
         let fp = fingerprint_dir(&dir).with_context(|| format!("计算 Mod `{key}` 目录指纹失败"))?;
+        let sdk_fp = sdk_fingerprint();
         let revision = self
             .observations
             .as_ref()
@@ -474,18 +484,19 @@ impl ModCatalog {
             .lock()
             .unwrap()
             .get(&key)
-            .filter(|b| b.fingerprint == fp && b.revision == revision)
+            .filter(|b| b.fingerprint == fp && b.sdk_fingerprint == sdk_fp && b.revision == revision)
             .cloned()
         {
             return Ok(hit);
         }
 
-        // 尝试命中磁盘缓存
-        let cache_file = disk_cache_path(cache_dir, &key, &fp);
+        // 尝试命中磁盘缓存（同时绑定插件源码指纹与内置 SDK 指纹，升级 ewe 或改动 SDK 后自动重编）
+        let cache_file = disk_cache_path(cache_dir, &key, &fp, sdk_fp);
         if cache_file.is_file()
             && let Ok(raw) = fs::read_to_string(&cache_file)
             && let Ok(mut cached) = serde_json::from_str::<WebModBundle>(&raw)
             && cached.fingerprint == fp
+            && cached.sdk_fingerprint == sdk_fp
             && cached.key == key
         {
             cached.revision = revision;
@@ -517,6 +528,7 @@ impl ModCatalog {
             name: bundled.mod_name,
             version: bundled.version,
             fingerprint: fp.clone(),
+            sdk_fingerprint: sdk_fp.to_string(),
             declared_caps: bundled.declared_caps,
             allowed_methods,
             js_code: bundled.js_code,
@@ -539,9 +551,10 @@ impl ModCatalog {
         entries.lock().unwrap().insert(key.clone(), bundle.clone());
         self.revision.fetch_add(1, Ordering::AcqRel);
         log::info!(
-            "[web-mods] 已编译 Mod `{key}` (v{}, fp={}, caps={})",
+            "[web-mods] 已编译 Mod `{key}` (v{}, fp={}, sdk={}, caps={})",
             bundle.version,
             &fp[..fp.len().min(8)],
+            &sdk_fp[..sdk_fp.len().min(8)],
             bundle.allowed_methods.len()
         );
         Ok(bundle)
@@ -757,17 +770,21 @@ impl ModCatalog {
         *slot = Some(watcher);
         drop(slot);
 
-        let reg = Arc::clone(self);
+        let weak = Arc::downgrade(self);
         tokio::spawn(async move {
             while let Some(first_paths) = fs_rx.recv().await {
                 let mut dirty_keys = HashSet::new();
-                for p in first_paths {
-                    if let Some(k) = reg.key_from_path(&p) {
-                        dirty_keys.insert(k);
+                {
+                    let Some(reg) = weak.upgrade() else { break };
+                    for p in first_paths {
+                        if let Some(k) = reg.key_from_path(&p) {
+                            dirty_keys.insert(k);
+                        }
                     }
                 }
                 // 250ms 防抖聚合（避免编辑器保存/新建目录的连续事件触发多次编译）
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                let Some(reg) = weak.upgrade() else { break };
                 while let Ok(more) = fs_rx.try_recv() {
                     for p in more {
                         if let Some(k) = reg.key_from_path(&p) {
@@ -873,21 +890,31 @@ impl ModBuildHook for ModCatalog {
     }
 }
 
-fn disk_cache_path(cache_dir: &Path, key: &str, fp: &str) -> PathBuf {
+fn disk_cache_path(cache_dir: &Path, key: &str, fp: &str, sdk_fp: &str) -> PathBuf {
     let safe = key.replace('/', "__");
-    cache_dir.join(format!("{safe}-{fp}.json"))
+    cache_dir.join(format!("{safe}-{fp}-{sdk_fp}.json"))
+}
+
+fn is_hex16(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_disk_cache_for_key(file_name: &str, key: &str) -> bool {
     let safe = key.replace('/', "__");
-    let Some(fp) = file_name
+    let Some(suffix) = file_name
         .strip_prefix(&safe)
         .and_then(|s| s.strip_prefix('-'))
         .and_then(|s| s.strip_suffix(".json"))
     else {
         return false;
     };
-    fp.len() == 16 && fp.bytes().all(|b| b.is_ascii_hexdigit())
+    // 同时匹配新版 `{key}-{fp}-{sdk_fp}.json` 与历史 `{key}-{fp}.json`，升级后自动清理旧缓存
+    if is_hex16(suffix) {
+        return true;
+    }
+    suffix
+        .split_once('-')
+        .is_some_and(|(fp, sdk_fp)| is_hex16(fp) && is_hex16(sdk_fp))
 }
 
 /// 每个 Mod 仅保留最新 1 份磁盘缓存（`keep_file`），清理同 key 的历史指纹文件，避免 `web-bundles/` 无限膨胀。
@@ -999,18 +1026,27 @@ mod tests {
     #[test]
     fn prune_stale_disk_caches_keeps_latest_only_and_preserves_similar_prefix_mods() {
         let dir = temp_dir("ewe-catalog-prune");
-        let old_foo = disk_cache_path(&dir, "foo", "0123456789abcdef");
-        let new_foo = disk_cache_path(&dir, "foo", "fedcba9876543210");
-        let sibling_prefix = disk_cache_path(&dir, "foo-bar", "1111111111111111");
-        let frame_mod = disk_cache_path(&dir, "frame/settings", "2222222222222222");
-        let old_frame = disk_cache_path(&dir, "frame/settings", "3333333333333333");
+        let legacy_foo = dir.join("foo-0123456789abcdef.json");
+        let old_sdk_foo = disk_cache_path(&dir, "foo", "fedcba9876543210", "aaaaaaaaaaaaaaaa");
+        let new_foo = disk_cache_path(&dir, "foo", "fedcba9876543210", "bbbbbbbbbbbbbbbb");
+        let sibling_prefix = disk_cache_path(&dir, "foo-bar", "1111111111111111", "bbbbbbbbbbbbbbbb");
+        let frame_mod = disk_cache_path(&dir, "frame/settings", "2222222222222222", "bbbbbbbbbbbbbbbb");
+        let old_frame = disk_cache_path(&dir, "frame/settings", "3333333333333333", "aaaaaaaaaaaaaaaa");
 
-        for p in [&old_foo, &new_foo, &sibling_prefix, &frame_mod, &old_frame] {
+        for p in [
+            &legacy_foo,
+            &old_sdk_foo,
+            &new_foo,
+            &sibling_prefix,
+            &frame_mod,
+            &old_frame,
+        ] {
             fs::write(p, "{}").unwrap();
         }
 
         prune_stale_disk_caches(&dir, "foo", &new_foo);
-        assert!(!old_foo.exists(), "stale cache for same key must be removed");
+        assert!(!legacy_foo.exists(), "legacy cache for same key must be removed");
+        assert!(!old_sdk_foo.exists(), "old-sdk cache for same key must be removed");
         assert!(new_foo.is_file(), "latest cache for same key must remain");
         assert!(
             sibling_prefix.is_file(),
@@ -1049,6 +1085,7 @@ mod tests {
         let catalog = ModCatalog::new_web(mods_dir.clone(), frame_dir, cache_dir.clone());
         let first = catalog.get_or_compile("demo").await.unwrap();
         assert!(first.js_code.contains("v1"));
+        assert_eq!(first.sdk_fingerprint, sdk_fingerprint());
 
         let bundles_dir = cache_dir.join("web-bundles");
         let files_v1: Vec<_> = fs::read_dir(&bundles_dir)
@@ -1057,7 +1094,10 @@ mod tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(files_v1.len(), 1);
-        assert!(files_v1[0].starts_with("demo-") && files_v1[0].ends_with(".json"));
+        assert_eq!(
+            files_v1[0],
+            format!("demo-{}-{}.json", first.fingerprint, sdk_fingerprint())
+        );
 
         // 修改源码触发重新编译后，旧指纹缓存必须被清理，仅保留最新 1 份且无残留临时文件
         fs::write(
@@ -1067,6 +1107,7 @@ mod tests {
         .unwrap();
         let second = catalog.get_or_compile("demo").await.unwrap();
         assert_ne!(first.fingerprint, second.fingerprint);
+        assert_eq!(second.sdk_fingerprint, sdk_fingerprint());
         assert!(second.js_code.contains("v2"));
 
         let files_v2: Vec<_> = fs::read_dir(&bundles_dir)
@@ -1079,7 +1120,121 @@ mod tests {
             1,
             "expected only 1 cached bundle for demo after rebuild, got {files_v2:?}"
         );
-        assert_eq!(files_v2[0], format!("demo-{}.json", second.fingerprint));
+        assert_eq!(
+            files_v2[0],
+            format!("demo-{}-{}.json", second.fingerprint, sdk_fingerprint())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_bundle_disk_cache_rejects_stale_sdk_fingerprint_and_recompiles() {
+        let base = temp_dir("ewe-catalog-sdk-invalidation");
+        let mods_dir = base.join("mods");
+        let frame_dir = base.join("frame");
+        let cache_dir = base.join("cache");
+        let bundles_dir = cache_dir.join("web-bundles");
+        fs::create_dir_all(mods_dir.join("demo")).unwrap();
+        fs::create_dir_all(&frame_dir).unwrap();
+        fs::create_dir_all(&bundles_dir).unwrap();
+
+        fs::write(
+            mods_dir.join("demo/mod.json"),
+            r#"{"id":"mod.local.demo","name":"Demo","version":"0.1.0","build":1,"entry":"index.tsx","capabilities":{"host":["v1.theme.get"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mods_dir.join("demo/index.tsx"),
+            "export const marker = 'fresh-build';\n",
+        )
+        .unwrap();
+
+        let fp = fingerprint_dir(&mods_dir.join("demo")).unwrap();
+        let stale_sdk = "0000000000000000";
+        assert_ne!(stale_sdk, sdk_fingerprint());
+
+        // 预置历史无 sdkFingerprint 缓存、旧 SDK 缓存，以及当前路径上被篡改 sdkFingerprint 的旧缓存
+        let stale_payload = serde_json::json!({
+            "key": "demo",
+            "modId": "mod.local.demo",
+            "name": "Demo",
+            "version": "0.1.0",
+            "fingerprint": fp,
+            "sdkFingerprint": stale_sdk,
+            "declaredCaps": {"host": ["v1.theme.get"]},
+            "allowedMethods": ["v1.theme.get"],
+            "jsCode": "export const marker = 'STALE_OLD_SDK';\n"
+        });
+        let legacy_file = bundles_dir.join(format!("demo-{fp}.json"));
+        let old_sdk_file = disk_cache_path(&bundles_dir, "demo", &fp, stale_sdk);
+        let current_file = disk_cache_path(&bundles_dir, "demo", &fp, sdk_fingerprint());
+        fs::write(&legacy_file, stale_payload.to_string()).unwrap();
+        fs::write(&old_sdk_file, stale_payload.to_string()).unwrap();
+        fs::write(&current_file, stale_payload.to_string()).unwrap();
+
+        let catalog = ModCatalog::new_web(mods_dir, frame_dir, cache_dir);
+        let built = catalog.get_or_compile("demo").await.unwrap();
+        assert_eq!(built.fingerprint, fp);
+        assert_eq!(built.sdk_fingerprint, sdk_fingerprint());
+        assert!(built.js_code.contains("fresh-build"));
+        assert!(!built.js_code.contains("STALE_OLD_SDK"));
+        assert_eq!(built.etag(), format!("\"{fp}-{}\"", sdk_fingerprint()));
+
+        // 旧格式与旧 SDK 缓存应被清理，仅保留当前 SDK 指纹对应的缓存文件
+        assert!(!legacy_file.exists());
+        assert!(!old_sdk_file.exists());
+        assert!(current_file.is_file());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn web_watcher_uses_weak_ref_and_releases_catalog_on_drop() {
+        let base = temp_dir("ewe-catalog-watcher-drop");
+        let mods_dir = base.join("mods");
+        let frame_dir = base.join("frame");
+        let cache_dir = base.join("cache");
+        fs::create_dir_all(mods_dir.join("demo")).unwrap();
+        fs::create_dir_all(&frame_dir).unwrap();
+        fs::create_dir_all(&cache_dir).unwrap();
+        fs::write(
+            mods_dir.join("demo/mod.json"),
+            r#"{"id":"mod.local.demo","name":"Demo","version":"0.1.0","build":1,"entry":"index.tsx","capabilities":{"host":["v1.theme.get"]}}"#,
+        )
+        .unwrap();
+        fs::write(
+            mods_dir.join("demo/index.tsx"),
+            "export const marker = 'v1';\n",
+        )
+        .unwrap();
+
+        let catalog = ModCatalog::new_web(mods_dir.clone(), frame_dir, cache_dir);
+        let mut reload_rx = catalog.subscribe_reload();
+        catalog.start_web_watcher();
+
+        // 后台监听任务只持有 Weak<ModCatalog>，绝不能形成 Arc 引用环
+        let weak = Arc::downgrade(&catalog);
+        assert_eq!(weak.strong_count(), 1);
+
+        // 验证存活期间文件变更仍能正常触发热重载广播
+        fs::write(
+            mods_dir.join("demo/index.tsx"),
+            "export const marker = 'v2';\n",
+        )
+        .unwrap();
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(3), reload_rx.recv())
+            .await
+            .expect("watcher should deliver reload event while catalog is alive")
+            .unwrap();
+        assert_eq!(ev.key, "demo");
+
+        // 丢弃外部唯一强引用后，ModCatalog 与底层 watcher 必须立即释放
+        drop(catalog);
+        assert!(
+            weak.upgrade().is_none(),
+            "ModCatalog must drop immediately without Arc cycle leak"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

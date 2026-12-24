@@ -1,4 +1,4 @@
-//! 本机 DevTools（Unix Web 与桌面原生共享同一服务）。配对只接受启动宿主的交互终端输入，不从 Web 或 HostRegistry 接受批准。
+//! 本机 DevTools（Unix Web 与桌面原生共享同一服务）。配对只接受启动宿主的交互终端输入或受信任宿主外壳审批条确认，不从普通 Mod 或 HostRegistry 接受批准。
 
 use crate::{
     activation, drafts,
@@ -21,6 +21,8 @@ use ulid::Ulid;
 
 const TTL: Duration = Duration::from_secs(1800);
 const PAIR_TIMEOUT: Duration = Duration::from_secs(60);
+/// Web 顶层外壳每 2s 轮询一次 `/__dev/shell/approvals`，超过该窗口视为无在线 Web 审批条。
+const WEB_SHELL_APPROVAL_FRESHNESS: Duration = Duration::from_secs(15);
 const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
 
@@ -146,6 +148,7 @@ pub(crate) struct PendingPair {
 pub(crate) struct Control {
     pending: Option<PendingPair>,
     last_request: Option<Instant>,
+    last_host_shell_poll: Option<Instant>,
     revocations: u64,
     pub(crate) grants: HashMap<String, Grant>,
     pub(crate) agent_grants: HashMap<String, AgentGrant>,
@@ -277,11 +280,6 @@ impl SharedDevTools {
         }
     }
 
-    /// 当前按需预览子进程是否处于运行态（用于诊断与测试验证“平时不启、用时才拉起”）。
-    pub fn preview_worker_port(&self) -> Option<u16> {
-        self.service.preview_worker().and_then(|w| w.running_port())
-    }
-
     /// C2：由受信任宿主为指定 Agent 会话签发独立短期授权句柄（与人类 CLI 凭据完全分离），
     /// 并同步在 `AgentManager` 中注册按需提示上下文（仅含目标与只读 Skill/SDK 路径，不含令牌）。
     pub fn grant_agent_session(
@@ -323,7 +321,8 @@ impl SharedDevTools {
     pub fn pending_approvals_for_host_shell(&self) -> Value {
         let now = Instant::now();
         let (pending_pair, agent_grants) = {
-            let ctl = self.service.control.lock().unwrap();
+            let mut ctl = self.service.control.lock().unwrap();
+            ctl.last_host_shell_poll = Some(now);
             let pair = ctl.pending.as_ref().filter(|p| !p.tx.is_closed()).map(|p| {
                 json!({
                     "code": p.code,
@@ -961,7 +960,49 @@ impl Service {
         self.obs.lock().unwrap().view_platform(view) == Some("web")
     }
 
+    fn has_trusted_host_ui(&self) -> bool {
+        let Some(last_poll) = self.control.lock().unwrap().last_host_shell_poll else {
+            return false;
+        };
+        let obs = self.obs.lock().unwrap();
+        let views = obs.views();
+        let has_native_desktop = views
+            .iter()
+            .any(|v| matches!(obs.view_platform(v), Some("macos" | "windows")));
+        if has_native_desktop {
+            return true;
+        }
+        let has_web_view = views.iter().any(|v| obs.view_platform(v) == Some("web"));
+        has_web_view && last_poll.elapsed() <= WEB_SHELL_APPROVAL_FRESHNESS
+    }
+
     async fn pair(&self, stream: &mut Connection, view: &str, p: &Value) -> RpcResult {
+        struct PendingPairCleanup<'a> {
+            service: &'a Service,
+            code: String,
+        }
+
+        impl Drop for PendingPairCleanup<'_> {
+            fn drop(&mut self) {
+                let cleared = {
+                    let mut ctl = self
+                        .service
+                        .control
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if ctl.pending.as_ref().is_some_and(|p| p.code == self.code) {
+                        ctl.pending = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if cleared {
+                    self.service.ctx.notify_state_changed();
+                }
+            }
+        }
+
         let block = p["blockId"].as_str().ok_or("denied")?;
         let scope = p["scope"].as_str().ok_or("invalid_params")?;
         let view_platform = self.view_platform(view);
@@ -982,9 +1023,9 @@ impl Service {
                 "inspect,draft,preview" | "inspect,draft,preview,capture"
             );
         let capture = preview && scope == "inspect,draft,preview,capture";
+        let has_tty = io::stdin().is_terminal() && io::stderr().is_terminal();
         if (!draft && scope != "inspect")
-            || !io::stdin().is_terminal()
-            || !io::stderr().is_terminal()
+            || !(has_tty || self.has_trusted_host_ui())
             || block.len() > 128
             || !block
                 .bytes()
@@ -1025,6 +1066,10 @@ impl Service {
             });
             ctl.revocations
         };
+        let _pending_cleanup = PendingPairCleanup {
+            service: self,
+            code: code.clone(),
+        };
         self.ctx.notify_state_changed();
         ipc::write(
             stream,
@@ -1032,20 +1077,28 @@ impl Service {
         )
         .await
         .map_err(|_| "denied")?;
-        eprintln!(
-            "[devtools] {} / {} {view} / {block}：允许本机 CLI {access}（含路径，30 分钟）？核对校验码后输入 allow {code} 或 deny {code}；输入 revoke 撤销全部。",
-            self.id,
-            view_platform,
-            access = if capture {
-                "只读检查、隔离草稿、隔离预览及预览裁剪截图（不接触生产业务，不发布）"
-            } else if preview {
-                "只读检查、隔离草稿及隔离预览（不接触生产业务，不发布）"
-            } else if draft {
-                "只读检查及创建、构建、删除隔离草稿（不发布）"
-            } else {
-                "只读检查"
-            }
-        );
+        if has_tty {
+            eprintln!(
+                "[devtools] {} / {} {view} / {block}：允许本机 CLI {access}（含路径，30 分钟）？核对校验码后输入 allow {code} 或 deny {code}；输入 revoke 撤销全部。",
+                self.id,
+                view_platform,
+                access = if capture {
+                    "只读检查、隔离草稿、隔离预览及预览裁剪截图（不接触生产业务，不发布）"
+                } else if preview {
+                    "只读检查、隔离草稿及隔离预览（不接触生产业务，不发布）"
+                } else if draft {
+                    "只读检查及创建、构建、删除隔离草稿（不发布）"
+                } else {
+                    "只读检查"
+                }
+            );
+        } else {
+            log::info!(
+                "[devtools] {} / {} {view} / {block}：收到配对请求（校验码 {code}），等待受信任宿主界面审批",
+                self.id,
+                view_platform
+            );
+        }
         if !timeout(PAIR_TIMEOUT, rx)
             .await
             .map_err(|_| "timeout")?
@@ -3281,4 +3334,343 @@ async fn ipc_accept_loop_recovers_after_transient_errors() {
     assert_eq!(second, 20);
 
     task.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn pair_allows_trusted_host_ui_without_tty_and_cleans_up_on_cancel() {
+    use ewe_core::agent::AgentManager;
+    use ewe_core::host::HostRegistry;
+    use ewe_core::snapshot::LiveSnapshotStore;
+    use ewe_shell::engine::ShellEngine;
+
+    let root = std::env::temp_dir().join(format!("ewe-dev-pair-gui-{}", Ulid::new()));
+    let config_dir = root.join("config");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let cache_dir = root.join("cache");
+    let frame_dir = data_dir.join("frame");
+    std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
+    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(&cache_dir).unwrap();
+    std::fs::write(
+        config_dir.join("layouts/main.json"),
+        include_str!("../../../defaults/layouts/main.json"),
+    )
+    .unwrap();
+
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let shell = Arc::new(Mutex::new(
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+    ));
+    let (state_tx, _) = tokio::sync::broadcast::channel(8);
+    let obs = Arc::new(Mutex::new(Observations::new(
+        Ulid::new().to_string(),
+        vec![],
+    )));
+    let instance_id = obs.lock().unwrap().instance_id().to_owned();
+    let previews = Arc::new(preview::PreviewHub::default());
+    let svc = Arc::new(Service {
+        id: instance_id.clone(),
+        host_platform: "macos",
+        ctx: DevContext {
+            shell,
+            agents: Arc::new(Mutex::new(AgentManager::new())),
+            registry: Arc::new(HostRegistry::new()),
+            dev_defaults: false,
+            config_dir: config_dir.clone(),
+            data_dir,
+            state_dir,
+            cache_dir,
+            user_mods_dir: config_dir.join("mods"),
+            user_frame_dir: frame_dir,
+            state_tx,
+        },
+        public: Mutex::new(None),
+        obs: obs.clone(),
+        previews,
+        cdp: Arc::new(cdp::CdpManager::new(None, cdp::CdpTimeouts::default())),
+        verifies: verify::VerifyStore::default(),
+        activations: activation::ActivationHub::default(),
+        web_mods: Mutex::new(None),
+        web_runtime: Mutex::new(None),
+        web_addr: Mutex::new(None),
+        preview_worker: Mutex::new(None),
+        desktop_mods: Mutex::new(None),
+        control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
+    });
+
+    // 1. 校验 has_trusted_host_ui 判定逻辑
+    obs.lock().unwrap().connect_with_platform("desk-1", "desktop");
+    assert!(!svc.has_trusted_host_ui(), "headless without shell poll must be false");
+
+    // Web 视图在线 + 新鲜轮询 -> true；过期或断连 -> false
+    obs.lock().unwrap().connect_with_platform("web-1", "web");
+    svc.control.lock().unwrap().last_host_shell_poll = Some(Instant::now());
+    assert!(svc.has_trusted_host_ui());
+    svc.control.lock().unwrap().last_host_shell_poll =
+        Some(Instant::now() - WEB_SHELL_APPROVAL_FRESHNESS - Duration::from_secs(1));
+    assert!(!svc.has_trusted_host_ui());
+    svc.control.lock().unwrap().last_host_shell_poll = Some(Instant::now());
+    obs.lock().unwrap().disconnect("web-1");
+    assert!(!svc.has_trusted_host_ui());
+
+    // macOS 原生桌面视图在线 + 宿主启动时拉取过审批状态（即使很久未轮询）-> true
+    obs.lock().unwrap().connect_with_platform("mac-1", "macos");
+    svc.control.lock().unwrap().last_host_shell_poll =
+        Some(Instant::now() - Duration::from_secs(3600));
+    assert!(svc.has_trusted_host_ui());
+
+    // 2. 通过受信任宿主界面走完 dev.pair 全流程（无需 TTY）
+    let (client_raw, server_raw) = tokio::net::UnixStream::pair().unwrap();
+    let mut client = tokio::io::BufReader::new(client_raw);
+    let server_conn = tokio::io::BufReader::new(server_raw);
+    let handle_task = tokio::spawn(svc.clone().handle(server_conn));
+
+    ipc::write(
+        &mut client,
+        &json!({"jsonrpc":"2.0","id":1,"method":"dev.hello","params":{"protocol":1,"instanceId":instance_id}}),
+    )
+    .await
+    .unwrap();
+    let hello = ipc::read(&mut client).await.unwrap();
+    assert_eq!(hello["result"]["protocol"], 1);
+
+    ipc::write(
+        &mut client,
+        &json!({"jsonrpc":"2.0","id":2,"method":"dev.pair","params":{"viewId":"mac-1","blockId":"panel-toolbox","scope":"inspect"}}),
+    )
+    .await
+    .unwrap();
+    let pending_notif = ipc::read(&mut client).await.unwrap();
+    assert_eq!(pending_notif["method"], "dev.pair.pending");
+    let code = pending_notif["params"]["code"].as_str().unwrap().to_owned();
+
+    // 模拟桌面顶部栏点击“允许”
+    {
+        let mut ctl = svc.control.lock().unwrap();
+        let pending = ctl.pending.take().expect("pending pair must be registered");
+        assert_eq!(pending.code, code);
+        let _ = pending.tx.send(true);
+    }
+    let paired = ipc::read(&mut client).await.unwrap();
+    assert!(
+        paired["result"]["token"].as_str().is_some_and(|t| t.len() == 64),
+        "expected issued pair token, got {paired}"
+    );
+
+    // 3. 验证配对等待期间客户端断开/任务取消时 PendingPairCleanup 会立即清理待审批占位
+    svc.control.lock().unwrap().last_request = None;
+    ipc::write(
+        &mut client,
+        &json!({"jsonrpc":"2.0","id":3,"method":"dev.pair","params":{"viewId":"mac-1","blockId":"panel-toolbox","scope":"inspect"}}),
+    )
+    .await
+    .unwrap();
+    let pending_notif_2 = ipc::read(&mut client).await.unwrap();
+    assert_eq!(pending_notif_2["method"], "dev.pair.pending");
+    assert!(svc.control.lock().unwrap().pending.is_some());
+
+    drop(client);
+    handle_task.abort();
+    let _ = handle_task.await;
+    assert!(
+        svc.control.lock().unwrap().pending.is_none(),
+        "cancelled pair task must clear pending pair entry"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
+    use ewe_core::agent::AgentManager;
+    use ewe_core::host::HostRegistry;
+    use ewe_core::snapshot::LiveSnapshotStore;
+    use ewe_shell::engine::ShellEngine;
+
+    let root = std::env::temp_dir().join(format!("ewe-dev-verify-cancel-{}", Ulid::new()));
+    let config_dir = root.join("config");
+    let data_dir = root.join("data");
+    let state_dir = root.join("state");
+    let cache_dir = root.join("cache");
+    let frame_dir = config_dir.join("frame");
+    let nsh_dir = cache_dir.join("nsh-web");
+    std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
+    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&data_dir).unwrap();
+    std::fs::create_dir_all(&state_dir).unwrap();
+    std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
+    std::fs::write(nsh_dir.join("nsh.wasm"), b"wasm").unwrap();
+    std::fs::write(nsh_dir.join("nsh.js"), b"js").unwrap();
+    std::fs::write(nsh_dir.join("browser/host.js"), b"host").unwrap();
+    std::fs::write(
+        config_dir.join("layouts/main.json"),
+        include_str!("../../../defaults/layouts/main.json"),
+    )
+    .unwrap();
+    let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
+        .unwrap();
+    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
+    ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
+
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let shell = Arc::new(Mutex::new(
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+    ));
+    let (state_tx, _) = tokio::sync::broadcast::channel(8);
+    let obs = Arc::new(Mutex::new(Observations::new(
+        Ulid::new().to_string(),
+        vec![],
+    )));
+    obs.lock().unwrap().connect_with_platform("web-1", "web");
+    let id = obs.lock().unwrap().instance_id().to_owned();
+    let previews = Arc::new(preview::PreviewHub::default());
+    let workspace = Arc::new(Mutex::new(drafts::Workspace::default()));
+    let svc = Arc::new(Service {
+        id,
+        host_platform: "web",
+        ctx: DevContext {
+            shell,
+            agents: Arc::new(Mutex::new(AgentManager::new())),
+            registry: Arc::new(HostRegistry::new()),
+            dev_defaults: false,
+            config_dir: config_dir.clone(),
+            data_dir,
+            state_dir,
+            cache_dir,
+            user_mods_dir: config_dir.join("mods"),
+            user_frame_dir: frame_dir,
+            state_tx,
+        },
+        public: Mutex::new(None),
+        obs,
+        previews: previews.clone(),
+        cdp: Arc::new(cdp::CdpManager::new(None, cdp::CdpTimeouts::default())),
+        verifies: verify::VerifyStore::default(),
+        activations: activation::ActivationHub::default(),
+        web_mods: Mutex::new(None),
+        web_runtime: Mutex::new(Some(Arc::new(TestWebRuntime))),
+        web_addr: Mutex::new(Some(std::net::SocketAddr::from(([127, 0, 0, 1], 19091)))),
+        preview_worker: Mutex::new(None),
+        desktop_mods: Mutex::new(None),
+        control: Mutex::default(),
+        telemetry: Arc::new(telemetry::TelemetryStore::ephemeral()),
+    });
+    svc.control.lock().unwrap().grants.insert(
+        "web-1".into(),
+        Grant {
+            token: "tok-cancel".into(),
+            block: "panel-toolbox".into(),
+            preview: true,
+            capture: false,
+            workspace: Some(Arc::clone(&workspace)),
+            expires: Instant::now() + TTL,
+        },
+    );
+
+    let created = svc
+        .draft(
+            "web-1",
+            Some("tok-cancel"),
+            "dev.draft.create",
+            &json!({"viewId":"web-1","modKey":"cancel-demo","blockId":"workspace-side","operationId":"op-create-cancel"}),
+        )
+        .unwrap();
+    let draft_id = created["draftId"].as_str().unwrap().to_owned();
+    let svc_check = svc.clone();
+    let draft_id_check = draft_id.clone();
+    let checked = tokio::task::spawn_blocking(move || {
+        svc_check.draft(
+            "web-1",
+            Some("tok-cancel"),
+            "dev.build.check",
+            &json!({"viewId":"web-1","draftId":draft_id_check,"operationId":"op-check-cancel"}),
+        )
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let revision = checked["revision"].as_str().unwrap().to_owned();
+
+    let mut view_rx = previews.register_view("web-1");
+    let opened = svc
+        .preview(
+            "web-1",
+            Some("tok-cancel"),
+            "dev.preview.open",
+            &json!({
+                "viewId":"web-1",
+                "draftId":draft_id,
+                "revision":revision,
+                "operationId":"op-open-cancel"
+            }),
+        )
+        .unwrap();
+    let preview_id = opened["previewId"].as_str().unwrap().to_owned();
+    assert!(previews.receive_receipt(
+        "web-1",
+        preview::PreviewReceipt {
+            kind: "ewe:dev:preview:state".into(),
+            preview_id: preview_id.clone(),
+            load_id: 1,
+            revision: revision.clone(),
+            state: "mounted".into(),
+            visible: true,
+            width: 320.0,
+            height: 480.0,
+            error: None,
+        },
+    ));
+
+    // 排空 preview.open 推送的初始控制消息
+    while view_rx.try_recv().is_ok() {}
+
+    // 启动一个会挂起等待前端 UI 响应的 dev.ui.interact，然后在 await 期间取消任务
+    let interact_params = json!({
+        "viewId": "web-1",
+        "previewId": preview_id,
+        "action": "click",
+        "testId": "submit-btn",
+        "operationId": "op-interact-cancelled"
+    });
+    let svc_run = svc.clone();
+    let params_run = interact_params.clone();
+    let task = tokio::spawn(async move {
+        svc_run
+            .ui_or_verify("web-1", Some("tok-cancel"), "dev.ui.interact", &params_run)
+            .await
+    });
+
+    // 收到前端 UI 交互请求即证明任务已持有 OperationGuard 并停在 request_ui(...).await
+    let ui_msg = tokio::time::timeout(Duration::from_secs(2), view_rx.recv())
+        .await
+        .expect("interact operation should emit preview ui request")
+        .expect("view channel should stay open");
+    assert!(ui_msg.contains("ewe:dev:preview:ui"), "unexpected msg: {ui_msg}");
+
+    // 取消前确认同一 operationId 正在进行中（返回 busy）
+    let sig = drafts::operation_signature("dev.ui.interact", &interact_params).unwrap();
+    assert!(matches!(
+        drafts::begin_operation_guard(&workspace, "op-interact-cancelled", sig.clone()).unwrap(),
+        drafts::OperationStart::Replay(Err("busy"))
+    ));
+
+    // 取消任务：RAII OperationGuard 必须在 Drop 时清除 None 占位
+    task.abort();
+    let _ = task.await;
+
+    match drafts::begin_operation_guard(&workspace, "op-interact-cancelled", sig).unwrap() {
+        drafts::OperationStart::Started(guard) => drop(guard),
+        drafts::OperationStart::Replay(other) => {
+            panic!("cancelled operation must not remain busy/cached, got {other:?}")
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
 }

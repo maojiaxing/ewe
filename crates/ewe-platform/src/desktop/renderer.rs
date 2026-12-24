@@ -392,15 +392,13 @@ struct LayoutSignature {
 }
 
 fn capture_signature(shell: &ShellEngine, mods_revision: u64) -> LayoutSignature {
-    let theme = shell.resolve_theme();
-    let effective = shell.effective_layout();
-    let chrome = shell.chrome_view_model();
-    let effective_layout_json = serde_json::to_string(&effective).unwrap_or_default();
-    let chrome_json = serde_json::to_string(&chrome).unwrap_or_default();
+    let view = shell.compute_view();
+    let effective_layout_json = serde_json::to_string(&view.effective_layout).unwrap_or_default();
+    let chrome_json = serde_json::to_string(&view.chrome).unwrap_or_default();
     LayoutSignature {
         layout_name: shell.active_layout_name.clone(),
-        theme_name: theme.name,
-        is_dark: theme.is_dark,
+        theme_name: view.theme.name,
+        is_dark: view.theme.is_dark,
         focused_pane_id: shell.focused_pane_id.clone(),
         active_frame_screen: shell.active_frame_screen.clone(),
         effective_layout_json,
@@ -661,10 +659,11 @@ impl Component for HostShellComponent {
                         let _ = version.get();
                         let (doc, theme, chrome, focused, frame) = {
                             let guard = shell.lock().unwrap();
+                            let view = guard.compute_view();
                             (
-                                guard.effective_layout(),
-                                guard.resolve_theme(),
-                                guard.chrome_view_model(),
+                                view.effective_layout,
+                                view.theme,
+                                view.chrome,
                                 guard.focused_pane_id.clone(),
                                 guard.active_frame_screen.clone(),
                             )
@@ -1294,36 +1293,6 @@ fn render_top_chrome(
         .into_element()
 }
 
-pub fn render_layout(
-    doc: &LayoutDocument,
-    theme: &ResolvedTheme,
-    focused_pane_id: Option<&str>,
-    active_frame_screen: Option<&str>,
-    mods: &DesktopModRegistry,
-) -> AnyElement {
-    let mut root = apply_bg(view().relative().size_full(), "background", theme).child(render_node(
-        &doc.root,
-        theme,
-        None,
-        None,
-        ParentAxis::Column,
-        None,
-        focused_pane_id,
-        true,
-        mods,
-    ));
-
-    for fl in &doc.floating {
-        root = root.child(render_floating(fl, theme, mods));
-    }
-
-    if let Some(screen) = active_frame_screen {
-        root = root.child(render_frame_modal(screen, theme, mods));
-    }
-
-    root.into_element()
-}
-
 fn render_layout_with_chrome(
     doc: &LayoutDocument,
     theme: &ResolvedTheme,
@@ -1702,93 +1671,18 @@ mod tests {
     };
     use crate::context::PlatformContext;
     use crate::desktop::mod_registry::DesktopModRegistry;
-    use ewe_core::{
-        agent::{AgentManager, DevSessionPromptContext},
-        bot::BotStore,
-        bridge::{BridgeMode, ConnectionSnapshot},
-        copy_store::CopyCommandRouter,
-        host::HostRegistry,
-        project::ProjectStore,
-        snapshot::LiveSnapshotStore,
-        terminal::TerminalManager,
-        trust::ProjectTrustStore,
-    };
-    use ewe_shell::{engine::ShellEngine, mods::signer::LocalSigner, paths::EwePaths};
-    use serde_json::json;
+    use ewe_core::{agent::DevSessionPromptContext, trust::ProjectTrustStore};
+    use ewe_shell::mods::signer::LocalSigner;
     use std::fs;
-    use std::path::PathBuf;
-    use std::sync::{Arc, Mutex};
-    use tokio::sync::broadcast;
+    use std::sync::Arc;
 
     fn test_platform_ctx(root: &std::path::Path) -> (PlatformContext, Arc<DesktopModRegistry>) {
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = broadcast::channel(16);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ProjectStore::new())),
-            bots: Arc::new(Mutex::new(BotStore::new())),
-            trust: Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
-                state_dir.join("trusted_projects.json"),
-            ))),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::new(Mutex::new(AgentManager::new())),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: "standalone".into(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!({"items": []}))),
-            registry: Arc::new(HostRegistry::new()),
-            paths: paths.clone(),
-            dev_defaults: false,
-            config_dir,
-            data_dir,
-            state_dir,
-            cache_dir,
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
-        let signer = Arc::new(LocalSigner::load_or_init(&paths.signer_keys_dir()).unwrap());
+        let ctx = PlatformContext::test_fixture(root);
+        let signer = Arc::new(LocalSigner::load_or_init(&ctx.paths.signer_keys_dir()).unwrap());
         let mods = DesktopModRegistry::with_observations(
             ctx.user_mods_dir.clone(),
             ctx.user_frame_dir.clone(),
-            paths.packages_cache_dir(),
+            ctx.paths.packages_cache_dir(),
             signer,
             None,
         );

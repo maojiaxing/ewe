@@ -69,8 +69,10 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
   return true;
 }
 
-/** 粘贴附件的最大字节数。 */
+/** 单附件最大字节数（10 MiB，与后端 `MAX_ATTACHMENT_BYTES` 对齐）。 */
 export const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024;
+/** 单条消息所有附件总字节数上限（20 MiB，与后端 `MAX_TOTAL_ATTACHMENT_BYTES` 及 WebSocket 帧上限对齐）。 */
+export const MAX_TOTAL_ATTACHMENT_BYTES = 20 * 1024 * 1024;
 export const MAX_PENDING_ATTACHMENTS = 10;
 
 let attachmentSeq = 0;
@@ -162,11 +164,27 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
   const selectedEffort = signal<string | null>(null);
 
   const draft = signal("");
-  const sending = signal(false);
+  const sendingByConv = signal<Record<string, number>>({});
+  const isConvSending = (cid: string) => (sendingByConv()[cid] ?? 0) > 0;
+  const sending = () => isConvSending(conversationId());
+  const beginSending = (cid: string) => {
+    sendingByConv.update((prev) => ({ ...prev, [cid]: (prev[cid] ?? 0) + 1 }));
+  };
+  const endSending = (cid: string) => {
+    sendingByConv.update((prev) => {
+      const nextCount = (prev[cid] ?? 0) - 1;
+      if (nextCount <= 0) {
+        const { [cid]: _removed, ...rest } = prev;
+        return rest;
+      }
+      return { ...prev, [cid]: nextCount };
+    });
+  };
   const queuedByConv = signal<Record<string, QueuedMessage[]>>({});
 
-  /** 待发送的粘贴附件（图片等；随下一条消息发送并清空）。 */
+  /** 待发送的粘贴附件（图片等；按会话隔离并在发送成功后清空）。 */
   const pendingAttachments = signal<PendingAttachment[]>([]);
+  const attachmentsByConv: Record<string, PendingAttachment[]> = {};
 
   /** 粘贴 / 发送反馈临时提示条（4.5s 自动消失，可手动关闭）。 */
   const pasteNotice = signal<string | null>(null);
@@ -402,14 +420,21 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
       } else {
         delete draftsByConv[prevId];
       }
+      const curAtts = pendingAttachments();
+      if (curAtts.length > 0) {
+        attachmentsByConv[prevId] = curAtts;
+      } else {
+        delete attachmentsByConv[prevId];
+      }
       flushStoredDrafts();
       cancelNotice.set(null);
     }
     setIfChanged(conversationId, nextId);
     if (switched) {
       draft.set(draftsByConv[nextId] ?? "");
-      // 切换会话时丢弃上一个会话的待发附件（暂不按会话分别保存附件，超出本轮范围）。
-      clearAttachments();
+      const restoredAtts = attachmentsByConv[nextId] ?? [];
+      delete attachmentsByConv[nextId];
+      pendingAttachments.set(restoredAtts);
       clearPasteNotice();
     }
     setIfChanged(title, conv.title || "");
@@ -437,48 +462,56 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
     setIfChanged(diffAdded, conv.diff_added ?? 0);
     setIfChanged(diffRemoved, conv.diff_removed ?? 0);
 
-    if (
-      conv.available_models !== undefined &&
-      !sameJson(sessionAvailableModels(), conv.available_models)
-    ) {
-      sessionAvailableModels.set(conv.available_models);
+    const nextAvailModels =
+      conv.available_models !== undefined ? conv.available_models : switched ? [] : undefined;
+    if (nextAvailModels !== undefined && !sameJson(sessionAvailableModels(), nextAvailModels)) {
+      sessionAvailableModels.set(nextAvailModels);
     }
-    if (
-      conv.available_efforts !== undefined &&
-      !sameJson(sessionAvailableEfforts(), conv.available_efforts)
-    ) {
-      sessionAvailableEfforts.set(conv.available_efforts);
+    const nextAvailEfforts =
+      conv.available_efforts !== undefined ? conv.available_efforts : switched ? [] : undefined;
+    if (nextAvailEfforts !== undefined && !sameJson(sessionAvailableEfforts(), nextAvailEfforts)) {
+      sessionAvailableEfforts.set(nextAvailEfforts);
     }
 
-    if (conv.project_id !== undefined) setIfChanged(selectedProjectId, conv.project_id || null);
-    if (conv.active_bot_tag !== undefined) {
+    if (switched || conv.project_id !== undefined) {
+      setIfChanged(selectedProjectId, conv.project_id || null);
+    }
+    if (switched || conv.active_bot_tag !== undefined) {
       setIfChanged(selectedBotTag, conv.active_bot_tag || null);
     }
-    if (conv.machine_id !== undefined) {
+    if (switched || conv.machine_id !== undefined) {
       setIfChanged(
         selectedMachineId,
         conv.machine_id && conv.machine_id !== localMachineId() ? conv.machine_id : null,
       );
     }
-    if (conv.profile_id !== undefined) setIfChanged(selectedProfileId, conv.profile_id || null);
-    if (conv.cwd !== undefined) setIfChanged(selectedCwd, conv.cwd || null);
-    if (conv.model_family !== undefined) {
+    if (switched || conv.profile_id !== undefined) {
+      setIfChanged(selectedProfileId, conv.profile_id || null);
+    }
+    if (switched || conv.cwd !== undefined) {
+      setIfChanged(selectedCwd, conv.cwd || null);
+    }
+    if (switched || conv.model_family !== undefined) {
       setIfChanged(selectedModelFamily, conv.model_family || null);
     }
-    if (conv.pinned_model !== undefined) {
+    if (switched || conv.pinned_model !== undefined) {
       setIfChanged(pinnedModel, conv.pinned_model || null);
     }
-    if (conv.effort_override !== undefined) {
+    if (switched || conv.effort_override !== undefined) {
       setIfChanged(effortOverride, conv.effort_override || null);
     }
-    if (
-      conv.last_model_provenance !== undefined &&
-      !sameJson(lastModelProvenance(), conv.last_model_provenance ?? null)
-    ) {
-      lastModelProvenance.set(conv.last_model_provenance ?? null);
+    if (switched || conv.last_model_provenance !== undefined) {
+      const nextProv = conv.last_model_provenance ?? null;
+      if (!sameJson(lastModelProvenance(), nextProv)) {
+        lastModelProvenance.set(nextProv);
+      }
     }
-    if (conv.model !== undefined) setIfChanged(selectedModel, conv.model || null);
-    if (conv.effort !== undefined) setIfChanged(selectedEffort, conv.effort || null);
+    if (switched || conv.model !== undefined) {
+      setIfChanged(selectedModel, conv.model || null);
+    }
+    if (switched || conv.effort !== undefined) {
+      setIfChanged(selectedEffort, conv.effort || null);
+    }
 
     const nextPerms = conv.pending_permissions ?? [];
     if (!sameJson(pendingPermissions(), nextPerms)) {
@@ -500,7 +533,7 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
     if (
       !switched &&
       !steering &&
-      !sending() &&
+      !isConvSending(nextId) &&
       prevTurnState === "running" &&
       nextTurnState !== "running"
     ) {
@@ -841,10 +874,10 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
     const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
     if (!text.trim() && atts.length === 0) return;
 
-    sending.set(true);
+    const targetConvId = conversationId();
+    beginSending(targetConvId);
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
-    const targetConvId = conversationId();
     try {
       const attachments: AgentAttachmentInput[] | undefined =
         atts.length > 0
@@ -869,15 +902,32 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
         attachments,
       };
       const res = mode === "steer" ? await agent.steer(payload) : await agent.send(payload);
-      if (res?.conversation) applyAgentState(res);
-      scrollToBottom(false);
+      if (res?.conversation) {
+        if (conversationId() === targetConvId) {
+          applyAgentState(res);
+          scrollToBottom(false);
+        } else if (Array.isArray(res.sessions)) {
+          sessionsList.set(res.sessions);
+        }
+      } else if (conversationId() === targetConvId) {
+        scrollToBottom(false);
+      }
     } catch (err) {
-      // 发送期间可能已切换会话：仅在仍在原会话时才恢复草稿/附件/弹提示；
-      // 排队项的放回无条件执行（保原会话队列不丢项），弹窗受会话校验约束。
+      // 发送期间可能已切换会话：仍在原会话时直接恢复当前输入框与附件；
+      // 若已切走，则写回原会话的 draftsByConv / attachmentsByConv，切回原会话时自动恢复且不污染新会话。
       const stillOnSameConv = conversationId() === targetConvId;
       if (fromDraft) {
         if (!stillOnSameConv) {
-          // 输入框与附件属新会话，不能把旧会话失败内容带过去；静默丢弃。
+          if (raw && !draftsByConv[targetConvId]) {
+            draftsByConv[targetConvId] = raw;
+            flushStoredDrafts();
+          }
+          if (atts.length > 0) {
+            attachmentsByConv[targetConvId] = [
+              ...atts,
+              ...(attachmentsByConv[targetConvId] ?? []),
+            ];
+          }
           return;
         }
         // 仅在输入框仍为空时恢复草稿文本，避免覆盖用户在发送期间新输入的内容。
@@ -902,8 +952,8 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
         showPasteNotice("发送失败，请重试");
       }
     } finally {
-      sending.set(false);
-      syncWaitingFlag(messages(), turnState(), activeTurnId(), false);
+      endSending(targetConvId);
+      syncWaitingFlag(messages(), turnState(), activeTurnId());
     }
   };
 
@@ -957,12 +1007,14 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
     const result: PastedFilesResult = {
       accepted: 0,
       rejectedOversize: [],
+      rejectedTotalOversize: [],
       rejectedLimit: 0,
       rejectedEmpty: 0,
     };
     if (!files || files.length === 0) return result;
     const current = pendingAttachments();
     const accepted: PendingAttachment[] = [];
+    let totalBytes = current.reduce((sum, item) => sum + item.size, 0);
     for (const file of files) {
       if (current.length + accepted.length >= MAX_PENDING_ATTACHMENTS) {
         result.rejectedLimit += 1;
@@ -980,7 +1032,12 @@ export function createConversationStore(options: { sideSlotId?: string } = {}) {
         result.rejectedOversize.push(file.name || "图片");
         continue;
       }
+      if (totalBytes + file.size > MAX_TOTAL_ATTACHMENT_BYTES) {
+        result.rejectedTotalOversize.push(file.name || "图片");
+        continue;
+      }
       attachmentSeq += 1;
+      totalBytes += file.size;
       accepted.push({
         id: `att-${attachmentSeq}`,
         name: file.name || `pasted-image-${attachmentSeq}.png`,
@@ -1281,6 +1338,8 @@ export type PastedFilesResult = {
   accepted: number;
   /** 超过单附件大小上限被跳过的文件名。 */
   rejectedOversize: string[];
+  /** 超过单条消息附件总大小上限被跳过的文件名。 */
+  rejectedTotalOversize: string[];
   /** 因达到附件数量上限被跳过的文件数。 */
   rejectedLimit: number;
   /** 读取结果为空被跳过的文件数。 */

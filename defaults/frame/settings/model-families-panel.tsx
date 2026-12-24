@@ -1,7 +1,9 @@
 import { host, signal, Text } from "nsh";
 import { theme } from "ewe";
 import type { ConversationFamilyOption, FallbackRule, ModelFamilySpec } from "ewe/agent";
-import { Button, Icon, Input, Select, View } from "ewe/ui";
+import { Button, effect, Icon, Input, Select, View } from "ewe/ui";
+
+let unsubscribeModelFamiliesChanged: (() => void) | null = null;
 
 interface ProjectSummary {
   id: string;
@@ -98,7 +100,8 @@ export function ModelFamiliesPanel() {
   // 删除二次确认状态
   const pendingDeleteId = signal<string | null>(null);
 
-  // 编辑器表单字段
+  // 编辑器表单字段与脏标记（避免后台 v1.model_families.changed 冲掉未保存草稿）
+  const draftDirty = signal(false);
   const draftProfile = signal<string>("");
   const draftModel = signal<string>("");
   const draftEffort = signal<string>("");
@@ -119,11 +122,15 @@ export function ModelFamiliesPanel() {
     draftColor.set(opt.spec.color ?? "");
     draftHidden.set(Boolean(opt.spec.hidden));
     pendingDeleteId.set(null);
+    draftDirty.set(false);
   };
 
-  const loadAll = async (preserveSelection = true) => {
+  let disposed = false;
+
+  const loadAll = async (preserveSelection = true, forceHydrate = true) => {
     try {
       const projList = await host.call<ProjectSummary[]>("v1.projects.list", {});
+      if (disposed) return;
       if (Array.isArray(projList)) {
         projects.set(projList);
         if (!selectedProjectId() && projList.length > 0) {
@@ -138,15 +145,19 @@ export function ModelFamiliesPanel() {
           ? { projectId: selectedProjectId() }
           : {}),
       });
+      if (disposed) return;
       if (Array.isArray(res?.items)) {
         families.set(res.items);
         const cur = preserveSelection
           ? res.items.find((it: ConversationFamilyOption) => it.familyId === selectedId())
           : undefined;
         const picked = cur ?? res.items[0];
-        if (picked) {
+        if (picked && !creatingNew()) {
+          const selectionChanged = selectedId() !== picked.familyId;
           selectedId.set(picked.familyId);
-          hydrateDraft(picked);
+          if (forceHydrate || selectionChanged || !draftDirty()) {
+            hydrateDraft(picked);
+          }
         }
       }
       if (Array.isArray(res?.profiles)) {
@@ -155,14 +166,33 @@ export function ModelFamiliesPanel() {
       devDefaults.set(Boolean(res?.devDefaults));
       settingsPath.set(typeof res?.settingsPath === "string" ? res.settingsPath : "");
     } catch (err: any) {
+      if (disposed) return;
       errorNotice.set(String(err?.message || err || "Failed to load model families"));
     }
   };
 
-  host.on("v1.model_families.changed", () => {
-    void loadAll(true);
+  effect(() => {
+    if (unsubscribeModelFamiliesChanged) {
+      unsubscribeModelFamiliesChanged();
+      unsubscribeModelFamiliesChanged = null;
+    }
+    disposed = false;
+    const off = host.on("v1.model_families.changed", () => {
+      if (!disposed) {
+        void loadAll(true, false);
+      }
+    });
+    const cleanup = () => {
+      disposed = true;
+      if (typeof off === "function") off();
+      if (unsubscribeModelFamiliesChanged === cleanup) {
+        unsubscribeModelFamiliesChanged = null;
+      }
+    };
+    unsubscribeModelFamiliesChanged = cleanup;
+    void loadAll(false, true);
+    return cleanup;
   });
-  void loadAll(false);
 
   const activeItem = () => families().find((f) => f.familyId === selectedId());
 
@@ -230,9 +260,10 @@ export function ModelFamiliesPanel() {
         spec,
       });
       creatingNew.set(false);
+      draftDirty.set(false);
       selectedId.set(id);
       statusNotice.set(`Saved "${id}" (${scope() === "project" ? "project override" : "global"}).`);
-      await loadAll(true);
+      await loadAll(true, true);
     } catch (err: any) {
       errorNotice.set(String(err?.message || err || "Failed to save model family"));
     } finally {
@@ -251,8 +282,9 @@ export function ModelFamiliesPanel() {
         ...(scope() === "project" ? { projectId: selectedProjectId() } : {}),
         familyId: id,
       });
+      draftDirty.set(false);
       statusNotice.set(`Reset "${id}" override.`);
-      await loadAll(true);
+      await loadAll(true, true);
     } catch (err: any) {
       errorNotice.set(String(err?.message || err || "Failed to reset model family"));
     } finally {
@@ -279,8 +311,9 @@ export function ModelFamiliesPanel() {
           ? `Deleted "${id}". Bots (${affected.join(", ")}) will fall back to default.`
           : `Deleted custom family "${id}".`,
       );
+      draftDirty.set(false);
       selectedId.set("default");
-      await loadAll(true);
+      await loadAll(true, true);
     } catch (err: any) {
       errorNotice.set(String(err?.message || err || "Failed to delete model family"));
     } finally {
@@ -306,6 +339,7 @@ export function ModelFamiliesPanel() {
           style={{ borderColor: colors.border }}
           onPress={() => {
             creatingNew.set(true);
+            draftDirty.set(true);
             newFamilyId.set("");
             draftProfile.set("");
             draftModel.set("");
@@ -492,7 +526,10 @@ export function ModelFamiliesPanel() {
                 borderColor: colors.border,
                 color: colors.foreground,
               }}
-              onChangeText={(t: string) => newFamilyId.set(t)}
+              onChangeText={(t: string) => {
+                draftDirty.set(true);
+                newFamilyId.set(t);
+              }}
             />
           </View>
         </If>
@@ -506,7 +543,10 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-profile-select"
               items={profileOptions()}
               value={draftProfile()}
-              onChange={(v) => draftProfile.set(v ?? "")}
+              onChange={(v) => {
+                draftDirty.set(true);
+                draftProfile.set(v ?? "");
+              }}
             />
           </View>
           <View class="flex-1 flex-col gap-1">
@@ -517,7 +557,10 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-effort-select"
               items={EFFORT_OPTIONS}
               value={draftEffort()}
-              onChange={(v) => draftEffort.set(v ?? "")}
+              onChange={(v) => {
+                draftDirty.set(true);
+                draftEffort.set(v ?? "");
+              }}
             />
           </View>
         </View>
@@ -536,7 +579,10 @@ export function ModelFamiliesPanel() {
               borderColor: colors.border,
               color: colors.foreground,
             }}
-            onChangeText={(t: string) => draftModel.set(t)}
+            onChangeText={(t: string) => {
+              draftDirty.set(true);
+              draftModel.set(t);
+            }}
           />
           <If when={candidateModelsForEditor().length > 0}>
             <View class="flex-row flex-wrap gap-1.5 pt-0.5">
@@ -550,7 +596,10 @@ export function ModelFamiliesPanel() {
                       backgroundColor: colors.background,
                       borderColor: colors.border,
                     }}
-                    onPress={() => draftModel.set(m.model_id)}
+                    onPress={() => {
+                      draftDirty.set(true);
+                      draftModel.set(m.model_id);
+                    }}
                   >
                     <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>
                       {m.model_id}
@@ -570,7 +619,10 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-select-strategy"
               items={SELECT_STRATEGY_OPTIONS}
               value={draftSelect()}
-              onChange={(v) => draftSelect.set(v === "latest" ? "latest" : "first")}
+              onChange={(v) => {
+                draftDirty.set(true);
+                draftSelect.set(v === "latest" ? "latest" : "first");
+              }}
             />
           </View>
           <View class="flex-1 flex-col gap-1">
@@ -587,7 +639,10 @@ export function ModelFamiliesPanel() {
                 borderColor: colors.border,
                 color: colors.foreground,
               }}
-              onChangeText={(t: string) => draftColor.set(t)}
+              onChangeText={(t: string) => {
+                draftDirty.set(true);
+                draftColor.set(t);
+              }}
             />
           </View>
         </View>
@@ -607,7 +662,10 @@ export function ModelFamiliesPanel() {
               borderColor: colors.border,
               color: colors.foreground,
             }}
-            onChangeText={(t: string) => draftFallbacks.set(t)}
+            onChangeText={(t: string) => {
+              draftDirty.set(true);
+              draftFallbacks.set(t);
+            }}
           />
         </View>
 
@@ -625,7 +683,10 @@ export function ModelFamiliesPanel() {
               borderColor: colors.border,
               color: colors.foreground,
             }}
-            onChangeText={(t: string) => draftDescription.set(t)}
+            onChangeText={(t: string) => {
+              draftDirty.set(true);
+              draftDescription.set(t);
+            }}
           />
         </View>
 
@@ -643,7 +704,10 @@ export function ModelFamiliesPanel() {
               variant={draftHidden() ? "accent" : "raised"}
               testID="settings-mf-hidden-toggle"
               label={draftHidden() ? "Hidden" : "Visible"}
-              onPress={() => draftHidden.update((v) => !v)}
+              onPress={() => {
+                draftDirty.set(true);
+                draftHidden.update((v) => !v);
+              }}
             />
           </View>
         </If>
@@ -721,7 +785,10 @@ export function ModelFamiliesPanel() {
               <Button
                 variant="ghost"
                 label="Cancel"
-                onPress={() => creatingNew.set(false)}
+                onPress={() => {
+                  creatingNew.set(false);
+                  hydrateDraft(activeItem());
+                }}
               />
             </If>
             <Button

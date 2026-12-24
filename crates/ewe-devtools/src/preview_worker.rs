@@ -5,6 +5,10 @@
 //! - 控制面通过父子进程私有 stdin/stdout NDJSON 管道通信；父进程退出（stdin EOF）时子进程自动退出，杜绝孤儿进程。
 
 use crate::preview::{StandaloneMountReceipt, StandalonePreviewPayload, StandaloneTicketHandle};
+use crate::preview_http::{
+    self, MAX_PREVIEW_STATE_BODY_BYTES, PreviewHttpResponse, StandaloneTicketStore,
+    generate_preview_ticket,
+};
 use crate::runtime_hooks::WebRuntimeHook;
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
@@ -24,8 +28,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-const EMBEDDED_DEV_PREVIEW_HTML: &str = include_str!("../../../assets/web/dev-preview.html");
-
 pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
     "runtime.js",
     "bootstrap.js",
@@ -35,11 +37,7 @@ pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
     "web-bridge.js",
 ];
 
-const STANDALONE_TICKET_TTL: Duration = Duration::from_secs(120);
-const INTERACTIVE_TICKET_TTL: Duration = Duration::from_secs(600);
-const MAX_STANDALONE_TICKETS: usize = 32;
 const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const MAX_STATE_BODY_BYTES: usize = 4096;
 const WORKER_START_TIMEOUT: Duration = Duration::from_secs(10);
 const WORKER_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 const WORKER_TERMINATE_WAIT: Duration = Duration::from_secs(2);
@@ -324,9 +322,7 @@ impl PreviewWorkerManager {
                 "target_unavailable"
             })?;
 
-        let mut raw = [0u8; 24];
-        getrandom::fill(&mut raw).map_err(|_| "denied")?;
-        let ticket: String = raw.iter().map(|b| format!("{b:02x}")).collect();
+        let ticket = generate_preview_ticket()?;
 
         let (ack_tx, ack_rx) = oneshot::channel();
         let (receipt_tx, receipt_rx) = oneshot::channel();
@@ -519,28 +515,11 @@ async fn spawn_worker(
 // 子进程侧：`ewe _dev-preview --cache-dir <dir> [--web-dir <dir>]`
 // ---------------------------------------------------------------------------
 
-struct WorkerTicket {
-    payload: StandalonePreviewPayload,
-    expires: Instant,
-    reusable: bool,
-    html_consumed: bool,
-    bundle_consumed: bool,
-    state_consumed: bool,
-    cmd_tx: mpsc::Sender<Value>,
-    cmd_rx: Arc<AsyncMutex<mpsc::Receiver<Value>>>,
-}
-
-impl WorkerTicket {
-    fn is_expired(&self, now: Instant) -> bool {
-        self.expires <= now
-    }
-}
-
 struct WorkerState {
     port: u16,
     cache_dir: PathBuf,
     web_dir: Option<PathBuf>,
-    tickets: Mutex<HashMap<String, WorkerTicket>>,
+    tickets: StandaloneTicketStore,
     stdout_tx: mpsc::UnboundedSender<String>,
 }
 
@@ -566,7 +545,7 @@ pub async fn run_worker_cli(args: &[String]) -> Result<()> {
         port,
         cache_dir,
         web_dir,
-        tickets: Mutex::new(HashMap::new()),
+        tickets: StandaloneTicketStore::new(),
         stdout_tx: stdout_tx.clone(),
     });
 
@@ -593,61 +572,28 @@ pub async fn run_worker_cli(args: &[String]) -> Result<()> {
             match cmd["cmd"].as_str() {
                 Some("issue_ticket") => {
                     let ticket = cmd["ticket"].as_str().unwrap_or_default().to_owned();
-                    let ok = if is_valid_preview_ticket(&ticket)
-                        && let Ok(payload) = serde_json::from_value::<StandalonePreviewPayload>(
-                            cmd["payload"].clone(),
-                        ) {
-                        let now = Instant::now();
-                        let mut tickets = ctrl_state.tickets.lock().unwrap();
-                        tickets.retain(|_, t| !t.is_expired(now));
-                        if tickets.len() < MAX_STANDALONE_TICKETS {
-                            let reusable = cmd["reusable"].as_bool().unwrap_or(false);
-                            let ttl = if reusable {
-                                INTERACTIVE_TICKET_TTL
-                            } else {
-                                STANDALONE_TICKET_TTL
-                            };
-                            let (cmd_tx, cmd_rx) = mpsc::channel(16);
-                            tickets.insert(
-                                ticket.clone(),
-                                WorkerTicket {
-                                    payload,
-                                    expires: now + ttl,
-                                    reusable,
-                                    html_consumed: false,
-                                    bundle_consumed: false,
-                                    state_consumed: false,
-                                    cmd_tx,
-                                    cmd_rx: Arc::new(AsyncMutex::new(cmd_rx)),
-                                },
-                            );
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
+                    let reusable = cmd["reusable"].as_bool().unwrap_or(false);
+                    let ok = serde_json::from_value::<StandalonePreviewPayload>(
+                        cmd["payload"].clone(),
+                    )
+                    .ok()
+                    .is_some_and(|payload| {
+                        ctrl_state
+                            .tickets
+                            .insert_external(ticket.clone(), payload, reusable)
+                    });
                     let _ = ctrl_state
                         .stdout_tx
                         .send(json!({"event": "ticket_ack", "ticket": ticket, "ok": ok}).to_string());
                 }
                 Some("send_cmd") => {
                     if let Some(ticket) = cmd["ticket"].as_str() {
-                        let tx = ctrl_state
-                            .tickets
-                            .lock()
-                            .unwrap()
-                            .get(ticket)
-                            .map(|t| t.cmd_tx.clone());
-                        if let Some(tx) = tx {
-                            let _ = tx.try_send(cmd["msg"].clone());
-                        }
+                        let _ = ctrl_state.tickets.send_cmd(ticket, cmd["msg"].clone());
                     }
                 }
                 Some("revoke_ticket") => {
                     if let Some(ticket) = cmd["ticket"].as_str() {
-                        ctrl_state.tickets.lock().unwrap().remove(ticket);
+                        ctrl_state.tickets.revoke(ticket);
                     }
                 }
                 Some("shutdown") => break,
@@ -745,7 +691,7 @@ async fn read_http_request(stream: &mut TcpStream) -> Result<Option<RawHttpReque
         .get("content-length")
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(0);
-    ensure!(content_len <= MAX_STATE_BODY_BYTES, "body too large");
+    ensure!(content_len <= MAX_PREVIEW_STATE_BODY_BYTES, "body too large");
 
     let mut body = buf[header_end + 4..].to_vec();
     while body.len() < content_len {
@@ -795,44 +741,8 @@ async fn write_response(
     Ok(())
 }
 
-fn is_valid_preview_ticket(ticket: &str) -> bool {
-    ticket.len() == 48
-        && ticket
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn is_dev_loopback_host(headers: &HashMap<String, String>, port: u16) -> bool {
-    let Some(host) = headers.get("host").map(|s| s.trim()) else {
-        return false;
-    };
-    host.eq_ignore_ascii_case(&format!("127.0.0.1:{port}"))
-        || host.eq_ignore_ascii_case(&format!("localhost:{port}"))
-        || host.eq_ignore_ascii_case(&format!("[::1]:{port}"))
-        || (port == 80 && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
-}
-
-fn escape_json_for_script_tag(value: &Value) -> String {
-    value
-        .to_string()
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
-}
-
-fn truncate_sanitized(raw: &str, max: usize) -> String {
-    let mut out = String::new();
-    for ch in raw.chars() {
-        if out.chars().count() >= max {
-            break;
-        }
-        if !ch.is_control() || matches!(ch, '\n' | '\t') {
-            out.push(ch);
-        }
-    }
-    out
+async fn write_preview_response(stream: &mut TcpStream, resp: PreviewHttpResponse) -> Result<()> {
+    write_response(stream, resp.status, resp.reason, &resp.headers, &resp.body).await
 }
 
 async fn handle_http_conn(mut stream: TcpStream, state: Arc<WorkerState>) -> Result<()> {
@@ -840,17 +750,51 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WorkerState>) -> Res
         return Ok(());
     };
 
-    if req.path.starts_with("/__dev/") && !is_dev_loopback_host(&req.headers, state.port) {
+    if req.path.starts_with("/__dev/")
+        && !preview_http::is_dev_loopback_host(
+            req.headers.get("host").map(String::as_str),
+            state.port,
+        )
+    {
         return write_response(&mut stream, 403, "Forbidden", &[], b"forbidden").await;
     }
 
+    let ticket = req.query.get("ticket").map(String::as_str);
     match (req.method.as_str(), req.path.as_str()) {
-        ("GET", "/__dev/preview.html") => serve_preview_html(&mut stream, &state, &req).await,
-        ("GET", "/__dev/preview.bundle.js") => {
-            serve_preview_bundle(&mut stream, &state, &req).await
+        ("GET", "/__dev/preview.html") => {
+            let ready = is_disk_web_runtime_ready(&state.cache_dir, state.web_dir.as_deref());
+            let resp = preview_http::handle_preview_html(
+                &state.tickets,
+                ready,
+                ticket,
+                state.web_dir.as_deref(),
+            );
+            write_preview_response(&mut stream, resp).await
         }
-        ("POST", "/__dev/preview.state") => serve_preview_state(&mut stream, &state, &req).await,
-        ("GET", "/__dev/preview.cmd") => serve_preview_cmd(&mut stream, &state, &req).await,
+        ("GET", "/__dev/preview.bundle.js") => {
+            let resp = preview_http::handle_preview_bundle(&state.tickets, ticket);
+            write_preview_response(&mut stream, resp).await
+        }
+        ("POST", "/__dev/preview.state") => {
+            let (resp, accepted) =
+                preview_http::handle_preview_state(&state.tickets, ticket, &req.body);
+            if let (Some(t), Some(receipt)) = (ticket, accepted) {
+                let _ = state.stdout_tx.send(
+                    json!({
+                        "event": "state",
+                        "ticket": t,
+                        "state": receipt.state,
+                        "error": receipt.error,
+                    })
+                    .to_string(),
+                );
+            }
+            write_preview_response(&mut stream, resp).await
+        }
+        ("GET", "/__dev/preview.cmd") => {
+            let resp = preview_http::handle_preview_cmd(&state.tickets, ticket).await;
+            write_preview_response(&mut stream, resp).await
+        }
         ("GET", "/nsh/nsh.wasm") => serve_nsh_wasm(&mut stream, &state, &req).await,
         ("GET", "/nsh/nsh.js") => serve_nsh_text(&mut stream, &state, "nsh.js").await,
         ("GET", path) if path.starts_with("/nsh/browser/") => {
@@ -862,264 +806,6 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WorkerState>) -> Res
             }
         }
         _ => write_response(&mut stream, 404, "Not Found", &[], b"not found").await,
-    }
-}
-
-async fn serve_preview_html(
-    stream: &mut TcpStream,
-    state: &WorkerState,
-    req: &RawHttpRequest,
-) -> Result<()> {
-    if !is_disk_web_runtime_ready(&state.cache_dir, state.web_dir.as_deref()) {
-        return write_response(
-            stream,
-            503,
-            "Service Unavailable",
-            &[
-                ("Content-Type", "text/plain; charset=utf-8"),
-                ("Cache-Control", "no-store"),
-            ],
-            b"runtime_not_ready",
-        )
-        .await;
-    }
-    let Some(ticket) = req
-        .query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return write_response(
-            stream,
-            401,
-            "Unauthorized",
-            &[("Cache-Control", "no-store")],
-            b"invalid preview ticket",
-        )
-        .await;
-    };
-    let payload = {
-        let now = Instant::now();
-        let mut tickets = state.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        match tickets.get_mut(ticket) {
-            Some(entry) if (entry.reusable || !entry.html_consumed) && !entry.is_expired(now) => {
-                if !entry.reusable {
-                    entry.html_consumed = true;
-                }
-                Some(entry.payload.clone())
-            }
-            _ => None,
-        }
-    };
-    let Some(payload) = payload else {
-        return write_response(
-            stream,
-            401,
-            "Unauthorized",
-            &[("Cache-Control", "no-store")],
-            b"expired or consumed preview ticket",
-        )
-        .await;
-    };
-
-    let cfg = json!({
-        "previewId": payload.preview_id,
-        "modKey": payload.mod_key,
-        "modId": payload.mod_id,
-        "revision": payload.revision,
-        "loadId": payload.load_id,
-        "declaredCaps": payload.declared_caps,
-        "bundleUrl": format!("/__dev/preview.bundle.js?ticket={ticket}"),
-        "stateUrl": format!("/__dev/preview.state?ticket={ticket}"),
-        "cmdUrl": format!("/__dev/preview.cmd?ticket={ticket}"),
-        "nshBase": "/nsh",
-        "fixture": {
-            "name": payload.fixture_name,
-            "agent": payload.agent,
-            "theme": payload.theme,
-        },
-    });
-    let template = state
-        .web_dir
-        .as_deref()
-        .and_then(|dir| fs::read_to_string(dir.join("dev-preview.html")).ok())
-        .unwrap_or_else(|| EMBEDDED_DEV_PREVIEW_HTML.to_owned());
-    let html = template.replace("__EWE_PREVIEW_CONFIG__", &escape_json_for_script_tag(&cfg));
-
-    write_response(
-        stream,
-        200,
-        "OK",
-        &[
-            ("Content-Type", "text/html; charset=utf-8"),
-            ("Cache-Control", "no-store"),
-            ("Referrer-Policy", "no-referrer"),
-            ("X-Content-Type-Options", "nosniff"),
-            (
-                "Content-Security-Policy",
-                "default-src 'none'; script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' blob:; img-src data: blob:; frame-src 'self' about: blob:; base-uri 'none'; form-action 'none'",
-            ),
-        ],
-        html.as_bytes(),
-    )
-    .await
-}
-
-async fn serve_preview_bundle(
-    stream: &mut TcpStream,
-    state: &WorkerState,
-    req: &RawHttpRequest,
-) -> Result<()> {
-    let Some(ticket) = req
-        .query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return write_response(
-            stream,
-            401,
-            "Unauthorized",
-            &[("Cache-Control", "no-store")],
-            b"invalid preview ticket",
-        )
-        .await;
-    };
-    let js_code = {
-        let now = Instant::now();
-        let mut tickets = state.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        match tickets.get_mut(ticket) {
-            Some(entry) if (entry.reusable || !entry.bundle_consumed) && !entry.is_expired(now) => {
-                if !entry.reusable {
-                    entry.bundle_consumed = true;
-                }
-                Some(entry.payload.js_code.clone())
-            }
-            _ => None,
-        }
-    };
-    let Some(js_code) = js_code else {
-        return write_response(
-            stream,
-            401,
-            "Unauthorized",
-            &[("Cache-Control", "no-store")],
-            b"expired or consumed preview bundle ticket",
-        )
-        .await;
-    };
-    write_response(
-        stream,
-        200,
-        "OK",
-        &[
-            ("Content-Type", "text/javascript; charset=utf-8"),
-            ("Cache-Control", "no-store"),
-            ("X-Content-Type-Options", "nosniff"),
-        ],
-        js_code.as_bytes(),
-    )
-    .await
-}
-
-async fn serve_preview_state(
-    stream: &mut TcpStream,
-    state: &WorkerState,
-    req: &RawHttpRequest,
-) -> Result<()> {
-    let Some(ticket) = req
-        .query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return write_response(stream, 401, "Unauthorized", &[], b"").await;
-    };
-    let Ok(val) = serde_json::from_slice::<Value>(&req.body) else {
-        return write_response(stream, 400, "Bad Request", &[], b"").await;
-    };
-    let Some(preview_state) = val["state"].as_str() else {
-        return write_response(stream, 400, "Bad Request", &[], b"").await;
-    };
-    if !matches!(
-        preview_state,
-        "mounted" | "error" | "runtime_error" | "runtime_not_ready"
-    ) {
-        return write_response(stream, 401, "Unauthorized", &[], b"").await;
-    }
-    let error = val["error"]
-        .as_str()
-        .map(|e| truncate_sanitized(e, 240));
-    let accepted = {
-        let now = Instant::now();
-        let mut tickets = state.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        match tickets.get_mut(ticket) {
-            Some(entry) if !entry.state_consumed && !entry.is_expired(now) => {
-                entry.state_consumed = true;
-                true
-            }
-            _ => false,
-        }
-    };
-    if !accepted {
-        return write_response(stream, 401, "Unauthorized", &[], b"").await;
-    }
-    let _ = state.stdout_tx.send(
-        json!({
-            "event": "state",
-            "ticket": ticket,
-            "state": preview_state,
-            "error": error,
-        })
-        .to_string(),
-    );
-    write_response(stream, 204, "No Content", &[], b"").await
-}
-
-async fn serve_preview_cmd(
-    stream: &mut TcpStream,
-    state: &WorkerState,
-    req: &RawHttpRequest,
-) -> Result<()> {
-    let Some(ticket) = req
-        .query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return write_response(stream, 401, "Unauthorized", &[], b"").await;
-    };
-    let rx = {
-        let now = Instant::now();
-        let mut tickets = state.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        tickets.get(ticket).map(|e| e.cmd_rx.clone())
-    };
-    let Some(rx) = rx else {
-        return write_response(stream, 410, "Gone", &[], b"").await;
-    };
-    let mut guard = rx.lock().await;
-    match tokio::time::timeout(Duration::from_secs(35), guard.recv()).await {
-        Ok(Some(cmd)) => {
-            let body = cmd.to_string();
-            write_response(
-                stream,
-                200,
-                "OK",
-                &[
-                    ("Content-Type", "application/json; charset=utf-8"),
-                    ("Cache-Control", "no-store"),
-                    ("X-Content-Type-Options", "nosniff"),
-                ],
-                body.as_bytes(),
-            )
-            .await
-        }
-        Ok(None) => write_response(stream, 410, "Gone", &[], b"").await,
-        Err(_) => write_response(stream, 204, "No Content", &[], b"").await,
     }
 }
 

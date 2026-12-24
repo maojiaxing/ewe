@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use tokio::sync::{broadcast, mpsc};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -115,20 +116,100 @@ pub enum BridgeStreamFrame {
     Closed,
 }
 
+/// `BridgeStream` 下行接收端（有界通道 + 可选消费后回补流控额度回调）
+pub struct BridgeStreamReceiver {
+    rx: mpsc::Receiver<BridgeStreamFrame>,
+    on_frame_consumed: Option<Arc<dyn Fn(u32) + Send + Sync>>,
+}
+
+impl BridgeStreamReceiver {
+    pub fn new(rx: mpsc::Receiver<BridgeStreamFrame>) -> Self {
+        Self {
+            rx,
+            on_frame_consumed: None,
+        }
+    }
+
+    pub fn with_credit_callback(
+        rx: mpsc::Receiver<BridgeStreamFrame>,
+        on_frame_consumed: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> Self {
+        Self {
+            rx,
+            on_frame_consumed: Some(on_frame_consumed),
+        }
+    }
+
+    fn report_consumed(&self, frame: &BridgeStreamFrame) {
+        if let Some(cb) = &self.on_frame_consumed {
+            let bytes = match frame {
+                BridgeStreamFrame::Data(b) | BridgeStreamFrame::Stderr(b) => b.len(),
+                BridgeStreamFrame::Closed => 0,
+            };
+            if bytes > 0 {
+                cb(u32::try_from(bytes).unwrap_or(u32::MAX));
+            }
+        }
+    }
+
+    pub async fn recv(&mut self) -> Option<BridgeStreamFrame> {
+        let frame = self.rx.recv().await?;
+        self.report_consumed(&frame);
+        Some(frame)
+    }
+
+    pub fn try_recv(
+        &mut self,
+    ) -> std::result::Result<BridgeStreamFrame, mpsc::error::TryRecvError> {
+        let frame = self.rx.try_recv()?;
+        self.report_consumed(&frame);
+        Ok(frame)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rx.is_empty()
+    }
+
+    pub fn len(&self) -> usize {
+        self.rx.len()
+    }
+
+    pub fn close(&mut self) {
+        self.rx.close();
+    }
+}
+
 /// 与具体底层会话绑定的全双工流句柄（消除跨会话 channel 号碰撞并支持 PTY / Agent / Exec 流）
 pub struct BridgeStream {
     channel: u32,
     tx: mpsc::UnboundedSender<BridgeStreamOutgoing>,
-    rx: mpsc::UnboundedReceiver<BridgeStreamFrame>,
+    rx: BridgeStreamReceiver,
 }
 
 impl BridgeStream {
     pub fn new(
         channel: u32,
         tx: mpsc::UnboundedSender<BridgeStreamOutgoing>,
-        rx: mpsc::UnboundedReceiver<BridgeStreamFrame>,
+        rx: mpsc::Receiver<BridgeStreamFrame>,
     ) -> Self {
-        Self { channel, tx, rx }
+        Self {
+            channel,
+            tx,
+            rx: BridgeStreamReceiver::new(rx),
+        }
+    }
+
+    pub fn new_with_credit_callback(
+        channel: u32,
+        tx: mpsc::UnboundedSender<BridgeStreamOutgoing>,
+        rx: mpsc::Receiver<BridgeStreamFrame>,
+        on_frame_consumed: Arc<dyn Fn(u32) + Send + Sync>,
+    ) -> Self {
+        Self {
+            channel,
+            tx,
+            rx: BridgeStreamReceiver::with_credit_callback(rx, on_frame_consumed),
+        }
     }
 
     pub fn channel(&self) -> u32 {
@@ -170,7 +251,7 @@ impl BridgeStream {
     ) -> (
         u32,
         mpsc::UnboundedSender<BridgeStreamOutgoing>,
-        mpsc::UnboundedReceiver<BridgeStreamFrame>,
+        BridgeStreamReceiver,
     ) {
         (self.channel, self.tx, self.rx)
     }

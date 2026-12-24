@@ -10,12 +10,17 @@ use ewe_core::orchestrator::OrchestratorHandleFile;
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
+use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 
 const DEFAULT_PROTOCOL: &str = "2024-11-05";
 /// 单条 NDJSON 帧 / 单 HTTP chunk / 单次响应的最大允许字节数（16 MiB）。
 const MAX_NDJSON_FRAME_BYTES: usize = 16 * 1024 * 1024;
+/// 连接本机 Orchestrator Endpoint 的默认超时。
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 等待服务端响应头或单次读取的默认超时（长等待期间服务端每 15s 输出一次心跳）。
+const DEFAULT_READ_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub fn run(args: &[String]) -> i32 {
     let handle_path = args
@@ -163,10 +168,32 @@ async fn call_endpoint(
     progress_token: Option<&Value>,
     stdout: &mut std::io::Stdout,
 ) -> Result<Value> {
+    call_endpoint_with_timeouts(
+        handle_path,
+        method,
+        params,
+        progress_token,
+        stdout,
+        DEFAULT_CONNECT_TIMEOUT,
+        DEFAULT_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn call_endpoint_with_timeouts<W: Write>(
+    handle_path: &PathBuf,
+    method: &str,
+    params: Value,
+    progress_token: Option<&Value>,
+    stdout: &mut W,
+    connect_timeout: Duration,
+    read_timeout: Duration,
+) -> Result<Value> {
     let handle = read_handle(handle_path)?;
     let addr = parse_loopback_endpoint(&handle.endpoint)?;
-    let mut stream = TcpStream::connect(&addr)
+    let mut stream = tokio::time::timeout(connect_timeout, TcpStream::connect(&addr))
         .await
+        .map_err(|_| anyhow!("连接 Orchestrator Endpoint ({addr}) 超时"))?
         .with_context(|| format!("连接 Orchestrator Endpoint ({addr}) 失败"))?;
 
     let body = serde_json::to_vec(&json!({
@@ -178,13 +205,20 @@ async fn call_endpoint(
         handle.token,
         body.len()
     );
-    stream.write_all(req_head.as_bytes()).await?;
-    stream.write_all(&body).await?;
-    stream.flush().await?;
+    tokio::time::timeout(connect_timeout, async {
+        stream.write_all(req_head.as_bytes()).await?;
+        stream.write_all(&body).await?;
+        stream.flush().await
+    })
+    .await
+    .map_err(|_| anyhow!("发送请求至 Orchestrator Endpoint ({addr}) 超时"))??;
 
     let mut reader = BufReader::new(stream);
     let mut status_line = String::new();
-    if reader.read_line(&mut status_line).await? == 0 {
+    let status_n = tokio::time::timeout(read_timeout, reader.read_line(&mut status_line))
+        .await
+        .map_err(|_| anyhow!("等待 Orchestrator Endpoint 响应超时"))??;
+    if status_n == 0 {
         bail!("Orchestrator Endpoint 提前关闭连接");
     }
     let status_code: u16 = status_line
@@ -197,7 +231,9 @@ async fn call_endpoint(
     let mut content_length: Option<usize> = None;
     loop {
         let mut h = String::new();
-        let n = reader.read_line(&mut h).await?;
+        let n = tokio::time::timeout(read_timeout, reader.read_line(&mut h))
+            .await
+            .map_err(|_| anyhow!("读取 Orchestrator Endpoint 响应头超时"))??;
         if n == 0 || h == "\r\n" || h == "\n" {
             break;
         }
@@ -213,13 +249,25 @@ async fn call_endpoint(
     }
 
     if status_code != 200 {
-        let mut err_buf = String::new();
-        let _ = reader.read_to_string(&mut err_buf).await;
-        bail!("Orchestrator Endpoint 返回 HTTP {status_code}: {}", err_buf.trim());
+        let mut err_buf = Vec::new();
+        let mut limited = reader.take(64 * 1024);
+        let _ = tokio::time::timeout(read_timeout, limited.read_to_end(&mut err_buf)).await;
+        let err_text = String::from_utf8_lossy(&err_buf);
+        bail!(
+            "Orchestrator Endpoint 返回 HTTP {status_code}: {}",
+            err_text.trim()
+        );
     }
 
     if is_chunked {
-        return read_chunked_ndjson_result(&mut reader, progress_token, stdout).await;
+        return read_chunked_ndjson_result_with_timeout(
+            &mut reader,
+            progress_token,
+            stdout,
+            MAX_NDJSON_FRAME_BYTES,
+            read_timeout,
+        )
+        .await;
     }
 
     let mut raw = Vec::new();
@@ -228,10 +276,14 @@ async fn call_endpoint(
             bail!("Orchestrator Endpoint 响应超过上限 ({MAX_NDJSON_FRAME_BYTES} bytes)");
         }
         raw.resize(len, 0);
-        reader.read_exact(&mut raw).await?;
+        tokio::time::timeout(read_timeout, reader.read_exact(&mut raw))
+            .await
+            .map_err(|_| anyhow!("读取 Orchestrator Endpoint 响应体超时"))??;
     } else {
         let mut limited = reader.take((MAX_NDJSON_FRAME_BYTES as u64) + 1);
-        limited.read_to_end(&mut raw).await?;
+        tokio::time::timeout(read_timeout, limited.read_to_end(&mut raw))
+            .await
+            .map_err(|_| anyhow!("读取 Orchestrator Endpoint 响应体超时"))??;
         if raw.len() > MAX_NDJSON_FRAME_BYTES {
             bail!("Orchestrator Endpoint 响应超过上限 ({MAX_NDJSON_FRAME_BYTES} bytes)");
         }
@@ -274,10 +326,34 @@ where
     R: AsyncBufRead + Unpin,
     W: Write,
 {
+    read_chunked_ndjson_result_with_timeout(
+        reader,
+        progress_token,
+        stdout,
+        max_frame_bytes,
+        DEFAULT_READ_TIMEOUT,
+    )
+    .await
+}
+
+async fn read_chunked_ndjson_result_with_timeout<R, W>(
+    reader: &mut R,
+    progress_token: Option<&Value>,
+    stdout: &mut W,
+    max_frame_bytes: usize,
+    read_timeout: Duration,
+) -> Result<Value>
+where
+    R: AsyncBufRead + Unpin,
+    W: Write,
+{
     let mut line_buf: Vec<u8> = Vec::new();
     loop {
         let mut size_line = String::new();
-        if reader.read_line(&mut size_line).await? == 0 {
+        let n = tokio::time::timeout(read_timeout, reader.read_line(&mut size_line))
+            .await
+            .map_err(|_| anyhow!("读取 Orchestrator chunk 流超时"))??;
+        if n == 0 {
             break;
         }
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
@@ -293,10 +369,12 @@ where
             bail!("Orchestrator chunk 长度超出上限 ({max_frame_bytes} bytes)");
         }
         let mut chunk = vec![0u8; chunk_len];
-        reader.read_exact(&mut chunk).await?;
+        tokio::time::timeout(read_timeout, reader.read_exact(&mut chunk))
+            .await
+            .map_err(|_| anyhow!("读取 Orchestrator chunk 数据超时"))??;
         // 消耗 chunk 尾部的 CRLF（兼容 LF）
         let mut crlf = String::new();
-        let _ = reader.read_line(&mut crlf).await;
+        let _ = tokio::time::timeout(read_timeout, reader.read_line(&mut crlf)).await;
 
         let mut slice = chunk.as_slice();
         while let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
@@ -572,5 +650,262 @@ mod tests {
             .await
             .unwrap_err();
         assert!(eof_err.to_string().contains("未返回结果"), "err={eof_err}");
+    }
+
+    fn write_test_handle(port: u16, token: &str) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("handle.json");
+        let handle = OrchestratorHandleFile {
+            endpoint: format!("http://127.0.0.1:{port}/rpc"),
+            token: token.to_string(),
+            conversation_id: "conv-test".into(),
+            turn_id: "turn-test".into(),
+        };
+        std::fs::write(&path, serde_json::to_vec(&handle).unwrap()).unwrap();
+        (dir, path)
+    }
+
+    #[tokio::test]
+    async fn call_endpoint_sends_bearer_auth_header_and_forwards_chunked_progress_and_result() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_dir, handle_path) = write_test_handle(port, "secret-orch-tok-42");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut reader = BufReader::new(&mut sock);
+            let mut req_head = String::new();
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                let n = reader.read_line(&mut line).await.unwrap();
+                if n == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+                req_head.push_str(&line);
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).await.unwrap();
+            let req_json: Value = serde_json::from_slice(&body).unwrap();
+
+            assert!(req_head.starts_with("POST /rpc HTTP/1.1\r\n"));
+            assert!(
+                req_head.contains("Authorization: Bearer secret-orch-tok-42\r\n"),
+                "missing bearer header: {req_head}"
+            );
+            assert_eq!(req_json["method"], "subagent_wait");
+            assert_eq!(req_json["params"]["run_id"], "run-1");
+
+            let chunks = encode_chunks(&[
+                br#"{"type":"progress","progress":2,"message":"waiting"}"#,
+                b"\n",
+                br#"{"type":"result","ok":true,"data":{"state":"completed"}}"#,
+                b"\n",
+            ]);
+            sock.write_all(
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: application/x-ndjson\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            sock.write_all(&chunks).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        let ptok = json!("pt-7");
+        let data = call_endpoint_with_timeouts(
+            &handle_path,
+            "subagent_wait",
+            json!({ "run_id": "run-1" }),
+            Some(&ptok),
+            &mut out,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+
+        assert_eq!(data["state"], "completed");
+        let notif: Value = serde_json::from_str(std::str::from_utf8(&out).unwrap().trim()).unwrap();
+        assert_eq!(notif["method"], "notifications/progress");
+        assert_eq!(notif["params"]["progressToken"], "pt-7");
+        assert_eq!(notif["params"]["progress"], 2);
+    }
+
+    #[tokio::test]
+    async fn call_endpoint_propagates_http_error_status_and_body() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_dir, handle_path) = write_test_handle(port, "bad-token");
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let body = r#"{"ok":false,"error":"unauthorized token"}"#;
+            let resp = format!(
+                "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let mut out = Vec::new();
+        let err = call_endpoint_with_timeouts(
+            &handle_path,
+            "tools/list",
+            json!({}),
+            None,
+            &mut out,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        server.await.unwrap();
+
+        let msg = err.to_string();
+        assert!(msg.contains("HTTP 401"), "msg={msg}");
+        assert!(msg.contains("unauthorized token"), "msg={msg}");
+    }
+
+    #[tokio::test]
+    async fn call_endpoint_handles_non_chunked_ok_error_and_oversized_content_length() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_dir, handle_path) = write_test_handle(port, "tok-plain");
+
+        let server = tokio::spawn(async move {
+            // 1. 正常 JSON 响应
+            let (mut s1, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s1.read(&mut buf).await;
+            let b1 = r#"{"ok":true,"data":{"tools":["subagent_run"]}}"#;
+            s1.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b1.len(),
+                    b1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 2. ok=false 业务错误响应
+            let (mut s2, _) = listener.accept().await.unwrap();
+            let _ = s2.read(&mut buf).await;
+            let b2 = r#"{"ok":false,"error":{"message":"depth limit exceeded"}}"#;
+            s2.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    b2.len(),
+                    b2
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+
+            // 3. 超大 Content-Length 必须在分配前直接拒绝
+            let (mut s3, _) = listener.accept().await.unwrap();
+            let _ = s3.read(&mut buf).await;
+            s3.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_NDJSON_FRAME_BYTES + 1
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        });
+
+        let mut out = Vec::new();
+        let ok = call_endpoint_with_timeouts(
+            &handle_path,
+            "tools/list",
+            json!({}),
+            None,
+            &mut out,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok["tools"][0], "subagent_run");
+
+        let err_biz = call_endpoint_with_timeouts(
+            &handle_path,
+            "subagent_run",
+            json!({}),
+            None,
+            &mut out,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_biz.to_string().contains("depth limit exceeded"));
+
+        let err_big = call_endpoint_with_timeouts(
+            &handle_path,
+            "tools/list",
+            json!({}),
+            None,
+            &mut out,
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
+        assert!(err_big.to_string().contains("超过上限"));
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn call_endpoint_times_out_when_server_stalls_without_response() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (_dir, handle_path) = write_test_handle(port, "tok-timeout");
+
+        let (hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = sock.read(&mut buf).await;
+            let _ = hold_rx.await;
+        });
+
+        let mut out = Vec::new();
+        let started = std::time::Instant::now();
+        let err = call_endpoint_with_timeouts(
+            &handle_path,
+            "tools/list",
+            json!({}),
+            None,
+            &mut out,
+            Duration::from_millis(500),
+            Duration::from_millis(120),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout took too long: {:?}",
+            started.elapsed()
+        );
+        assert!(err.to_string().contains("超时"), "err={err}");
+
+        let _ = hold_tx.send(());
+        server.await.unwrap();
     }
 }

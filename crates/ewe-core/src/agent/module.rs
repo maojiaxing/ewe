@@ -2,14 +2,15 @@
 
 use super::{
     AgentManager, Conversation, DevSessionPromptContext, IncomingAttachment,
-    MAX_ATTACHMENT_BYTES, MAX_ORCHESTRATION_DEPTH, SessionScope, SubagentCarrier,
-    SystemNoticeLevel, THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ToolStep, decode_attachment_data,
-    describe_attachments, is_studio_bot_tag, mime_ext, sanitize_attachment_name,
+    MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE, MAX_ORCHESTRATION_DEPTH,
+    MAX_TOTAL_ATTACHMENT_BYTES, SessionScope, SubagentCarrier, SystemNoticeLevel,
+    THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ToolStep, decode_attachment_data, describe_attachments,
+    encoded_base64_exceeds_limit, is_studio_bot_tag, mime_ext, sanitize_attachment_name,
     streams::{
         ActiveStreamMap, SessionStreamMap, ensure_session_stream, execute_idle_parent_auto_resume,
         pick_ready_profile, spawn_turn_stream_consumer_with_session_streams, subagent_stream_key,
     },
-    write_attachments,
+    validate_conversation_id, write_attachments,
 };
 use crate::{
     bot::BotStore,
@@ -625,893 +626,27 @@ impl HostModule for AgentModule {
             (host_methods::AGENT_SEND, None::<&'static str>),
             (host_methods::AGENT_STEER, Some("steer")),
         ] {
-            let manager = Arc::clone(&self.manager);
-            let projects = Arc::clone(&self.projects);
-            let bots = Arc::clone(&self.bots);
-            let snapshots = Arc::clone(&self.snapshots);
-            let bridge = self.bridge.clone();
-            let active_streams = Arc::clone(&self.active_streams);
-            let session_streams = self.session_streams.clone();
-            let memory = self.memory.clone();
-            let model_families = self.model_families.clone();
-            let model_catalog = self.model_catalog.clone();
-            let trust = self.trust.clone();
-            let orchestrator = self.orchestrator.clone();
-            let on_changed = Arc::clone(&self.on_changed);
-            let attachments_root = self.attachments_root.clone();
+            let ctx = AgentSendContext {
+                manager: Arc::clone(&self.manager),
+                projects: Arc::clone(&self.projects),
+                bots: Arc::clone(&self.bots),
+                snapshots: Arc::clone(&self.snapshots),
+                bridge: self.bridge.clone(),
+                active_streams: Arc::clone(&self.active_streams),
+                session_streams: self.session_streams.clone(),
+                memory: self.memory.clone(),
+                model_families: self.model_families.clone(),
+                model_catalog: self.model_catalog.clone(),
+                trust: self.trust.clone(),
+                orchestrator: self.orchestrator.clone(),
+                on_changed: Arc::clone(&self.on_changed),
+                attachments_root: self.attachments_root.clone(),
+            };
             reg.register_method(
                 method_name,
                 Arc::new(move |payload| {
-                    let manager = Arc::clone(&manager);
-                    let projects = Arc::clone(&projects);
-                    let bots = Arc::clone(&bots);
-                    let snapshots = Arc::clone(&snapshots);
-                    let bridge = bridge.clone();
-                    let active_streams = Arc::clone(&active_streams);
-                    let session_streams = session_streams.clone();
-                    let memory = memory.clone();
-                    let model_families = model_families.clone();
-                    let model_catalog = model_catalog.clone();
-                    let trust = trust.clone();
-                    let orchestrator = orchestrator.clone();
-                    let on_changed = Arc::clone(&on_changed);
-                    let attachments_root = attachments_root.clone();
-                    Box::pin(async move {
-                        let mut text = payload["text"]
-                            .as_str()
-                            .map(str::trim)
-                            .unwrap_or("")
-                            .to_string();
-                        let mut pending_attachments: Vec<IncomingAttachment> = Vec::new();
-                        if let Some(arr) = payload["attachments"].as_array() {
-                            for (idx, item) in arr.iter().enumerate() {
-                                let mime = item
-                                    .get("mimeType")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or("application/octet-stream")
-                                    .to_string();
-                                let name = item
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .map(str::trim)
-                                    .filter(|s| !s.is_empty())
-                                    .map(sanitize_attachment_name)
-                                    .unwrap_or_else(|| {
-                                        let ext = mime_ext(&mime);
-                                        format!("attachment-{idx}.{ext}")
-                                    });
-                                let data_b64 = item
-                                    .get("data")
-                                    .and_then(Value::as_str)
-                                    .context("附件缺少 data 字段")?;
-                                let data = decode_attachment_data(data_b64)
-                                    .context(format!("附件 {name} base64 解码失败"))?;
-                                if data.is_empty() {
-                                    bail!("附件 {name} 内容为空");
-                                }
-                                let size = data.len() as u64;
-                                if size > MAX_ATTACHMENT_BYTES {
-                                    bail!("附件 {name} 超过单文件上限");
-                                }
-                                pending_attachments.push(IncomingAttachment {
-                                    name,
-                                    mime,
-                                    data,
-                                    size,
-                                });
-                            }
-                        }
-                        if text.is_empty() && pending_attachments.is_empty() {
-                            bail!("消息内容不能为空");
-                        }
-                        if text.is_empty() {
-                            text.push_str(describe_attachments(&pending_attachments));
-                        }
-                        let delivery = payload["delivery"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| matches!(*s, "steer" | "queue"))
-                            .map(str::to_string)
-                            .or_else(|| default_delivery.map(str::to_string));
-                        let conversation_id = payload["conversationId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty() && *s != "new")
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                manager.lock().unwrap().active_conversation_id().to_string()
-                            });
-                        let attachments_dir = attachments_root
-                            .unwrap_or_else(|| std::env::temp_dir().join("ewe-attachments"))
-                            .join(&conversation_id);
-                        let attachments = write_attachments(&attachments_dir, &pending_attachments)?;
-                        let project_id = payload["projectId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let bot_tag = payload["botTag"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let model = payload["model"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let requested_family = payload["modelFamily"]
-                            .as_str()
-                            .map(|s| s.trim().to_ascii_lowercase())
-                            .filter(|s| !s.is_empty());
-                        let effort = payload["effort"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let requested_profile = payload["profileId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let requested_machine = payload["machineId"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let requested_cwd = payload["cwd"]
-                            .as_str()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-                        let requested_scope = payload
-                            .get("scope")
-                            .and_then(|v| v.as_str())
-                            .and_then(SessionScope::parse);
-                        let requested_thread_type = payload
-                            .get("threadType")
-                            .or_else(|| payload.get("thread_type"))
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string);
-
-                        let bot_for_type = bot_tag
-                            .as_deref()
-                            .and_then(|t| bots.lock().unwrap().resolve_tag(t));
-
-                        let (mut turn_id, mut conv) = {
-                            let mut guard = manager.lock().unwrap();
-                            let is_fresh = guard
-                                .get(&conversation_id)
-                                .is_none_or(|c| c.messages.is_empty());
-                            if is_fresh {
-                                let c = guard.get_or_create(&conversation_id);
-                                if let Some(s) = requested_scope {
-                                    c.scope = s;
-                                } else if is_studio_bot_tag(bot_tag.as_deref()) {
-                                    c.scope = SessionScope::Studio;
-                                }
-                                // 新建 Thread 的 thread_type 确定链：
-                                // 显式传入 > Bot frontmatter thread_type (或 Bot name) > 绑定 project_id/cwd 默认 "project" > "chat"
-                                let resolved_tt = requested_thread_type
-                                    .clone()
-                                    .or_else(|| {
-                                        bot_for_type.as_ref().map(|b| {
-                                            b.thread_type
-                                                .clone()
-                                                .unwrap_or_else(|| b.tag.to_ascii_lowercase())
-                                        })
-                                    })
-                                    .or_else(|| {
-                                        bot_tag
-                                            .as_deref()
-                                            .map(|t| t.trim_start_matches('@').to_ascii_lowercase())
-                                    })
-                                    .or_else(|| {
-                                        if project_id.is_some()
-                                            || requested_cwd.is_some()
-                                            || c.project_id.is_some()
-                                            || c.cwd.is_some()
-                                        {
-                                            Some(THREAD_TYPE_PROJECT.to_string())
-                                        } else {
-                                            None
-                                        }
-                                    })
-                                    .unwrap_or_else(|| THREAD_TYPE_CHAT.to_string());
-                                c.thread_type = resolved_tt;
-                            }
-                            let out = guard.record_user_turn_full(
-                                &conversation_id,
-                                project_id.clone(),
-                                bot_tag.clone(),
-                                model.clone(),
-                                text.clone(),
-                                attachments.clone(),
-                            );
-                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            out
-                        };
-                        let project = project_id
-                            .as_deref()
-                            .or(conv.project_id.as_deref())
-                            .and_then(|id| projects.lock().unwrap().get(id));
-                        let bot = bot_tag
-                            .as_deref()
-                            .or(conv.active_bot_tag.as_deref())
-                            .and_then(|tag| bots.lock().unwrap().resolve_tag(tag));
-                        on_changed();
-
-                        if let Some(br) = bridge {
-                            let target_cwd = requested_cwd
-                                .or_else(|| conv.cwd.clone())
-                                .or_else(|| project.as_ref().and_then(|p| p.workspace_path.clone()))
-                                .filter(|p| Path::new(p).is_absolute());
-                            let target_machine = requested_machine
-                                .or_else(|| conv.machine_id.clone())
-                                .or_else(|| project.as_ref().and_then(|p| p.machine_id.clone()))
-                                .filter(|m| !m.is_empty() && m != "local");
-                            let is_remote_machine = target_machine.is_some();
-                            let project_key = project.as_ref().and_then(|p| {
-                                if is_remote_machine {
-                                    Some(p.id.clone())
-                                } else {
-                                    p.workspace_path
-                                        .as_deref()
-                                        .map(|w| {
-                                            crate::model_families::normalize_project_root(Path::new(
-                                                w,
-                                            ))
-                                            .to_string_lossy()
-                                            .into_owned()
-                                        })
-                                        .or_else(|| Some(p.id.clone()))
-                                }
-                            });
-
-                            let bot_effort = bot
-                                .as_ref()
-                                .and_then(|b| b.metadata.get("effort"))
-                                .and_then(Value::as_str)
-                                .map(str::trim)
-                                .filter(|s| !s.is_empty())
-                                .map(str::to_string);
-                            let user_effort_override =
-                                effort.clone().or_else(|| conv.effort_override.clone());
-                            let mut resolved_provenance = None;
-                            let mut family_routed_profile = None;
-                            let resolved_model_for_rpc: Option<String>;
-                            let resolved_effort_for_rpc: Option<String>;
-
-                            if let (Some(mf_store), Some(cat_store)) =
-                                (model_families.as_ref(), model_catalog.as_ref())
-                            {
-                                let explicit_pin =
-                                    model.clone().or_else(|| conv.pinned_model.clone());
-                                let session_family =
-                                    requested_family.clone().or_else(|| conv.model_family.clone());
-                                let bot_pin = bot.as_ref().and_then(|b| b.model.clone());
-                                let bot_family = bot.as_ref().and_then(|b| b.model_family.clone());
-                                let cur_prof_hint = requested_profile
-                                    .as_deref()
-                                    .or(conv.profile_id.as_deref());
-                                let cat_guard = cat_store.lock().unwrap();
-
-                                if let Some(pin) = explicit_pin
-                                    .filter(|m| !crate::model_families::is_regex_pattern(m))
-                                {
-                                    let eff_prof = cur_prof_hint.map(str::to_string).or_else(
-                                        || cat_guard.pick_ready_profile(target_machine.as_deref()),
-                                    );
-                                    let effs = eff_prof
-                                        .as_deref()
-                                        .and_then(|p| cat_guard.get(target_machine.as_deref(), p))
-                                        .map(|e| e.available_efforts.as_slice())
-                                        .unwrap_or(&[]);
-                                    let clamped = crate::model_families::clamp_effort(
-                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
-                                        effs,
-                                    );
-                                    resolved_model_for_rpc = Some(pin.clone());
-                                    resolved_effort_for_rpc = clamped.clone();
-                                    resolved_provenance = Some(
-                                        crate::model_families::ResolvedModelProvenance {
-                                            family_id: None,
-                                            profile_id: eff_prof,
-                                            resolved_model_id: Some(pin.clone()),
-                                            resolved_model_name: Some(pin),
-                                            resolved_effort: clamped,
-                                            matched_rule: Some("pinned".to_string()),
-                                            fell_back: false,
-                                            available: true,
-                                            error: None,
-                                        },
-                                    );
-                                } else if let Some(fid) = session_family {
-                                    let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
-                                    let prov = mf_store.lock().unwrap().resolve_family_target(
-                                        &fid,
-                                        target_machine.as_deref(),
-                                        cur_prof_hint,
-                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
-                                        target_cwd.as_deref().map(Path::new),
-                                        project_key.as_deref(),
-                                        is_remote_machine,
-                                        trust_guard.as_deref(),
-                                        &cat_guard,
-                                    );
-                                    family_routed_profile = prov.profile_id.clone();
-                                    resolved_model_for_rpc = prov.resolved_model_id.clone();
-                                    resolved_effort_for_rpc = prov.resolved_effort.clone();
-                                    resolved_provenance = Some(prov);
-                                } else if let Some(pin) =
-                                    bot_pin.filter(|m| !crate::model_families::is_regex_pattern(m))
-                                {
-                                    let eff_prof = cur_prof_hint.map(str::to_string).or_else(
-                                        || cat_guard.pick_ready_profile(target_machine.as_deref()),
-                                    );
-                                    let effs = eff_prof
-                                        .as_deref()
-                                        .and_then(|p| cat_guard.get(target_machine.as_deref(), p))
-                                        .map(|e| e.available_efforts.as_slice())
-                                        .unwrap_or(&[]);
-                                    let clamped = crate::model_families::clamp_effort(
-                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
-                                        effs,
-                                    );
-                                    resolved_model_for_rpc = Some(pin.clone());
-                                    resolved_effort_for_rpc = clamped.clone();
-                                    resolved_provenance = Some(
-                                        crate::model_families::ResolvedModelProvenance {
-                                            family_id: None,
-                                            profile_id: eff_prof,
-                                            resolved_model_id: Some(pin.clone()),
-                                            resolved_model_name: Some(pin),
-                                            resolved_effort: clamped,
-                                            matched_rule: Some("bot-pin".to_string()),
-                                            fell_back: false,
-                                            available: true,
-                                            error: None,
-                                        },
-                                    );
-                                } else {
-                                    let target_fid = bot_family.as_deref().unwrap_or("default");
-                                    let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
-                                    let prov = mf_store.lock().unwrap().resolve_family_target(
-                                        target_fid,
-                                        target_machine.as_deref(),
-                                        cur_prof_hint,
-                                        user_effort_override.as_deref().or(bot_effort.as_deref()),
-                                        target_cwd.as_deref().map(Path::new),
-                                        project_key.as_deref(),
-                                        is_remote_machine,
-                                        trust_guard.as_deref(),
-                                        &cat_guard,
-                                    );
-                                    family_routed_profile = prov.profile_id.clone();
-                                    resolved_model_for_rpc = prov.resolved_model_id.clone();
-                                    resolved_effort_for_rpc = prov.resolved_effort.clone();
-                                    resolved_provenance = Some(prov);
-                                }
-                            } else {
-                                resolved_model_for_rpc = model
-                                    .clone()
-                                    .or_else(|| conv.pinned_model.clone())
-                                    .or_else(|| conv.model.clone())
-                                    .filter(|m| !crate::model_families::is_regex_pattern(m));
-                                resolved_effort_for_rpc = effort
-                                    .clone()
-                                    .or_else(|| conv.effort_override.clone())
-                                    .or_else(|| conv.effort.clone());
-                            }
-
-                            let steer_active_session =
-                                delivery.is_some() && conv.backend_session_id.is_some();
-                            let mut resolved_profile = if steer_active_session {
-                                conv.profile_id
-                                    .clone()
-                                    .or(requested_profile)
-                                    .or(family_routed_profile)
-                            } else {
-                                requested_profile
-                                    .or(family_routed_profile)
-                                    .or_else(|| conv.profile_id.clone())
-                            };
-                            let mut discovered_machine = target_machine.clone();
-                            if resolved_profile.is_none() {
-                                let mut prof_params = json!({});
-                                if let Some(ref m) = discovered_machine {
-                                    prof_params["machine"] = json!(m);
-                                }
-                                if let Ok(list_val) =
-                                    br.rpc("agent.profile_list", prof_params).await
-                                {
-                                    if let Some(ref cat_store) = model_catalog {
-                                        cat_store.lock().unwrap().ingest_profile_list(
-                                            discovered_machine.as_deref(),
-                                            &list_val,
-                                        );
-                                    }
-                                    if let Some((pid, mid)) = pick_ready_profile(&list_val) {
-                                        resolved_profile = Some(pid);
-                                        if discovered_machine.is_none() {
-                                            discovered_machine = mid;
-                                        }
-                                    }
-                                }
-                            }
-
-                            let Some(profile_id) = resolved_profile else {
-                                let mut guard = manager.lock().unwrap();
-                                guard.push_system_notice(
-                                    &conversation_id,
-                                    Some(&turn_id),
-                                    SystemNoticeLevel::Warning,
-                                    "当前已连接本机 Sheepcote Worker，但未检测到已安装且可用的 ACP Agent。",
-                                );
-                                guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
-                                guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                conv = guard
-                                    .get(&conversation_id)
-                                    .unwrap_or_else(|| Conversation::new(&conversation_id));
-                                drop(guard);
-                                on_changed();
-                                return Ok(json!({
-                                    "turnId": turn_id,
-                                    "conversation": conv.to_broadcast_json(),
-                                }));
-                            };
-
-                            let (
-                                current_access,
-                                current_mcp_handle,
-                                current_orch_mcp,
-                                desired_mcp_spec,
-                                desired_mcp_handle,
-                                dev_prompt_section,
-                                conv_depth,
-                                preserve_mcp,
-                            ) = {
-                                let guard = manager.lock().unwrap();
-                                let dev_ctx = guard.dev_session_context(&conversation_id);
-                                (
-                                    guard.session_access(&conversation_id).map(str::to_string),
-                                    guard.session_mcp_handle(&conversation_id).cloned(),
-                                    guard
-                                        .session_orchestrator_mcp_entry(&conversation_id)
-                                        .cloned(),
-                                    dev_ctx.and_then(DevSessionPromptContext::mcp_server_spec),
-                                    dev_ctx.and_then(|c| c.handle_path.clone()),
-                                    dev_ctx.map(DevSessionPromptContext::format_prompt_section),
-                                    conv.orchestration_depth,
-                                    conv.preserve_existing_mcp_on_reuse,
-                                )
-                            };
-
-                            let (
-                                disallowed,
-                                desired_turn_access,
-                                desired_session_access,
-                                bot_allows_spawn,
-                            ) = compute_bot_access_policy(bot.as_ref(), conv_depth);
-                            {
-                                let mut guard = manager.lock().unwrap();
-                                if let Some(ref b) = bot {
-                                    guard.cache_bot_policy(b);
-                                }
-                                guard.set_disallowed_tools(&conversation_id, disallowed.clone());
-                            }
-
-                            // 远端 Worker 不注入本机 Orchestrator MCP（Fail-closed）
-                            let readonly_non_orchestrator = bot.is_some()
-                                && desired_turn_access == "read_only"
-                                && !bot_allows_spawn;
-                            let allow_orchestrator_mcp = !is_remote_machine
-                                && ((conv_depth == 0 && !readonly_non_orchestrator)
-                                    || (conv_depth < MAX_ORCHESTRATION_DEPTH && bot_allows_spawn));
-
-                            let orch_handle_path = if allow_orchestrator_mcp
-                                && let Some(ref orch) = orchestrator
-                            {
-                                let is_ewe_caller = bot
-                                    .as_ref()
-                                    .is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"));
-                                let allowed_bots: Vec<String> = bots
-                                    .lock()
-                                    .unwrap()
-                                    .list()
-                                    .into_iter()
-                                    .filter(|b| !b.tag.eq_ignore_ascii_case("ewe"))
-                                    .map(|b| b.tag.to_ascii_lowercase())
-                                    .collect();
-                                let child_max_access = if desired_turn_access == "read_only"
-                                    && bot_allows_spawn
-                                    && conv_depth < MAX_ORCHESTRATION_DEPTH
-                                {
-                                    "workspace".to_string()
-                                } else {
-                                    desired_turn_access.to_string()
-                                };
-                                orch.issue_turn_token(TurnTokenSpec {
-                                    parent_conversation_id: conversation_id.clone(),
-                                    turn_id: turn_id.clone(),
-                                    caller_depth: conv_depth,
-                                    caller_bot_tag: bot.as_ref().map(|b| b.tag.clone()),
-                                    caller_read_only: desired_turn_access == "read_only",
-                                    allow_thread_tools: is_ewe_caller || conv_depth < MAX_ORCHESTRATION_DEPTH,
-                                    allow_subagent_tools: !is_ewe_caller && conv_depth < MAX_ORCHESTRATION_DEPTH,
-                                    require_allowlisted_bot_tag_for_thread_spawn: is_ewe_caller,
-                                    child_max_access,
-                                    allowed_bots,
-                                    default_profile_id: Some(profile_id.clone()),
-                                    default_cwd: target_cwd.clone(),
-                                    default_machine_id: discovered_machine.clone(),
-                                    dev_mcp_spec: desired_mcp_spec.clone(),
-                                    dev_prompt_section: dev_prompt_section.clone(),
-                                })
-                                .ok()
-                            } else {
-                                None
-                            };
-
-                            let orch_mcp_changed = match current_orch_mcp.as_ref() {
-                                Some(bound) => bound != &orch_handle_path,
-                                None => orch_handle_path.is_some(),
-                            };
-
-                            // Promote 复用旧 session 时锁定既有 MCP 集合，避免首次追问重建 session 丢上下文
-                            let need_open = !steer_active_session
-                                && (conv.backend_session_id.is_none()
-                                    || conv.profile_id.as_deref() != Some(profile_id.as_str())
-                                    || (target_cwd.is_some() && conv.cwd != target_cwd)
-                                    || (target_machine.is_some() && conv.machine_id != target_machine)
-                                    || (!preserve_mcp
-                                        && (current_access.as_deref() != Some(desired_session_access)
-                                            || current_mcp_handle != desired_mcp_handle
-                                            || orch_mcp_changed)));
-
-                            let backend_session_id = if need_open {
-                                let mut open_params = json!({
-                                    "profile_id": profile_id,
-                                    "access": desired_session_access,
-                                });
-                                if let Some(ref m) = discovered_machine {
-                                    open_params["machine"] = json!(m);
-                                }
-                                if let Some(ref cwd) = target_cwd {
-                                    open_params["cwd"] = json!(cwd);
-                                }
-                                if let Some(ref m) = resolved_model_for_rpc {
-                                    open_params["model"] = json!(m);
-                                }
-                                let mut mcp_specs = Vec::new();
-                                if let Some(ref spec) = desired_mcp_spec {
-                                    mcp_specs.push(spec.clone());
-                                }
-                                if let Some(ref hpath) = orch_handle_path
-                                    && let Some(spec) =
-                                        crate::orchestrator::orchestrator_mcp_server_spec(hpath)
-                                {
-                                    mcp_specs.push(spec);
-                                }
-                                let mut open_with_mcp = open_params.clone();
-                                let attached_mcp = if !mcp_specs.is_empty() {
-                                    open_with_mcp["mcp_servers"] = json!(mcp_specs);
-                                    true
-                                } else {
-                                    false
-                                };
-                                let (open_res, mcp_fallback_err) =
-                                    match br.rpc("agent.session_open", open_with_mcp).await {
-                                        Ok(val) => (Ok(val), None),
-                                        Err(err) if attached_mcp => {
-                                            let reason = err.to_string();
-                                            log::warn!(
-                                                "[agent] session_open 附带 mcp_servers 失败，降级无 MCP 重试: {reason}"
-                                            );
-                                            (
-                                                br.rpc("agent.session_open", open_params).await,
-                                                Some(reason),
-                                            )
-                                        }
-                                        Err(err) => (Err(err), None),
-                                    };
-                                match open_res {
-                                    Ok(sess_val) => {
-                                        let Some(sid) = sess_val
-                                            .get("session_id")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                        else {
-                                            bail!("agent.session_open 响应缺少 session_id");
-                                        };
-                                        let mid = sess_val
-                                            .get("machine_id")
-                                            .and_then(Value::as_str)
-                                            .map(str::to_string)
-                                            .or(discovered_machine);
-                                        let mut guard = manager.lock().unwrap();
-                                        guard.set_backend_binding(
-                                            &conversation_id,
-                                            sid.clone(),
-                                            mid,
-                                            Some(profile_id.clone()),
-                                            target_cwd.clone(),
-                                        );
-                                        guard.set_session_access(
-                                            &conversation_id,
-                                            desired_session_access,
-                                        );
-                                        guard.set_session_mcp_handle(
-                                            &conversation_id,
-                                            desired_mcp_handle.clone(),
-                                        );
-                                        guard.set_session_orchestrator_mcp(
-                                            &conversation_id,
-                                            orch_handle_path.clone(),
-                                        );
-                                        if let Some(ref reason) = mcp_fallback_err {
-                                            guard.push_system_notice(
-                                                &conversation_id,
-                                                Some(&turn_id),
-                                                SystemNoticeLevel::Warning,
-                                                &format!(
-                                                    "会话动态 MCP（ewe-orchestrator / ewe-devtools）注入失败，已降级为无 MCP 会话（外部 Worker 请检查 worker.toml 的 allowed_session_mcp_names）: {reason}"
-                                                ),
-                                            );
-                                        }
-                                        guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                        conv = guard
-                                            .get(&conversation_id)
-                                            .unwrap_or_else(|| Conversation::new(&conversation_id));
-                                        sid
-                                    }
-                                    Err(err) => {
-                                        let mut guard = manager.lock().unwrap();
-                                        guard.push_system_notice(
-                                            &conversation_id,
-                                            Some(&turn_id),
-                                            SystemNoticeLevel::Error,
-                                            &format!("启动 Agent 会话失败: {err}"),
-                                        );
-                                        guard.set_turn_state(
-                                            &conversation_id,
-                                            AgentTurnState::Failed,
-                                        );
-                                        guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                        conv = guard
-                                            .get(&conversation_id)
-                                            .unwrap_or_else(|| Conversation::new(&conversation_id));
-                                        drop(guard);
-                                        on_changed();
-                                        return Ok(json!({
-                                            "turnId": turn_id,
-                                            "conversation": conv.to_broadcast_json(),
-                                        }));
-                                    }
-                                }
-                            } else {
-                                conv.backend_session_id.clone().unwrap()
-                            };
-
-                            let mut prompt_sections = Vec::new();
-                            if let Some(ref p) = project
-                                && !p.instructions.trim().is_empty()
-                            {
-                                prompt_sections.push(format!(
-                                    "[Project: {}]\n{}",
-                                    p.name,
-                                    p.instructions.trim()
-                                ));
-                            }
-                            let bound_project_id = project.as_ref().map(|p| p.id.as_str());
-                            let is_ewe_scope = bot
-                                .as_ref()
-                                .is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"))
-                                || manager.lock().unwrap().is_child_of_ewe(&conversation_id);
-                            if let Some(mem) = memory.as_ref()
-                                && let Some(index_block) =
-                                    mem.format_prompt_index_for_scopes(bound_project_id, is_ewe_scope)
-                            {
-                                prompt_sections.push(index_block);
-                            }
-                            if let Some(ref b) = bot
-                                && !b.system_prompt.trim().is_empty()
-                            {
-                                prompt_sections.push(format!(
-                                    "[Bot: @{}]\n{}",
-                                    b.tag,
-                                    b.system_prompt.trim()
-                                ));
-                            }
-                            if let Some(dev_ctx) = manager
-                                .lock()
-                                .unwrap()
-                                .dev_session_context(&conversation_id)
-                                .cloned()
-                            {
-                                prompt_sections.push(dev_ctx.format_prompt_section());
-                            }
-                            prompt_sections.push(text.clone());
-                            let prompt_text = prompt_sections.join("\n\n");
-
-                            let mut prompt_blocks: Vec<Value> =
-                                Vec::with_capacity(attachments.len() + 1);
-                            for att in &attachments {
-                                prompt_blocks.push(json!({
-                                    "type": "local_file",
-                                    "path": att.path,
-                                    "mime_type": att.mime_type,
-                                    "name": att.name,
-                                }));
-                            }
-                            prompt_blocks.push(json!({ "type": "text", "text": prompt_text }));
-
-                            let approval_mode = if conv.permission_mode == "auto" {
-                                "policy"
-                            } else {
-                                "hybrid"
-                            };
-                            let mut start_params = json!({
-                                "session_id": backend_session_id,
-                                "prompt": prompt_blocks,
-                                "access": desired_turn_access,
-                                "approval_mode": approval_mode,
-                            });
-                            if let Some(ref m) = resolved_model_for_rpc {
-                                start_params["model"] = json!(m);
-                            }
-                            if let Some(ref e) = resolved_effort_for_rpc {
-                                start_params["effort"] = json!(e);
-                            }
-                            if let Some(mut prov) = resolved_provenance.clone() {
-                                if prov.profile_id.is_none() {
-                                    prov.profile_id = Some(profile_id.clone());
-                                }
-                                let mut guard = manager.lock().unwrap();
-                                guard.set_turn_provenance(&conversation_id, &turn_id, prov);
-                                guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            }
-                            let rpc_method = if let Some(ref d) = delivery {
-                                start_params["delivery"] = json!(d);
-                                "agent.turn_steer"
-                            } else {
-                                "agent.turn_start"
-                            };
-
-                            match br.rpc(rpc_method, start_params).await {
-                                Ok(start_val) => {
-                                    let steer_mode = start_val
-                                        .get("mode")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string);
-                                    if steer_mode.as_deref() == Some("queued") {
-                                        manager.lock().unwrap().save_to_disk();
-                                        return Ok(json!({
-                                            "turnId": Value::Null,
-                                            "mode": "queued",
-                                            "conversation": conv.to_broadcast_json(),
-                                        }));
-                                    }
-                                    if let Some(backend_tid) = start_val
-                                        .get("turn_id")
-                                        .and_then(Value::as_str)
-                                        .map(str::to_string)
-                                    {
-                                        turn_id = backend_tid;
-                                    }
-                                    if let Some(ref orch) = orchestrator
-                                        && orch_handle_path.is_some()
-                                    {
-                                        let _ = orch.update_token_turn_id(
-                                            &conversation_id,
-                                            &turn_id,
-                                        );
-                                    }
-                                    session_streams.reopen(&conversation_id);
-                                    match br
-                                        .open_stream(
-                                            "agent.turn_attach",
-                                            json!({
-                                                "session_id": backend_session_id,
-                                                "turn_id": turn_id,
-                                            }),
-                                        )
-                                        .await
-                                    {
-                                        Ok(stream) => {
-                                            spawn_turn_stream_consumer_with_session_streams(
-                                                conversation_id.clone(),
-                                                turn_id.clone(),
-                                                stream,
-                                                Some(Arc::clone(&br)),
-                                                Arc::clone(&manager),
-                                                Arc::clone(&snapshots),
-                                                Arc::clone(&active_streams),
-                                                Some(session_streams.clone()),
-                                                orchestrator.clone(),
-                                                Arc::clone(&on_changed),
-                                            );
-                                            conv = manager
-                                                .lock()
-                                                .unwrap()
-                                                .get(&conversation_id)
-                                                .unwrap_or_else(|| {
-                                                    Conversation::new(&conversation_id)
-                                                });
-                                        }
-                                        Err(err) => {
-                                            let mut guard = manager.lock().unwrap();
-                                            guard.push_system_notice(
-                                                &conversation_id,
-                                                Some(&turn_id),
-                                                SystemNoticeLevel::Error,
-                                                &format!("挂载 Agent 流式输出失败: {err}"),
-                                            );
-                                            guard.set_turn_state(
-                                                &conversation_id,
-                                                AgentTurnState::Failed,
-                                            );
-                                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                            conv = guard
-                                                .get(&conversation_id)
-                                                .unwrap_or_else(|| {
-                                                    Conversation::new(&conversation_id)
-                                                });
-                                            drop(guard);
-                                            on_changed();
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    let mut guard = manager.lock().unwrap();
-                                    guard.push_system_notice(
-                                        &conversation_id,
-                                        Some(&turn_id),
-                                        SystemNoticeLevel::Error,
-                                        &format!("调用 Bridge `{}` 失败: {err}", br.name()),
-                                    );
-                                    guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
-                                    guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                                    conv = guard
-                                        .get(&conversation_id)
-                                        .unwrap_or_else(|| Conversation::new(&conversation_id));
-                                    drop(guard);
-                                    on_changed();
-                                }
-                            }
-                        } else {
-                            let reply = format!(
-                                "已收到你的消息：\n\n> {text}\n\n当前为离线预览模式（无外部 Sheepcote Bridge 连接）。"
-                            );
-                            let mut guard = manager.lock().unwrap();
-                            guard.append_assistant_delta_with_steps(
-                                &conversation_id,
-                                &turn_id,
-                                &reply,
-                                vec![ToolStep {
-                                    kind: "command".into(),
-                                    label: "Offline preview mode".into(),
-                                    status: "done".into(),
-                                    ..Default::default()
-                                }],
-                            );
-                            guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
-                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
-                            conv = guard
-                                .get(&conversation_id)
-                                .unwrap_or_else(|| Conversation::new(&conversation_id));
-                            on_changed();
-                        }
-
-                        Ok(json!({
-                            "turnId": turn_id,
-                            "conversation": conv.to_broadcast_json(),
-                        }))
-                    })
+                    let ctx = ctx.clone();
+                    Box::pin(async move { handle_agent_send(ctx, payload, default_delivery).await })
                 }),
             );
         }
@@ -2162,6 +1297,1113 @@ pub(crate) fn bot_disallowed_tools(bot: &crate::bot::Bot) -> Vec<String> {
         .unwrap_or_default()
 }
 
+#[derive(Clone)]
+struct AgentSendContext {
+    manager: Arc<Mutex<AgentManager>>,
+    projects: Arc<Mutex<ProjectStore>>,
+    bots: Arc<Mutex<BotStore>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    bridge: Option<Arc<dyn Bridge>>,
+    active_streams: ActiveStreamMap,
+    session_streams: SessionStreamMap,
+    memory: Option<Arc<crate::memory::MemoryStore>>,
+    model_families: Option<Arc<Mutex<crate::model_families::ModelFamilyStore>>>,
+    model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+    trust: Option<Arc<Mutex<crate::trust::ProjectTrustStore>>>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+    attachments_root: Option<PathBuf>,
+}
+
+struct ParsedSendRequest {
+    text: String,
+    pending_attachments: Vec<IncomingAttachment>,
+    delivery: Option<String>,
+    conversation_id: String,
+    project_id: Option<String>,
+    bot_tag: Option<String>,
+    model: Option<String>,
+    requested_family: Option<String>,
+    effort: Option<String>,
+    requested_profile: Option<String>,
+    requested_machine: Option<String>,
+    requested_cwd: Option<String>,
+    requested_scope: Option<SessionScope>,
+    requested_thread_type: Option<String>,
+}
+
+struct ResolvedModelSelection {
+    model_for_rpc: Option<String>,
+    effort_for_rpc: Option<String>,
+    family_routed_profile: Option<String>,
+    provenance: Option<crate::model_families::ResolvedModelProvenance>,
+}
+
+struct SessionOpenContext<'a> {
+    conversation_id: &'a str,
+    turn_id: &'a str,
+    profile_id: &'a str,
+    discovered_machine: Option<String>,
+    target_cwd: Option<String>,
+    target_machine: Option<String>,
+    resolved_model_for_rpc: Option<&'a str>,
+    desired_session_access: &'a str,
+    desired_mcp_spec: Option<Value>,
+    desired_mcp_handle: Option<PathBuf>,
+    orch_handle_path: Option<PathBuf>,
+    current_access: Option<String>,
+    current_mcp_handle: Option<PathBuf>,
+    current_orch_mcp: Option<Option<PathBuf>>,
+    preserve_mcp: bool,
+    steer_active_session: bool,
+}
+
+fn opt_trimmed_str(payload: &Value, key: &str) -> Option<String> {
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// 解析并校验 `v1.agent.send` / `v1.agent.steer` 的附件载荷（先做 Base64 体积预检再解码）。
+fn parse_incoming_attachments(payload: &Value) -> anyhow::Result<Vec<IncomingAttachment>> {
+    let mut pending = Vec::new();
+    let Some(arr) = payload["attachments"].as_array() else {
+        return Ok(pending);
+    };
+    if arr.len() > MAX_ATTACHMENTS_PER_MESSAGE {
+        bail!(
+            "单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件（收到 {} 个）",
+            arr.len()
+        );
+    }
+    let mut total_attachment_bytes: u64 = 0;
+    for (idx, item) in arr.iter().enumerate() {
+        let mime = item
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("application/octet-stream")
+            .to_string();
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(sanitize_attachment_name)
+            .unwrap_or_else(|| {
+                let ext = mime_ext(&mime);
+                format!("attachment-{idx}.{ext}")
+            });
+        let data_b64 = item
+            .get("data")
+            .and_then(Value::as_str)
+            .context("附件缺少 data 字段")?;
+        // 在 Base64 解码前先做体积预校验，避免超大负载触发无谓内存分配。
+        if encoded_base64_exceeds_limit(data_b64, MAX_ATTACHMENT_BYTES) {
+            bail!(
+                "附件 {name} 超过单文件上限（{} MB）",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+        let remaining_budget = MAX_TOTAL_ATTACHMENT_BYTES.saturating_sub(total_attachment_bytes);
+        if encoded_base64_exceeds_limit(data_b64, remaining_budget) {
+            bail!(
+                "单条消息附件总大小超过上限（{} MB）",
+                MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+        let data = decode_attachment_data(data_b64)
+            .context(format!("附件 {name} base64 解码失败"))?;
+        if data.is_empty() {
+            bail!("附件 {name} 内容为空");
+        }
+        let size = data.len() as u64;
+        if size > MAX_ATTACHMENT_BYTES {
+            bail!(
+                "附件 {name} 超过单文件上限（{} MB）",
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+        total_attachment_bytes = total_attachment_bytes.saturating_add(size);
+        if total_attachment_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            bail!(
+                "单条消息附件总大小超过上限（{} MB）",
+                MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+        pending.push(IncomingAttachment {
+            name,
+            mime,
+            data,
+            size,
+        });
+    }
+    Ok(pending)
+}
+
+fn parse_send_request(
+    payload: &Value,
+    default_delivery: Option<&str>,
+    manager: &Mutex<AgentManager>,
+) -> anyhow::Result<ParsedSendRequest> {
+    let mut text = payload["text"]
+        .as_str()
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let pending_attachments = parse_incoming_attachments(payload)?;
+    if text.is_empty() && pending_attachments.is_empty() {
+        bail!("消息内容不能为空");
+    }
+    if text.is_empty() {
+        text.push_str(describe_attachments(&pending_attachments));
+    }
+    let delivery = payload["delivery"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| matches!(*s, "steer" | "queue"))
+        .map(str::to_string)
+        .or_else(|| default_delivery.map(str::to_string));
+    let conversation_id = payload["conversationId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "new")
+        .map(str::to_string)
+        .unwrap_or_else(|| manager.lock().unwrap().active_conversation_id().to_string());
+    validate_conversation_id(&conversation_id)?;
+    let requested_family = payload["modelFamily"]
+        .as_str()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let requested_scope = payload
+        .get("scope")
+        .and_then(|v| v.as_str())
+        .and_then(SessionScope::parse);
+    let requested_thread_type = payload
+        .get("threadType")
+        .or_else(|| payload.get("thread_type"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    Ok(ParsedSendRequest {
+        text,
+        pending_attachments,
+        delivery,
+        conversation_id,
+        project_id: opt_trimmed_str(payload, "projectId"),
+        bot_tag: opt_trimmed_str(payload, "botTag"),
+        model: opt_trimmed_str(payload, "model"),
+        requested_family,
+        effort: opt_trimmed_str(payload, "effort"),
+        requested_profile: opt_trimmed_str(payload, "profileId"),
+        requested_machine: opt_trimmed_str(payload, "machineId"),
+        requested_cwd: opt_trimmed_str(payload, "cwd"),
+        requested_scope,
+        requested_thread_type,
+    })
+}
+
+fn record_send_user_turn(
+    manager: &Mutex<AgentManager>,
+    snapshots: &Mutex<LiveSnapshotStore>,
+    bots: &Mutex<BotStore>,
+    req: &ParsedSendRequest,
+    attachments: Vec<super::MessageAttachment>,
+) -> (String, Conversation) {
+    let bot_for_type = req
+        .bot_tag
+        .as_deref()
+        .and_then(|t| bots.lock().unwrap().resolve_tag(t));
+    let mut guard = manager.lock().unwrap();
+    let is_fresh = guard
+        .get(&req.conversation_id)
+        .is_none_or(|c| c.messages.is_empty());
+    if is_fresh {
+        let c = guard.get_or_create(&req.conversation_id);
+        if let Some(s) = req.requested_scope {
+            c.scope = s;
+        } else if is_studio_bot_tag(req.bot_tag.as_deref()) {
+            c.scope = SessionScope::Studio;
+        }
+        // 新建 Thread 的 thread_type 确定链：
+        // 显式传入 > Bot frontmatter thread_type (或 Bot name) > 绑定 project_id/cwd 默认 "project" > "chat"
+        let resolved_tt = req
+            .requested_thread_type
+            .clone()
+            .or_else(|| {
+                bot_for_type.as_ref().map(|b| {
+                    b.thread_type
+                        .clone()
+                        .unwrap_or_else(|| b.tag.to_ascii_lowercase())
+                })
+            })
+            .or_else(|| {
+                req.bot_tag
+                    .as_deref()
+                    .map(|t| t.trim_start_matches('@').to_ascii_lowercase())
+            })
+            .or_else(|| {
+                if req.project_id.is_some()
+                    || req.requested_cwd.is_some()
+                    || c.project_id.is_some()
+                    || c.cwd.is_some()
+                {
+                    Some(THREAD_TYPE_PROJECT.to_string())
+                } else {
+                    None
+                }
+            })
+            .unwrap_or_else(|| THREAD_TYPE_CHAT.to_string());
+        c.thread_type = resolved_tt;
+    }
+    let out = guard.record_user_turn_full(
+        &req.conversation_id,
+        req.project_id.clone(),
+        req.bot_tag.clone(),
+        req.model.clone(),
+        req.text.clone(),
+        attachments,
+    );
+    guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    out
+}
+
+fn resolve_pinned_model(
+    pin: String,
+    matched_rule: &'static str,
+    cur_prof_hint: Option<&str>,
+    target_machine: Option<&str>,
+    desired_effort: Option<&str>,
+    cat_guard: &crate::model_families::ModelCatalogStore,
+) -> ResolvedModelSelection {
+    let eff_prof = cur_prof_hint
+        .map(str::to_string)
+        .or_else(|| cat_guard.pick_ready_profile(target_machine));
+    let effs = eff_prof
+        .as_deref()
+        .and_then(|p| cat_guard.get(target_machine, p))
+        .map(|e| e.available_efforts.as_slice())
+        .unwrap_or(&[]);
+    let clamped = crate::model_families::clamp_effort(desired_effort, effs);
+    ResolvedModelSelection {
+        model_for_rpc: Some(pin.clone()),
+        effort_for_rpc: clamped.clone(),
+        family_routed_profile: None,
+        provenance: Some(crate::model_families::ResolvedModelProvenance {
+            family_id: None,
+            profile_id: eff_prof,
+            resolved_model_id: Some(pin.clone()),
+            resolved_model_name: Some(pin),
+            resolved_effort: clamped,
+            matched_rule: Some(matched_rule.to_string()),
+            fell_back: false,
+            available: true,
+            error: None,
+        }),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_send_model_and_effort(
+    model_families: Option<&Arc<Mutex<crate::model_families::ModelFamilyStore>>>,
+    model_catalog: Option<&Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+    trust: Option<&Arc<Mutex<crate::trust::ProjectTrustStore>>>,
+    req: &ParsedSendRequest,
+    conv: &Conversation,
+    bot: Option<&crate::bot::Bot>,
+    target_machine: Option<&str>,
+    target_cwd: Option<&str>,
+    project_key: Option<&str>,
+) -> ResolvedModelSelection {
+    let bot_effort = bot
+        .and_then(|b| b.metadata.get("effort"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let user_effort_override = req
+        .effort
+        .clone()
+        .or_else(|| conv.effort_override.clone());
+    let desired_effort = user_effort_override.as_deref().or(bot_effort.as_deref());
+
+    let (Some(mf_store), Some(cat_store)) = (model_families, model_catalog) else {
+        return ResolvedModelSelection {
+            model_for_rpc: req
+                .model
+                .clone()
+                .or_else(|| conv.pinned_model.clone())
+                .or_else(|| conv.model.clone())
+                .filter(|m| !crate::model_families::is_regex_pattern(m)),
+            effort_for_rpc: req
+                .effort
+                .clone()
+                .or_else(|| conv.effort_override.clone())
+                .or_else(|| conv.effort.clone()),
+            family_routed_profile: None,
+            provenance: None,
+        };
+    };
+
+    let explicit_pin = req.model.clone().or_else(|| conv.pinned_model.clone());
+    let session_family = req
+        .requested_family
+        .clone()
+        .or_else(|| conv.model_family.clone());
+    let bot_pin = bot.and_then(|b| b.model.clone());
+    let bot_family = bot.and_then(|b| b.model_family.clone());
+    let cur_prof_hint = req
+        .requested_profile
+        .as_deref()
+        .or(conv.profile_id.as_deref());
+    let is_remote_machine = target_machine.is_some();
+    let cat_guard = cat_store.lock().unwrap();
+
+    if let Some(pin) = explicit_pin.filter(|m| !crate::model_families::is_regex_pattern(m)) {
+        return resolve_pinned_model(
+            pin,
+            "pinned",
+            cur_prof_hint,
+            target_machine,
+            desired_effort,
+            &cat_guard,
+        );
+    }
+    if let Some(fid) = session_family {
+        let trust_guard = trust.map(|t| t.lock().unwrap());
+        let prov = mf_store.lock().unwrap().resolve_family_target(
+            &fid,
+            target_machine,
+            cur_prof_hint,
+            desired_effort,
+            target_cwd.map(Path::new),
+            project_key,
+            is_remote_machine,
+            trust_guard.as_deref(),
+            &cat_guard,
+        );
+        return ResolvedModelSelection {
+            family_routed_profile: prov.profile_id.clone(),
+            model_for_rpc: prov.resolved_model_id.clone(),
+            effort_for_rpc: prov.resolved_effort.clone(),
+            provenance: Some(prov),
+        };
+    }
+    if let Some(pin) = bot_pin.filter(|m| !crate::model_families::is_regex_pattern(m)) {
+        return resolve_pinned_model(
+            pin,
+            "bot-pin",
+            cur_prof_hint,
+            target_machine,
+            desired_effort,
+            &cat_guard,
+        );
+    }
+
+    let target_fid = bot_family.as_deref().unwrap_or("default");
+    let trust_guard = trust.map(|t| t.lock().unwrap());
+    let prov = mf_store.lock().unwrap().resolve_family_target(
+        target_fid,
+        target_machine,
+        cur_prof_hint,
+        desired_effort,
+        target_cwd.map(Path::new),
+        project_key,
+        is_remote_machine,
+        trust_guard.as_deref(),
+        &cat_guard,
+    );
+    ResolvedModelSelection {
+        family_routed_profile: prov.profile_id.clone(),
+        model_for_rpc: prov.resolved_model_id.clone(),
+        effort_for_rpc: prov.resolved_effort.clone(),
+        provenance: Some(prov),
+    }
+}
+
+async fn resolve_target_profile(
+    br: &Arc<dyn Bridge>,
+    model_catalog: Option<&Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+    steer_active_session: bool,
+    requested_profile: Option<String>,
+    family_routed_profile: Option<String>,
+    conv_profile_id: Option<&str>,
+    target_machine: Option<String>,
+) -> (Option<String>, Option<String>) {
+    let mut resolved_profile = if steer_active_session {
+        conv_profile_id
+            .map(str::to_string)
+            .or(requested_profile)
+            .or(family_routed_profile)
+    } else {
+        requested_profile
+            .or(family_routed_profile)
+            .or_else(|| conv_profile_id.map(str::to_string))
+    };
+    let mut discovered_machine = target_machine;
+    if resolved_profile.is_none() {
+        let mut prof_params = json!({});
+        if let Some(ref m) = discovered_machine {
+            prof_params["machine"] = json!(m);
+        }
+        if let Ok(list_val) = br.rpc("agent.profile_list", prof_params).await {
+            if let Some(cat_store) = model_catalog {
+                cat_store
+                    .lock()
+                    .unwrap()
+                    .ingest_profile_list(discovered_machine.as_deref(), &list_val);
+            }
+            if let Some((pid, mid)) = pick_ready_profile(&list_val) {
+                resolved_profile = Some(pid);
+                if discovered_machine.is_none() {
+                    discovered_machine = mid;
+                }
+            }
+        }
+    }
+    (resolved_profile, discovered_machine)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_orchestrator_turn_token_spec(
+    orchestrator: Option<&Arc<OrchestratorEndpoint>>,
+    bots: &Mutex<BotStore>,
+    bot: Option<&crate::bot::Bot>,
+    is_remote_machine: bool,
+    desired_turn_access: &str,
+    bot_allows_spawn: bool,
+    conv_depth: u8,
+    conversation_id: &str,
+    turn_id: &str,
+    profile_id: &str,
+    target_cwd: Option<String>,
+    discovered_machine: Option<String>,
+    desired_mcp_spec: Option<Value>,
+    dev_prompt_section: Option<String>,
+) -> Option<TurnTokenSpec> {
+    // 远端 Worker 不注入本机 Orchestrator MCP（Fail-closed）
+    let readonly_non_orchestrator =
+        bot.is_some() && desired_turn_access == "read_only" && !bot_allows_spawn;
+    let allow_orchestrator_mcp = !is_remote_machine
+        && ((conv_depth == 0 && !readonly_non_orchestrator)
+            || (conv_depth < MAX_ORCHESTRATION_DEPTH && bot_allows_spawn));
+    if !allow_orchestrator_mcp || orchestrator.is_none() {
+        return None;
+    }
+
+    let is_ewe_caller = bot.is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"));
+    let allowed_bots: Vec<String> = bots
+        .lock()
+        .unwrap()
+        .list()
+        .into_iter()
+        .filter(|b| !b.tag.eq_ignore_ascii_case("ewe"))
+        .map(|b| b.tag.to_ascii_lowercase())
+        .collect();
+    let child_max_access = if desired_turn_access == "read_only"
+        && bot_allows_spawn
+        && conv_depth < MAX_ORCHESTRATION_DEPTH
+    {
+        "workspace".to_string()
+    } else {
+        desired_turn_access.to_string()
+    };
+    Some(TurnTokenSpec {
+        parent_conversation_id: conversation_id.to_string(),
+        turn_id: turn_id.to_string(),
+        caller_depth: conv_depth,
+        caller_bot_tag: bot.map(|b| b.tag.clone()),
+        caller_read_only: desired_turn_access == "read_only",
+        allow_thread_tools: is_ewe_caller || conv_depth < MAX_ORCHESTRATION_DEPTH,
+        allow_subagent_tools: !is_ewe_caller && conv_depth < MAX_ORCHESTRATION_DEPTH,
+        require_allowlisted_bot_tag_for_thread_spawn: is_ewe_caller,
+        child_max_access,
+        allowed_bots,
+        default_profile_id: Some(profile_id.to_string()),
+        default_cwd: target_cwd,
+        default_machine_id: discovered_machine,
+        dev_mcp_spec: desired_mcp_spec,
+        dev_prompt_section,
+    })
+}
+
+fn finish_turn_with_notice(
+    manager: &Mutex<AgentManager>,
+    snapshots: &Mutex<LiveSnapshotStore>,
+    on_changed: &(dyn Fn() + Send + Sync),
+    conversation_id: &str,
+    turn_id: &str,
+    level: SystemNoticeLevel,
+    notice: &str,
+    state: AgentTurnState,
+) -> Conversation {
+    let mut guard = manager.lock().unwrap();
+    guard.push_system_notice(conversation_id, Some(turn_id), level, notice);
+    guard.set_turn_state(conversation_id, state);
+    guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    let conv = guard
+        .get(conversation_id)
+        .unwrap_or_else(|| Conversation::new(conversation_id));
+    drop(guard);
+    on_changed();
+    conv
+}
+
+async fn ensure_backend_session(
+    br: &Arc<dyn Bridge>,
+    ctx: &AgentSendContext,
+    conv: &mut Conversation,
+    open: SessionOpenContext<'_>,
+) -> anyhow::Result<Option<String>> {
+    let orch_mcp_changed = match open.current_orch_mcp.as_ref() {
+        Some(bound) => bound != &open.orch_handle_path,
+        None => open.orch_handle_path.is_some(),
+    };
+
+    // Promote 复用旧 session 时锁定既有 MCP 集合，避免首次追问重建 session 丢上下文
+    let need_open = !open.steer_active_session
+        && (conv.backend_session_id.is_none()
+            || conv.profile_id.as_deref() != Some(open.profile_id)
+            || (open.target_cwd.is_some() && conv.cwd != open.target_cwd)
+            || (open.target_machine.is_some() && conv.machine_id != open.target_machine)
+            || (!open.preserve_mcp
+                && (open.current_access.as_deref() != Some(open.desired_session_access)
+                    || open.current_mcp_handle != open.desired_mcp_handle
+                    || orch_mcp_changed)));
+
+    if !need_open {
+        return Ok(Some(conv.backend_session_id.clone().unwrap()));
+    }
+
+    let mut open_params = json!({
+        "profile_id": open.profile_id,
+        "access": open.desired_session_access,
+    });
+    if let Some(ref m) = open.discovered_machine {
+        open_params["machine"] = json!(m);
+    }
+    if let Some(ref cwd) = open.target_cwd {
+        open_params["cwd"] = json!(cwd);
+    }
+    if let Some(m) = open.resolved_model_for_rpc {
+        open_params["model"] = json!(m);
+    }
+    let mut mcp_specs = Vec::new();
+    if let Some(ref spec) = open.desired_mcp_spec {
+        mcp_specs.push(spec.clone());
+    }
+    if let Some(ref hpath) = open.orch_handle_path
+        && let Some(spec) = crate::orchestrator::orchestrator_mcp_server_spec(hpath)
+    {
+        mcp_specs.push(spec);
+    }
+    let mut open_with_mcp = open_params.clone();
+    let attached_mcp = if !mcp_specs.is_empty() {
+        open_with_mcp["mcp_servers"] = json!(mcp_specs);
+        true
+    } else {
+        false
+    };
+    let (open_res, mcp_fallback_err) = match br.rpc("agent.session_open", open_with_mcp).await {
+        Ok(val) => (Ok(val), None),
+        Err(err) if attached_mcp => {
+            let reason = err.to_string();
+            log::warn!("[agent] session_open 附带 mcp_servers 失败，降级无 MCP 重试: {reason}");
+            (
+                br.rpc("agent.session_open", open_params).await,
+                Some(reason),
+            )
+        }
+        Err(err) => (Err(err), None),
+    };
+
+    match open_res {
+        Ok(sess_val) => {
+            let Some(sid) = sess_val
+                .get("session_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            else {
+                bail!("agent.session_open 响应缺少 session_id");
+            };
+            let mid = sess_val
+                .get("machine_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .or(open.discovered_machine);
+            let mut guard = ctx.manager.lock().unwrap();
+            guard.set_backend_binding(
+                open.conversation_id,
+                sid.clone(),
+                mid,
+                Some(open.profile_id.to_string()),
+                open.target_cwd.clone(),
+            );
+            guard.set_session_access(open.conversation_id, open.desired_session_access);
+            guard.set_session_mcp_handle(open.conversation_id, open.desired_mcp_handle);
+            guard.set_session_orchestrator_mcp(open.conversation_id, open.orch_handle_path);
+            if let Some(ref reason) = mcp_fallback_err {
+                guard.push_system_notice(
+                    open.conversation_id,
+                    Some(open.turn_id),
+                    SystemNoticeLevel::Warning,
+                    &format!(
+                        "会话动态 MCP（ewe-orchestrator / ewe-devtools）注入失败，已降级为无 MCP 会话（外部 Worker 请检查 worker.toml 的 allowed_session_mcp_names）: {reason}"
+                    ),
+                );
+            }
+            guard.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+            *conv = guard
+                .get(open.conversation_id)
+                .unwrap_or_else(|| Conversation::new(open.conversation_id));
+            Ok(Some(sid))
+        }
+        Err(err) => {
+            if open.orch_handle_path.is_some()
+                && let Some(ref orch) = ctx.orchestrator
+            {
+                orch.revoke_turn_token(open.conversation_id, Some(open.turn_id));
+            }
+            *conv = finish_turn_with_notice(
+                &ctx.manager,
+                &ctx.snapshots,
+                &*ctx.on_changed,
+                open.conversation_id,
+                open.turn_id,
+                SystemNoticeLevel::Error,
+                &format!("启动 Agent 会话失败: {err}"),
+                AgentTurnState::Failed,
+            );
+            Ok(None)
+        }
+    }
+}
+
+fn build_turn_prompt_blocks(
+    project: Option<&crate::project::Project>,
+    bot: Option<&crate::bot::Bot>,
+    memory: Option<&Arc<crate::memory::MemoryStore>>,
+    manager: &Mutex<AgentManager>,
+    conversation_id: &str,
+    text: &str,
+    attachments: &[super::MessageAttachment],
+) -> Vec<Value> {
+    let mut prompt_sections = Vec::new();
+    if let Some(p) = project
+        && !p.instructions.trim().is_empty()
+    {
+        prompt_sections.push(format!("[Project: {}]\n{}", p.name, p.instructions.trim()));
+    }
+    let bound_project_id = project.map(|p| p.id.as_str());
+    let is_ewe_scope = bot.is_some_and(|b| b.tag.eq_ignore_ascii_case("ewe"))
+        || manager.lock().unwrap().is_child_of_ewe(conversation_id);
+    if let Some(mem) = memory
+        && let Some(index_block) =
+            mem.format_prompt_index_for_scopes(bound_project_id, is_ewe_scope)
+    {
+        prompt_sections.push(index_block);
+    }
+    if let Some(b) = bot
+        && !b.system_prompt.trim().is_empty()
+    {
+        prompt_sections.push(format!("[Bot: @{}]\n{}", b.tag, b.system_prompt.trim()));
+    }
+    if let Some(dev_ctx) = manager
+        .lock()
+        .unwrap()
+        .dev_session_context(conversation_id)
+        .cloned()
+    {
+        prompt_sections.push(dev_ctx.format_prompt_section());
+    }
+    prompt_sections.push(text.to_string());
+    let prompt_text = prompt_sections.join("\n\n");
+
+    let mut prompt_blocks: Vec<Value> = Vec::with_capacity(attachments.len() + 1);
+    for att in attachments {
+        prompt_blocks.push(json!({
+            "type": "local_file",
+            "path": att.path,
+            "mime_type": att.mime_type,
+            "name": att.name,
+        }));
+    }
+    prompt_blocks.push(json!({ "type": "text", "text": prompt_text }));
+    prompt_blocks
+}
+
+async fn handle_agent_send(
+    ctx: AgentSendContext,
+    payload: Value,
+    default_delivery: Option<&'static str>,
+) -> anyhow::Result<Value> {
+    let req = parse_send_request(&payload, default_delivery, &ctx.manager)?;
+    let attachments_base = ctx
+        .attachments_root
+        .clone()
+        .unwrap_or_else(|| std::env::temp_dir().join("ewe-attachments"));
+    let attachments = write_attachments(
+        &attachments_base,
+        &req.conversation_id,
+        &req.pending_attachments,
+    )?;
+
+    let (mut turn_id, mut conv) = record_send_user_turn(
+        &ctx.manager,
+        &ctx.snapshots,
+        &ctx.bots,
+        &req,
+        attachments.clone(),
+    );
+    let project = req
+        .project_id
+        .as_deref()
+        .or(conv.project_id.as_deref())
+        .and_then(|id| ctx.projects.lock().unwrap().get(id));
+    let bot = req
+        .bot_tag
+        .as_deref()
+        .or(conv.active_bot_tag.as_deref())
+        .and_then(|tag| ctx.bots.lock().unwrap().resolve_tag(tag));
+    (ctx.on_changed)();
+
+    let Some(br) = ctx.bridge.clone() else {
+        let reply = format!(
+            "已收到你的消息：\n\n> {}\n\n当前为离线预览模式（无外部 Sheepcote Bridge 连接）。",
+            req.text
+        );
+        let mut guard = ctx.manager.lock().unwrap();
+        guard.append_assistant_delta_with_steps(
+            &req.conversation_id,
+            &turn_id,
+            &reply,
+            vec![ToolStep {
+                kind: "command".into(),
+                label: "Offline preview mode".into(),
+                status: "done".into(),
+                ..Default::default()
+            }],
+        );
+        guard.set_turn_state(&req.conversation_id, AgentTurnState::Completed);
+        guard.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+        conv = guard
+            .get(&req.conversation_id)
+            .unwrap_or_else(|| Conversation::new(&req.conversation_id));
+        drop(guard);
+        (ctx.on_changed)();
+        return Ok(json!({
+            "turnId": turn_id,
+            "conversation": conv.to_broadcast_json(),
+        }));
+    };
+
+    let target_cwd = req
+        .requested_cwd
+        .clone()
+        .or_else(|| conv.cwd.clone())
+        .or_else(|| project.as_ref().and_then(|p| p.workspace_path.clone()))
+        .filter(|p| Path::new(p).is_absolute());
+    let target_machine = req
+        .requested_machine
+        .clone()
+        .or_else(|| conv.machine_id.clone())
+        .or_else(|| project.as_ref().and_then(|p| p.machine_id.clone()))
+        .filter(|m| !m.is_empty() && m != "local");
+    let is_remote_machine = target_machine.is_some();
+    let project_key = project.as_ref().and_then(|p| {
+        if is_remote_machine {
+            Some(p.id.clone())
+        } else {
+            p.workspace_path
+                .as_deref()
+                .map(|w| {
+                    crate::model_families::normalize_project_root(Path::new(w))
+                        .to_string_lossy()
+                        .into_owned()
+                })
+                .or_else(|| Some(p.id.clone()))
+        }
+    });
+
+    let model_sel = resolve_send_model_and_effort(
+        ctx.model_families.as_ref(),
+        ctx.model_catalog.as_ref(),
+        ctx.trust.as_ref(),
+        &req,
+        &conv,
+        bot.as_ref(),
+        target_machine.as_deref(),
+        target_cwd.as_deref(),
+        project_key.as_deref(),
+    );
+
+    let steer_active_session = req.delivery.is_some() && conv.backend_session_id.is_some();
+    let (resolved_profile, discovered_machine) = resolve_target_profile(
+        &br,
+        ctx.model_catalog.as_ref(),
+        steer_active_session,
+        req.requested_profile.clone(),
+        model_sel.family_routed_profile,
+        conv.profile_id.as_deref(),
+        target_machine.clone(),
+    )
+    .await;
+
+    let Some(profile_id) = resolved_profile else {
+        conv = finish_turn_with_notice(
+            &ctx.manager,
+            &ctx.snapshots,
+            &*ctx.on_changed,
+            &req.conversation_id,
+            &turn_id,
+            SystemNoticeLevel::Warning,
+            "当前已连接本机 Sheepcote Worker，但未检测到已安装且可用的 ACP Agent。",
+            AgentTurnState::Completed,
+        );
+        return Ok(json!({
+            "turnId": turn_id,
+            "conversation": conv.to_broadcast_json(),
+        }));
+    };
+
+    let (
+        current_access,
+        current_mcp_handle,
+        current_orch_mcp,
+        desired_mcp_spec,
+        desired_mcp_handle,
+        dev_prompt_section,
+        conv_depth,
+        preserve_mcp,
+    ) = {
+        let guard = ctx.manager.lock().unwrap();
+        let dev_ctx = guard.dev_session_context(&req.conversation_id);
+        (
+            guard.session_access(&req.conversation_id).map(str::to_string),
+            guard.session_mcp_handle(&req.conversation_id).cloned(),
+            guard
+                .session_orchestrator_mcp_entry(&req.conversation_id)
+                .cloned(),
+            dev_ctx.and_then(DevSessionPromptContext::mcp_server_spec),
+            dev_ctx.and_then(|c| c.handle_path.clone()),
+            dev_ctx.map(DevSessionPromptContext::format_prompt_section),
+            conv.orchestration_depth,
+            conv.preserve_existing_mcp_on_reuse,
+        )
+    };
+
+    let (disallowed, desired_turn_access, desired_session_access, bot_allows_spawn) =
+        compute_bot_access_policy(bot.as_ref(), conv_depth);
+    {
+        let mut guard = ctx.manager.lock().unwrap();
+        if let Some(ref b) = bot {
+            guard.cache_bot_policy(b);
+        }
+        guard.set_disallowed_tools(&req.conversation_id, disallowed);
+    }
+
+    let orch_token_spec = build_orchestrator_turn_token_spec(
+        ctx.orchestrator.as_ref(),
+        &ctx.bots,
+        bot.as_ref(),
+        is_remote_machine,
+        desired_turn_access,
+        bot_allows_spawn,
+        conv_depth,
+        &req.conversation_id,
+        &turn_id,
+        &profile_id,
+        target_cwd.clone(),
+        discovered_machine.clone(),
+        desired_mcp_spec.clone(),
+        dev_prompt_section,
+    );
+
+    // 插话复用已有会话（`steer_active_session`）可能命中排队模式（`mode == "queued"`），
+    // 不可提前覆盖正在运行轮次的令牌；待确认启动新轮次后再签发。
+    let orch_handle_path = if !steer_active_session
+        && let (Some(orch), Some(spec)) = (ctx.orchestrator.as_ref(), orch_token_spec.as_ref())
+    {
+        orch.issue_turn_token(spec.clone()).ok()
+    } else {
+        None
+    };
+
+    let Some(backend_session_id) = ensure_backend_session(
+        &br,
+        &ctx,
+        &mut conv,
+        SessionOpenContext {
+            conversation_id: &req.conversation_id,
+            turn_id: &turn_id,
+            profile_id: &profile_id,
+            discovered_machine,
+            target_cwd,
+            target_machine,
+            resolved_model_for_rpc: model_sel.model_for_rpc.as_deref(),
+            desired_session_access,
+            desired_mcp_spec,
+            desired_mcp_handle,
+            orch_handle_path: orch_handle_path.clone(),
+            current_access,
+            current_mcp_handle,
+            current_orch_mcp,
+            preserve_mcp,
+            steer_active_session,
+        },
+    )
+    .await?
+    else {
+        return Ok(json!({
+            "turnId": turn_id,
+            "conversation": conv.to_broadcast_json(),
+        }));
+    };
+
+    let prompt_blocks = build_turn_prompt_blocks(
+        project.as_ref(),
+        bot.as_ref(),
+        ctx.memory.as_ref(),
+        &ctx.manager,
+        &req.conversation_id,
+        &req.text,
+        &attachments,
+    );
+    let approval_mode = if conv.permission_mode == "auto" {
+        "policy"
+    } else {
+        "hybrid"
+    };
+    let mut start_params = json!({
+        "session_id": backend_session_id,
+        "prompt": prompt_blocks,
+        "access": desired_turn_access,
+        "approval_mode": approval_mode,
+    });
+    if let Some(ref m) = model_sel.model_for_rpc {
+        start_params["model"] = json!(m);
+    }
+    if let Some(ref e) = model_sel.effort_for_rpc {
+        start_params["effort"] = json!(e);
+    }
+    if let Some(mut prov) = model_sel.provenance {
+        if prov.profile_id.is_none() {
+            prov.profile_id = Some(profile_id.clone());
+        }
+        let mut guard = ctx.manager.lock().unwrap();
+        guard.set_turn_provenance(&req.conversation_id, &turn_id, prov);
+        guard.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+    }
+    let rpc_method = if let Some(ref d) = req.delivery {
+        start_params["delivery"] = json!(d);
+        "agent.turn_steer"
+    } else {
+        "agent.turn_start"
+    };
+
+    match br.rpc(rpc_method, start_params).await {
+        Ok(start_val) => {
+            if start_val.get("mode").and_then(Value::as_str) == Some("queued") {
+                ctx.manager.lock().unwrap().save_to_disk();
+                return Ok(json!({
+                    "turnId": Value::Null,
+                    "mode": "queued",
+                    "conversation": conv.to_broadcast_json(),
+                }));
+            }
+            if let Some(backend_tid) = start_val
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+            {
+                turn_id = backend_tid;
+            }
+            if let Some(ref orch) = ctx.orchestrator {
+                if orch_handle_path.is_some() {
+                    let _ = orch.update_token_turn_id(&req.conversation_id, &turn_id);
+                } else if let Some(mut spec) = orch_token_spec
+                    && !orch.has_active_token_for_turn(&req.conversation_id, &turn_id)
+                {
+                    spec.turn_id = turn_id.clone();
+                    let _ = orch.issue_turn_token(spec);
+                }
+            }
+            ctx.session_streams.reopen(&req.conversation_id);
+            match br
+                .open_stream(
+                    "agent.turn_attach",
+                    json!({
+                        "session_id": backend_session_id,
+                        "turn_id": turn_id,
+                    }),
+                )
+                .await
+            {
+                Ok(stream) => {
+                    spawn_turn_stream_consumer_with_session_streams(
+                        req.conversation_id.clone(),
+                        turn_id.clone(),
+                        stream,
+                        Some(Arc::clone(&br)),
+                        Arc::clone(&ctx.manager),
+                        Arc::clone(&ctx.snapshots),
+                        Arc::clone(&ctx.active_streams),
+                        Some(ctx.session_streams.clone()),
+                        ctx.orchestrator.clone(),
+                        Arc::clone(&ctx.on_changed),
+                    );
+                    conv = ctx
+                        .manager
+                        .lock()
+                        .unwrap()
+                        .get(&req.conversation_id)
+                        .unwrap_or_else(|| Conversation::new(&req.conversation_id));
+                }
+                Err(err) => {
+                    conv = finish_turn_with_notice(
+                        &ctx.manager,
+                        &ctx.snapshots,
+                        &*ctx.on_changed,
+                        &req.conversation_id,
+                        &turn_id,
+                        SystemNoticeLevel::Error,
+                        &format!("挂载 Agent 流式输出失败: {err}"),
+                        AgentTurnState::Failed,
+                    );
+                }
+            }
+        }
+        Err(err) => {
+            if orch_handle_path.is_some()
+                && let Some(ref orch) = ctx.orchestrator
+            {
+                orch.revoke_turn_token(&req.conversation_id, Some(&turn_id));
+            }
+            conv = finish_turn_with_notice(
+                &ctx.manager,
+                &ctx.snapshots,
+                &*ctx.on_changed,
+                &req.conversation_id,
+                &turn_id,
+                SystemNoticeLevel::Error,
+                &format!("调用 Bridge `{}` 失败: {err}", br.name()),
+                AgentTurnState::Failed,
+            );
+        }
+    }
+
+    Ok(json!({
+        "turnId": turn_id,
+        "conversation": conv.to_broadcast_json(),
+    }))
+}
+
 pub(crate) fn requires_read_only_access(disallowed: &[String]) -> bool {
     disallowed.iter().any(|t| {
         let norm = t.trim();
@@ -2232,4 +2474,480 @@ pub(crate) fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, titl
             .iter()
             .any(|a| title_norm == *a || title_norm.starts_with(&format!("{a} ")))
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::agent::PendingPermission;
+    use crate::bridge::{Bridge, BridgeStream, BridgeStreamOutgoing, DomainEvent};
+    use crate::host::HostRegistry;
+    use anyhow::Result;
+    use tokio::sync::{broadcast, mpsc};
+
+    struct RecordingBridge {
+        rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+        events_tx: broadcast::Sender<DomainEvent>,
+    }
+
+    impl RecordingBridge {
+        fn new() -> Self {
+            let (events_tx, _) = broadcast::channel(16);
+            Self {
+                rpc_calls: Arc::new(Mutex::new(Vec::new())),
+                events_tx,
+            }
+        }
+    }
+
+    impl Bridge for RecordingBridge {
+        fn name(&self) -> &'static str {
+            "recording-mock"
+        }
+
+        fn endpoint(&self) -> String {
+            "mock://recording".into()
+        }
+
+        fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            let m = method.to_string();
+            let calls = Arc::clone(&self.rpc_calls);
+            Box::pin(async move {
+                calls.lock().unwrap().push((m.clone(), params));
+                match m.as_str() {
+                    "agent.session_open" => Ok(json!({ "session_id": "bs-rec-1" })),
+                    "agent.turn_start" => Ok(json!({ "turn_id": "bt-rec-1" })),
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+
+        fn open_stream(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> crate::bridge::BoxFuture<'_, Result<BridgeStream>> {
+            Box::pin(async move {
+                let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                let (_in_tx, in_rx) = mpsc::channel(16);
+                Ok(BridgeStream::new(1, out_tx, in_rx))
+            })
+        }
+
+        fn send_turn_decision(
+            &self,
+            _channel: u32,
+            _decision: TurnControlDecision,
+        ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            Box::pin(async { Ok(json!([])) })
+        }
+    }
+
+    #[test]
+    fn disallowed_tools_and_access_policy_enforce_readonly_and_alias_matching() {
+        // 禁止 Write/Edit 的只读协调 Bot 在深度未达上限时保留 workspace session 权限用于派发子代理，
+        // 但自身 Turn 权限严格锁定为 read_only；达到最大深度时 session 权限也收紧为 read_only。
+        let (_, turn_acc, sess_acc, can_spawn) =
+            compute_bot_access_policy_from_parts(vec!["write".into(), "edit".into()], true, 0);
+        assert_eq!(turn_acc, "read_only");
+        assert_eq!(sess_acc, "workspace");
+        assert!(can_spawn);
+
+        let (_, turn_deep, sess_deep, _) = compute_bot_access_policy_from_parts(
+            vec!["Write".into()],
+            true,
+            MAX_ORCHESTRATION_DEPTH,
+        );
+        assert_eq!(turn_deep, "read_only");
+        assert_eq!(sess_deep, "read_only");
+
+        let disallowed = vec!["write".to_string(), "edit".to_string()];
+        assert!(is_tool_disallowed(&disallowed, Some("write_to_file"), "Save"));
+        assert!(is_tool_disallowed(&disallowed, Some("replace_file_content"), "Patch"));
+        assert!(is_tool_disallowed(&disallowed, None, "edit_file src/main.rs"));
+        assert!(!is_tool_disallowed(&disallowed, Some("read_file"), "read_file Cargo.toml"));
+    }
+
+    #[tokio::test]
+    async fn agent_approve_and_subagent_approve_route_decisions_and_reject_mismatched_requests() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (conv_tx, mut conv_rx) = mpsc::unbounded_channel();
+        let (sub_tx, mut sub_rx) = mpsc::unbounded_channel();
+
+        let (turn_id, run_id) = {
+            let mut mgr = manager.lock().unwrap();
+            let (tid, _) = mgr.record_user_turn("conv-perm", None, None, "check".into());
+            mgr.set_active_turn_and_channel("conv-perm", Some(tid.clone()), Some(7));
+            mgr.push_pending_permission(
+                "conv-perm",
+                PendingPermission {
+                    request_id: "req-parent-1".into(),
+                    conversation_id: "conv-perm".into(),
+                    turn_id: tid.clone(),
+                    channel: 7,
+                    summary: "ls".into(),
+                    options: vec![],
+                    subagent_run_id: None,
+                },
+            );
+            let run = mgr.register_hosted_subagent_run(
+                "conv-perm",
+                &tid,
+                Some("tc-sub".into()),
+                "Worker".into(),
+                Some("Dev".into()),
+                None,
+                "bs-sub-perm".into(),
+                Some("bt-sub-perm".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("workspace".into()),
+                false,
+                None,
+                None,
+            );
+            mgr.push_subagent_permission(
+                "conv-perm",
+                &run.id,
+                PendingPermission {
+                    request_id: "req-sub-1".into(),
+                    conversation_id: "conv-perm".into(),
+                    turn_id: "bt-sub-perm".into(),
+                    channel: 12,
+                    summary: "src/lib.rs".into(),
+                    options: vec![],
+                    subagent_run_id: Some(run.id.clone()),
+                },
+            );
+            (tid, run.id)
+        };
+        assert!(!turn_id.is_empty());
+        active_streams
+            .lock()
+            .unwrap()
+            .insert("conv-perm".into(), conv_tx);
+        active_streams
+            .lock()
+            .unwrap()
+            .insert(subagent_stream_key(&run_id), sub_tx);
+
+        let mut reg = HostRegistry::new();
+        reg.register_module(&AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::clone(&snapshots),
+            None,
+            Arc::clone(&active_streams),
+            Arc::new(|| {}),
+        ));
+
+        // 不存在的 requestId 必须返回 resolved=false 且不发流控制帧
+        let miss = reg
+            .call(
+                host_methods::AGENT_APPROVE,
+                json!({ "conversationId": "conv-perm", "requestId": "req-missing", "allow": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(miss["resolved"], false);
+        assert!(conv_rx.try_recv().is_err());
+
+        // 合法父会话审批发送到父流通道并清理待审批列表
+        let ok_parent = reg
+            .call(
+                host_methods::AGENT_APPROVE,
+                json!({ "conversationId": "conv-perm", "requestId": "req-parent-1", "allow": true }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_parent["resolved"], true);
+        assert!(matches!(
+            conv_rx.try_recv(),
+            Ok(BridgeStreamOutgoing::TurnDecision(
+                TurnControlDecision::PermissionResponse {
+                    ref request_id,
+                    allow: true,
+                    ..
+                }
+            )) if request_id == "req-parent-1"
+        ));
+        assert!(
+            manager
+                .lock()
+                .unwrap()
+                .get("conv-perm")
+                .unwrap()
+                .pending_permissions
+                .is_empty()
+        );
+
+        // Hosted Subagent 审批必须路由到子代理流而非父流
+        let ok_sub = reg
+            .call(
+                host_methods::AGENT_SUBAGENT_APPROVE,
+                json!({
+                    "conversationId": "conv-perm",
+                    "runId": run_id,
+                    "requestId": "req-sub-1",
+                    "allow": false
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_sub["resolved"], true);
+        assert!(conv_rx.try_recv().is_err());
+        assert!(matches!(
+            sub_rx.try_recv(),
+            Ok(BridgeStreamOutgoing::TurnDecision(
+                TurnControlDecision::PermissionResponse {
+                    ref request_id,
+                    allow: false,
+                    ..
+                }
+            )) if request_id == "req-sub-1"
+        ));
+        assert!(
+            manager
+                .lock()
+                .unwrap()
+                .get_subagent_run("conv-perm", &run_id)
+                .unwrap()
+                .pending_permissions
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_cancel_cascades_only_foreground_hosted_subagents_and_preserves_background() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let bridge = Arc::new(RecordingBridge::new());
+        let (conv_tx, mut conv_rx) = mpsc::unbounded_channel();
+
+        let (fg_id, bg_id) = {
+            let mut mgr = manager.lock().unwrap();
+            let (tid, _) = mgr.record_user_turn("conv-cancel", None, None, "work".into());
+            mgr.conversations
+                .get_mut("conv-cancel")
+                .unwrap()
+                .backend_session_id = Some("bs-parent".into());
+            mgr.set_active_turn_and_channel("conv-cancel", Some(tid.clone()), Some(5));
+            let fg = mgr.register_hosted_subagent_run(
+                "conv-cancel",
+                &tid,
+                Some("tc-fg".into()),
+                "FG".into(),
+                Some("FG".into()),
+                None,
+                "bs-fg".into(),
+                Some("bt-fg".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("read_only".into()),
+                false,
+                None,
+                None,
+            );
+            let bg = mgr.register_hosted_subagent_run(
+                "conv-cancel",
+                &tid,
+                Some("tc-bg".into()),
+                "BG".into(),
+                Some("BG".into()),
+                None,
+                "bs-bg".into(),
+                Some("bt-bg".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("read_only".into()),
+                true,
+                None,
+                None,
+            );
+            (fg.id, bg.id)
+        };
+        active_streams
+            .lock()
+            .unwrap()
+            .insert("conv-cancel".into(), conv_tx);
+
+        let mut reg = HostRegistry::new();
+        reg.register_module(&AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::clone(&snapshots),
+            Some(bridge.clone() as Arc<dyn Bridge>),
+            Arc::clone(&active_streams),
+            Arc::new(|| {}),
+        ));
+
+        let res = reg
+            .call(
+                host_methods::AGENT_CANCEL,
+                json!({ "conversationId": "conv-cancel", "reason": "user_stop" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["ok"], true);
+
+        // 父流应收到 Cancel 控制帧
+        assert!(matches!(
+            conv_rx.try_recv(),
+            Ok(BridgeStreamOutgoing::TurnDecision(TurnControlDecision::Cancel { .. }))
+        ));
+
+        // RPC 仅取消父会话与前景 Subagent，不得取消后台 Subagent
+        let calls = bridge.rpc_calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|(m, p)| m == "agent.turn_cancel" && p["session_id"] == "bs-parent"));
+        assert!(calls.iter().any(|(m, p)| m == "agent.turn_cancel" && p["session_id"] == "bs-fg"));
+        assert!(
+            !calls.iter().any(|(m, p)| m == "agent.turn_cancel" && p["session_id"] == "bs-bg"),
+            "background subagent must survive parent cancel: {calls:?}"
+        );
+
+        let mgr = manager.lock().unwrap();
+        assert_eq!(
+            mgr.get_subagent_run("conv-cancel", &fg_id).unwrap().state,
+            AgentTurnState::Cancelled
+        );
+        assert_eq!(
+            mgr.get_subagent_run("conv-cancel", &bg_id).unwrap().state,
+            AgentTurnState::Running
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_delete_closes_active_stream_and_removes_conversation() {
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+
+        {
+            let mut mgr = manager.lock().unwrap();
+            mgr.record_user_turn("conv-del", None, None, "bye".into());
+        }
+        active_streams.lock().unwrap().insert("conv-del".into(), tx);
+
+        let mut reg = HostRegistry::new();
+        reg.register_module(&AgentModule::new_with_streams(
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(ProjectStore::new())),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::clone(&snapshots),
+            None,
+            Arc::clone(&active_streams),
+            Arc::new(|| {}),
+        ));
+
+        let res = reg
+            .call(
+                host_methods::AGENT_DELETE,
+                json!({ "conversationId": "conv-del" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res["deleted"], true);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BridgeStreamOutgoing::Close)
+                | Ok(BridgeStreamOutgoing::TurnDecision(TurnControlDecision::Cancel { .. }))
+        ));
+        assert!(manager.lock().unwrap().get("conv-del").is_none());
+        assert!(!active_streams.lock().unwrap().contains_key("conv-del"));
+    }
+
+    #[test]
+    fn parse_incoming_attachments_validates_count_empty_and_sanitizes_name() {
+        let ok = parse_incoming_attachments(&json!({
+            "attachments": [{
+                "name": "../../secret.png",
+                "mimeType": "image/png",
+                "data": "aGVsbG8="
+            }]
+        }))
+        .unwrap();
+        assert_eq!(ok.len(), 1);
+        assert_eq!(ok[0].data, b"hello");
+        assert!(!ok[0].name.contains(".."));
+
+        let empty_err = parse_incoming_attachments(&json!({
+            "attachments": [{ "name": "a.txt", "data": "" }]
+        }))
+        .unwrap_err();
+        assert!(empty_err.to_string().contains("内容为空"));
+
+        let too_many: Vec<Value> = (0..=MAX_ATTACHMENTS_PER_MESSAGE)
+            .map(|i| json!({ "name": format!("f{i}.txt"), "data": "YQ==" }))
+            .collect();
+        let count_err = parse_incoming_attachments(&json!({ "attachments": too_many }))
+            .unwrap_err();
+        assert!(count_err.to_string().contains("最多附带"));
+    }
+
+    #[test]
+    fn resolve_send_model_and_effort_ignores_regex_and_uses_pinned_fallback() {
+        let manager = Mutex::new(AgentManager::new());
+        let req = parse_send_request(
+            &json!({
+                "conversationId": "conv-model-test",
+                "text": "hello",
+                "model": "claude-sonnet-4",
+                "effort": "high"
+            }),
+            None,
+            &manager,
+        )
+        .unwrap();
+        let conv = Conversation::new("conv-model-test");
+        let sel = resolve_send_model_and_effort(
+            None,
+            None,
+            None,
+            &req,
+            &conv,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert_eq!(sel.model_for_rpc.as_deref(), Some("claude-sonnet-4"));
+        assert_eq!(sel.effort_for_rpc.as_deref(), Some("high"));
+
+        let regex_req = parse_send_request(
+            &json!({
+                "conversationId": "conv-model-test",
+                "text": "hello",
+                "model": "/^claude-.*/"
+            }),
+            None,
+            &manager,
+        )
+        .unwrap();
+        let regex_sel = resolve_send_model_and_effort(
+            None,
+            None,
+            None,
+            &regex_req,
+            &conv,
+            None,
+            None,
+            None,
+            None,
+        );
+        assert!(regex_sel.model_for_rpc.is_none());
+    }
 }

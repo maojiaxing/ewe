@@ -298,16 +298,16 @@ impl Service {
         }
 
         let needs_op = matches!(method, "dev.ui.interact" | "dev.verify.run");
-        let op_id = if needs_op {
+        let op_guard = if needs_op {
             let id = p["operationId"]
                 .as_str()
                 .filter(|id| !id.is_empty() && id.len() <= 64)
                 .ok_or("invalid_params")?;
             let sig = drafts::operation_signature(method, p)?;
-            if let Some(prior) = drafts::begin_operation(&workspace, id, sig)? {
-                return prior;
+            match drafts::begin_operation_guard(&workspace, id, sig)? {
+                drafts::OperationStart::Replay(prior) => return prior,
+                drafts::OperationStart::Started(guard) => Some(guard),
             }
-            Some(id.to_owned())
         } else {
             None
         };
@@ -323,8 +323,8 @@ impl Service {
             _ => Err("unsupported"),
         };
 
-        if let Some(id) = op_id {
-            drafts::finish_operation(&workspace, &id, &result);
+        if let Some(guard) = op_guard {
+            guard.finish(&result);
         }
         result
     }

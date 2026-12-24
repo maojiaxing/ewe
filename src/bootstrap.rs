@@ -53,6 +53,30 @@ use std::sync::{
 };
 use tokio::sync::broadcast;
 
+struct ConfigWatcherHandle {
+    stop_tx: std::sync::mpsc::Sender<ewe_shell::watcher::ConfigWatchMessage>,
+    join: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ConfigWatcherHandle {
+    fn stop(&mut self) {
+        let _ = self
+            .stop_tx
+            .send(ewe_shell::watcher::ConfigWatchMessage::Shutdown);
+        if let Some(join) = self.join.take()
+            && join.thread().id() != std::thread::current().id()
+        {
+            let _ = join.join();
+        }
+    }
+}
+
+impl Drop for ConfigWatcherHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 #[derive(Clone)]
 pub struct AppContext {
     pub shell: Arc<Mutex<ShellEngine>>,
@@ -69,6 +93,8 @@ pub struct AppContext {
     pub agents: Arc<Mutex<AgentManager>>,
     pub orchestrator: Arc<OrchestratorEndpoint>,
     orchestrator_listener: Arc<Mutex<Option<std::net::TcpListener>>>,
+    config_watcher: Arc<Mutex<Option<ConfigWatcherHandle>>>,
+    shutdown_requested: Arc<AtomicBool>,
     pub active_agent_streams: ActiveStreamMap,
     pub session_agent_streams: SessionStreamMap,
     pub connection: Arc<Mutex<ConnectionSnapshot>>,
@@ -861,6 +887,8 @@ impl AppContext {
             agents,
             orchestrator,
             orchestrator_listener,
+            config_watcher: Arc::new(Mutex::new(None)),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
             active_agent_streams,
             session_agent_streams,
             connection,
@@ -889,6 +917,10 @@ impl AppContext {
 
     /// ewe 只关闭客户端连接并刷盘会话状态，后台服务由 Sheepcote Supervisor 管理。
     pub fn shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        if let Some(mut watcher) = self.config_watcher.lock().unwrap().take() {
+            watcher.stop();
+        }
         #[cfg(feature = "bridge-sheepcote")]
         if let Some(sc) = &self.sheepcote {
             sc.shutdown();
@@ -933,65 +965,107 @@ impl AppContext {
         {
             log::error!("[orchestrator] 启动常开编排端点失败: {err}");
         }
-        // 启动 config_dir 配置文件热重载监听（layouts / themes / settings / keys）
-        {
-            let config_dir = self.config_dir.clone();
-            let shell = Arc::clone(&self.shell);
-            let model_families = Arc::clone(&self.model_families);
-            let model_catalog = Arc::clone(&self.model_catalog);
-            let bots = Arc::clone(&self.bots);
-            let trust = Arc::clone(&self.trust);
-            let agents = Arc::clone(&self.agents);
-            let snapshots = Arc::clone(&self.snapshots);
-            let state_tx = self.state_tx.clone();
-            std::thread::Builder::new()
-                .name("ewe-config-watcher".to_string())
-                .spawn(move || {
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    let _watcher = match ewe_shell::watcher::start_config_watcher(&config_dir, tx) {
-                        Ok(w) => w,
-                        Err(err) => {
-                            log::warn!("[config-watcher] 启动 config_dir 监听失败: {err}");
-                            return;
-                        }
-                    };
-                    while let Ok(first) = rx.recv() {
-                        let mut paths = first.paths;
-                        std::thread::sleep(std::time::Duration::from_millis(150));
-                        while let Ok(more) = rx.try_recv() {
-                            paths.extend(more.paths);
-                        }
-                        let mut changed = false;
-                        let mut settings_touched = false;
-                        {
-                            let mut guard = shell.lock().unwrap();
-                            for p in &paths {
-                                if p.file_name().and_then(|s| s.to_str()) == Some("settings.json") {
-                                    settings_touched = true;
+        // 启动 config_dir 配置文件热重载监听（layouts / themes / settings / keys）；
+        // 通过 ConfigWatcherHandle 在 shutdown()/Drop 时显式停机并释放 OS 线程与监听句柄。
+        if !self.shutdown_requested.load(Ordering::Acquire) {
+            let mut watcher_slot = self.config_watcher.lock().unwrap();
+            if watcher_slot.is_none() {
+                let config_dir = self.config_dir.clone();
+                let shell = Arc::clone(&self.shell);
+                let model_families = Arc::clone(&self.model_families);
+                let model_catalog = Arc::clone(&self.model_catalog);
+                let bots = Arc::clone(&self.bots);
+                let trust = Arc::clone(&self.trust);
+                let snapshots = Arc::clone(&self.snapshots);
+                let state_tx = self.state_tx.clone();
+                let (tx, rx) =
+                    std::sync::mpsc::channel::<ewe_shell::watcher::ConfigWatchMessage>();
+                let stop_tx = tx.clone();
+                if let Ok(join) = std::thread::Builder::new()
+                    .name("ewe-config-watcher".to_string())
+                    .spawn(move || {
+                        use ewe_shell::watcher::ConfigWatchMessage;
+                        let _watcher =
+                            match ewe_shell::watcher::start_config_watcher_messages(&config_dir, tx)
+                            {
+                                Ok(w) => w,
+                                Err(err) => {
+                                    log::warn!("[config-watcher] 启动 config_dir 监听失败: {err}");
+                                    return;
                                 }
-                                if guard.reload_config_path(p) {
-                                    log::info!("[config-watcher] 已热重载配置: {}", p.display());
-                                    changed = true;
+                            };
+                        while let Ok(msg) = rx.recv() {
+                            let mut paths = match msg {
+                                ConfigWatchMessage::Shutdown => break,
+                                ConfigWatchMessage::Changed(p) => p,
+                            };
+                            let debounce_deadline = std::time::Instant::now()
+                                + std::time::Duration::from_millis(150);
+                            let mut shutting_down = false;
+                            loop {
+                                let Some(remaining) = debounce_deadline
+                                    .checked_duration_since(std::time::Instant::now())
+                                else {
+                                    break;
+                                };
+                                match rx.recv_timeout(remaining) {
+                                    Ok(ConfigWatchMessage::Shutdown) => {
+                                        shutting_down = true;
+                                        break;
+                                    }
+                                    Ok(ConfigWatchMessage::Changed(more)) => paths.extend(more),
+                                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+                                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                                        shutting_down = true;
+                                        break;
+                                    }
                                 }
                             }
+                            if shutting_down {
+                                break;
+                            }
+                            let mut changed = false;
+                            let mut settings_touched = false;
+                            {
+                                let mut guard = shell.lock().unwrap();
+                                for p in &paths {
+                                    if p.file_name().and_then(|s| s.to_str())
+                                        == Some("settings.json")
+                                    {
+                                        settings_touched = true;
+                                    }
+                                    if guard.reload_config_path(p) {
+                                        log::info!(
+                                            "[config-watcher] 已热重载配置: {}",
+                                            p.display()
+                                        );
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            if settings_touched {
+                                model_families.lock().unwrap().force_reload();
+                                publish_model_families_snapshot(
+                                    &model_families,
+                                    &model_catalog,
+                                    &bots,
+                                    &trust,
+                                    &snapshots,
+                                );
+                                changed = true;
+                            }
+                            if changed {
+                                let _ = state_tx.send(());
+                            }
                         }
-                        if settings_touched {
-                            model_families.lock().unwrap().force_reload();
-                            publish_model_families_snapshot(
-                                &model_families,
-                                &model_catalog,
-                                &bots,
-                                &trust,
-                                &snapshots,
-                            );
-                            changed = true;
-                        }
-                        if changed {
-                            let _ = state_tx.send(());
-                        }
-                    }
-                })
-                .ok();
+                    })
+                {
+                    *watcher_slot = Some(ConfigWatcherHandle {
+                        stop_tx,
+                        join: Some(join),
+                    });
+                }
+            }
         }
 
         let reconciling = Arc::new(AtomicBool::new(false));
@@ -1564,4 +1638,41 @@ fn ensure_outside_defaults_root(root: &Path, path: &Path, label: &str) -> Result
         "{label} 不能位于 defaults 源码树中"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn config_watcher_stops_on_shutdown_and_releases_shared_state() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let paths = EwePaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+            state_dir: root.join("state"),
+            cache_dir: root.join("cache"),
+        };
+        let defaults_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("defaults");
+
+        let ctx = AppContext::init_with_options(&defaults_dir, paths, None, None, true).unwrap();
+        let shell_before = Arc::strong_count(&ctx.shell);
+        let agents_before = Arc::strong_count(&ctx.agents);
+
+        ctx.spawn_bridge_projector();
+        assert!(ctx.config_watcher.lock().unwrap().is_some());
+        // config-watcher 持有 shell，但不再持有未使用的 agents 引用
+        assert_eq!(Arc::strong_count(&ctx.shell), shell_before + 1);
+        assert_eq!(Arc::strong_count(&ctx.agents), agents_before);
+
+        // 重复调用 spawn_bridge_projector 不会泄漏第二个 watcher 线程
+        ctx.spawn_bridge_projector();
+        assert_eq!(Arc::strong_count(&ctx.shell), shell_before + 1);
+
+        // shutdown 必须同步停掉 ewe-config-watcher 并释放其持有的所有 Arc
+        ctx.shutdown();
+        assert!(ctx.config_watcher.lock().unwrap().is_none());
+        assert_eq!(Arc::strong_count(&ctx.shell), shell_before);
+    }
 }

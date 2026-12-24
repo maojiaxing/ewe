@@ -304,10 +304,6 @@ impl OrchestratorEndpoint {
         format!("http://{}/rpc", self.addr)
     }
 
-    pub fn set_bridge(&self, bridge: Option<Arc<dyn Bridge>>) {
-        *self.bridge.lock().unwrap() = bridge;
-    }
-
     fn current_bridge(&self) -> Option<Arc<dyn Bridge>> {
         self.bridge.lock().unwrap().clone()
     }
@@ -373,6 +369,25 @@ impl OrchestratorEndpoint {
         };
         spec.turn_id = turn_id.to_string();
         self.issue_turn_token(spec).map(Some)
+    }
+
+    /// 检查指定会话当前是否存在活跃（未吊销）的一次性编排令牌。
+    pub fn has_active_token(&self, conversation_id: &str) -> bool {
+        self.token_registry
+            .lock()
+            .unwrap()
+            .tokens_by_conv
+            .contains_key(conversation_id)
+    }
+
+    /// 检查指定会话当前活跃编排令牌是否正好对应给定 `turn_id`。
+    pub fn has_active_token_for_turn(&self, conversation_id: &str, turn_id: &str) -> bool {
+        self.token_registry
+            .lock()
+            .unwrap()
+            .tokens_by_conv
+            .get(conversation_id)
+            .is_some_and(|entry| entry.spec.turn_id == turn_id)
     }
 
     /// 回合结束或取消时立即吊销当前一次性 Token 并删除句柄文件，保留长期策略供后续自动唤醒重签发。
@@ -791,9 +806,8 @@ impl OrchestratorEndpoint {
             if let Some(dctx) = parent_dev_ctx {
                 guard.set_dev_session_context(&new_thread_id, dctx);
             }
-            let _ = guard.record_user_turn(
+            let _ = guard.record_spawned_initial_turn(
                 &new_thread_id,
-                None,
                 resolved_bot.as_ref().map(|b| b.tag.clone()),
                 prompt.clone(),
             );
@@ -932,11 +946,44 @@ impl OrchestratorEndpoint {
         } else {
             "agent.turn_start"
         };
-        let res = br
-            .rpc(method, rpc_params)
-            .await
-            .map_err(|e| ("rpc_failed", e.to_string()))?;
+        let mut issued_resume_token = false;
+        if !steer {
+            match self.refresh_turn_token_for_resume(thread_id, "thread-message") {
+                Ok(Some(_)) => {
+                    issued_resume_token = true;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    log::warn!(
+                        "[orchestrator] thread_message conv={thread_id} 重签发编排令牌失败: {err}"
+                    );
+                }
+            }
+        }
+        let res = match br.rpc(method, rpc_params).await {
+            Ok(v) => v,
+            Err(e) => {
+                if issued_resume_token {
+                    self.revoke_turn_token(thread_id, Some("thread-message"));
+                }
+                return Err(("rpc_failed", e.to_string()));
+            }
+        };
+        let steer_mode = res.get("mode").and_then(Value::as_str);
         let turn_id = res["turn_id"].as_str().unwrap_or("").to_string();
+        if issued_resume_token {
+            if !turn_id.is_empty() {
+                let _ = self.update_token_turn_id(thread_id, &turn_id);
+            } else {
+                self.revoke_turn_token(thread_id, Some("thread-message"));
+            }
+        } else if steer
+            && steer_mode != Some("queued")
+            && !turn_id.is_empty()
+            && !self.has_active_token(thread_id)
+        {
+            let _ = self.refresh_turn_token_for_resume(thread_id, &turn_id);
+        }
         if !turn_id.is_empty()
             && !steer
             && let Ok(stream) = br
@@ -1161,7 +1208,7 @@ impl OrchestratorEndpoint {
             .to_string();
 
         // 4. 先在 ewe 本地登记 SubagentRun 并建立 BackendSessionRoute
-        let run = {
+        let (run_id, mut wait_rx) = {
             let mut guard = self.manager.lock().unwrap();
             let r = guard.register_hosted_subagent_run(
                 &spec.parent_conversation_id,
@@ -1180,10 +1227,9 @@ impl OrchestratorEndpoint {
                 Some(prompt.clone()),
             );
             guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
-            r
+            let rx = (!background).then(|| self.subscribe_waiter(&r.id));
+            (r.id, rx)
         };
-        let run_id = run.id.clone();
-        let mut wait_rx = (!background).then(|| self.subscribe_waiter(&run_id));
         (self.on_changed)();
 
         // 5. 发起 turn_start（显式传 permission_timeout_ms = 600_000）并挂载子流
@@ -1279,8 +1325,8 @@ impl OrchestratorEndpoint {
             .unwrap_or(DEFAULT_SUBAGENT_WAIT_TIMEOUT_MS)
             .clamp(100, MAX_SUBAGENT_WAIT_TIMEOUT_MS);
 
-        // 先检查是否已终态或已 Promote
-        {
+        // 持 manager 锁检查终态/Promote，并在释放锁前注册 waiter，消除检查与订阅之间的丢失唤醒竞态
+        let mut wait_rx = {
             let guard = self.manager.lock().unwrap();
             let run = guard
                 .get_subagent_run(&spec.parent_conversation_id, &run_id)
@@ -1300,9 +1346,9 @@ impl OrchestratorEndpoint {
                     "error_message": run.error_message,
                 }));
             }
-        }
+            self.subscribe_waiter(&run_id)
+        };
 
-        let mut wait_rx = self.subscribe_waiter(&run_id);
         let res = self
             .wait_for_subagent(
                 &spec.parent_conversation_id,
@@ -2386,6 +2432,1455 @@ mod tests {
         drop(rx_idle);
         ep.cleanup_waiter_if_unused("run-idle");
         assert!(ep.waiters.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn thread_spawn_preserves_active_conversation_and_child_depth() {
+        use tokio::sync::{broadcast, mpsc};
+
+        struct SpawnMockBridge {
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+            stream_hold: Arc<Mutex<Vec<mpsc::Sender<crate::bridge::BridgeStreamFrame>>>>,
+        }
+
+        impl Bridge for SpawnMockBridge {
+            fn name(&self) -> &'static str {
+                "spawn-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://spawn".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": "backend-child-1" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "turn-child-1" })),
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                let hold = Arc::clone(&self.stream_hold);
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::channel(64);
+                    hold.lock().unwrap().push(in_tx);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-spawn-focus-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        {
+            let mut g = manager.lock().unwrap();
+            let _ = g.record_user_turn("conv-user-viewing", None, None, "user active chat".into());
+            g.get_or_create("conv-parent");
+        }
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (events_tx, _) = broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(SpawnMockBridge {
+            events_tx,
+            stream_hold: Arc::new(Mutex::new(Vec::new())),
+        });
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            bots,
+            Arc::clone(&snapshots),
+            streams,
+            Some(bridge),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let handle_path = ep
+            .issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: "conv-parent".into(),
+                turn_id: "turn-parent-1".into(),
+                caller_depth: 0,
+                caller_bot_tag: Some("ewe".into()),
+                caller_read_only: true,
+                allow_thread_tools: true,
+                allow_subagent_tools: false,
+                require_allowlisted_bot_tag_for_thread_spawn: true,
+                child_max_access: "workspace".into(),
+                allowed_bots: vec!["coordinator".into()],
+                default_profile_id: Some("claude".into()),
+                default_cwd: None,
+                default_machine_id: None,
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            })
+            .unwrap();
+        let handle: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&handle_path).unwrap()).unwrap();
+
+        let mut conn = TcpStream::connect(ep.addr()).await.unwrap();
+        let body = serde_json::to_vec(&json!({
+            "method": "thread_spawn",
+            "params": {
+                "title": "Background worker",
+                "prompt": "implement feature in background",
+                "bot_tag": "coordinator"
+            }
+        }))
+        .unwrap();
+        let req = format!(
+            "POST /rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\n\r\n",
+            ep.addr(),
+            handle.token,
+            body.len()
+        );
+        conn.write_all(req.as_bytes()).await.unwrap();
+        conn.write_all(&body).await.unwrap();
+        let mut resp = String::new();
+        conn.read_to_string(&mut resp).await.unwrap();
+        assert!(resp.starts_with("HTTP/1.1 200"), "resp={resp}");
+
+        let body_str = resp.split("\r\n\r\n").nth(1).unwrap_or("");
+        let parsed: Value = body_str
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+            .unwrap_or_else(|| panic!("missing result frame in chunked body: {body_str}"));
+        assert_eq!(parsed["ok"], true, "rpc result={parsed}");
+        let child_id = parsed["data"]["thread_id"]
+            .as_str()
+            .expect("thread_id in result data")
+            .to_string();
+
+        // 1. 当前聊天焦点不得被后台派发抢走（Manager 与已广播快照一致）
+        {
+            let g = manager.lock().unwrap();
+            assert_eq!(g.active_conversation_id(), "conv-user-viewing");
+            let child = g.get(&child_id).expect("spawned child thread must exist");
+            assert_eq!(child.orchestration_depth, 1);
+            assert_eq!(child.messages.len(), 1);
+            assert_eq!(child.messages[0].content, "implement feature in background");
+            assert_eq!(child.active_bot_tag.as_deref(), Some("coordinator"));
+        }
+        let snap = snapshots
+            .lock()
+            .unwrap()
+            .get(crate::snapshot::topics::AGENTS)
+            .expect("AGENTS snapshot published");
+        assert_eq!(snap["activeConversationId"], "conv-user-viewing");
+
+        // 2. 用户后续主动回复该子线程时，正常切换焦点并重置 orchestration_depth 为 0
+        {
+            let mut g = manager.lock().unwrap();
+            let _ = g.record_user_turn(&child_id, None, None, "user takeover".into());
+            assert_eq!(g.active_conversation_id(), child_id);
+            let child = g.get(&child_id).unwrap();
+            assert_eq!(child.orchestration_depth, 0);
+            assert_eq!(child.messages.len(), 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn subagent_wait_never_loses_wakeup_across_concurrent_completion() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-wait-race-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            bots,
+            snapshots,
+            streams,
+            None,
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let spec = TurnTokenSpec {
+            parent_conversation_id: "conv-parent".into(),
+            turn_id: "turn-1".into(),
+            caller_depth: 0,
+            caller_bot_tag: None,
+            caller_read_only: false,
+            allow_thread_tools: true,
+            allow_subagent_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec![],
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: None,
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+
+        // 连续并发压力验证：一侧立即完成子代理（先改 manager 状态再 notify），另一侧并发调用 handle_subagent_wait；
+        // 若存在检查与注册之间的丢失唤醒窗口，wait 会卡到 5s 超时失败。
+        for i in 0..40usize {
+            let run_id = {
+                let mut g = manager.lock().unwrap();
+                let (tid, _) = g.record_user_turn("conv-parent", None, None, format!("run {i}"));
+                let run = g.register_hosted_subagent_run(
+                    "conv-parent",
+                    &tid,
+                    None,
+                    format!("sub-{i}"),
+                    None,
+                    None,
+                    format!("backend-sub-{i}"),
+                    None,
+                    Some("claude".into()),
+                    None,
+                    Some("read_only".into()),
+                    true,
+                    None,
+                    None,
+                );
+                run.id
+            };
+
+            let ep_wait = Arc::clone(&ep);
+            let spec_wait = spec.clone();
+            let rid_wait = run_id.clone();
+            let (hb_tx, _hb_rx) = tokio::sync::mpsc::unbounded_channel();
+            let wait_task = tokio::spawn(async move {
+                ep_wait
+                    .handle_subagent_wait(
+                        &spec_wait,
+                        json!({ "run_id": rid_wait, "timeout_ms": 5000 }),
+                        hb_tx,
+                    )
+                    .await
+            });
+
+            let ep_done = Arc::clone(&ep);
+            let mgr_done = Arc::clone(&manager);
+            let rid_done = run_id.clone();
+            let complete_task = tokio::spawn(async move {
+                {
+                    let mut g = mgr_done.lock().unwrap();
+                    g.set_subagent_state(
+                        "conv-parent",
+                        &rid_done,
+                        AgentTurnState::Completed,
+                        None,
+                    );
+                }
+                ep_done.notify_subagent_waiter(
+                    &rid_done,
+                    SubagentWaitEvent::Terminal {
+                        state: AgentTurnState::Completed,
+                        summary: Some(format!("ok-{i}")),
+                        error: None,
+                    },
+                );
+            });
+
+            complete_task.await.unwrap();
+            let res = tokio::time::timeout(Duration::from_secs(1), wait_task)
+                .await
+                .unwrap_or_else(|_| panic!("iteration {i}: subagent_wait lost wakeup and hung"))
+                .unwrap()
+                .expect("subagent_wait should succeed");
+            assert_eq!(res["state"], "completed", "iteration {i}: res={res}");
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn thread_message_refreshes_revoked_orchestrator_token_and_steer_preserves_active_token()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{broadcast, mpsc};
+
+        struct MultiTurnBridge {
+            state_dir: PathBuf,
+            child_id_slot: Arc<Mutex<Option<String>>>,
+            turn_seq: AtomicUsize,
+            saw_handle_before_turn2: Arc<Mutex<bool>>,
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+            stream_hold: Arc<Mutex<Vec<mpsc::Sender<crate::bridge::BridgeStreamFrame>>>>,
+        }
+
+        impl Bridge for MultiTurnBridge {
+            fn name(&self) -> &'static str {
+                "multi-turn-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://multi-turn".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                let state_dir = self.state_dir.clone();
+                let child_id = self.child_id_slot.lock().unwrap().clone();
+                let saw = Arc::clone(&self.saw_handle_before_turn2);
+                let next_turn = self.turn_seq.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": "backend-child-mt" })),
+                        "agent.turn_start" => {
+                            if let Some(cid) = child_id {
+                                let p = orchestrator_handle_path(&state_dir, &cid);
+                                if p.exists() {
+                                    *saw.lock().unwrap() = true;
+                                }
+                            }
+                            Ok(json!({ "turn_id": format!("turn-child-{next_turn}") }))
+                        }
+                        "agent.turn_steer" => Ok(json!({ "mode": "queued" })),
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                let hold = Arc::clone(&self.stream_hold);
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::channel(64);
+                    hold.lock().unwrap().push(in_tx);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-thread-msg-token-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        manager.lock().unwrap().get_or_create("conv-parent");
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let child_id_slot = Arc::new(Mutex::new(None));
+        let saw_handle_before_turn2 = Arc::new(Mutex::new(false));
+        let (events_tx, _) = broadcast::channel(8);
+        let bridge: Arc<dyn Bridge> = Arc::new(MultiTurnBridge {
+            state_dir: base.clone(),
+            child_id_slot: Arc::clone(&child_id_slot),
+            turn_seq: AtomicUsize::new(0),
+            saw_handle_before_turn2: Arc::clone(&saw_handle_before_turn2),
+            events_tx,
+            stream_hold: Arc::new(Mutex::new(Vec::new())),
+        });
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            bots,
+            snapshots,
+            streams,
+            Some(bridge),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let post_rpc = |addr: SocketAddr, token: String, payload: Value| async move {
+            let mut conn = TcpStream::connect(addr).await.unwrap();
+            let body = serde_json::to_vec(&payload).unwrap();
+            let req = format!(
+                "POST /rpc HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            conn.write_all(req.as_bytes()).await.unwrap();
+            conn.write_all(&body).await.unwrap();
+            let mut resp = String::new();
+            conn.read_to_string(&mut resp).await.unwrap();
+            resp
+        };
+
+        let parent_handle_path = ep
+            .issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: "conv-parent".into(),
+                turn_id: "turn-parent-1".into(),
+                caller_depth: 0,
+                caller_bot_tag: Some("ewe".into()),
+                caller_read_only: true,
+                allow_thread_tools: true,
+                allow_subagent_tools: false,
+                require_allowlisted_bot_tag_for_thread_spawn: true,
+                child_max_access: "workspace".into(),
+                allowed_bots: vec!["coordinator".into()],
+                default_profile_id: Some("claude".into()),
+                default_cwd: None,
+                default_machine_id: None,
+                dev_mcp_spec: None,
+                dev_prompt_section: None,
+            })
+            .unwrap();
+        let parent_handle: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&parent_handle_path).unwrap()).unwrap();
+
+        // 1. 派发第 1 轮子线程
+        let spawn_resp = post_rpc(
+            ep.addr(),
+            parent_handle.token.clone(),
+            json!({
+                "method": "thread_spawn",
+                "params": {
+                    "title": "Coordinator child",
+                    "prompt": "round 1",
+                    "bot_tag": "coordinator"
+                }
+            }),
+        )
+        .await;
+        assert!(spawn_resp.starts_with("HTTP/1.1 200"), "spawn={spawn_resp}");
+        let spawn_frame: Value = spawn_resp
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+            .unwrap();
+        let child_id = spawn_frame["data"]["thread_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let turn1_id = spawn_frame["data"]["turn_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        *child_id_slot.lock().unwrap() = Some(child_id.clone());
+
+        let child_handle_path = orchestrator_handle_path(&base, &child_id);
+        let h1: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&child_handle_path).unwrap()).unwrap();
+        assert_eq!(h1.turn_id, turn1_id);
+
+        // 2. 模拟第 1 轮结束吊销子线程令牌
+        ep.revoke_turn_token(&child_id, Some(&turn1_id));
+        assert!(!child_handle_path.exists());
+        let revoked_resp = post_rpc(
+            ep.addr(),
+            h1.token.clone(),
+            json!({ "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(
+            revoked_resp.starts_with("HTTP/1.1 401"),
+            "revoked_resp={revoked_resp}"
+        );
+
+        // 3. 通过 thread_message 开启第 2 轮，必须先重签发令牌再同步 turn_id，第 2 轮可正常调用编排工具
+        let msg_resp = post_rpc(
+            ep.addr(),
+            parent_handle.token.clone(),
+            json!({
+                "method": "thread_message",
+                "params": {
+                    "thread_id": child_id,
+                    "prompt": "round 2"
+                }
+            }),
+        )
+        .await;
+        assert!(msg_resp.starts_with("HTTP/1.1 200"), "msg_resp={msg_resp}");
+        assert!(
+            *saw_handle_before_turn2.lock().unwrap(),
+            "child orchestrator handle must be reissued before turn_start for turn 2"
+        );
+        let msg_frame: Value = msg_resp
+            .split("\r\n\r\n")
+            .nth(1)
+            .unwrap_or("")
+            .lines()
+            .filter_map(|l| serde_json::from_str::<Value>(l.trim()).ok())
+            .find(|v| v.get("type").and_then(Value::as_str) == Some("result"))
+            .unwrap();
+        let turn2_id = msg_frame["data"]["turn_id"].as_str().unwrap().to_string();
+        assert!(child_handle_path.exists());
+        let h2: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&child_handle_path).unwrap()).unwrap();
+        assert_eq!(h2.turn_id, turn2_id);
+        assert_ne!(h2.token, h1.token);
+
+        let turn2_tools = post_rpc(
+            ep.addr(),
+            h2.token.clone(),
+            json!({ "method": "tools/list", "params": {} }),
+        )
+        .await;
+        assert!(
+            turn2_tools.starts_with("HTTP/1.1 200"),
+            "turn2_tools={turn2_tools}"
+        );
+
+        // 4. 第 2 轮运行期间发送 steer（queued）不得覆盖第 2 轮活跃令牌
+        let steer_resp = post_rpc(
+            ep.addr(),
+            parent_handle.token.clone(),
+            json!({
+                "method": "thread_message",
+                "params": {
+                    "thread_id": child_id,
+                    "prompt": "steer mid-turn",
+                    "steer": true
+                }
+            }),
+        )
+        .await;
+        assert!(
+            steer_resp.starts_with("HTTP/1.1 200"),
+            "steer_resp={steer_resp}"
+        );
+        let h2_after_steer: OrchestratorHandleFile =
+            serde_json::from_str(&std::fs::read_to_string(&child_handle_path).unwrap()).unwrap();
+        assert_eq!(h2_after_steer.token, h2.token);
+        assert_eq!(h2_after_steer.turn_id, h2.turn_id);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn subagent_run_enforces_depth_access_clamp_concurrency_cap_and_cleans_up_on_turn_start_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::sync::{broadcast, mpsc};
+
+        struct FailStartBridge {
+            fail_turn_start: AtomicBool,
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+
+        impl Bridge for FailStartBridge {
+            fn name(&self) -> &'static str {
+                "fail-start-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://fail-start".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                let fail = self.fail_turn_start.load(Ordering::Acquire);
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": "bs-sub-fail" })),
+                        "agent.turn_start" => {
+                            if fail {
+                                anyhow::bail!("simulated turn_start error");
+                            }
+                            Ok(json!({ "turn_id": "bt-sub-ok" }))
+                        }
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (_in_tx, in_rx) = mpsc::channel(16);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-subrun-guard-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let bridge = Arc::new(FailStartBridge {
+            fail_turn_start: AtomicBool::new(true),
+            events_tx,
+        });
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let (parent_tid, _) = manager.lock().unwrap().record_user_turn(
+            "conv-parent",
+            None,
+            Some(repo.to_string_lossy().into_owned()),
+            "root".into(),
+        );
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        let streams = Arc::new(Mutex::new(HashMap::new()));
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            bots,
+            snapshots,
+            streams,
+            Some(bridge as Arc<dyn Bridge>),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let (hb_tx, _hb_rx) = mpsc::unbounded_channel();
+
+        // 1. 深度达到上限时拒绝派发
+        let deep_spec = TurnTokenSpec {
+            parent_conversation_id: "conv-parent".into(),
+            turn_id: parent_tid.clone(),
+            caller_bot_tag: None,
+            caller_depth: MAX_ORCHESTRATION_DEPTH,
+            caller_read_only: false,
+            allow_thread_tools: false,
+            allow_subagent_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec![],
+            default_profile_id: Some("claude".into()),
+            default_cwd: Some(repo.to_string_lossy().into_owned()),
+            default_machine_id: Some("local".into()),
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+        let err_depth = ep
+            .clone()
+            .handle_subagent_run(
+                &deep_spec,
+                json!({ "prompt": "hi", "role_label": "Worker" }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_depth.0, "access_denied");
+
+        // 2. 权限越级（read_only 上限下申请 workspace）必须 fail-closed
+        let ro_spec = TurnTokenSpec {
+            caller_depth: 0,
+            child_max_access: "read_only".into(),
+            ..deep_spec.clone()
+        };
+        let err_access = ep
+            .clone()
+            .handle_subagent_run(
+                &ro_spec,
+                json!({ "prompt": "edit", "role_label": "Worker", "access": "workspace" }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_access.0, "access_denied");
+
+        // 3. cwd 越界到父工作区外必须拒绝
+        let err_cwd = ep
+            .clone()
+            .handle_subagent_run(
+                &ro_spec,
+                json!({
+                    "prompt": "peek",
+                    "role_label": "Worker",
+                    "cwd": outside.to_string_lossy()
+                }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_cwd.0, "invalid_cwd");
+
+        // 4. turn_start 失败必须返回 turn_start_failed 且清理未使用的 waiter 槽位
+        let err_start = ep
+            .clone()
+            .handle_subagent_run(
+                &ro_spec,
+                json!({ "prompt": "inspect", "role_label": "Worker" }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_start.0, "turn_start_failed");
+        assert!(
+            ep.waiters.lock().unwrap().is_empty(),
+            "turn_start failure must clean up unused waiter"
+        );
+
+        // 5. 并发活跃数达到 6 上限时返回 concurrency_limit
+        {
+            let mut mgr = manager.lock().unwrap();
+            while mgr.active_hosted_subagent_runs("conv-parent").len()
+                < MAX_ACTIVE_HOSTED_SUBAGENTS_PER_THREAD
+            {
+                let idx = mgr.active_hosted_subagent_runs("conv-parent").len();
+                mgr.register_hosted_subagent_run(
+                    "conv-parent",
+                    &parent_tid,
+                    None,
+                    format!("Worker-{idx}"),
+                    Some("W".into()),
+                    None,
+                    format!("bs-cap-{idx}"),
+                    Some(format!("bt-cap-{idx}")),
+                    Some("claude".into()),
+                    Some("local".into()),
+                    Some("read_only".into()),
+                    true,
+                    None,
+                    None,
+                );
+            }
+        }
+        let err_cap = ep
+            .clone()
+            .handle_subagent_run(
+                &ro_spec,
+                json!({ "prompt": "one-more", "role_label": "Worker" }),
+                hb_tx,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_cap.0, "concurrency_limit");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn subagent_run_background_and_foreground_complete_and_wake_waiters() {
+        use crate::bridge::BridgeStreamFrame;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{broadcast, mpsc};
+
+        struct StreamSubagentBridge {
+            rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+            stream_senders: Arc<Mutex<Vec<mpsc::Sender<BridgeStreamFrame>>>>,
+            seq: AtomicUsize,
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+
+        impl Bridge for StreamSubagentBridge {
+            fn name(&self) -> &'static str {
+                "subagent-stream-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://subagent-stream".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                let calls = Arc::clone(&self.rpc_calls);
+                let n = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
+                Box::pin(async move {
+                    calls.lock().unwrap().push((m.clone(), params));
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": format!("bs-run-{n}") })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": format!("bt-run-{n}") })),
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                let senders = Arc::clone(&self.stream_senders);
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (in_tx, in_rx) = mpsc::channel(32);
+                    senders.lock().unwrap().push(in_tx);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-subrun-ok-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let bridge = Arc::new(StreamSubagentBridge {
+            rpc_calls: Arc::new(Mutex::new(Vec::new())),
+            stream_senders: Arc::new(Mutex::new(Vec::new())),
+            seq: AtomicUsize::new(0),
+            events_tx,
+        });
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let (parent_tid, _) = manager
+            .lock()
+            .unwrap()
+            .record_user_turn("conv-root", None, None, "go".into());
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::new(Mutex::new(LiveSnapshotStore::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Some(bridge.clone() as Arc<dyn Bridge>),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let spec = TurnTokenSpec {
+            parent_conversation_id: "conv-root".into(),
+            turn_id: parent_tid,
+            caller_bot_tag: None,
+            caller_depth: 0,
+            caller_read_only: false,
+            allow_thread_tools: false,
+            allow_subagent_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec![],
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: Some("local".into()),
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+        let (hb_tx, _hb_rx) = mpsc::unbounded_channel();
+
+        // 1. 后台模式立即返回 running，且向后端传递 cascade_cancel=false
+        let bg_res = ep
+            .clone()
+            .handle_subagent_run(
+                &spec,
+                json!({ "prompt": "bg task", "role_label": "BG", "background": true }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bg_res["state"], "running");
+        assert_eq!(bg_res["background"], true);
+        assert!(bridge.rpc_calls.lock().unwrap().iter().any(|(m, p)| {
+            m == "agent.session_open" && p["cascade_cancel"] == json!(false)
+        }));
+
+        // 2. 前景同步模式等待子流完成后自动唤醒并返回摘要，结束后清理 waiter
+        let ep_fg = Arc::clone(&ep);
+        let spec_fg = spec.clone();
+        let fg_task = tokio::spawn(async move {
+            ep_fg
+                .handle_subagent_run(
+                    &spec_fg,
+                    json!({ "prompt": "fg task", "role_label": "FG", "timeout_ms": 5000 }),
+                    hb_tx,
+                )
+                .await
+        });
+
+        let fg_sender = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(tx) = bridge.stream_senders.lock().unwrap().get(1).cloned() {
+                    return tx;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("foreground subagent stream should attach");
+
+        fg_sender
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&json!({
+                    "seq": 1,
+                    "event": { "type": "text_delta", "text": "all checks passed" }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+        fg_sender
+            .send(BridgeStreamFrame::Data(
+                serde_json::to_vec(&json!({
+                    "seq": 2,
+                    "event": { "type": "turn_completed" }
+                }))
+                .unwrap(),
+            ))
+            .await
+            .unwrap();
+
+        let fg_res = tokio::time::timeout(Duration::from_secs(3), fg_task)
+            .await
+            .expect("foreground subagent_run should complete")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fg_res["state"], "completed");
+        assert!(
+            fg_res["summary"]
+                .as_str()
+                .is_some_and(|s| s.contains("all checks passed"))
+        );
+        assert!(ep.waiters.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn subagent_message_preserves_access_and_rejects_promoted_and_embedded() {
+        use tokio::sync::{broadcast, mpsc};
+
+        struct MsgBridge {
+            rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+
+        impl Bridge for MsgBridge {
+            fn name(&self) -> &'static str {
+                "msg-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://msg".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                let calls = Arc::clone(&self.rpc_calls);
+                Box::pin(async move {
+                    calls.lock().unwrap().push((m, params));
+                    Ok(json!({ "turn_id": "bt-msg-2" }))
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (_in_tx, in_rx) = mpsc::channel(16);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-submsg-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let bridge = Arc::new(MsgBridge {
+            rpc_calls: Arc::new(Mutex::new(Vec::new())),
+            events_tx,
+        });
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let (parent_tid, hosted_id, promoted_id, embedded_id) = {
+            let mut mgr = manager.lock().unwrap();
+            let (tid, _) = mgr.record_user_turn("conv-msg", None, None, "go".into());
+            let h = mgr.register_hosted_subagent_run(
+                "conv-msg",
+                &tid,
+                None,
+                "Hosted".into(),
+                Some("H".into()),
+                None,
+                "bs-hosted".into(),
+                Some("bt-1".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("read_only".into()),
+                false,
+                None,
+                None,
+            );
+            let p = mgr.register_hosted_subagent_run(
+                "conv-msg",
+                &tid,
+                None,
+                "Promoted".into(),
+                Some("P".into()),
+                None,
+                "bs-promoted".into(),
+                Some("bt-2".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("workspace".into()),
+                false,
+                None,
+                None,
+            );
+            mgr.promote_subagent_run("conv-msg", &p.id).unwrap();
+            let e = mgr.upsert_embedded_subagent_run(
+                "conv-msg",
+                &tid,
+                Some("ns-1"),
+                Some("tc-emb"),
+                Some("Embedded"),
+                None,
+                None,
+                Some(false),
+                Some(AgentTurnState::Running),
+                None,
+                Some(false),
+                None,
+            );
+            (tid, h.id, p.id, e)
+        };
+
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::new(Mutex::new(LiveSnapshotStore::new())),
+            Arc::new(Mutex::new(HashMap::new())),
+            Some(bridge.clone() as Arc<dyn Bridge>),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let spec = TurnTokenSpec {
+            parent_conversation_id: "conv-msg".into(),
+            turn_id: parent_tid,
+            caller_bot_tag: None,
+            caller_depth: 0,
+            caller_read_only: false,
+            allow_thread_tools: false,
+            allow_subagent_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec![],
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: Some("local".into()),
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+
+        // 1. Hosted 续跑强制沿用原 read_only access
+        let ok = ep
+            .clone()
+            .handle_subagent_message(
+                &spec,
+                json!({ "run_id": hosted_id, "prompt": "follow up" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok["state"], "running");
+        let calls = bridge.rpc_calls.lock().unwrap().clone();
+        assert!(calls.iter().any(|(m, p)| {
+            m == "agent.turn_start" && p["session_id"] == "bs-hosted" && p["access"] == "read_only"
+        }));
+
+        // 2. 已 Promote 的 Subagent 拒绝续跑
+        let err_promoted = ep
+            .clone()
+            .handle_subagent_message(
+                &spec,
+                json!({ "run_id": promoted_id, "prompt": "more" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_promoted.0, "already_promoted");
+
+        // 3. Embedded Subagent 拒绝续跑
+        let err_embedded = ep
+            .clone()
+            .handle_subagent_message(
+                &spec,
+                json!({ "run_id": embedded_id, "prompt": "more" }),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_embedded.0, "embedded_not_supported");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn subagent_cancel_wakes_waiter_for_hosted_and_handles_embedded_can_cancel() {
+        use tokio::sync::{broadcast, mpsc};
+
+        struct CancelBridge {
+            cancelled_sessions: Arc<Mutex<Vec<String>>>,
+            events_tx: broadcast::Sender<crate::bridge::DomainEvent>,
+        }
+
+        impl Bridge for CancelBridge {
+            fn name(&self) -> &'static str {
+                "cancel-mock"
+            }
+
+            fn endpoint(&self) -> String {
+                "mock://cancel".into()
+            }
+
+            fn rpc(
+                &self,
+                method: &str,
+                params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                let cancelled = Arc::clone(&self.cancelled_sessions);
+                Box::pin(async move {
+                    if m == "agent.turn_cancel"
+                        && let Some(sid) = params["session_id"].as_str()
+                    {
+                        cancelled.lock().unwrap().push(sid.to_string());
+                    }
+                    Ok(json!({ "ok": true }))
+                })
+            }
+
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                    let (_in_tx, in_rx) = mpsc::channel(16);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: crate::bridge::TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+
+            fn subscribe_events(&self) -> broadcast::Receiver<crate::bridge::DomainEvent> {
+                self.events_tx.subscribe()
+            }
+
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!([])) })
+            }
+        }
+
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-subcancel-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let (events_tx, _) = broadcast::channel(16);
+        let bridge = Arc::new(CancelBridge {
+            cancelled_sessions: Arc::new(Mutex::new(Vec::new())),
+            events_tx,
+        });
+        let manager = Arc::new(Mutex::new(AgentManager::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+        let (parent_tx, mut parent_rx) = mpsc::unbounded_channel();
+        active_streams
+            .lock()
+            .unwrap()
+            .insert("conv-can".into(), parent_tx);
+
+        let (parent_tid, hosted_id, emb_no_cancel, emb_can_cancel) = {
+            let mut mgr = manager.lock().unwrap();
+            let (tid, _) = mgr.record_user_turn("conv-can", None, None, "go".into());
+            let h = mgr.register_hosted_subagent_run(
+                "conv-can",
+                &tid,
+                None,
+                "Hosted".into(),
+                Some("H".into()),
+                None,
+                "bs-cancel-1".into(),
+                Some("bt-cancel-1".into()),
+                Some("claude".into()),
+                Some("local".into()),
+                Some("read_only".into()),
+                true,
+                None,
+                None,
+            );
+            let e1 = mgr.upsert_embedded_subagent_run(
+                "conv-can",
+                &tid,
+                Some("ns-no"),
+                Some("tc-e1"),
+                Some("NoCancel"),
+                None,
+                None,
+                Some(false),
+                Some(AgentTurnState::Running),
+                None,
+                Some(false),
+                None,
+            );
+            let e2 = mgr.upsert_embedded_subagent_run(
+                "conv-can",
+                &tid,
+                Some("ns-yes"),
+                Some("tc-e2"),
+                Some("CanCancel"),
+                None,
+                None,
+                Some(true),
+                Some(AgentTurnState::Running),
+                None,
+                Some(false),
+                None,
+            );
+            (tid, h.id, e1, e2)
+        };
+
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&manager),
+            Arc::new(Mutex::new(BotStore::new())),
+            Arc::new(Mutex::new(LiveSnapshotStore::new())),
+            Arc::clone(&active_streams),
+            Some(bridge.clone() as Arc<dyn Bridge>),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let spec = TurnTokenSpec {
+            parent_conversation_id: "conv-can".into(),
+            turn_id: parent_tid,
+            caller_bot_tag: None,
+            caller_depth: 0,
+            caller_read_only: false,
+            allow_thread_tools: false,
+            allow_subagent_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec![],
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: Some("local".into()),
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+
+        // 1. 并发 subagent_wait 必须被 subagent_cancel 立即唤醒为 cancelled
+        let (hb_tx, _hb_rx) = mpsc::unbounded_channel();
+        let ep_wait = Arc::clone(&ep);
+        let spec_wait = spec.clone();
+        let hosted_wait = hosted_id.clone();
+        let wait_task = tokio::spawn(async move {
+            ep_wait
+                .handle_subagent_wait(
+                    &spec_wait,
+                    json!({ "run_id": hosted_wait, "timeout_ms": 5000 }),
+                    hb_tx,
+                )
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
+        let cancel_res = ep
+            .clone()
+            .handle_subagent_cancel(&spec, json!({ "run_id": hosted_id, "reason": "abort" }))
+            .await
+            .unwrap();
+        assert_eq!(cancel_res["cancelled"], true);
+        assert_eq!(*bridge.cancelled_sessions.lock().unwrap(), vec!["bs-cancel-1"]);
+
+        let wait_res = tokio::time::timeout(Duration::from_secs(2), wait_task)
+            .await
+            .expect("subagent_wait must wake immediately on cancel")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wait_res["state"], "cancelled");
+
+        // 2. Embedded can_cancel=false 返回 unsupported
+        let err_no = ep
+            .clone()
+            .handle_subagent_cancel(&spec, json!({ "run_id": emb_no_cancel }))
+            .await
+            .unwrap_err();
+        assert_eq!(err_no.0, "unsupported");
+
+        // 3. Embedded can_cancel=true 通过父流发送 CancelSubagent 控制帧
+        let ok_emb = ep
+            .clone()
+            .handle_subagent_cancel(&spec, json!({ "run_id": emb_can_cancel, "reason": "stop" }))
+            .await
+            .unwrap();
+        assert_eq!(ok_emb["cancelled"], true);
+        assert!(matches!(
+            parent_rx.try_recv(),
+            Ok(BridgeStreamOutgoing::TurnDecision(
+                TurnControlDecision::CancelSubagent {
+                    ref session_id,
+                    ..
+                }
+            )) if session_id == "ns-yes"
+        ));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -253,10 +253,6 @@ impl ProjectTrustStore {
         self.pending_untrusted.values().cloned().collect()
     }
 
-    pub fn trusted_records(&self) -> Vec<TrustedProjectRecord> {
-        self.trusted.values().cloned().collect()
-    }
-
     /// 仅由宿主可信确认入口调用：批准指定工作区与摘要的能力。
     pub fn approve(
         &mut self,

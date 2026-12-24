@@ -8,6 +8,7 @@
 use crate::{
     drafts,
     headless::{artifacts, cdp},
+    preview_http::{StandaloneTicketStore, truncate_sanitized},
     preview_worker::PreviewWorkerManager,
     service::{RpcResult, Service},
 };
@@ -31,9 +32,6 @@ const MAX_PREVIEWS_PER_GRANT: usize = 8;
 const MAX_CLOSED_PREVIEW_HISTORY: usize = 64;
 const MAX_PENDING_UI: usize = 64;
 const VIEW_CHANNEL_CAP: usize = 32;
-const MAX_STANDALONE_TICKETS: usize = 32;
-const STANDALONE_TICKET_TTL: Duration = Duration::from_secs(60);
-const INTERACTIVE_TICKET_TTL: Duration = Duration::from_secs(600);
 
 struct PendingUiRequest {
     view_id: String,
@@ -69,23 +67,6 @@ pub struct StandaloneTicketHandle {
     pub cmd_tx: mpsc::Sender<Value>,
 }
 
-struct StandaloneTicket {
-    payload: StandalonePreviewPayload,
-    expires: Instant,
-    reusable: bool,
-    html_consumed: bool,
-    bundle_consumed: bool,
-    state_consumed: bool,
-    state_tx: Option<oneshot::Sender<StandaloneMountReceipt>>,
-    cmd_rx: Arc<tokio::sync::Mutex<mpsc::Receiver<Value>>>,
-}
-
-impl StandaloneTicket {
-    fn is_expired(&self, now: Instant) -> bool {
-        self.expires <= now
-    }
-}
-
 /// D1：桌面内嵌 WebView 人工审阅弹窗状态（仅加载本机 `/__dev/preview.html?ticket=...`，不承载自动化与截图）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DesktopReviewWindow {
@@ -104,7 +85,7 @@ pub struct PreviewHub {
     views: Mutex<HashMap<String, mpsc::Sender<String>>>,
     previews: Mutex<HashMap<String, PreviewState>>,
     pending_ui: Mutex<HashMap<String, PendingUiRequest>>,
-    tickets: Mutex<HashMap<String, StandaloneTicket>>,
+    tickets: StandaloneTicketStore,
     review_window: Mutex<Option<DesktopReviewWindow>>,
     next_review_seq: std::sync::atomic::AtomicU64,
     pub(crate) artifacts: artifacts::ArtifactStore,
@@ -640,9 +621,13 @@ impl PreviewHub {
             );
         }
         self.close_desktop_review_window();
-        self.tickets.lock().unwrap().clear();
+        self.tickets.clear();
         self.artifacts.clear_all();
         self.cancel_pending_ui(|_| true, "target_unavailable");
+    }
+
+    pub fn standalone_tickets(&self) -> &StandaloneTicketStore {
+        &self.tickets
     }
 
     /// 签发绑定单个 `previewId` 的一次性短效 Ticket，供 `/__dev/preview.html`、`/__dev/preview.bundle.js`、`/__dev/preview.state` 与 `/__dev/preview.cmd` 使用。
@@ -659,70 +644,17 @@ impl PreviewHub {
         payload: StandalonePreviewPayload,
         reusable: bool,
     ) -> Result<StandaloneTicketHandle, &'static str> {
-        let mut raw = [0u8; 24];
-        getrandom::fill(&mut raw).map_err(|_| "denied")?;
-        let token: String = raw.iter().map(|b| format!("{b:02x}")).collect();
-        let now = Instant::now();
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        if tickets.len() >= MAX_STANDALONE_TICKETS {
-            return Err("busy");
-        }
-        let (tx, rx) = oneshot::channel();
-        let (cmd_tx, cmd_rx) = mpsc::channel(16);
-        let ttl = if reusable {
-            INTERACTIVE_TICKET_TTL
-        } else {
-            STANDALONE_TICKET_TTL
-        };
-        tickets.insert(
-            token.clone(),
-            StandaloneTicket {
-                payload,
-                expires: now + ttl,
-                reusable,
-                html_consumed: false,
-                bundle_consumed: false,
-                state_consumed: false,
-                state_tx: Some(tx),
-                cmd_rx: Arc::new(tokio::sync::Mutex::new(cmd_rx)),
-            },
-        );
-        Ok(StandaloneTicketHandle {
-            ticket: token,
-            receipt_rx: rx,
-            cmd_tx,
-        })
+        self.tickets.issue(payload, reusable)
     }
 
     /// 消费 HTML 票据（一次性票据仅可读一次；`reusable` 审阅票据可在 TTL 内刷新复用）。
     pub fn take_standalone_html(&self, token: &str) -> Option<StandalonePreviewPayload> {
-        let now = Instant::now();
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        let entry = tickets.get_mut(token)?;
-        if (!entry.reusable && entry.html_consumed) || entry.is_expired(now) {
-            return None;
-        }
-        if !entry.reusable {
-            entry.html_consumed = true;
-        }
-        Some(entry.payload.clone())
+        self.tickets.take_html(token)
     }
 
     /// 消费候选 bundle 票据（一次性票据仅可读一次；`reusable` 审阅票据可在 TTL 内刷新复用）。
     pub fn take_standalone_bundle(&self, token: &str) -> Option<String> {
-        let now = Instant::now();
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        let entry = tickets.get_mut(token)?;
-        if (!entry.reusable && entry.bundle_consumed) || entry.is_expired(now) {
-            return None;
-        }
-        if !entry.reusable {
-            entry.bundle_consumed = true;
-        }
-        Some(entry.payload.js_code.clone())
+        self.tickets.take_bundle(token)
     }
 
     /// 一次性接收独立预览页的挂载终态回执（`/__dev/preview.state`）。
@@ -732,31 +664,7 @@ impl PreviewHub {
         state: String,
         error: Option<String>,
     ) -> bool {
-        if !matches!(
-            state.as_str(),
-            "mounted" | "error" | "runtime_error" | "runtime_not_ready"
-        ) {
-            return false;
-        }
-        let now = Instant::now();
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        let Some(entry) = tickets.get_mut(token) else {
-            return false;
-        };
-        if entry.state_consumed || entry.is_expired(now) {
-            return false;
-        }
-        entry.state_consumed = true;
-        let tx = entry.state_tx.take();
-        drop(tickets);
-        if let Some(tx) = tx {
-            let _ = tx.send(StandaloneMountReceipt {
-                state,
-                error: error.map(|e| truncate_sanitized(&e, 240)),
-            });
-        }
-        true
+        self.tickets.receive_state(token, state, error).is_some()
     }
 
     /// 获取绑定到有效 ticket 的宿主下发固定夹具命令接收端（供 `/__dev/preview.cmd` 长轮询使用）。
@@ -764,24 +672,15 @@ impl PreviewHub {
         &self,
         token: &str,
     ) -> Option<Arc<tokio::sync::Mutex<mpsc::Receiver<Value>>>> {
-        let now = Instant::now();
-        let mut tickets = self.tickets.lock().unwrap();
-        tickets.retain(|_, t| !t.is_expired(now));
-        tickets.get(token).map(|e| e.cmd_rx.clone())
+        self.tickets.cmd_rx(token)
     }
 
     pub fn revoke_standalone_ticket(&self, token: &str) {
-        self.tickets.lock().unwrap().remove(token);
+        self.tickets.revoke(token);
     }
 
     fn revoke_tickets_for_previews(&self, preview_ids: &[String]) {
-        if preview_ids.is_empty() {
-            return;
-        }
-        self.tickets
-            .lock()
-            .unwrap()
-            .retain(|_, t| !preview_ids.iter().any(|id| id == &t.payload.preview_id));
+        self.tickets.revoke_for_previews(preview_ids);
     }
 
     /// 构造供独立无头预览使用的载荷（使用指定夹具与主题覆盖，不依赖生产页面状态）。
@@ -828,15 +727,6 @@ impl PreviewHub {
             ],
         )
     }
-}
-
-fn truncate_sanitized(raw: &str, max: usize) -> String {
-    raw.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max)
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
 
 /// 生成固定的虚构会话夹具（绝不引用生产会话、路径或凭据）。
@@ -1003,7 +893,7 @@ impl Service {
             }
         }
 
-        let op_id = if method == "dev.preview.status" {
+        let op_guard = if method == "dev.preview.status" {
             None
         } else {
             let id = p["operationId"]
@@ -1012,11 +902,13 @@ impl Service {
                 .ok_or("invalid_params")?;
             if let Some(ref ws) = workspace {
                 let sig = drafts::operation_signature(method, p)?;
-                if let Some(prior) = drafts::begin_operation(ws, id, sig)? {
-                    return prior;
+                match drafts::begin_operation_guard(ws, id, sig)? {
+                    drafts::OperationStart::Replay(prior) => return prior,
+                    drafts::OperationStart::Started(guard) => Some(guard),
                 }
+            } else {
+                None
             }
-            Some(id)
         };
 
         let result = match method {
@@ -1030,8 +922,8 @@ impl Service {
             _ => Err("unsupported"),
         };
 
-        if let (Some(ws), Some(id)) = (workspace.as_ref(), op_id) {
-            drafts::finish_operation(ws, id, &result);
+        if let Some(guard) = op_guard {
+            guard.finish(&result);
         }
         result
     }

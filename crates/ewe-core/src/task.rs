@@ -10,7 +10,7 @@ use crate::{
     host::{HostModule, HostRegistry, host_methods},
     snapshot::{LiveSnapshotStore, topics},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
@@ -132,14 +132,7 @@ impl TaskCheckpointStore {
     }
 
     fn path_for(&self, task_id: &str) -> Result<PathBuf> {
-        ensure!(
-            !task_id.is_empty()
-                && task_id.len() <= 96
-                && task_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-            "非法的 task_id: {task_id}"
-        );
+        crate::validate_safe_id("task_id", task_id)?;
         Ok(self.dir.join(format!("{task_id}.json")))
     }
 
@@ -375,18 +368,6 @@ pub fn build_tasks_snapshot(
         })
         .collect();
     json!({ "items": items })
-}
-
-/// 将未完成检查点与只读审计摘要同步写入 `LiveSnapshotStore`（`topics::TASKS`）。
-/// 注意：同步调用方应优先先调用 `build_tasks_snapshot` 再锁 `snapshots` 发布，避免持锁期间执行磁盘与 git I/O。
-pub fn sync_tasks_snapshot(
-    store: &TaskCheckpointStore,
-    observed_worker_version: Option<&str>,
-    snapshots: &mut LiveSnapshotStore,
-) -> Value {
-    let val = build_tasks_snapshot(store, observed_worker_version);
-    snapshots.publish(topics::TASKS, val.clone());
-    val
 }
 
 /// 在 `spawn_blocking` 中完成磁盘遍历与 git 只读审计，再短暂获取 `snapshots` 锁发布快照。

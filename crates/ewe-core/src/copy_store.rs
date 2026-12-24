@@ -266,18 +266,6 @@ impl CopyCommandRouter {
         true
     }
 
-    /// 广播命令给所有当前可见的副本。
-    pub fn broadcast_shown(&mut self, command: Value) -> usize {
-        let targets: Vec<CopyId> = self.shown.iter().copied().collect();
-        for copy_id in &targets {
-            self.queues
-                .entry(*copy_id)
-                .or_default()
-                .push_back(command.clone());
-        }
-        targets.len()
-    }
-
     /// 拉取该副本队列中的下一条待处理命令（对应 `nextCommand()`）。
     pub fn next_command(&mut self, copy_id: CopyId) -> Option<Value> {
         self.queues.get_mut(&copy_id)?.pop_front()

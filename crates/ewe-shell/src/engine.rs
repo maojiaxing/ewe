@@ -11,8 +11,8 @@ use crate::{
     layout::{LayoutClickState, LayoutDocument},
     theme::{Appearance, ResolvedTheme, SettingsConfig, ThemeFile, ThemeSpec, builtin_themes},
     workspace::{
-        DEFAULT_SIDE_SLOT_ID, HistoryEntry, PRIMARY_STACK_ID, PanelMetadata,
-        WorkspaceContextSnapshot, WorkspacePanelsSnapshot, WorkspaceState, scan_panel_catalog,
+        DEFAULT_SIDE_SLOT_ID, HistoryEntry, PRIMARY_STACK_ID, WorkspaceContextSnapshot,
+        WorkspacePanelsSnapshot, WorkspaceState, scan_panel_catalog,
     },
 };
 use anyhow::{Context, Result, bail};
@@ -73,6 +73,18 @@ pub struct ShellEngine {
     pub workspace: WorkspaceState,
     pub last_error: Option<String>,
     pub snapshots: Arc<Mutex<LiveSnapshotStore>>,
+}
+
+/// 单次派生的壳层视图快照：一次克隆布局、一次解析主题，避免 `sync_live_snapshot`、
+/// `ModSessionGateway` 与桌面渲染热路径重复克隆布局树和重算主题配色。
+#[derive(Debug, Clone)]
+pub struct ShellComputedView {
+    pub theme: ResolvedTheme,
+    pub layout_options: HashMap<String, Value>,
+    pub effective_layout: LayoutDocument,
+    pub chrome: TopChromeViewModel,
+    pub workspace_panels: WorkspacePanelsSnapshot,
+    pub state_snapshot: ShellStateSnapshot,
 }
 
 impl ShellEngine {
@@ -348,28 +360,19 @@ impl ShellEngine {
         &self.layouts[&self.active_layout_name]
     }
 
-    pub fn refresh_panel_catalog(&mut self, extra_mods_dirs: &[&Path]) {
-        let mut dirs: Vec<PathBuf> = vec![self.config_dir.join("mods")];
-        for dir in extra_mods_dirs {
-            let pb = dir.to_path_buf();
-            if !dirs.contains(&pb) {
-                dirs.push(pb);
-            }
-        }
-        let refs: Vec<&Path> = dirs.iter().map(PathBuf::as_path).collect();
-        let catalog: HashMap<String, PanelMetadata> = scan_panel_catalog(&refs);
-        self.workspace.set_panel_catalog(catalog);
+    fn pre_slot_layout(&self) -> LayoutDocument {
+        let opts = self.active_option_values();
+        self.pre_slot_layout_with_options(&opts)
     }
 
-    fn pre_slot_layout(&self) -> LayoutDocument {
+    fn pre_slot_layout_with_options(&self, opts: &HashMap<String, Value>) -> LayoutDocument {
         let doc = self.active_layout();
         let clicks = self
             .click_states
             .get(&self.active_layout_name)
             .cloned()
             .unwrap_or_default();
-        let opts = self.active_option_values();
-        doc.resolve_effective(&clicks, &opts)
+        doc.resolve_effective(&clicks, opts)
     }
 
     pub fn active_primary_surface(&self) -> String {
@@ -407,6 +410,112 @@ impl ShellEngine {
         )
     }
 
+    /// 一次性计算主题、有效布局、顶部 Chrome、侧栏面板快照与 `ShellStateSnapshot`。
+    pub fn compute_view(&self) -> ShellComputedView {
+        self.compute_view_with_options(None, None, None, None)
+    }
+
+    /// 按指定视口宽度一次性计算所有壳层派生视图（用于 Web/Desktop 状态同步与缩放热路径）。
+    pub fn compute_view_for_viewport(
+        &self,
+        viewport_width_override: Option<f32>,
+    ) -> ShellComputedView {
+        self.compute_view_with_options(viewport_width_override, None, None, None)
+    }
+
+    pub fn compute_view_with_options(
+        &self,
+        viewport_width_override: Option<f32>,
+        chrome_inset_left_override: Option<f32>,
+        chrome_inset_right_override: Option<f32>,
+        panels_slot_id: Option<&str>,
+    ) -> ShellComputedView {
+        let authored = self.active_layout();
+        let layout_options = self.active_option_values();
+        let theme = self.resolve_theme();
+        let mut effective_layout = self.pre_slot_layout_with_options(&layout_options);
+        let active_surface = effective_layout
+            .find_stack_active(PRIMARY_STACK_ID)
+            .unwrap_or_else(|| "pane-chat".to_string());
+        let chrome = build_top_chrome(
+            authored,
+            &effective_layout,
+            &self.workspace,
+            &active_surface,
+            viewport_width_override,
+            chrome_inset_left_override,
+            chrome_inset_right_override,
+            theme.is_dark,
+            theme.name.clone(),
+        );
+
+        let mut compiled_slots = HashMap::new();
+        if authored.find_panel_slot(DEFAULT_SIDE_SLOT_ID).is_some() {
+            let effective_expanded =
+                chrome.expanded || (chrome.side_overlay && chrome.side_open);
+            compiled_slots.insert(
+                DEFAULT_SIDE_SLOT_ID.to_string(),
+                self.workspace.compile_panel_slot(
+                    authored,
+                    DEFAULT_SIDE_SLOT_ID,
+                    &active_surface,
+                    chrome.side_open,
+                    effective_expanded,
+                ),
+            );
+        }
+        effective_layout.compile_workspace_layout(
+            &compiled_slots,
+            chrome.details_open,
+            chrome.side_overlay,
+        );
+
+        let slot = panels_slot_id.unwrap_or(DEFAULT_SIDE_SLOT_ID);
+        let open_override = if slot == DEFAULT_SIDE_SLOT_ID {
+            Some(chrome.side_open)
+        } else {
+            None
+        };
+        let workspace_panels =
+            self.workspace
+                .panels_snapshot(authored, slot, &active_surface, open_override);
+
+        let has_click_state = self
+            .click_states
+            .get(&self.active_layout_name)
+            .map(|c| !c.is_empty())
+            .unwrap_or(false);
+        let active_stacks = effective_layout.collect_active_stacks();
+        let state_snapshot = ShellStateSnapshot {
+            active_layout: self.active_layout_name.clone(),
+            theme_name: theme.name.clone(),
+            theme_source: theme.source.clone(),
+            is_dark: theme.is_dark,
+            available_themes: self.available_themes_for_active_layout(),
+            available_frame_screens: self.frame_screens.clone(),
+            active_frame_screen: self.active_frame_screen.clone(),
+            active_frame_params: self.active_frame_params.clone(),
+            focused_pane_id: self.focused_pane_id.clone(),
+            navigator_hidden: chrome.sidebar_hidden,
+            side_open: chrome.side_open,
+            details_open: chrome.details_open,
+            workspace_mode: chrome.mode.clone(),
+            active_stacks,
+            layout_options: layout_options.clone(),
+            has_click_state,
+            last_error: self.last_error.clone(),
+        };
+
+        ShellComputedView {
+            theme,
+            layout_options,
+            effective_layout,
+            chrome,
+            workspace_panels,
+            state_snapshot,
+        }
+    }
+
     pub fn effective_layout(&self) -> LayoutDocument {
         self.effective_layout_for_viewport(None)
     }
@@ -417,7 +526,18 @@ impl ShellEngine {
         let active_surface = resolved
             .find_stack_active(PRIMARY_STACK_ID)
             .unwrap_or_else(|| "pane-chat".to_string());
-        let chrome = self.chrome_view_model_for_viewport(viewport_width_override, None, None);
+        let resolved_theme = self.resolve_theme();
+        let chrome = build_top_chrome(
+            authored,
+            &resolved,
+            &self.workspace,
+            &active_surface,
+            viewport_width_override,
+            None,
+            None,
+            resolved_theme.is_dark,
+            resolved_theme.name,
+        );
 
         let mut compiled_slots = HashMap::new();
         if authored.find_panel_slot(DEFAULT_SIDE_SLOT_ID).is_some() {
@@ -439,56 +559,37 @@ impl ShellEngine {
     }
 
     pub fn workspace_panels_snapshot(&self, slot_id: Option<&str>) -> WorkspacePanelsSnapshot {
+        let authored = self.active_layout();
+        let pre_slot = self.pre_slot_layout();
+        let active_surface = pre_slot
+            .find_stack_active(PRIMARY_STACK_ID)
+            .unwrap_or_else(|| "pane-chat".to_string());
         let slot = slot_id.unwrap_or(DEFAULT_SIDE_SLOT_ID);
-        let active_surface = self.active_primary_surface();
-        let chrome = self.chrome_view_model();
         let open_override = if slot == DEFAULT_SIDE_SLOT_ID {
+            let resolved_theme = self.resolve_theme();
+            let chrome = build_top_chrome(
+                authored,
+                &pre_slot,
+                &self.workspace,
+                &active_surface,
+                None,
+                None,
+                None,
+                resolved_theme.is_dark,
+                resolved_theme.name,
+            );
             Some(chrome.side_open)
         } else {
             None
         };
         self.workspace
-            .panels_snapshot(self.active_layout(), slot, &active_surface, open_override)
+            .panels_snapshot(authored, slot, &active_surface, open_override)
     }
 
     pub fn update_workspace_context(&mut self, next: WorkspaceContextSnapshot) -> bool {
         let active_surface = self.active_primary_surface();
         let changed = self.workspace.update_context(next, &active_surface);
         if changed {
-            self.sync_live_snapshot();
-        }
-        changed
-    }
-
-    pub fn set_viewport_metrics(
-        &mut self,
-        viewport_width: f32,
-        chrome_inset_left: Option<f32>,
-        chrome_inset_right: Option<f32>,
-    ) -> bool {
-        let mut next = self.workspace.context.clone();
-        let mut changed = false;
-        if viewport_width.is_finite()
-            && viewport_width > 0.0
-            && (next.viewport_width - viewport_width).abs() > 0.5
-        {
-            next.viewport_width = viewport_width;
-            changed = true;
-        }
-        if let Some(left) = chrome_inset_left
-            && (next.chrome_inset_left - left).abs() > 0.5
-        {
-            next.chrome_inset_left = left;
-            changed = true;
-        }
-        if let Some(right) = chrome_inset_right
-            && (next.chrome_inset_right - right).abs() > 0.5
-        {
-            next.chrome_inset_right = right;
-            changed = true;
-        }
-        if changed {
-            self.workspace.context = next;
             self.sync_live_snapshot();
         }
         changed
@@ -577,34 +678,7 @@ impl ShellEngine {
     }
 
     pub fn snapshot(&self) -> ShellStateSnapshot {
-        let resolved = self.resolve_theme();
-        let has_click_state = self
-            .click_states
-            .get(&self.active_layout_name)
-            .map(|c| !c.is_empty())
-            .unwrap_or(false);
-        let effective = self.effective_layout();
-        let chrome = self.chrome_view_model();
-        let active_stacks = effective.collect_active_stacks();
-        ShellStateSnapshot {
-            active_layout: self.active_layout_name.clone(),
-            theme_name: resolved.name,
-            theme_source: resolved.source,
-            is_dark: resolved.is_dark,
-            available_themes: self.available_themes_for_active_layout(),
-            available_frame_screens: self.frame_screens.clone(),
-            active_frame_screen: self.active_frame_screen.clone(),
-            active_frame_params: self.active_frame_params.clone(),
-            focused_pane_id: self.focused_pane_id.clone(),
-            navigator_hidden: chrome.sidebar_hidden,
-            side_open: chrome.side_open,
-            details_open: chrome.details_open,
-            workspace_mode: chrome.mode,
-            active_stacks,
-            layout_options: self.active_option_values(),
-            has_click_state,
-            last_error: self.last_error.clone(),
-        }
+        self.compute_view().state_snapshot
     }
 
     pub fn update_setting(&mut self, key: &str, value: Value) -> Result<Value> {
@@ -641,9 +715,10 @@ impl ShellEngine {
     }
 
     pub fn sync_live_snapshot(&mut self) {
-        let layout_val = json!(self.effective_layout());
-        let opts_val = json!(self.active_option_values());
-        let theme_val = json!(self.resolve_theme());
+        let view = self.compute_view();
+        let layout_val = json!(view.effective_layout);
+        let opts_val = json!(view.layout_options);
+        let theme_val = json!(view.theme);
         let settings_val = json!(self.settings);
         let keys_val = json!(self.keys);
         let focused_val = json!(self.focused_pane_id);
@@ -653,8 +728,8 @@ impl ShellEngine {
             "params": self.active_frame_params,
         });
         let mode_val = json!({ "mode": self.workspace.mode() });
-        let panels_val = json!(self.workspace_panels_snapshot(None));
-        let chrome_val = json!(self.chrome_view_model());
+        let panels_val = json!(view.workspace_panels);
+        let chrome_val = json!(view.chrome);
         let mut snap = self.snapshots.lock().unwrap();
         snap.publish(topics::LAYOUT, layout_val);
         snap.publish(topics::LAYOUT_OPTIONS, opts_val);
@@ -1370,5 +1445,64 @@ mod tests {
 
         let _ = fs::remove_dir_all(&config_dir);
         let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn compute_view_matches_individual_accessors_and_sync_live_snapshot() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-shell-compute-view-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let config_dir = base.join("config");
+        let state_dir = base.join("state");
+        fs::create_dir_all(config_dir.join("layouts")).unwrap();
+        fs::write(
+            config_dir.join("layouts/main.json"),
+            include_str!("../../../defaults/layouts/main.json"),
+        )
+        .unwrap();
+        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let mut engine =
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &config_dir.join("frame"), snapshots.clone())
+                .unwrap();
+
+        let view = engine.compute_view();
+        assert_eq!(json!(view.theme), json!(engine.resolve_theme()));
+        assert_eq!(json!(view.effective_layout), json!(engine.effective_layout()));
+        assert_eq!(json!(view.chrome), json!(engine.chrome_view_model()));
+        assert_eq!(
+            json!(view.workspace_panels),
+            json!(engine.workspace_panels_snapshot(None))
+        );
+        assert_eq!(json!(view.state_snapshot), json!(engine.snapshot()));
+
+        // sync_live_snapshot 写入的结果应与 compute_view 一致
+        engine.sync_live_snapshot();
+        let snap = snapshots.lock().unwrap();
+        assert_eq!(snap.get(topics::LAYOUT).unwrap(), json!(view.effective_layout));
+        assert_eq!(snap.get(topics::THEME).unwrap(), json!(view.theme));
+        assert_eq!(snap.get(topics::WINDOW_CHROME).unwrap(), json!(view.chrome));
+        assert_eq!(
+            snap.get(topics::WORKSPACE_PANELS).unwrap(),
+            json!(view.workspace_panels)
+        );
+        drop(snap);
+
+        // 视口宽度覆盖也应一致
+        let narrow = engine.compute_view_for_viewport(Some(640.0));
+        assert_eq!(
+            json!(narrow.effective_layout),
+            json!(engine.effective_layout_for_viewport(Some(640.0)))
+        );
+        assert_eq!(
+            json!(narrow.chrome),
+            json!(engine.chrome_view_model_for_viewport(Some(640.0), None, None))
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

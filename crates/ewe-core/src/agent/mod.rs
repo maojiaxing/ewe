@@ -474,6 +474,7 @@ impl MessageAttachment {
     }
 }
 
+#[derive(Debug)]
 pub(crate) struct IncomingAttachment {
     pub name: String,
     pub mime: String,
@@ -481,8 +482,12 @@ pub(crate) struct IncomingAttachment {
     pub size: u64,
 }
 
-pub(crate) const MAX_ATTACHMENT_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
+/// 单文件附件字节上限（10 MiB，与前端 `MAX_ATTACHMENT_BYTES` 对齐）。
+pub const MAX_ATTACHMENT_BYTES: u64 = 10 * 1024 * 1024;
+/// 单条消息全部附件原始字节总上限（20 MiB，与前端 `MAX_TOTAL_ATTACHMENT_BYTES` 及 WebSocket 帧上限对齐）。
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 20 * 1024 * 1024;
+/// 单条消息最多附带的附件个数。
+pub const MAX_ATTACHMENTS_PER_MESSAGE: usize = 10;
 
 pub(crate) fn sanitize_attachment_name(raw: &str) -> String {
     let cleaned: String = raw
@@ -529,6 +534,39 @@ pub(crate) fn mime_ext(mime: &str) -> String {
         _ => "bin",
     }
     .to_string()
+}
+
+/// 在解码 Base64 之前估算精确解码后字节数，提前拦截超限附件避免无谓大内存分配。
+pub(crate) fn encoded_base64_exceeds_limit(raw: &str, max_bytes: u64) -> bool {
+    let payload = raw.trim();
+    let b64 = if let Some(rest) = payload.strip_prefix("data:") {
+        match rest.find("base64,") {
+            Some(idx) => rest[idx + "base64,".len()..].trim(),
+            None => return false,
+        }
+    } else {
+        payload
+    };
+    let max_effective_chars = (max_bytes / 3)
+        .saturating_mul(4)
+        .saturating_add(match max_bytes % 3 {
+            1 => 2,
+            2 => 3,
+            _ => 0,
+        });
+    let raw_len = b64.len() as u64;
+    if raw_len <= max_effective_chars {
+        return false;
+    }
+    let max_b64_chars = max_bytes.div_ceil(3).saturating_mul(4);
+    if raw_len > max_b64_chars.saturating_mul(2).saturating_add(1024) {
+        return true;
+    }
+    let effective_chars = b64
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .count() as u64;
+    effective_chars > max_effective_chars
 }
 
 pub(crate) fn decode_attachment_data(raw: &str) -> Option<Vec<u8>> {
@@ -581,14 +619,20 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+pub fn validate_conversation_id(conversation_id: &str) -> Result<()> {
+    crate::validate_safe_id("conversationId", conversation_id)
+}
+
 pub(crate) fn describe_attachments(_atts: &[IncomingAttachment]) -> &'static str {
     "（随消息附带了文件附件，见下方附件列表）"
 }
 
 pub(crate) fn write_attachments(
-    dir: &Path,
+    root: &Path,
+    conversation_id: &str,
     incoming: &[IncomingAttachment],
 ) -> Result<Vec<MessageAttachment>> {
+    validate_conversation_id(conversation_id)?;
     if incoming.len() > MAX_ATTACHMENTS_PER_MESSAGE {
         bail!(
             "单条消息最多附带 {MAX_ATTACHMENTS_PER_MESSAGE} 个附件（收到 {} 个）",
@@ -598,22 +642,42 @@ pub(crate) fn write_attachments(
     if incoming.is_empty() {
         return Ok(Vec::new());
     }
+    let mut total_bytes: u64 = 0;
+    for att in incoming {
+        let len = att.data.len() as u64;
+        if len > MAX_ATTACHMENT_BYTES {
+            bail!(
+                "附件 {} 超过单文件上限（{} MB）",
+                att.name,
+                MAX_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        if total_bytes > MAX_TOTAL_ATTACHMENT_BYTES {
+            bail!(
+                "单条消息附件总大小超过上限（{} MB）",
+                MAX_TOTAL_ATTACHMENT_BYTES / (1024 * 1024)
+            );
+        }
+    }
+    let dir = root.join(conversation_id);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or(0);
-    std::fs::create_dir_all(dir)
+    std::fs::create_dir_all(&dir)
         .with_context(|| format!("创建附件目录失败: {}", dir.display()))?;
     let mut out = Vec::with_capacity(incoming.len());
     for (idx, att) in incoming.iter().enumerate() {
-        let file_name = format!("{stamp}-{idx}-{}", att.name);
+        let safe_name = sanitize_attachment_name(&att.name);
+        let file_name = format!("{stamp}-{idx}-{safe_name}");
         let path = dir.join(&file_name);
         std::fs::write(&path, &att.data)
             .with_context(|| format!("写入附件失败: {}", path.display()))?;
         out.push(MessageAttachment {
             path: path.to_string_lossy().into_owned(),
             mime_type: Some(att.mime.clone()),
-            name: Some(att.name.clone()),
+            name: Some(safe_name),
             size: att.size,
         });
     }
@@ -1386,13 +1450,6 @@ impl AgentManager {
         None
     }
 
-    pub fn find_by_backend_session_id(&self, backend_session_id: &str) -> Option<String> {
-        match self.find_route_by_backend_session_id(backend_session_id) {
-            Some(BackendSessionRoute::Thread { conversation_id }) => Some(conversation_id),
-            _ => None,
-        }
-    }
-
     pub fn dev_session_context(&self, conversation_id: &str) -> Option<&DevSessionPromptContext> {
         self.dev_sessions.get(conversation_id)
     }
@@ -1632,13 +1689,6 @@ impl AgentManager {
         }
     }
 
-    pub fn set_context_tokens(&mut self, conversation_id: &str, tokens: u64) {
-        let conv = self.get_or_create(conversation_id);
-        if tokens > 0 {
-            conv.context_tokens = tokens;
-        }
-    }
-
     pub fn push_pending_permission(&mut self, conversation_id: &str, perm: PendingPermission) {
         let conv = self.get_or_create(conversation_id);
         if let Some(existing) = conv
@@ -1695,33 +1745,6 @@ impl AgentManager {
             }
         }
         None
-    }
-
-    pub fn set_tool_step_status(
-        &mut self,
-        conversation_id: &str,
-        turn_id: &str,
-        tool_call_id: &str,
-        status: &str,
-    ) {
-        let Some(conv) = self.conversations.get_mut(conversation_id) else {
-            return;
-        };
-        for msg in conv.messages.iter_mut().rev() {
-            if msg.turn_id.as_deref() != Some(turn_id) {
-                break;
-            }
-            if msg.role == MessageRole::Assistant
-                && let Some(step) = msg
-                    .steps
-                    .iter_mut()
-                    .find(|s| s.id.as_deref() == Some(tool_call_id))
-            {
-                step.status = status.to_string();
-                conv.updated_at = next_update_seq();
-                return;
-            }
-        }
     }
 
     pub fn set_latest_tool_step_status(
@@ -3027,12 +3050,6 @@ impl AgentManager {
         false
     }
 
-    pub fn is_studio_session(&self, conversation_id: &str) -> bool {
-        self.conversations
-            .get(conversation_id)
-            .is_some_and(|c| c.scope == SessionScope::Studio)
-    }
-
     /// 返回按最近更新倒序排列的所有一等 Thread（主表已纯化，无需任何伪子会话过滤）。
     pub fn sessions(&self) -> Vec<Conversation> {
         let mut list: Vec<Conversation> = self
@@ -3059,10 +3076,6 @@ impl AgentManager {
         list
     }
 
-    pub fn create_new_session(&mut self, project_id: Option<String>) -> Conversation {
-        self.create_new_session_with_scope(project_id, SessionScope::Chat, None)
-    }
-
     pub fn create_new_session_with_scope(
         &mut self,
         project_id: Option<String>,
@@ -3083,14 +3096,6 @@ impl AgentManager {
         conv.project_id = project_id;
         self.conversations.insert(id, conv.clone());
         conv
-    }
-
-    pub fn select_session(
-        &mut self,
-        conversation_id: Option<&str>,
-        project_id: Option<String>,
-    ) -> Conversation {
-        self.select_session_with_scope(conversation_id, project_id, None, None)
     }
 
     pub fn select_session_with_scope(
@@ -3201,17 +3206,6 @@ impl AgentManager {
         self.record_user_turn_full(conversation_id, project_id, bot_tag, None, text, Vec::new())
     }
 
-    pub fn record_user_turn_with_model(
-        &mut self,
-        conversation_id: &str,
-        project_id: Option<String>,
-        bot_tag: Option<String>,
-        model: Option<String>,
-        text: String,
-    ) -> (String, Conversation) {
-        self.record_user_turn_full(conversation_id, project_id, bot_tag, model, text, Vec::new())
-    }
-
     pub fn record_user_turn_full(
         &mut self,
         conversation_id: &str,
@@ -3221,8 +3215,51 @@ impl AgentManager {
         text: String,
         attachments: Vec<MessageAttachment>,
     ) -> (String, Conversation) {
+        self.record_turn_inner(
+            conversation_id,
+            project_id,
+            bot_tag,
+            model,
+            text,
+            attachments,
+            true,
+        )
+    }
+
+    /// 供后台编排器派发子线程写入首条任务消息：
+    /// 不修改 `active_conversation_id`，也不重置 `Spawned` 线程的 `orchestration_depth`。
+    pub fn record_spawned_initial_turn(
+        &mut self,
+        conversation_id: &str,
+        bot_tag: Option<String>,
+        text: String,
+    ) -> (String, Conversation) {
+        self.record_turn_inner(
+            conversation_id,
+            None,
+            bot_tag,
+            None,
+            text,
+            Vec::new(),
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_turn_inner(
+        &mut self,
+        conversation_id: &str,
+        project_id: Option<String>,
+        bot_tag: Option<String>,
+        model: Option<String>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        user_takeover: bool,
+    ) -> (String, Conversation) {
         let turn_id = next_turn_id();
-        self.active_conversation_id = conversation_id.to_string();
+        if user_takeover {
+            self.active_conversation_id = conversation_id.to_string();
+        }
         self.clear_explicit_cancel(conversation_id);
         let conv = self.get_or_create(conversation_id);
         if conv.title.is_empty() {
@@ -3238,8 +3275,8 @@ impl AgentManager {
         if let Some(m) = model {
             conv.model = Some(m);
         }
-        // 用户直接接管（回复）Spawned Thread 时重置其自动化深度为 0
-        if matches!(conv.origin, ThreadOrigin::Spawned { .. }) {
+        // 仅用户直接接管（回复）Spawned Thread 时重置其自动化深度为 0
+        if user_takeover && matches!(conv.origin, ThreadOrigin::Spawned { .. }) {
             conv.orchestration_depth = 0;
         }
         conv.awaiting_subagents_resume = false;

@@ -279,12 +279,12 @@ fn run_macos_window(
     )>,
     devtools: Option<Arc<ewe_devtools::SharedDevTools>>,
 ) -> Result<()> {
+    use bridge::ActiveModChannels;
     use nsh_engine::HostChannel;
     use nsh_platform_macos::{
         AppOptions, AppSource, Appearance, Components, Limits, run_app, set_ui_sets,
     };
-    use serde_json::json;
-    use slot_macos::{ActiveModChannels, MacSlotRuntime, register_mod_slot_macos};
+    use slot_macos::{MacSlotRuntime, register_mod_slot_macos};
     use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::Mutex;
@@ -296,33 +296,13 @@ fn run_macos_window(
     let active_channels: ActiveModChannels = Arc::new(Mutex::new(HashMap::new()));
     let host_channel = HostChannel::default();
 
-    // 后台状态广播任务：将 PlatformContext::state_tx 同步到宿主布局 Root 与全部活跃子 Mod
-    {
-        let mut rx = ctx.state_tx.subscribe();
-        let sync_ctx = ctx.clone();
-        let sync_channels = Arc::clone(&active_channels);
-        let sync_host = host_channel.clone();
-        tokio_handle.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = sync_host.send(renderer::HOST_REFRESH_EVENT, json!(null));
-                        let channels: Vec<(
-                            ewe_core::copy_store::CopyId,
-                            HostChannel,
-                            Arc<Vec<String>>,
-                        )> = sync_channels.lock().unwrap().values().cloned().collect();
-                        for (copy_id, ch, allowed) in channels {
-                            bridge::push_full_state_for_mod(&ch, &sync_ctx, Some(&allowed));
-                            let mut snaps = sync_ctx.snapshots.lock().unwrap();
-                            let _ = bridge::push_dirty_topics(&ch, copy_id, &mut snaps);
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    // 后台状态广播任务：合并突发通知，并将增量状态同步到宿主布局 Root 与全部活跃子 Mod
+    let _sync_task = bridge::spawn_desktop_state_sync(
+        ctx.clone(),
+        Arc::clone(&active_channels),
+        host_channel.clone(),
+        &tokio_handle,
+    );
 
     let slot_runtime = Rc::new(MacSlotRuntime::new(
         ctx.clone(),
@@ -384,12 +364,12 @@ fn run_windows_window(
     )>,
     devtools: Option<Arc<ewe_devtools::SharedDevTools>>,
 ) -> Result<()> {
+    use bridge::ActiveModChannels;
     use nsh_engine::HostChannel;
     use nsh_platform_windows::{
         AppOptions, AppSource, Appearance, Components, Limits, run_app, set_ui_sets,
     };
-    use serde_json::json;
-    use slot_windows::{ActiveModChannels, WinSlotRuntime, register_mod_slot_windows};
+    use slot_windows::{WinSlotRuntime, register_mod_slot_windows};
     use std::collections::HashMap;
     use std::rc::Rc;
     use std::sync::Mutex;
@@ -400,32 +380,12 @@ fn run_windows_window(
     let active_channels: ActiveModChannels = Arc::new(Mutex::new(HashMap::new()));
     let host_channel = HostChannel::default();
 
-    {
-        let mut rx = ctx.state_tx.subscribe();
-        let sync_ctx = ctx.clone();
-        let sync_channels = Arc::clone(&active_channels);
-        let sync_host = host_channel.clone();
-        tokio_handle.spawn(async move {
-            loop {
-                match rx.recv().await {
-                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        let _ = sync_host.send(renderer::HOST_REFRESH_EVENT, json!(null));
-                        let channels: Vec<(
-                            ewe_core::copy_store::CopyId,
-                            HostChannel,
-                            Arc<Vec<String>>,
-                        )> = sync_channels.lock().unwrap().values().cloned().collect();
-                        for (copy_id, ch, allowed) in channels {
-                            bridge::push_full_state_for_mod(&ch, &sync_ctx, Some(&allowed));
-                            let mut snaps = sync_ctx.snapshots.lock().unwrap();
-                            let _ = bridge::push_dirty_topics(&ch, copy_id, &mut snaps);
-                        }
-                    }
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                }
-            }
-        });
-    }
+    let _sync_task = bridge::spawn_desktop_state_sync(
+        ctx.clone(),
+        Arc::clone(&active_channels),
+        host_channel.clone(),
+        &tokio_handle,
+    );
 
     let slot_runtime = Rc::new(WinSlotRuntime::new(
         ctx.clone(),

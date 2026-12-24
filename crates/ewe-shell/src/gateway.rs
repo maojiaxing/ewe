@@ -157,40 +157,31 @@ impl ModSessionGateway {
         viewport_width_override: Option<f32>,
     ) -> Vec<(&'static str, Value)> {
         let redacted = approved_methods.is_some_and(uses_redacted_agent_projection);
-        let (snap, resolved_theme, settings, keys, workspace_mode, workspace_panels, window_chrome, layout_pair) = {
+        if redacted {
+            let resolved_theme = self.ctx.shell.lock().unwrap().resolve_theme();
+            let raw_agent = self.ctx.agents.lock().unwrap().active_state_json();
+            return vec![
+                (host_events::THEME_CHANGED, json!(resolved_theme)),
+                (
+                    host_events::AGENT_CHANGED,
+                    project_agent_session_count(&raw_agent),
+                ),
+            ];
+        }
+
+        let (view, settings, keys, workspace_mode, authored_layout) = {
             let guard = self.ctx.shell.lock().unwrap();
-            let layout_pair = if include_layout {
-                Some((
-                    guard.effective_layout_for_viewport(viewport_width_override),
-                    guard.active_layout().clone(),
-                ))
-            } else {
-                None
-            };
+            let view = guard.compute_view_for_viewport(viewport_width_override);
+            let authored = include_layout.then(|| guard.active_layout().clone());
             (
-                guard.snapshot(),
-                guard.resolve_theme(),
+                view,
                 guard.settings.clone(),
                 guard.keys.clone(),
                 json!({ "mode": guard.workspace.mode() }),
-                json!(guard.workspace_panels_snapshot(None)),
-                json!(guard.chrome_view_model_for_viewport(viewport_width_override, None, None)),
-                layout_pair,
+                authored,
             )
         };
-        let raw_agent = self.ctx.agents.lock().unwrap().active_state_json();
-        let agent_state = if redacted {
-            project_agent_session_count(&raw_agent)
-        } else {
-            raw_agent
-        };
-
-        if redacted {
-            return vec![
-                (host_events::THEME_CHANGED, json!(resolved_theme)),
-                (host_events::AGENT_CHANGED, agent_state),
-            ];
-        }
+        let agent_state = self.ctx.agents.lock().unwrap().active_state_json();
 
         let projects = json!(self.ctx.projects.lock().unwrap().list());
         let bots = json!(self.ctx.bots.lock().unwrap().list());
@@ -213,19 +204,22 @@ impl ModSessionGateway {
         };
 
         let mut events = Vec::with_capacity(18);
-        if let Some((effective, authored)) = layout_pair {
+        if let Some(authored) = authored_layout {
             events.push((
                 host_events::LAYOUT_CHANGED,
-                json!({ "effective": effective, "authored": authored }),
+                json!({ "effective": view.effective_layout, "authored": authored }),
             ));
         }
-        events.push((host_events::THEME_CHANGED, json!(resolved_theme)));
+        events.push((host_events::THEME_CHANGED, json!(view.theme)));
         events.push((host_events::SETTINGS_CHANGED, json!(settings)));
         events.push((host_events::KEYS_CHANGED, json!(keys)));
-        events.push((host_events::STATE_CHANGED, json!(snap)));
+        events.push((host_events::STATE_CHANGED, json!(view.state_snapshot)));
         events.push((host_events::WORKSPACE_MODE_CHANGED, workspace_mode));
-        events.push((host_events::WORKSPACE_PANELS_CHANGED, workspace_panels));
-        events.push((host_events::WINDOW_CHROME_CHANGED, window_chrome));
+        events.push((
+            host_events::WORKSPACE_PANELS_CHANGED,
+            json!(view.workspace_panels),
+        ));
+        events.push((host_events::WINDOW_CHROME_CHANGED, json!(view.chrome)));
         events.push((host_events::AGENT_CHANGED, agent_state));
         events.push((host_events::PROJECTS_CHANGED, projects));
         events.push((host_events::BOTS_CHANGED, bots));
@@ -245,6 +239,42 @@ impl ModSessionGateway {
     pub fn dirty_web_events(
         &self,
         cursor: &mut WebEventCursor,
+        viewport_width_override: Option<f32>,
+    ) -> Vec<(&'static str, Value)> {
+        self.dirty_events_inner(cursor, true, viewport_width_override)
+    }
+
+    /// Desktop 端跨活跃子 Mod 共用的增量脏事件计算（不含顶层 `LAYOUT_CHANGED`）：
+    /// 每轮合并广播只计算一次增量事件，再按各 Mod 脱敏策略分发，避免流式输出时向所有 Mod 重推全部 17 类状态。
+    pub fn dirty_desktop_events(&self, cursor: &mut WebEventCursor) -> Vec<(&'static str, Value)> {
+        self.dirty_events_inner(cursor, false, None)
+    }
+
+    /// 按单个 Mod 的 `approved_methods` 过滤/脱敏增量事件列表。
+    pub fn project_events_for_mod(
+        events: &[(&'static str, Value)],
+        approved_methods: Option<&[String]>,
+    ) -> Vec<(&'static str, Value)> {
+        if !approved_methods.is_some_and(uses_redacted_agent_projection) {
+            return events.to_vec();
+        }
+        let mut out = Vec::with_capacity(2);
+        for (name, val) in events {
+            match *name {
+                host_events::THEME_CHANGED => out.push((*name, val.clone())),
+                host_events::AGENT_CHANGED => {
+                    out.push((*name, project_agent_session_count(val)));
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    fn dirty_events_inner(
+        &self,
+        cursor: &mut WebEventCursor,
+        include_layout: bool,
         viewport_width_override: Option<f32>,
     ) -> Vec<(&'static str, Value)> {
         let mut events = Vec::new();
@@ -306,43 +336,33 @@ impl ModSessionGateway {
             )
         };
 
-        // 2. Shell 壳层 8 个事件：仅在壳层主题版本号或视口变化时读取并按值去重
+        // 2. Shell 壳层事件：仅在壳层主题版本号或视口变化时一次性派生并按值去重
         if shell_dirty {
-            let (
-                effective_layout,
-                authored_layout,
-                resolved_theme,
-                settings,
-                keys,
-                snap,
-                workspace_mode,
-                workspace_panels,
-                window_chrome,
-            ) = {
+            let (view, authored_layout, settings, keys, workspace_mode) = {
                 let guard = self.ctx.shell.lock().unwrap();
+                let view = guard.compute_view_for_viewport(viewport_width_override);
+                let authored = include_layout.then(|| guard.active_layout().clone());
                 (
-                    guard.effective_layout_for_viewport(viewport_width_override),
-                    guard.active_layout().clone(),
-                    guard.resolve_theme(),
+                    view,
+                    authored,
                     guard.settings.clone(),
                     guard.keys.clone(),
-                    guard.snapshot(),
                     json!({ "mode": guard.workspace.mode() }),
-                    json!(guard.workspace_panels_snapshot(None)),
-                    json!(guard.chrome_view_model_for_viewport(viewport_width_override, None, None)),
                 )
             };
-            push_if_changed(
-                &mut events,
-                &mut cursor.last_sent,
-                host_events::LAYOUT_CHANGED,
-                json!({ "effective": effective_layout, "authored": authored_layout }),
-            );
+            if let Some(authored) = authored_layout {
+                push_if_changed(
+                    &mut events,
+                    &mut cursor.last_sent,
+                    host_events::LAYOUT_CHANGED,
+                    json!({ "effective": view.effective_layout, "authored": authored }),
+                );
+            }
             push_if_changed(
                 &mut events,
                 &mut cursor.last_sent,
                 host_events::THEME_CHANGED,
-                json!(resolved_theme),
+                json!(view.theme),
             );
             push_if_changed(
                 &mut events,
@@ -360,7 +380,7 @@ impl ModSessionGateway {
                 &mut events,
                 &mut cursor.last_sent,
                 host_events::STATE_CHANGED,
-                json!(snap),
+                json!(view.state_snapshot),
             );
             push_if_changed(
                 &mut events,
@@ -372,13 +392,13 @@ impl ModSessionGateway {
                 &mut events,
                 &mut cursor.last_sent,
                 host_events::WORKSPACE_PANELS_CHANGED,
-                workspace_panels,
+                json!(view.workspace_panels),
             );
             push_if_changed(
                 &mut events,
                 &mut cursor.last_sent,
                 host_events::WINDOW_CHROME_CHANGED,
-                window_chrome,
+                json!(view.chrome),
             );
         }
 
@@ -840,6 +860,56 @@ mod tests {
                 .iter()
                 .any(|(name, _)| *name == host_events::WINDOW_CHROME_CHANGED),
             "viewport resize should emit updated chrome"
+        );
+    }
+
+    #[test]
+    fn dirty_desktop_events_excludes_layout_and_projects_redacted_mods() {
+        let h = make_gateway(None);
+        let mut cursor = WebEventCursor::default();
+        // 首次桌面基线共 16 项（不含顶层 LAYOUT_CHANGED）
+        let initial = h.gw.dirty_desktop_events(&mut cursor);
+        assert_eq!(initial.len(), 16);
+        assert!(
+            initial
+                .iter()
+                .all(|(name, _)| *name != host_events::LAYOUT_CHANGED)
+        );
+        assert!(h.gw.dirty_desktop_events(&mut cursor).is_empty());
+
+        // 流式更新 AGENTS 后仅产出 1 条 AGENT_CHANGED
+        {
+            let mut ag = h.agents.lock().unwrap();
+            let (tid, _) = ag.record_user_turn("session-1", None, None, "secret prompt".into());
+            ag.append_assistant_delta("session-1", &tid, "token-1");
+            ag.sync_snapshot(&mut h.snapshots.lock().unwrap());
+        }
+        let delta = h.gw.dirty_desktop_events(&mut cursor);
+        assert_eq!(delta.len(), 1);
+        assert_eq!(delta[0].0, host_events::AGENT_CHANGED);
+
+        // 普通 Mod 直接收到该 1 条完整增量；仅允许脱敏统计的 Mod 收到脱敏投影
+        let full = ModSessionGateway::project_events_for_mod(
+            &delta,
+            Some(&[host_methods::AGENT_HISTORY.into()]),
+        );
+        assert_eq!(full.len(), 1);
+        assert!(full[0].1["conversation"].is_object());
+
+        let redacted = ModSessionGateway::project_events_for_mod(
+            &delta,
+            Some(&[host_methods::AGENT_ACTIVE_GET.into()]),
+        );
+        assert_eq!(redacted.len(), 1);
+        assert_eq!(redacted[0].0, host_events::AGENT_CHANGED);
+        assert!(redacted[0].1["conversation"].is_null());
+        assert_eq!(redacted[0].1["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            redacted[0].1["sessions"][0]["messages"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
         );
     }
 

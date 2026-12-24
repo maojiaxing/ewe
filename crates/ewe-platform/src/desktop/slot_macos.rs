@@ -7,9 +7,8 @@
 #![cfg(target_os = "macos")]
 
 use crate::context::PlatformContext;
-use crate::desktop::bridge::{self, SlotObserver};
+use crate::desktop::bridge::{self, ActiveModChannel, ActiveModChannels, SlotObserver};
 use crate::desktop::mod_registry::DesktopModRegistry;
-use ewe_core::copy_store::CopyId;
 use ewe_shell::devtools::{Observations, Slot, State};
 use ewe_shell::mods::{
     builder::BuiltMod,
@@ -25,7 +24,6 @@ use nsh_platform_macos::{
 };
 use serde_json::Value;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -35,13 +33,11 @@ use std::sync::{
 };
 use tokio::runtime::Handle;
 
-/// 跨线程可读的活跃子 Mod `HostChannel` 注册表（供 Tokio 状态广播任务推送增量/全量事件）。
-pub type ActiveModChannels = Arc<Mutex<HashMap<String, (CopyId, HostChannel, Arc<Vec<String>>)>>>;
-
 /// 池化保活的 macOS 子 Mod 运行实例句柄。
 pub struct MacModView {
     pub app_view: Rc<AppView>,
     pub channel: HostChannel,
+    pub approved_methods: Arc<Vec<String>>,
     pub build_number: u64,
     pub revision: Option<String>,
     pub load_id: u64,
@@ -64,6 +60,7 @@ pub struct MacSlotRuntime {
     pub active_channels: ActiveModChannels,
     pub obs: Option<(Arc<Mutex<Observations>>, String)>,
     next_load_id: AtomicU64,
+    next_slot_token: AtomicU64,
 }
 
 impl MacSlotRuntime {
@@ -87,11 +84,16 @@ impl MacSlotRuntime {
             active_channels,
             obs,
             next_load_id: AtomicU64::new(1),
+            next_slot_token: AtomicU64::new(1),
         }
     }
 
     fn alloc_load_id(&self) -> u64 {
         self.next_load_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    fn alloc_slot_token(&self) -> u64 {
+        self.next_slot_token.fetch_add(1, Ordering::Relaxed)
     }
 
     fn report_slot(
@@ -264,6 +266,7 @@ fn make_slot_container_view(
 
 struct MacModSlot {
     mtm: MainThreadMarker,
+    slot_token: u64,
     runtime: Rc<MacSlotRuntime>,
     geometry: Rc<RefCell<SlotGeometryState>>,
     container: Retained<NSView>,
@@ -288,8 +291,10 @@ impl MacModSlot {
         }));
         let slot_view = make_slot_container_view(mtm, Rc::clone(&geometry));
         let container: Retained<NSView> = slot_view.into_super();
+        let slot_token = runtime.alloc_slot_token();
         Self {
             mtm,
+            slot_token,
             runtime,
             geometry,
             container,
@@ -347,7 +352,9 @@ impl MacModSlot {
             self.container.window().is_some() && !self.container.isHiddenOrHasHiddenAncestor();
         let props = self.props.clone();
 
+        let mut freshly_spawned = false;
         let spawn_candidate = |copy_id, storage| -> anyhow::Result<MacModView> {
+            freshly_spawned = true;
             let entry = runtime
                 .mods
                 .get(&mod_name)
@@ -418,12 +425,6 @@ impl MacModSlot {
             app_view.load(App::Js(loaded.bundle));
             bridge::push_full_state_for_mod(&channel, &runtime.ctx, Some(&approved));
 
-            runtime
-                .active_channels
-                .lock()
-                .unwrap()
-                .insert(instance_id.clone(), (copy_id, channel.clone(), approved));
-
             log::info!(
                 "[mod-slot] 已请求加载 `{mod_name}` (instanceId={instance_id}, copyId={}, loadId={load_id})",
                 copy_id.0
@@ -432,6 +433,7 @@ impl MacModSlot {
             Ok(MacModView {
                 app_view,
                 channel,
+                approved_methods: approved,
                 build_number: entry.build_number,
                 revision: entry.revision,
                 load_id,
@@ -506,6 +508,25 @@ impl MacModSlot {
             );
         }
 
+        let was_inactive = bridge::register_active_channel(
+            &self.runtime.active_channels,
+            &instance_id,
+            ActiveModChannel {
+                slot_token: self.slot_token,
+                copy_id: inst.copy_id,
+                channel: inst.view.channel.clone(),
+                approved_methods: Arc::clone(&inst.view.approved_methods),
+            },
+        );
+        if !freshly_spawned && was_inactive {
+            // 从停靠态（如重新打开关闭过的弹窗/面板）恢复时补推一次最新全量状态。
+            bridge::push_full_state_for_mod(
+                &inst.view.channel,
+                &self.runtime.ctx,
+                Some(&inst.view.approved_methods),
+            );
+        }
+
         self.mounted_key = Some(target_key);
         self.mounted_load_id = inst.view.load_id;
         self.mounted_revision = inst.view.revision.clone();
@@ -562,6 +583,13 @@ impl NativeComponent for MacModSlot {
 
 impl Drop for MacModSlot {
     fn drop(&mut self) {
+        if let Some(instance_id) = &self.instance_id {
+            bridge::unregister_active_channel(
+                &self.runtime.active_channels,
+                instance_id,
+                self.slot_token,
+            );
+        }
         if let Some(child_ns) = self.attached_view.take() {
             // 卸载时仅 detach 不 destroy，保活子 Mod 引擎实例
             child_ns.removeFromSuperview();

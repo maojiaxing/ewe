@@ -16,10 +16,11 @@ use axum::{
     Json, Router,
     body::Body,
     extract::{
-        Path as AxumPath, Query, State,
+        Path as AxumPath, Query, Request, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
@@ -51,7 +52,6 @@ use tower_http::{
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../../../assets/web/index.html");
 const EMBEDDED_MOD_FRAME_HTML: &str = include_str!("../../../../assets/web/mod-frame.html");
-const EMBEDDED_DEV_PREVIEW_HTML: &str = include_str!("../../../../assets/web/dev-preview.html");
 
 #[cfg(feature = "embed-web-wasm")]
 const EMBEDDED_NSH_WASM_GZ: &[u8] = include_bytes!("../../../../assets/web/nsh/nsh.wasm.gz");
@@ -77,6 +77,7 @@ const EMBEDDED_NSH_BROWSER_WEB_BRIDGE_JS: &str =
     include_str!("../../../../assets/web/nsh/browser/web-bridge.js");
 
 use ewe_devtools::preview::{PreviewHub, PreviewReceipt, PreviewUiReply};
+use ewe_devtools::preview_http::{self, PreviewHttpResponse};
 
 struct WebRuntimeProbe;
 
@@ -255,6 +256,35 @@ fn public_js_response(content: String) -> Response {
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+async fn web_dir_guard(
+    State(state): State<WebState>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if !is_request_host_allowed(&state, req.headers()) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let query = Query::<HashMap<String, String>>::try_from_uri(req.uri())
+        .map(|q| q.0)
+        .unwrap_or_default();
+    if !is_authorized(state.required_token.as_deref(), req.headers(), &query) {
+        return unauthorized_response();
+    }
+    let mut resp = next.run(req).await;
+    let headers = resp.headers_mut();
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("SAMEORIGIN"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    resp
+}
+
 fn build_router(
     ctx: PlatformContext,
     mods: Arc<WebModRegistry>,
@@ -310,10 +340,14 @@ fn build_router(
         .route("/__dev/shell/trust", post(serve_dev_shell_trust));
 
     let app = match web_dir {
-        Some(dir) => base
-            .route("/", get(embedded_index))
-            .route("/index.html", get(embedded_index))
-            .fallback_service(ServeDir::new(dir).append_index_html_on_directories(true)),
+        Some(dir) => {
+            let guarded_static = Router::new()
+                .fallback_service(ServeDir::new(dir).append_index_html_on_directories(true))
+                .layer(middleware::from_fn_with_state(state.clone(), web_dir_guard));
+            base.route("/", get(embedded_index))
+                .route("/index.html", get(embedded_index))
+                .fallback_service(guarded_static)
+        }
         None => base
             .route("/", get(embedded_index))
             .route("/index.html", get(embedded_index)),
@@ -822,15 +856,9 @@ async fn serve_mod_frame(State(state): State<WebState>, headers: HeaderMap) -> R
 }
 
 fn is_dev_loopback_host(headers: &HeaderMap, addr: &SocketAddr) -> bool {
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    host == addr.to_string()
-        || host == format!("localhost:{}", addr.port())
-        || host == format!("127.0.0.1:{}", addr.port())
-        || host == format!("[::1]:{}", addr.port())
-        || (addr.port() == 80 && matches!(host, "localhost" | "127.0.0.1" | "[::1]"))
+    let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
+    host == Some(addr.to_string().as_str())
+        || preview_http::is_dev_loopback_host(host, addr.port())
 }
 
 /// 检查官方 `nsh-platform-web` Web 运行时是否已就绪（仍在后台构建或缺失资产时返回 `false`）。
@@ -851,21 +879,16 @@ pub(crate) fn is_web_runtime_ready(cache_dir: &Path, web_dir: Option<&Path>) -> 
     }
 }
 
-fn is_valid_preview_ticket(ticket: &str) -> bool {
-    ticket.len() == 48
-        && ticket
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn escape_json_for_script_tag(value: &Value) -> String {
-    value
-        .to_string()
-        .replace('&', "\\u0026")
-        .replace('<', "\\u003c")
-        .replace('>', "\\u003e")
-        .replace('\u{2028}', "\\u2028")
-        .replace('\u{2029}', "\\u2029")
+fn preview_response_into_axum(resp: PreviewHttpResponse) -> Response {
+    let mut builder = Response::builder().status(
+        StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    for (k, v) in resp.headers {
+        builder = builder.header(k, v);
+    }
+    builder
+        .body(Body::from(resp.body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_dev_preview_html(
@@ -879,74 +902,14 @@ async fn serve_dev_preview_html(
     if !is_dev_loopback_host(&headers, &dev.addr) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    if !is_web_runtime_ready(&state.ctx.cache_dir, state.web_dir.as_deref()) {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            [
-                (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
-                (header::CACHE_CONTROL, "no-store"),
-            ],
-            "runtime_not_ready",
-        )
-            .into_response();
-    }
-    let Some(ticket) = query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, "no-store")],
-            "invalid preview ticket",
-        )
-            .into_response();
-    };
-    let Some(payload) = dev.previews.take_standalone_html(ticket) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, "no-store")],
-            "expired or consumed preview ticket",
-        )
-            .into_response();
-    };
-
-    let cfg = json!({
-        "previewId": payload.preview_id,
-        "modKey": payload.mod_key,
-        "modId": payload.mod_id,
-        "revision": payload.revision,
-        "loadId": payload.load_id,
-        "declaredCaps": payload.declared_caps,
-        "bundleUrl": format!("/__dev/preview.bundle.js?ticket={ticket}"),
-        "stateUrl": format!("/__dev/preview.state?ticket={ticket}"),
-        "cmdUrl": format!("/__dev/preview.cmd?ticket={ticket}"),
-        "nshBase": "/nsh",
-        "fixture": {
-            "name": payload.fixture_name,
-            "agent": payload.agent,
-            "theme": payload.theme,
-        },
-    });
-    let template = read_text_with_fallback(
+    let ready = is_web_runtime_ready(&state.ctx.cache_dir, state.web_dir.as_deref());
+    let resp = preview_http::handle_preview_html(
+        dev.previews.standalone_tickets(),
+        ready,
+        query.get("ticket").map(String::as_str),
         state.web_dir.as_deref(),
-        "dev-preview.html",
-        EMBEDDED_DEV_PREVIEW_HTML,
     );
-    let html = template.replace("__EWE_PREVIEW_CONFIG__", &escape_json_for_script_tag(&cfg));
-
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::REFERRER_POLICY, "no-referrer")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .header(
-            header::CONTENT_SECURITY_POLICY,
-            "default-src 'none'; script-src 'self' 'unsafe-inline' blob: 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' blob:; img-src data: blob:; frame-src 'self' about: blob:; base-uri 'none'; form-action 'none'",
-        )
-        .body(Body::from(html))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    preview_response_into_axum(resp)
 }
 
 async fn serve_dev_preview_bundle(
@@ -960,33 +923,11 @@ async fn serve_dev_preview_bundle(
     if !is_dev_loopback_host(&headers, &dev.addr) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(ticket) = query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, "no-store")],
-            "invalid preview ticket",
-        )
-            .into_response();
-    };
-    let Some(js_code) = dev.previews.take_standalone_bundle(ticket) else {
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(header::CACHE_CONTROL, "no-store")],
-            "expired or consumed preview bundle ticket",
-        )
-            .into_response();
-    };
-    Response::builder()
-        .status(StatusCode::OK)
-        .header(header::CONTENT_TYPE, "text/javascript; charset=utf-8")
-        .header(header::CACHE_CONTROL, "no-store")
-        .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-        .body(Body::from(js_code))
-        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+    let resp = preview_http::handle_preview_bundle(
+        dev.previews.standalone_tickets(),
+        query.get("ticket").map(String::as_str),
+    );
+    preview_response_into_axum(resp)
 }
 
 async fn serve_dev_preview_state(
@@ -1001,30 +942,16 @@ async fn serve_dev_preview_state(
     if !is_dev_loopback_host(&headers, &dev.addr) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(ticket) = query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
+    let Ok(bytes) = axum::body::to_bytes(body, preview_http::MAX_PREVIEW_STATE_BODY_BYTES).await
     else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Ok(bytes) = axum::body::to_bytes(body, 4096).await else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let Some(preview_state) = val["state"].as_str() else {
-        return StatusCode::BAD_REQUEST.into_response();
-    };
-    let error = val["error"].as_str().map(str::to_owned);
-    if !dev
-        .previews
-        .receive_standalone_state(ticket, preview_state.to_owned(), error)
-    {
-        return StatusCode::UNAUTHORIZED.into_response();
-    }
-    StatusCode::NO_CONTENT.into_response()
+    let (resp, _) = preview_http::handle_preview_state(
+        dev.previews.standalone_tickets(),
+        query.get("ticket").map(String::as_str),
+        &bytes,
+    );
+    preview_response_into_axum(resp)
 }
 
 async fn serve_dev_preview_cmd(
@@ -1038,28 +965,12 @@ async fn serve_dev_preview_cmd(
     if !is_dev_loopback_host(&headers, &dev.addr) {
         return StatusCode::FORBIDDEN.into_response();
     }
-    let Some(ticket) = query
-        .get("ticket")
-        .map(String::as_str)
-        .filter(|t| is_valid_preview_ticket(t))
-    else {
-        return StatusCode::UNAUTHORIZED.into_response();
-    };
-    let Some(rx) = dev.previews.standalone_cmd_rx(ticket) else {
-        return StatusCode::GONE.into_response();
-    };
-    let mut guard = rx.lock().await;
-    match tokio::time::timeout(std::time::Duration::from_secs(35), guard.recv()).await {
-        Ok(Some(cmd)) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json; charset=utf-8")
-            .header(header::CACHE_CONTROL, "no-store")
-            .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
-            .body(Body::from(cmd.to_string()))
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
-        Ok(None) => StatusCode::GONE.into_response(),
-        Err(_) => StatusCode::NO_CONTENT.into_response(),
-    }
+    let resp = preview_http::handle_preview_cmd(
+        dev.previews.standalone_tickets(),
+        query.get("ticket").map(String::as_str),
+    )
+    .await;
+    preview_response_into_axum(resp)
 }
 
 /// 统一的官方 `nsh-platform-web` 运行时资产查找目录优先级：
@@ -1260,7 +1171,7 @@ async fn api_mod_bundle(
     }
     match state.mods.get_or_compile(&key).await {
         Ok(bundle) => {
-            let etag = format!("\"{}\"", bundle.fingerprint);
+            let etag = bundle.etag();
             if headers
                 .get(header::IF_NONE_MATCH)
                 .and_then(|v| v.to_str().ok())
@@ -1394,6 +1305,17 @@ async fn api_update_layout(
     }
 }
 
+/// WebSocket 单条消息与单帧上限（32 MiB）：
+/// 与 `ewe_core::agent::MAX_TOTAL_ATTACHMENT_BYTES`（20 MiB，Base64 膨胀约 4/3 ≈ 26.7 MiB）
+/// 及 JSON/文本开销对齐，防止发送正常高清截图或组合附件时触发断连。
+const WS_MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
+const _: () = assert!(
+    WS_MAX_MESSAGE_BYTES
+        >= (ewe_core::agent::MAX_TOTAL_ATTACHMENT_BYTES as usize).div_ceil(3) * 4
+            + 4 * 1024 * 1024,
+    "WS_MAX_MESSAGE_BYTES 必须覆盖 MAX_TOTAL_ATTACHMENT_BYTES 的 Base64 编码体积与 JSON 余量"
+);
+
 async fn ws_handler(
     ws: WebSocketUpgrade,
     State(state): State<WebState>,
@@ -1421,8 +1343,8 @@ async fn ws_handler(
     if host.is_empty() || !origin_ok {
         return StatusCode::FORBIDDEN.into_response();
     }
-    ws.max_message_size(2 * 1024 * 1024)
-        .max_frame_size(1024 * 1024)
+    ws.max_message_size(WS_MAX_MESSAGE_BYTES)
+        .max_frame_size(WS_MAX_MESSAGE_BYTES)
         .on_upgrade(move |socket| handle_ws(socket, state))
 }
 
@@ -1953,89 +1875,13 @@ mod tests {
 
     #[tokio::test]
     async fn devtools_panel_rpc_is_restricted_to_builtin_frame() {
-        use ewe_core::{
-            agent::AgentManager,
-            bot::BotStore,
-            bridge::{BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
-            host::HostRegistry,
-            project::ProjectStore,
-            snapshot::LiveSnapshotStore,
-            terminal::TerminalManager,
-        };
-        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
-
         let root =
             std::env::temp_dir().join(format!("ewe-web-devtools-panel-test-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = tokio::sync::broadcast::channel(8);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ProjectStore::new())),
-            bots: Arc::new(Mutex::new(BotStore::new())),
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::new(Mutex::new(AgentManager::new())),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(HostRegistry::new()),
-            paths,
-            dev_defaults: false,
-            config_dir: config_dir.clone(),
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
+        let ctx = PlatformContext::test_fixture(&root);
         let mods = WebModRegistry::new(
             ctx.user_mods_dir.clone(),
             ctx.user_frame_dir.clone(),
-            cache_dir,
+            ctx.cache_dir.clone(),
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
         let gateway = build_web_gateway(&ctx, None);
@@ -2102,85 +1948,14 @@ mod tests {
     #[tokio::test]
     async fn standalone_preview_route_enforces_ticket_runtime_ready_and_cdp_fetch_isolation() {
         let _cdp_guard = cdp_test_serial_lock().lock().await;
-        use ewe_core::{
-            agent::AgentManager,
-            bot::BotStore,
-            bridge::{BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
-            host::HostRegistry,
-            project::ProjectStore,
-            snapshot::LiveSnapshotStore,
-            terminal::TerminalManager,
-        };
-        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         let root =
             std::env::temp_dir().join(format!("ewe-standalone-preview-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
         let web_dir = root.join("web");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
         fs::create_dir_all(&web_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = tokio::sync::broadcast::channel(8);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ProjectStore::new())),
-            bots: Arc::new(Mutex::new(BotStore::new())),
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::new(Mutex::new(AgentManager::new())),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(HostRegistry::new()),
-            paths,
-            dev_defaults: false,
-            config_dir: config_dir.clone(),
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
+        let ctx = PlatformContext::test_fixture(&root);
+        let cache_dir = ctx.cache_dir.clone();
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -2434,85 +2209,12 @@ mod tests {
 
     #[tokio::test]
     async fn ws_dispatch_denies_unkeyed_privileged_calls_and_empty_mod_key() {
-        use ewe_core::{
-            agent::AgentManager,
-            bot::BotStore,
-            bridge::{BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
-            host::HostRegistry,
-            project::ProjectStore,
-            snapshot::LiveSnapshotStore,
-            terminal::TerminalManager,
-        };
-        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
-
         let root = std::env::temp_dir().join(format!("ewe-web-sec-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = tokio::sync::broadcast::channel(4);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ProjectStore::new())),
-            bots: Arc::new(Mutex::new(BotStore::new())),
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::new(Mutex::new(AgentManager::new())),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(HostRegistry::new()),
-            paths,
-            dev_defaults: false,
-            config_dir,
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
+        let ctx = PlatformContext::test_fixture(&root);
         let mods = WebModRegistry::new(
             ctx.user_mods_dir.clone(),
             ctx.user_frame_dir.clone(),
-            cache_dir,
+            ctx.cache_dir.clone(),
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
         let gateway = build_web_gateway(&ctx, None);
@@ -2557,102 +2259,32 @@ mod tests {
 
     #[tokio::test]
     async fn ws_dispatch_allows_web_shell_chrome_methods_and_denies_other_privileged_calls() {
-        use ewe_core::{
-            agent::{AgentManager, AgentModule},
-            bot::BotStore,
-            bridge::{BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
-            host::HostRegistry,
-            project::ProjectStore,
-            snapshot::LiveSnapshotStore,
-            terminal::TerminalManager,
-        };
-        use ewe_shell::{engine::ShellEngine, module::ShellModule, paths::EwePaths};
+        use ewe_core::{agent::AgentModule, host::HostRegistry};
+        use ewe_shell::module::ShellModule;
 
         let root = std::env::temp_dir().join(format!("ewe-web-shell-rpc-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let projects = Arc::new(Mutex::new(ProjectStore::new()));
-        let bots = Arc::new(Mutex::new(BotStore::new()));
-        let agents = Arc::new(Mutex::new(AgentManager::new()));
+        let mut ctx = PlatformContext::test_fixture(&root);
+        let shell = Arc::clone(&ctx.shell);
+        let agents = Arc::clone(&ctx.agents);
 
         let mut registry = HostRegistry::new();
         let shell_module = ShellModule::new(Arc::clone(&shell), Arc::new(|| {}));
         registry.register_module(&shell_module);
         let agent_module = AgentModule::new(
             Arc::clone(&agents),
-            Arc::clone(&projects),
-            Arc::clone(&bots),
-            Arc::clone(&snapshots),
+            Arc::clone(&ctx.projects),
+            Arc::clone(&ctx.bots),
+            Arc::clone(&ctx.snapshots),
             None,
             Arc::new(|| {}),
         );
         registry.register_module(&agent_module);
+        ctx.registry = Arc::new(registry);
 
-        let (state_tx, _) = tokio::sync::broadcast::channel(4);
-        let ctx = PlatformContext {
-            shell: Arc::clone(&shell),
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects,
-            bots,
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::clone(&agents),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(registry),
-            paths,
-            dev_defaults: false,
-            config_dir,
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
         let mods = WebModRegistry::new(
             ctx.user_mods_dir.clone(),
             ctx.user_frame_dir.clone(),
-            cache_dir,
+            ctx.cache_dir.clone(),
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
         let gateway = build_web_gateway(&ctx, None);
@@ -2866,52 +2498,15 @@ mod tests {
     #[tokio::test]
     async fn details_mod_reads_unredacted_active_conversation_over_gateway_and_ws() {
         use ewe_core::{
-            agent::{AgentManager, AgentModule, SubagentCarrier, SubagentRun, SubagentUsage},
-            bot::BotStore,
-            bridge::{AgentTurnState, BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
+            agent::{AgentModule, SubagentCarrier, SubagentRun, SubagentUsage},
+            bridge::AgentTurnState,
             host::{HostRegistry, authorize_snapshot_topic, host_events},
-            project::ProjectStore,
-            snapshot::{LiveSnapshotStore, topics},
-            terminal::TerminalManager,
+            snapshot::topics,
         };
-        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
 
         let root = std::env::temp_dir().join(format!("ewe-details-cap-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-
-        let paths = EwePaths {
-            config_dir: config_dir.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let projects = Arc::new(Mutex::new(ProjectStore::new()));
-        let bots = Arc::new(Mutex::new(BotStore::new()));
-        let agents = Arc::new(Mutex::new(AgentManager::new()));
+        let mut ctx = PlatformContext::test_fixture(&root);
+        let agents = Arc::clone(&ctx.agents);
         let active_id = {
             let mut guard = agents.lock().unwrap();
             let id = guard.active_conversation_id().to_string();
@@ -2952,49 +2547,19 @@ mod tests {
         let mut registry = HostRegistry::new();
         let agent_module = AgentModule::new(
             Arc::clone(&agents),
-            Arc::clone(&projects),
-            Arc::clone(&bots),
-            Arc::clone(&snapshots),
+            Arc::clone(&ctx.projects),
+            Arc::clone(&ctx.bots),
+            Arc::clone(&ctx.snapshots),
             None,
             Arc::new(|| {}),
         );
         registry.register_module(&agent_module);
+        ctx.registry = Arc::new(registry);
 
-        let (state_tx, _) = tokio::sync::broadcast::channel(4);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects,
-            bots,
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::clone(&agents),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(registry),
-            paths,
-            dev_defaults: false,
-            config_dir,
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
         let mods = WebModRegistry::new(
             ctx.user_mods_dir.clone(),
             ctx.user_frame_dir.clone(),
-            cache_dir,
+            ctx.cache_dir.clone(),
         );
         let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
         let gateway = build_web_gateway(&ctx, None);
@@ -3079,62 +2644,7 @@ mod tests {
     fn verify_shell_trust_headers_enforces_nonce_host_and_same_origin() {
         let addr = SocketAddr::from(([127, 0, 0, 1], 9123));
         let root = std::env::temp_dir().join(format!("ewe-shell-hdr-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let state_dir = root.join("state");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
-        let snapshots = Arc::new(Mutex::new(ewe_core::snapshot::LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ewe_shell::engine::ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = tokio::sync::broadcast::channel(4);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(ewe_core::copy_store::CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ewe_core::project::ProjectStore::new())),
-            bots: Arc::new(Mutex::new(ewe_core::bot::BotStore::new())),
-            trust: Arc::new(Mutex::new(ewe_core::trust::ProjectTrustStore::new())),
-            terminals: Arc::new(Mutex::new(ewe_core::terminal::TerminalManager::new())),
-            agents: Arc::new(Mutex::new(ewe_core::agent::AgentManager::new())),
-            connection: Arc::new(Mutex::new(ewe_core::bridge::ConnectionSnapshot {
-                mode: ewe_core::bridge::BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(ewe_core::host::HostRegistry::new()),
-            paths: ewe_shell::paths::EwePaths {
-                config_dir: config_dir.clone(),
-                data_dir: root.join("data"),
-                state_dir: state_dir.clone(),
-                cache_dir: root.join("cache"),
-            },
-            dev_defaults: false,
-            config_dir,
-            data_dir: root.join("data"),
-            state_dir,
-            cache_dir: root.join("cache"),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
+        let ctx = PlatformContext::test_fixture(&root);
         let rt = tokio::runtime::Runtime::new().unwrap();
         let shared = rt
             .block_on(async { ewe_devtools::start_shared(ctx.dev_context(), "web", None) })
@@ -3185,80 +2695,18 @@ mod tests {
         };
 
         let root = std::env::temp_dir().join(format!("ewe-cdp-shell-bar-{}", ulid::Ulid::new()));
-        let config_dir = root.join("config");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
         let repo_dir = root.join("untrusted-repo");
-        let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
         fs::create_dir_all(repo_dir.join(".agents/bots")).unwrap();
-        fs::write(
-            config_dir.join("layouts/main.json"),
-            include_str!("../../../../defaults/layouts/main.json"),
-        )
-        .unwrap();
         fs::write(
             repo_dir.join(".agents/bots/demo.md"),
             "---\nname: demo\ntag: demo\n---\nhello",
         )
         .unwrap();
 
-        let mut trust_store = ewe_core::trust::ProjectTrustStore::load_or_new(
-            state_dir.join("trusted_projects.json"),
-        );
+        let ctx = PlatformContext::test_fixture(&root);
+        let cache_dir = ctx.cache_dir.clone();
         let scan = ewe_core::trust::ProjectTrustStore::scan_workspace(&repo_dir).unwrap();
-        trust_store.record_untrusted(scan);
-
-        let snapshots = Arc::new(Mutex::new(ewe_core::snapshot::LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ewe_shell::engine::ShellEngine::load_from_paths(
-                &config_dir,
-                &state_dir,
-                &defaults_dir.join("frame"),
-                snapshots.clone(),
-            )
-            .unwrap(),
-        ));
-        let (state_tx, _) = tokio::sync::broadcast::channel(8);
-        let ctx = PlatformContext {
-            shell,
-            snapshots,
-            command_router: Arc::new(Mutex::new(ewe_core::copy_store::CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ewe_core::project::ProjectStore::new())),
-            bots: Arc::new(Mutex::new(ewe_core::bot::BotStore::new())),
-            trust: Arc::new(Mutex::new(trust_store)),
-            terminals: Arc::new(Mutex::new(ewe_core::terminal::TerminalManager::new())),
-            agents: Arc::new(Mutex::new(ewe_core::agent::AgentManager::new())),
-            connection: Arc::new(Mutex::new(ewe_core::bridge::ConnectionSnapshot {
-                mode: ewe_core::bridge::BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: String::new(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!([]))),
-            registry: Arc::new(ewe_core::host::HostRegistry::new()),
-            paths: ewe_shell::paths::EwePaths {
-                config_dir: config_dir.clone(),
-                data_dir: data_dir.clone(),
-                state_dir: state_dir.clone(),
-                cache_dir: cache_dir.clone(),
-            },
-            dev_defaults: false,
-            config_dir,
-            data_dir,
-            state_dir,
-            cache_dir: cache_dir.clone(),
-            user_mods_dir: defaults_dir.join("mods"),
-            user_frame_dir: defaults_dir.join("frame"),
-            state_tx,
-        };
+        ctx.trust.lock().unwrap().record_untrusted(scan);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -3379,19 +2827,6 @@ mod tests {
     #[cfg(feature = "desktop")]
     #[tokio::test]
     async fn dev_defaults_end_to_end_browser_hot_reload_and_read_only_config_via_cdp() {
-        use ewe_core::{
-            agent::AgentManager,
-            bot::BotStore,
-            bridge::{BridgeMode, ConnectionSnapshot},
-            copy_store::CopyCommandRouter,
-            host::HostRegistry,
-            project::ProjectStore,
-            snapshot::LiveSnapshotStore,
-            terminal::TerminalManager,
-            trust::ProjectTrustStore,
-        };
-        use ewe_shell::{engine::ShellEngine, paths::EwePaths};
-
         let _cdp_guard = cdp_test_serial_lock().lock().await;
         let Some(binary) = ewe_devtools::headless::cdp::detect_browser() else {
             return;
@@ -3413,15 +2848,9 @@ mod tests {
 
         let root = std::env::temp_dir().join(format!("ewe-cdp-defaults-{}", ulid::Ulid::new()));
         let source = root.join("defaults");
-        let data_dir = root.join("data");
-        let state_dir = root.join("state");
-        let cache_dir = root.join("cache");
         let web_dir = root.join("web");
         let repo_defaults = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
         copy_dir_rec(&repo_defaults, &source);
-        fs::create_dir_all(&data_dir).unwrap();
-        fs::create_dir_all(&state_dir).unwrap();
-        fs::create_dir_all(&cache_dir).unwrap();
 
         // 构造极简模拟 /nsh/ 运行时，让真实 Chromium 中的 mod-frame.html 完成下载与挂载回执
         let nsh_dir = web_dir.join("nsh");
@@ -3437,51 +2866,14 @@ mod tests {
         }
 
         let orig_settings = fs::read(source.join("settings.json")).unwrap();
-        let paths = EwePaths {
-            config_dir: source.clone(),
-            data_dir: data_dir.clone(),
-            state_dir: state_dir.clone(),
-            cache_dir: cache_dir.clone(),
-        };
-        let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
-        let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(&source, &state_dir, &source.join("frame"), snapshots.clone())
-                .unwrap(),
-        ));
-        shell.lock().unwrap().read_only_config = true;
-        let (state_tx, _) = tokio::sync::broadcast::channel(32);
-        let ctx = PlatformContext {
-            shell: shell.clone(),
-            snapshots,
-            command_router: Arc::new(Mutex::new(CopyCommandRouter::new())),
-            projects: Arc::new(Mutex::new(ProjectStore::new())),
-            bots: Arc::new(Mutex::new(BotStore::new())),
-            trust: Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
-                state_dir.join("trusted_projects.json"),
-            ))),
-            terminals: Arc::new(Mutex::new(TerminalManager::new())),
-            agents: Arc::new(Mutex::new(AgentManager::new())),
-            connection: Arc::new(Mutex::new(ConnectionSnapshot {
-                mode: BridgeMode::LocalOnly,
-                connection_mode: None,
-                cloud_url: None,
-                endpoint: "standalone".into(),
-                machine_id: None,
-                worker_version: None,
-                worker_update_available: false,
-            })),
-            agent_profiles: Arc::new(Mutex::new(json!({ "items": [] }))),
-            registry: Arc::new(HostRegistry::new()),
-            paths,
-            dev_defaults: true,
-            config_dir: source.clone(),
-            data_dir,
-            state_dir,
-            cache_dir,
-            user_mods_dir: source.join("mods"),
-            user_frame_dir: source.join("frame"),
-            state_tx,
-        };
+        let ctx = PlatformContext::test_fixture_with_dirs(
+            &root,
+            source.clone(),
+            source.join("mods"),
+            source.join("frame"),
+            true,
+        );
+        let shell = ctx.shell.clone();
 
         let shared = ewe_devtools::start_shared(ctx.dev_context(), "web", Some(web_dir.clone()))
             .unwrap();
@@ -3627,6 +3019,317 @@ mod tests {
         page.close().await.unwrap();
         mgr.shutdown().await;
         server_task.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn ws_handler_accepts_large_base64_attachment_frame_without_disconnect() {
+        use ewe_core::{agent::AgentModule, host::HostRegistry};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let root = std::env::temp_dir().join(format!("ewe-ws-att-{}", ulid::Ulid::new()));
+        let attachments_root = root.join("attachments");
+        let mut ctx = PlatformContext::test_fixture(&root);
+        let agents = Arc::clone(&ctx.agents);
+
+        let mut registry = HostRegistry::new();
+        let agent_module = AgentModule::new(
+            Arc::clone(&agents),
+            Arc::clone(&ctx.projects),
+            Arc::clone(&ctx.bots),
+            Arc::clone(&ctx.snapshots),
+            None,
+            Arc::new(|| {}),
+        )
+        .with_attachments_root(attachments_root.clone());
+        registry.register_module(&agent_module);
+        ctx.registry = Arc::new(registry);
+
+        let mods = WebModRegistry::new(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            ctx.cache_dir.clone(),
+        );
+        let (runtime_ready_tx, _) = tokio::sync::broadcast::channel(4);
+        let gateway = build_web_gateway(&ctx, None);
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let state = WebState {
+            ctx,
+            gateway,
+            mods,
+            web_dir: None,
+            bound_addr: Some(addr),
+            required_token: None,
+            runtime_ready_tx,
+            dev: None,
+        };
+        let app = Router::new()
+            .route("/ws", get(ws_handler))
+            .with_state(state);
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        let upgrade_req = format!(
+            "GET /ws HTTP/1.1\r\n\
+             Host: {addr}\r\n\
+             Origin: http://{addr}\r\n\
+             Upgrade: websocket\r\n\
+             Connection: Upgrade\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+             Sec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(upgrade_req.as_bytes()).await.unwrap();
+
+        let mut resp_buf = Vec::new();
+        let mut tmp = [0u8; 1024];
+        let header_end = loop {
+            let n = stream.read(&mut tmp).await.unwrap();
+            assert!(n > 0, "unexpected EOF during WS upgrade");
+            resp_buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break pos + 4;
+            }
+        };
+        let header_str = std::str::from_utf8(&resp_buf[..header_end]).unwrap();
+        assert!(
+            header_str.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols, got: {header_str}"
+        );
+        let mut leftover = resp_buf[header_end..].to_vec();
+
+        // 构造单帧约 2.7 MiB（2 MiB 原始图片 Base64 编码）的 v1.agent.send 调用帧（此前 2 MiB 消息 / 1 MiB 帧上限会直接掐断连接）
+        let two_mb_b64 = "A".repeat((2 * 1024 * 1024usize).div_ceil(3) * 4);
+        let payload_bytes = serde_json::to_vec(&json!({
+            "callId": "call-large-img",
+            "modKey": "conversation",
+            "method": host_methods::AGENT_SEND,
+            "data": {
+                "conversationId": "conv-ws-large",
+                "text": "2mb screenshot over ws",
+                "attachments": [{
+                    "name": "screenshot.png",
+                    "mimeType": "image/png",
+                    "data": two_mb_b64,
+                }]
+            }
+        }))
+        .unwrap();
+        assert!(payload_bytes.len() > 2 * 1024 * 1024);
+
+        // 发送 RFC 6455 客户端单帧掩码文本帧（FIN=1, opcode=0x1, MASK=1, 64-bit length）
+        let mask_key = [0x12u8, 0x34, 0x56, 0x78];
+        let mut frame = Vec::with_capacity(14 + payload_bytes.len());
+        frame.push(0x81);
+        frame.push(0x80 | 127);
+        frame.extend_from_slice(&(payload_bytes.len() as u64).to_be_bytes());
+        frame.extend_from_slice(&mask_key);
+        for (i, b) in payload_bytes.iter().enumerate() {
+            frame.push(b ^ mask_key[i % 4]);
+        }
+        stream.write_all(&frame).await.unwrap();
+        stream.flush().await.unwrap();
+
+        // 读取服务端 WS 帧直到拿到 call-large-img 的 nsh:host:reply
+        let read_exact_from_buf = |need: usize, buf: &mut Vec<u8>| {
+            let have = buf.len();
+            have >= need
+        };
+        let reply_val: Value = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                while !read_exact_from_buf(2, &mut leftover) {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "WebSocket closed unexpectedly on large attachment frame");
+                    leftover.extend_from_slice(&tmp[..n]);
+                }
+                let opcode = leftover[0] & 0x0f;
+                let len7 = (leftover[1] & 0x7f) as usize;
+                let (header_len, payload_len) = if len7 < 126 {
+                    (2usize, len7)
+                } else if len7 == 126 {
+                    while !read_exact_from_buf(4, &mut leftover) {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        assert!(n > 0, "WebSocket closed while reading 16-bit frame len");
+                        leftover.extend_from_slice(&tmp[..n]);
+                    }
+                    let l = u16::from_be_bytes([leftover[2], leftover[3]]) as usize;
+                    (4usize, l)
+                } else {
+                    while !read_exact_from_buf(10, &mut leftover) {
+                        let n = stream.read(&mut tmp).await.unwrap();
+                        assert!(n > 0, "WebSocket closed while reading 64-bit frame len");
+                        leftover.extend_from_slice(&tmp[..n]);
+                    }
+                    let l = u64::from_be_bytes(leftover[2..10].try_into().unwrap()) as usize;
+                    (10usize, l)
+                };
+                while !read_exact_from_buf(header_len + payload_len, &mut leftover) {
+                    let n = stream.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "WebSocket closed while reading frame body");
+                    leftover.extend_from_slice(&tmp[..n]);
+                }
+                let msg_bytes: Vec<u8> = leftover
+                    .drain(..header_len + payload_len)
+                    .skip(header_len)
+                    .collect();
+                assert_ne!(opcode, 0x8, "server sent WebSocket Close frame unexpectedly");
+                if opcode == 0x1
+                    && let Ok(val) = serde_json::from_slice::<Value>(&msg_bytes)
+                    && val.get("type").and_then(Value::as_str) == Some("nsh:host:reply")
+                    && val.get("callId").and_then(Value::as_str) == Some("call-large-img")
+                {
+                    return val;
+                }
+            }
+        })
+        .await
+        .expect("timed out waiting for nsh:host:reply");
+
+        assert_eq!(reply_val["ok"], true, "reply={reply_val}");
+        let saved_size = reply_val["data"]["conversation"]["messages"][0]["attachments"][0]["size"]
+            .as_u64()
+            .expect("saved attachment size");
+        assert!(saved_size >= 2 * 1024 * 1024);
+
+        server.abort();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn embedded_web_shell_restricts_iframe_keydown_forwarding() {
+        assert!(
+            EMBEDDED_INDEX_HTML.contains("IFRAME_KEY_ALLOWED_COMMANDS"),
+            "index.html must enforce an explicit allowlist for iframe-forwarded chords"
+        );
+        assert!(
+            EMBEDDED_INDEX_HTML.contains("document.activeElement !== sourceEntry.iframe"),
+            "index.html must require the sending iframe to be focused"
+        );
+        assert!(
+            EMBEDDED_INDEX_HTML.contains("dispatchGlobalChord(chord, { fromIframe: true })"),
+            "index.html must mark iframe-forwarded chords as fromIframe"
+        );
+        assert!(
+            EMBEDDED_INDEX_HTML.contains("if (chord === \"mod+n\") {\n        if (fromIframe) return false;"),
+            "index.html must block mod+n session creation/switching from iframe keydown"
+        );
+        assert!(
+            !EMBEDDED_MOD_FRAME_HTML.contains("\"mod+n\""),
+            "mod-frame.html must not forward mod+n from sandboxed iframes"
+        );
+    }
+
+    #[tokio::test]
+    async fn web_dir_fallback_enforces_auth_host_check_and_security_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let root = std::env::temp_dir().join(format!("ewe-webdir-auth-{}", ulid::Ulid::new()));
+        let web_dir = root.join("web-dir");
+        fs::create_dir_all(&web_dir).unwrap();
+        fs::write(web_dir.join("secret.txt"), "TOP_SECRET_DEBUG_FILE").unwrap();
+        // 写入最小模拟 NSH 运行时目录，避免测试中触发后台 wasm 自动编译
+        let nsh_dir = web_dir.join("nsh");
+        fs::create_dir_all(nsh_dir.join("browser")).unwrap();
+        fs::write(nsh_dir.join("nsh.wasm"), b"\0asm").unwrap();
+        fs::write(nsh_dir.join("nsh.js"), "").unwrap();
+        for f in runtime_builder::OFFICIAL_BROWSER_JS_FILES {
+            fs::write(nsh_dir.join("browser").join(f), "").unwrap();
+        }
+
+        let ctx = PlatformContext::test_fixture(&root);
+        let mods = WebModRegistry::new(
+            ctx.user_mods_dir.clone(),
+            ctx.user_frame_dir.clone(),
+            ctx.cache_dir.clone(),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = build_router(
+            ctx,
+            mods,
+            Some(web_dir),
+            addr,
+            Some("secret-token-123".into()),
+            true,
+            None,
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let send_http = |host: String, path: String, auth: Option<String>| async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            let mut req = format!("GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n");
+            if let Some(a) = auth {
+                req.push_str(&format!("Authorization: {a}\r\n"));
+            }
+            req.push_str("\r\n");
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            out
+        };
+
+        // 1. 无 token 访问 --web-dir 文件必须 401 且不泄露内容
+        let r_unauth = send_http(addr.to_string(), "/secret.txt".into(), None).await;
+        assert!(r_unauth.starts_with("HTTP/1.1 401"), "r_unauth={r_unauth}");
+        assert!(!r_unauth.contains("TOP_SECRET_DEBUG_FILE"));
+
+        // 2. 错误 token 必须 401
+        let r_bad_tok = send_http(
+            addr.to_string(),
+            "/secret.txt?token=wrong".into(),
+            None,
+        )
+        .await;
+        assert!(r_bad_tok.starts_with("HTTP/1.1 401"), "r_bad_tok={r_bad_tok}");
+
+        // 3. 非法 Host（DNS rebinding）即使带正确 token 也必须 403
+        let r_bad_host = send_http(
+            "evil.example:8080".into(),
+            "/secret.txt?token=secret-token-123".into(),
+            None,
+        )
+        .await;
+        assert!(r_bad_host.starts_with("HTTP/1.1 403"), "r_bad_host={r_bad_host}");
+        assert!(!r_bad_host.contains("TOP_SECRET_DEBUG_FILE"));
+
+        // 4. 正确 Host + Bearer token 返回 200 并附带安全响应头
+        let r_bearer = send_http(
+            addr.to_string(),
+            "/secret.txt".into(),
+            Some("Bearer secret-token-123".into()),
+        )
+        .await;
+        assert!(r_bearer.starts_with("HTTP/1.1 200"), "r_bearer={r_bearer}");
+        assert!(r_bearer.contains("TOP_SECRET_DEBUG_FILE"));
+        let lower_headers = r_bearer
+            .split("\r\n\r\n")
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        assert!(lower_headers.contains("x-content-type-options: nosniff"));
+        assert!(lower_headers.contains("x-frame-options: sameorigin"));
+        assert!(lower_headers.contains("referrer-policy: no-referrer"));
+        assert!(lower_headers.contains("cache-control: no-store"));
+
+        // 5. 正确 Host + ?token= 查询参数同样放行
+        let r_query = send_http(
+            addr.to_string(),
+            "/secret.txt?token=secret-token-123".into(),
+            None,
+        )
+        .await;
+        assert!(r_query.starts_with("HTTP/1.1 200"), "r_query={r_query}");
+        assert!(r_query.contains("TOP_SECRET_DEBUG_FILE"));
+
+        server.abort();
         let _ = fs::remove_dir_all(&root);
     }
 }

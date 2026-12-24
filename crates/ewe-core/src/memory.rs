@@ -221,15 +221,7 @@ pub fn format_unix_date(ts: u64) -> String {
 }
 
 pub fn validate_project_id(project_id: &str) -> Result<()> {
-    ensure!(
-        !project_id.is_empty()
-            && project_id.len() <= 96
-            && project_id
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-        "非法的 project_id: {project_id}"
-    );
-    Ok(())
+    crate::validate_safe_id("project_id", project_id)
 }
 
 pub fn validate_slug(slug: &str) -> Result<()> {
@@ -733,26 +725,6 @@ pub fn build_memory_snapshot(store: &MemoryStore) -> Value {
         "projects": store.summary_map(),
         "updatedAt": now_secs(),
     })
-}
-
-/// 将各项目 Memory 摘要同步写入 `LiveSnapshotStore`（`topics::MEMORY`）。
-/// 注意：同步调用方应优先先调用 `build_memory_snapshot` 再锁 `snapshots` 发布，避免持锁执行磁盘遍历。
-pub fn sync_memory_snapshot(store: &MemoryStore, snapshots: &mut LiveSnapshotStore) -> Value {
-    let val = build_memory_snapshot(store);
-    snapshots.publish(topics::MEMORY, val.clone());
-    val
-}
-
-/// 在 `spawn_blocking` 中完成磁盘遍历，再短暂获取 `snapshots` 锁发布快照。
-pub async fn refresh_memory_snapshot(
-    store: Arc<MemoryStore>,
-    snapshots: Arc<Mutex<LiveSnapshotStore>>,
-) -> Result<Value> {
-    let val = tokio::task::spawn_blocking(move || build_memory_snapshot(&store))
-        .await
-        .context("刷新 Memory 快照任务异常中断")?;
-    snapshots.lock().unwrap().publish(topics::MEMORY, val.clone());
-    Ok(val)
 }
 
 pub struct MemoryModule {

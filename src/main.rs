@@ -20,10 +20,28 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == flag)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
+    let mut last = None;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            break;
+        }
+        if arg == flag {
+            if let Some(val) = args.get(i + 1) {
+                last = Some(val.clone());
+                i += 2;
+                continue;
+            }
+        } else if let Some(val) = arg
+            .strip_prefix(flag)
+            .and_then(|rest| rest.strip_prefix('='))
+        {
+            last = Some(val.to_string());
+        }
+        i += 1;
+    }
+    last
 }
 
 fn is_valid_defaults_tree(dir: &Path) -> bool {
@@ -764,5 +782,28 @@ mod tests {
             defaults.display().to_string(),
         ];
         assert!(resolve_launch_plan(&explicit_args, true, Some(&exe), None, sample_xdg()).is_err());
+    }
+
+    #[test]
+    fn arg_value_uses_last_occurrence_supports_equals_and_stops_at_double_dash() {
+        let args: Vec<String> = [
+            "web",
+            "--health-receipt",
+            "/tmp/old.json",
+            "--health-receipt",
+            "/tmp/new.json",
+            "--reloaded-from=0.2.0",
+            "--",
+            "--health-receipt",
+            "/tmp/after-sep.json",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        assert_eq!(
+            arg_value(&args, "--health-receipt").as_deref(),
+            Some("/tmp/new.json")
+        );
+        assert_eq!(arg_value(&args, "--reloaded-from").as_deref(), Some("0.2.0"));
     }
 }

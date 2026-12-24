@@ -10,6 +10,7 @@ use anyhow::Result;
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 /// Mod 中 import 的根包名（`import { theme } from "ewe"` / `import { Input } from "ewe/ui"`）。
 pub const SDK_PACKAGE_NAME: &str = "ewe";
@@ -194,6 +195,43 @@ pub fn render_package_json(submodules: &[SdkSubmodule]) -> Result<String> {
 /// 生成供用户工作区与 IDE 使用的顶层 `ewe.d.ts`（含 `ewe` 及 `ewe/theme`、`ewe/ui` 子模块声明）。
 pub fn ewe_type_declarations() -> String {
     render_ambient_dts(BUILTIN_SUBMODULES)
+}
+
+/// 计算内置 `ewe` SDK 的确定性内容指纹（绑定构建版本号与全部内置 SDK 源码文件）。
+/// 用于 Web 插件磁盘缓存与 HTTP ETag 校验，确保升级 `ewe` 或改动 `sdk/` 后自动重编。
+pub fn sdk_fingerprint() -> &'static str {
+    static FINGERPRINT: OnceLock<String> = OnceLock::new();
+    FINGERPRINT
+        .get_or_init(|| sdk_fingerprint_for(env!("CARGO_PKG_VERSION"), BUILTIN_SUBMODULES))
+        .as_str()
+}
+
+/// 根据给定版本号与子模块列表计算确定性 16 位十六进制 FNV-1a 指纹。
+pub fn sdk_fingerprint_for(pkg_version: &str, submodules: &[SdkSubmodule]) -> String {
+    let mut hasher = ewe_core::copy_store::Fnv1a64::new();
+    hasher.update(SDK_PACKAGE_NAME.as_bytes());
+    hasher.update(&[0]);
+    hasher.update(pkg_version.as_bytes());
+    hasher.update(&[0xff]);
+    for sub in submodules {
+        hasher.update(sub.name.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(sub.entry.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(sub.types_path.as_bytes());
+        hasher.update(&[0]);
+        for file in sub.files {
+            hasher.update(file.rel_path.as_bytes());
+            hasher.update(&[0]);
+            hasher.update(&(file.content.len() as u64).to_le_bytes());
+            hasher.update(file.content.as_bytes());
+            hasher.update(&[0xfe]);
+        }
+        hasher.update(&(sub.declaration_ts.len() as u64).to_le_bytes());
+        hasher.update(sub.declaration_ts.as_bytes());
+        hasher.update(&[0xff]);
+    }
+    format!("{:016x}", hasher.finish())
 }
 
 fn push_ambient_module(out: &mut String, module_name: &str, body_parts: &[&str]) {
@@ -418,6 +456,47 @@ mod tests {
                 assert!(body.contains(&format!("export function {helper}(")));
             }
         }
+    }
+
+    #[test]
+    fn sdk_fingerprint_changes_on_version_or_file_content_change() {
+        let builtin_fp = sdk_fingerprint();
+        assert_eq!(builtin_fp.len(), 16);
+        assert!(builtin_fp.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            builtin_fp,
+            sdk_fingerprint_for(env!("CARGO_PKG_VERSION"), BUILTIN_SUBMODULES)
+        );
+
+        let bumped_version_fp = sdk_fingerprint_for("99.99.99", BUILTIN_SUBMODULES);
+        assert_ne!(builtin_fp, bumped_version_fp);
+
+        static FILES_A: &[SdkFile] = &[SdkFile {
+            rel_path: "theme.ts",
+            content: "export const v = 1;\n",
+        }];
+        static FILES_B: &[SdkFile] = &[SdkFile {
+            rel_path: "theme.ts",
+            content: "export const v = 2;\n",
+        }];
+        let mods_a = [SdkSubmodule {
+            name: "theme",
+            entry: "./theme.ts",
+            types_path: "./theme.d.ts",
+            files: FILES_A,
+            declaration_ts: "export const v: number;\n",
+        }];
+        let mods_b = [SdkSubmodule {
+            name: "theme",
+            entry: "./theme.ts",
+            types_path: "./theme.d.ts",
+            files: FILES_B,
+            declaration_ts: "export const v: number;\n",
+        }];
+        assert_ne!(
+            sdk_fingerprint_for("0.1.0", &mods_a),
+            sdk_fingerprint_for("0.1.0", &mods_b)
+        );
     }
 
     #[test]

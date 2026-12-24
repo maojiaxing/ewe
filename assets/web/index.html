@@ -2210,12 +2210,26 @@
       });
     }
 
-    function isKnownIframeSource(win) {
-      for (const { iframe } of iframePool.values()) {
-        if (iframe.contentWindow === win) return true;
+    function findKnownIframeEntry(win) {
+      for (const entry of iframePool.values()) {
+        if (entry.iframe.contentWindow === win) return entry;
       }
-      return false;
+      return null;
     }
+
+    // 沙箱插件 iframe 仅允许在自身处于聚焦态时转发无副作用的壳层 UI 导航快捷键，
+    // 禁止伪造 mod+n（新建/切换会话）或任意宿主写操作命令。
+    const IFRAME_KEY_ALLOWED_COMMANDS = new Set([
+      "frame.open",
+      "frame.close",
+      "layout.toggle",
+      "workspace.details.toggle",
+      "workspace.panel.toggle",
+      "workspace.panel.expand.toggle",
+      "workspace.mode.toggle",
+      "workspace.history.go",
+    ]);
+    const IFRAME_KEY_ALLOWED_SCREENS = new Set(["search", "palette", "settings"]);
 
     window.addEventListener("message", (ev) => {
       const m = ev.data;
@@ -2223,8 +2237,12 @@
       if (handlePreviewMessage(ev, m)) return;
 
       if (m.type === "nsh:host:keydown") {
-        if (!isKnownIframeSource(ev.source)) return;
-        if (m.chord === "escape") {
+        const sourceEntry = findKnownIframeEntry(ev.source);
+        if (!sourceEntry || document.activeElement !== sourceEntry.iframe) return;
+        if (typeof m.chord !== "string") return;
+        const chord = m.chord.trim().toLowerCase();
+        if (!chord) return;
+        if (chord === "escape") {
           if (store.state?.active_frame_screen) {
             runCommand("frame.close");
             return;
@@ -2234,7 +2252,7 @@
             return;
           }
         }
-        if (m.chord) dispatchGlobalChord(m.chord);
+        dispatchGlobalChord(chord, { fromIframe: true });
         return;
       }
 
@@ -2322,8 +2340,9 @@
       return null;
     }
 
-    function dispatchGlobalChord(chord) {
+    function dispatchGlobalChord(chord, { fromIframe = false } = {}) {
       if (chord === "mod+n") {
+        if (fromIframe) return false;
         const mode = store.chrome?.mode || "chat";
         runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
         callShell("v1.agent.active.set", { scope: mode });
@@ -2340,6 +2359,12 @@
       if (!matchedKey) return false;
       const cmd = resolveKeyTarget(globalMap[matchedKey]);
       if (!cmd) return false;
+      if (fromIframe) {
+        if (!IFRAME_KEY_ALLOWED_COMMANDS.has(cmd.name)) return false;
+        if (cmd.name === "frame.open" && !IFRAME_KEY_ALLOWED_SCREENS.has(cmd.args?.screen)) {
+          return false;
+        }
+      }
       if (cmd.name === "frame.open" && cmd.args?.screen && store.state?.active_frame_screen === cmd.args.screen) {
         runCommand("frame.close");
       } else {
