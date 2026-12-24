@@ -26,6 +26,8 @@ pub fn next_copy_id() -> CopyId {
 }
 
 fn write_atomic_inner(path: &Path, content: &[u8], private: bool) -> Result<()> {
+    #[cfg(not(unix))]
+    let _ = private;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
         #[cfg(unix)]

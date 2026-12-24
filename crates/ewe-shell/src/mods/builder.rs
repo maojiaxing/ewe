@@ -468,21 +468,22 @@ mod tests {
             .join("defaults");
 
         let rt = tokio::runtime::Runtime::new().unwrap();
-        for (sub, name) in [
-            ("mods", "navigator"),
-            ("mods", "toolbox"),
-            ("mods", "tasks"),
-            ("mods", "conversation"),
-            ("frame", "search"),
-            ("frame", "palette"),
-            ("frame", "settings"),
-        ] {
-            let src = defaults_dir.join(sub).join(name);
-            let built = rt
-                .block_on(build_mod_dir(name, &src, &out_dir, &signer, 1))
-                .unwrap_or_else(|e| panic!("failed to build {sub}/{name}: {e}"));
-            assert!(built.pkg_path.is_file(), "missing pkg for {sub}/{name}");
+        let mut count = 0;
+        for sub in ["mods", "frame"] {
+            for entry in fs::read_dir(defaults_dir.join(sub)).unwrap() {
+                let src = entry.unwrap().path();
+                if !src.join("mod.json").is_file() {
+                    continue;
+                }
+                let name = src.file_name().unwrap().to_str().unwrap();
+                let built = rt
+                    .block_on(build_mod_dir(name, &src, &out_dir, &signer, 1))
+                    .unwrap_or_else(|e| panic!("failed to build {sub}/{name}: {e}"));
+                assert!(built.pkg_path.is_file(), "missing pkg for {sub}/{name}");
+                count += 1;
+            }
         }
+        assert!(count > 0, "expected shipped mods/frames under defaults/");
 
         let _ = fs::remove_dir_all(&base);
     }
