@@ -31,7 +31,7 @@
         "hidden": false,
         "background": "chrome",
         "content": {
-          "mod": "navigator",
+          "extension": "navigator",
           "props": {
             "primaryStackId": "workspace-primary",
             "sideSlotId": "workspace-side"
@@ -58,7 +58,7 @@
                 "flex": 1,
                 "background": "background",
                 "content": {
-                  "mod": "conversation",
+                  "extension": "conversation",
                   "props": {
                     "sideSlotId": "workspace-side"
                   }
@@ -70,7 +70,7 @@
                 "flex": 1,
                 "background": "background",
                 "content": {
-                  "mod": "review",
+                  "extension": "review",
                   "props": {
                     "primaryStackId": "workspace-primary",
                     "sideSlotId": "workspace-side"
@@ -83,7 +83,7 @@
                 "flex": 1,
                 "background": "background",
                 "content": {
-                  "mod": "tasks",
+                  "extension": "tasks",
                   "props": {
                     "embedded": false,
                     "primaryStackId": "workspace-primary"
@@ -96,7 +96,7 @@
                 "flex": 1,
                 "background": "background",
                 "content": {
-                  "mod": "frame/devtools",
+                  "extension": "frame/devtools",
                   "props": {
                     "embedded": false,
                     "surface": true,
@@ -115,7 +115,7 @@
             "hidden": true,
             "background": "background",
             "content": {
-              "mod": "details",
+              "extension": "details",
               "props": {
                 "sideSlotId": "workspace-side"
               }
@@ -136,11 +136,11 @@
                 "defaultOpen": false,
                 "panels": [
                   {
-                    "mod": "subagent-pane",
+                    "extension": "subagent-pane",
                     "when": "hasSubagents"
                   },
                   {
-                    "mod": "toolbox"
+                    "extension": "toolbox"
                   }
                 ]
               },
@@ -149,16 +149,16 @@
                 "defaultPanel": "activity",
                 "panels": [
                   {
-                    "mod": "activity"
+                    "extension": "activity"
                   },
                   {
-                    "mod": "memory",
+                    "extension": "memory",
                     "props": {
                       "scope": "ewe"
                     }
                   },
                   {
-                    "mod": "toolbox"
+                    "extension": "toolbox"
                   }
                 ]
               },
@@ -167,13 +167,13 @@
                 "defaultPanel": "subagent-pane",
                 "panels": [
                   {
-                    "mod": "subagent-pane"
+                    "extension": "subagent-pane"
                   },
                   {
-                    "mod": "memory"
+                    "extension": "memory"
                   },
                   {
-                    "mod": "toolbox"
+                    "extension": "toolbox"
                   }
                 ]
               },
@@ -182,17 +182,17 @@
                 "defaultPanel": "subagent-pane",
                 "panels": [
                   {
-                    "mod": "subagent-pane",
+                    "extension": "subagent-pane",
                     "when": "hasSubagents"
                   },
                   {
-                    "mod": "memory",
+                    "extension": "memory",
                     "props": {
                       "scope": "project"
                     }
                   },
                   {
-                    "mod": "toolbox"
+                    "extension": "toolbox"
                   }
                 ]
               }

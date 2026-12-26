@@ -1,0 +1,6 @@
+{
+  "id": "mod.local.review",
+  "name": "Inbox",
+  "version": "0.2.0",
+  "entry": "index.tsx"
+}

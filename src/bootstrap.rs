@@ -36,8 +36,9 @@ use ewe_core::{
 use ewe_shell::{
     engine::ShellEngine,
     mods::{
+        extensions::ExtensionApprovalStore,
         sdk::sync_sdk_declarations,
-        sync::{rebuild_frame_dir, sync_shipped_mods},
+        sync::{inspect_legacy_mods_dir, rebuild_frame_dir, sync_shipped_extensions},
     },
     module::ShellModule,
     paths::{EwePaths, seed_config_from_defaults},
@@ -111,7 +112,9 @@ pub struct AppContext {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub user_mods_dir: PathBuf,
+    pub user_extensions_dir: PathBuf,
     pub user_frame_dir: PathBuf,
+    pub extension_approvals: Arc<Mutex<ExtensionApprovalStore>>,
     /// 桌面端与 Web 端共享的状态变更通知广播
     pub state_tx: broadcast::Sender<()>,
 }
@@ -189,9 +192,9 @@ impl AppContext {
         let root = shipped.canonicalize()?;
         anyhow::ensure!(
             root.join("layouts/main.json").is_file()
-                && root.join("mods").is_dir()
+                && (root.join("extensions").is_dir() || root.join("mods").is_dir())
                 && root.join("frame").is_dir(),
-            "请用 --defaults-dir 指定包含 layouts/main.json、mods/ 和 frame/ 的仓库 defaults 目录"
+            "请用 --defaults-dir 指定包含 layouts/main.json、extensions/（或 mods/）和 frame/ 的仓库 defaults 目录"
         );
         // 避免 data / state / cache 或其父级链接把运行时产物写入源码树。
         ensure_outside_defaults_root(&root, &paths.data_dir, "数据目录")?;
@@ -227,6 +230,32 @@ impl AppContext {
         let state_dir = paths.state_dir.clone();
         let cache_dir = paths.cache_dir.clone();
         let user_mods_dir = paths.mods_dir();
+        let user_extensions_dir = if dev_defaults {
+            shipped_dir.join("extensions")
+        } else {
+            paths.extensions_dir()
+        };
+
+        // §3.8：先按原格式恢复未完成的 activation.json 事务；恢复失败时停止迁移并报告，不强行清理。
+        if !dev_defaults {
+            #[cfg(any(feature = "web", feature = "desktop"))]
+            match ewe_devtools::recover_pending_activation(&state_dir, &config_dir) {
+                ewe_devtools::RecoveryOutcome::None => {}
+                ewe_devtools::RecoveryOutcome::Cleaned => {
+                    log::info!("[devtools-recovery] 已清理上次中断的未决启用产物，恢复原布局");
+                }
+                ewe_devtools::RecoveryOutcome::Busy => {
+                    log::warn!("[devtools-recovery] 配置根目录存在活跃启用写锁，跳过自动恢复");
+                }
+                ewe_devtools::RecoveryOutcome::RecoveryRequired(reason) => {
+                    log::error!("[devtools-recovery] 停止配置迁移与自动恢复，请人工核对: {reason}");
+                    anyhow::bail!(
+                        "检测到需要人工恢复的未决启用事务，已停止配置迁移（未强行清理任何文件）: {reason}"
+                    );
+                }
+            }
+        }
+
         let user_frame_dir = if dev_defaults {
             log::info!(
                 "[dev-defaults] 直接监听 {}（配置只读，{}）",
@@ -240,36 +269,30 @@ impl AppContext {
             shipped_dir.join("frame")
         } else {
             seed_config_from_defaults(&shipped_dir, &config_dir)?;
-            let sync_report = sync_shipped_mods(&shipped_dir.join("mods"), &user_mods_dir)?;
-            for note in &sync_report.notes {
-                log::info!("[mod-sync] {note}");
+            let shipped_ext = shipped_dir.join("extensions");
+            if shipped_ext.is_dir() {
+                let sync_report = sync_shipped_extensions(&shipped_ext, &user_extensions_dir)?;
+                for note in &sync_report.notes {
+                    log::info!("[extension-sync] {note}");
+                }
+                for note in inspect_legacy_mods_dir(&user_mods_dir) {
+                    log::info!("[legacy-mods] {note}");
+                }
             }
             let frame_dir = paths.frame_dir();
             let rebuilt_frames = rebuild_frame_dir(&shipped_dir.join("frame"), &frame_dir)?;
             log::info!("[frame-sync] 已重建跨布局壳层界面: {:?}", rebuilt_frames);
             let sdk_dts_path = sync_sdk_declarations(&config_dir)?;
             log::info!(
-                "[sdk-sync] 已同步 Mod SDK 类型声明: {}",
+                "[sdk-sync] 已同步 Extension SDK 类型声明: {}",
                 sdk_dts_path.display()
             );
             frame_dir
         };
 
-        if !dev_defaults {
-            #[cfg(any(feature = "web", feature = "desktop"))]
-            match ewe_devtools::recover_pending_activation(&state_dir, &config_dir) {
-                ewe_devtools::RecoveryOutcome::None => {}
-                ewe_devtools::RecoveryOutcome::Cleaned => {
-                    log::info!("[devtools-recovery] 已清理上次中断的未决启用产物，恢复原布局");
-                }
-                ewe_devtools::RecoveryOutcome::Busy => {
-                    log::warn!("[devtools-recovery] 配置根目录存在活跃启用写锁，跳过自动恢复");
-                }
-                ewe_devtools::RecoveryOutcome::RecoveryRequired(reason) => {
-                    log::warn!("[devtools-recovery] 停止自动恢复，请人工核对: {reason}");
-                }
-            }
-        }
+        let extension_approvals = Arc::new(Mutex::new(ExtensionApprovalStore::load_or_new(
+            state_dir.join("extension_approvals.json"),
+        )));
 
         // 2. 初始化共享状态存储与跨端 UI 壳层（ewe-shell）
         let settings_lock = new_settings_file_lock();
@@ -320,23 +343,34 @@ impl AppContext {
             if !dev_defaults {
                 bot_guard.load_dir(&config_dir.join("bots"), "user");
             }
-            // 工作区 `.agents/bots/*.md` 与 `.ewe/mods/*` 统一走项目信任闸门：
-            // 仅 `--dev-defaults`（明确信任当前仓库源码）或已在 `trusted_projects.json` 中批准且摘要未变时加载。
+            // 工作区 `.agents/bots/*.md`、`.ewe/extensions/*` 统一走项目信任闸门；
+            // 旧 `.ewe/mods/*` 只读保留并输出迁移提示，绝不自动执行或沿用旧授权。
             if let Ok(cwd) = std::env::current_dir() {
                 if dev_defaults {
                     bot_guard.load_dir(&cwd.join(".agents/bots"), "workspace");
                 } else if let Ok(scan) = ProjectTrustStore::scan_workspace(&cwd)
                     && !scan.is_empty()
                 {
-                    let mut trust_guard = trust.lock().unwrap();
-                    if trust_guard.is_trusted(&scan, "bots") {
-                        bot_guard.load_dir(&scan.root.join(".agents/bots"), "workspace");
-                    } else {
+                    if !scan.mod_dirs.is_empty() {
                         log::info!(
-                            "[trust] 检测到未信任的工作区项目扩展（root={}, bots={:?}, mods={:?}），已拦截加载，待用户在可信宿主界面确认",
+                            "[legacy-mods] 工作区 {} 存在旧版 .ewe/mods/{:?}，已只读保留；请迁移至 .ewe/extensions/ 并重新批准",
+                            scan.root.display(),
+                            scan.mod_dirs
+                        );
+                    }
+                    let mut trust_guard = trust.lock().unwrap();
+                    let bots_ok = scan.bot_files.is_empty() || trust_guard.is_trusted(&scan, "bots");
+                    let ext_ok = scan.extension_dirs.is_empty()
+                        || trust_guard.is_trusted(&scan, "extensions");
+                    if !scan.bot_files.is_empty() && trust_guard.is_trusted(&scan, "bots") {
+                        bot_guard.load_dir(&scan.root.join(".agents/bots"), "workspace");
+                    }
+                    if !bots_ok || !ext_ok {
+                        log::info!(
+                            "[trust] 检测到未信任的工作区项目扩展（root={}, bots={:?}, extensions={:?}），已拦截加载，待用户在可信宿主界面确认",
                             scan.root.display(),
                             scan.bot_files,
-                            scan.mod_dirs
+                            scan.extension_dirs
                         );
                         trust_guard.record_untrusted(scan);
                     }
@@ -541,7 +575,6 @@ impl AppContext {
             let mf_for_list = Arc::clone(&model_families);
             let bots_for_list = Arc::clone(&bots);
             let trust_for_list = Arc::clone(&trust);
-            let agents_for_list = Arc::clone(&agents);
             let on_changed = Arc::clone(&notify);
             registry.register_method(
                 host_methods::AGENT_PROFILES_LIST,
@@ -553,7 +586,6 @@ impl AppContext {
                     let mf_for_list = Arc::clone(&mf_for_list);
                     let bots_for_list = Arc::clone(&bots_for_list);
                     let trust_for_list = Arc::clone(&trust_for_list);
-                    let agents_for_list = Arc::clone(&agents_for_list);
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
                         let refresh = payload
@@ -904,7 +936,9 @@ impl AppContext {
             state_dir,
             cache_dir,
             user_mods_dir,
+            user_extensions_dir,
             user_frame_dir,
+            extension_approvals,
             state_tx,
         })
     }
@@ -945,12 +979,15 @@ impl AppContext {
             registry: Arc::clone(&self.registry),
             paths: self.paths.clone(),
             dev_defaults: self.shell.lock().unwrap().read_only_config,
+            shipped_dir: self.shipped_dir.clone(),
             config_dir: self.config_dir.clone(),
             data_dir: self.data_dir.clone(),
             state_dir: self.state_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             user_mods_dir: self.user_mods_dir.clone(),
+            user_extensions_dir: self.user_extensions_dir.clone(),
             user_frame_dir: self.user_frame_dir.clone(),
+            extension_approvals: Arc::clone(&self.extension_approvals),
             state_tx: self.state_tx.clone(),
         }
     }

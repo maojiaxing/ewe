@@ -16,6 +16,8 @@ use std::path::Path;
 use std::path::PathBuf;
 use tempfile::TempDir;
 
+pub mod extension;
+
 #[derive(Debug, Deserialize)]
 pub struct ModManifest {
     pub id: String,
@@ -452,6 +454,9 @@ mod tests {
 
     #[test]
     fn bundles_and_signs_all_shipped_mods_and_frames() {
+        use crate::mods::builder::extension::{ExtensionBuilder, SignedExtension, Target};
+        use crate::mods::extensions::{ExtensionSnapshot, ExtensionSource};
+
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -459,7 +464,7 @@ mod tests {
         let base =
             std::env::temp_dir().join(format!("ewe-build-test-{}-{nanos}", std::process::id()));
         let keys_dir = base.join("keys");
-        let out_dir = base.join("packages");
+        let updates_dir = base.join("updates");
         let signer = LocalSigner::load_or_init(&keys_dir).unwrap();
 
         let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -468,22 +473,43 @@ mod tests {
             .join("defaults");
 
         let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut builder = ExtensionBuilder::default();
+        let app = rt
+            .block_on(builder.app(&defaults_dir.join("app"), Target::Desktop))
+            .expect("defaults/app desktop bundle");
+        assert!(!app.code.is_empty());
+
         let mut count = 0;
-        for sub in ["mods", "frame"] {
+        for (sub, source) in [
+            ("extensions", ExtensionSource::Builtin),
+            ("frame", ExtensionSource::Frame),
+        ] {
             for entry in fs::read_dir(defaults_dir.join(sub)).unwrap() {
                 let src = entry.unwrap().path();
-                if !src.join("mod.json").is_file() {
+                if !src.join("extension.json").is_file() {
                     continue;
                 }
                 let name = src.file_name().unwrap().to_str().unwrap();
-                let built = rt
-                    .block_on(build_mod_dir(name, &src, &out_dir, &signer, 1))
+                let snap = ExtensionSnapshot::read(&src, source)
+                    .unwrap_or_else(|e| panic!("failed to read {sub}/{name}: {e}"));
+                let grant = snap.approval();
+                let auth = snap.authorize(&[grant]).unwrap();
+                let signed = rt
+                    .block_on(
+                        ExtensionBuilder::default()
+                            .build_extension(&auth, &updates_dir, &signer),
+                    )
                     .unwrap_or_else(|e| panic!("failed to build {sub}/{name}: {e}"));
-                assert!(built.pkg_path.is_file(), "missing pkg for {sub}/{name}");
+                match signed {
+                    SignedExtension::Candidate { bytes, .. } => {
+                        assert!(!bytes.is_empty(), "empty signed package for {sub}/{name}");
+                    }
+                    SignedExtension::Current { .. } => {}
+                }
                 count += 1;
             }
         }
-        assert!(count > 0, "expected shipped mods/frames under defaults/");
+        assert_eq!(count, 14, "expected 9 extensions + 5 frames under defaults/");
 
         let _ = fs::remove_dir_all(&base);
     }

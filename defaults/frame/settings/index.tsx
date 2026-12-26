@@ -1,5 +1,5 @@
-import { host, mount, Scroll, signal, Text } from "nsh";
-import { theme } from "ewe";
+import { Scroll, signal, Text } from "nsh";
+import { call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
 import { Button, Icon, View } from "ewe/ui";
 import { ModelFamiliesPanel } from "./model-families-panel";
 
@@ -73,7 +73,7 @@ const PLACEHOLDER_SECTIONS: Record<string, { title: string; description: string 
   },
   extensions: {
     title: "Extensions",
-    description: "Manage installed mods, frame overlays, and custom layout extensions.",
+    description: "Manage installed extensions, frame overlays, and custom layout extensions.",
   },
   developer: {
     title: "Developer",
@@ -81,13 +81,21 @@ const PLACEHOLDER_SECTIONS: Record<string, { title: string; description: string 
   },
 };
 
-function SettingsFrameMod() {
+export default function SettingsFrame() {
   const colors = theme();
+  const params = usePanelProps<{ tab?: string }>();
   const settings = signal<any>({});
   const state = signal<any>({});
-  const activeNav = signal<NavId>("general");
+  const initialTab =
+    typeof params.tab === "string" &&
+    (PRIMARY_NAV.some((n) => n.id === params.tab) || DESKTOP_NAV.some((n) => n.id === params.tab))
+      ? (params.tab as NavId)
+      : "general";
+  const activeNav = signal<NavId>(initialTab);
+  let disposed = false;
 
   const applyStateWithParams = (s: any) => {
+    if (disposed) return;
     state.set(s);
     const tab = s?.active_frame_params?.tab;
     if (
@@ -98,15 +106,26 @@ function SettingsFrameMod() {
     }
   };
 
-  host.on("v1.settings.changed", (s: any) => settings.set(s));
-  host.on("v1.state.changed", applyStateWithParams);
-  host.call("v1.settings.get", {}).then((s) => settings.set(s)).catch(() => {});
-  host.call("v1.state.get", {}).then(applyStateWithParams).catch(() => {});
+  onHostEvent("v1.settings.changed", (s: any) => {
+    if (!disposed) settings.set(s);
+  });
+  onHostEvent("v1.state.changed", applyStateWithParams);
+  onCleanup(() => {
+    disposed = true;
+  });
 
-  const setGlobal = (key: string, value: unknown) =>
-    host.call("v1.settings.set", { key, value });
+  void call("v1.settings.get", {})
+    .then((s) => {
+      if (!disposed) settings.set(s);
+    })
+    .catch(() => {});
+  void call("v1.state.get", {})
+    .then(applyStateWithParams)
+    .catch(() => {});
+
+  const setGlobal = (key: string, value: unknown) => call("v1.settings.set", { key, value });
   const run = (name: string, args: Record<string, unknown> = {}) =>
-    host.call("v1.command.run", { name, args });
+    call("v1.command.run", { name, args });
 
   const activeAppearance = (): "light" | "system" | "dark" => {
     const val = settings().appearance;
@@ -182,14 +201,23 @@ function SettingsFrameMod() {
           }}
         >
           <View class="flex-col gap-1.5">
-            <View class="rounded-sm" style={{ width: halfWidth ? 26 : 44, height: 5, backgroundColor: line }} />
-            <View class="rounded-sm" style={{ width: halfWidth ? 36 : 68, height: 5, backgroundColor: bar }} />
+            <View
+              class="rounded-sm"
+              style={{ width: halfWidth ? 26 : 44, height: 5, backgroundColor: line }}
+            />
+            <View
+              class="rounded-sm"
+              style={{ width: halfWidth ? 36 : 68, height: 5, backgroundColor: bar }}
+            />
           </View>
           <View
             class="rounded-md px-1.5 py-1 flex-row items-center justify-between"
             style={{ backgroundColor: bar }}
           >
-            <View class="rounded-sm" style={{ width: halfWidth ? 20 : 40, height: 4, backgroundColor: line }} />
+            <View
+              class="rounded-sm"
+              style={{ width: halfWidth ? 20 : 40, height: 4, backgroundColor: line }}
+            />
             <View class="rounded-full" style={{ width: 7, height: 7, backgroundColor: dot }} />
           </View>
         </View>
@@ -216,6 +244,7 @@ function SettingsFrameMod() {
     return (
       <Button
         variant="ghost"
+        testID={`settings-nav-${item.id}`}
         class="w-full px-3 py-2 rounded-lg flex-row items-center justify-start"
         style={{
           backgroundColor: isActive ? colors.raised : "transparent",
@@ -234,7 +263,6 @@ function SettingsFrameMod() {
 
   const renderGeneralSection = () => (
     <View testID="settings-general-panel" class="flex-col gap-7">
-      {/* Appearance */}
       <View class="flex-col gap-4">
         <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
           Appearance
@@ -257,7 +285,7 @@ function SettingsFrameMod() {
                       borderWidth: selected ? 2 : 1,
                       borderColor: selected ? colors.ansi4 : colors.border,
                     }}
-                    onPress={() => setGlobal("appearance", mode.value)}
+                    onPress={() => void setGlobal("appearance", mode.value)}
                   >
                     {renderModePreview(mode.value)}
                   </Button>
@@ -291,12 +319,9 @@ function SettingsFrameMod() {
                       borderWidth: selected ? 2 : 1,
                       borderColor: selected ? colors.ansi4 : colors.border,
                     }}
-                    onPress={() => setGlobal("font", font.value)}
+                    onPress={() => void setGlobal("font", font.value)}
                   >
-                    <Text
-                      class="text-lg font-medium"
-                      style={{ color: colors.foreground }}
-                    >
+                    <Text class="text-lg font-medium" style={{ color: colors.foreground }}>
                       Aa
                     </Text>
                   </Button>
@@ -328,7 +353,7 @@ function SettingsFrameMod() {
           "Copy on select",
           "Automatically copy selected text in terminal and chat panes to the clipboard.",
           Boolean(settings().copy_on_select),
-          () => setGlobal("copy_on_select", !settings().copy_on_select),
+          () => void setGlobal("copy_on_select", !settings().copy_on_select),
         )}
 
         <View class="flex-row items-center justify-between gap-4">
@@ -344,15 +369,15 @@ function SettingsFrameMod() {
             <Button
               variant="raised"
               label="-"
-              onPress={() => setGlobal("font_size", Math.max(10, fontSize - 1))}
+              onPress={() => void setGlobal("font_size", Math.max(10, fontSize - 1))}
             />
             <Text class="text-xs font-medium px-2" style={{ color: colors.foreground }}>
-              {fontSize}px
+              {`${fontSize}px`}
             </Text>
             <Button
               variant="raised"
               label="+"
-              onPress={() => setGlobal("font_size", Math.min(28, fontSize + 1))}
+              onPress={() => void setGlobal("font_size", Math.min(28, fontSize + 1))}
             />
           </View>
         </View>
@@ -369,7 +394,7 @@ function SettingsFrameMod() {
           <Button
             variant="raised"
             label={String(lineHeight)}
-            onPress={() => setGlobal("line_height", lineHeight >= 1.4 ? 1.2 : 1.45)}
+            onPress={() => void setGlobal("line_height", lineHeight >= 1.4 ? 1.2 : 1.45)}
           />
         </View>
 
@@ -381,13 +406,13 @@ function SettingsFrameMod() {
               Layout state
             </Text>
             <Text class="text-xs" style={{ color: colors.dim }}>
-              Active layout: {state().active_layout ?? "main"} · Theme: {state().theme_name ?? "night"}
+              {`Active layout: ${state().active_layout ?? "main"} · Theme: ${state().theme_name ?? "night"}`}
             </Text>
           </View>
           <Button
             variant="raised"
             label="Reset layout"
-            onPress={() => run("layout.state.reset", {})}
+            onPress={() => void run("layout.state.reset", {})}
           />
         </View>
       </View>
@@ -417,18 +442,12 @@ function SettingsFrameMod() {
 
   return (
     <View
+      testID="settings-frame"
       class="flex-1 flex-row"
       style={{ backgroundColor: colors.background }}
     >
-      {/* Left Navigation Sidebar */}
-      <View
-        class="flex-col px-4 py-6 gap-0.5"
-        style={{ width: 210 }}
-      >
-        <Text
-          class="text-xl font-semibold px-3 pb-4"
-          style={{ color: colors.foreground }}
-        >
+      <View class="flex-col px-4 py-6 gap-0.5" style={{ width: 210 }}>
+        <Text class="text-xl font-semibold px-3 pb-4" style={{ color: colors.foreground }}>
           Settings
         </Text>
 
@@ -443,10 +462,9 @@ function SettingsFrameMod() {
         {DESKTOP_NAV.map(renderNavItem)}
       </View>
 
-      {/* Right Scrollable Content */}
       <View class="flex-1 flex-col">
         <View class="flex-row items-center justify-end px-4 pt-3">
-          <Button variant="icon" onPress={() => run("frame.close", {})}>
+          <Button testID="settings-close" variant="icon" onPress={() => void run("frame.close", {})}>
             <Icon name="close" size={16} color={colors.muted} />
           </Button>
         </View>
@@ -460,5 +478,3 @@ function SettingsFrameMod() {
     </View>
   );
 }
-
-mount(SettingsFrameMod);

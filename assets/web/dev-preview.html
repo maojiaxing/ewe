@@ -43,9 +43,31 @@
     const docEl = document.documentElement;
     let stateUrl = "";
     let stateReported = false;
+    let activeCfg = null;
+    let activePlayer = null;
+    let activeAgentState = null;
+    let activeThemeState = null;
+    let applyThemeFn = null;
+
+    function postParentState(state, detail = "") {
+      if (window.parent === window || !activeCfg) return;
+      const rect = rootEl.getBoundingClientRect();
+      window.parent.postMessage({
+        type: "ewe:dev:preview:state",
+        previewId: String(activeCfg.previewId || ""),
+        loadId: Number(activeCfg.loadId || 1),
+        revision: String(activeCfg.revision || ""),
+        state,
+        visible: state === "mounted" && rect.width > 0 && rect.height > 0,
+        width: rect.width,
+        height: rect.height,
+        error: detail ? String(detail).slice(0, 240) : null,
+      }, "*");
+    }
 
     function reportState(state, detail = "") {
-      if (stateReported || !stateUrl) return;
+      postParentState(state, detail);
+      if (window.parent !== window || stateReported || !stateUrl) return;
       stateReported = true;
       fetch(stateUrl, {
         method: "POST",
@@ -58,6 +80,106 @@
         }),
       }).catch(() => {});
     }
+
+    function previewUiVisible(el) {
+      const rect = el.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return false;
+      const st = getComputedStyle(el);
+      if (st.display === "none" || st.visibility === "hidden" || Number(st.opacity) <= 0) return false;
+      if (typeof el.checkVisibility === "function") {
+        return el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true });
+      }
+      return true;
+    }
+
+    function previewUiNode(el) {
+      const rect = el.getBoundingClientRect();
+      const text = (el.innerText || el.textContent || "").trim().replace(/\s+/g, " ").slice(0, 240);
+      return {
+        tag: el.tagName.toLowerCase(),
+        role: el.getAttribute("role") || null,
+        testId: el.getAttribute("data-testid") || null,
+        text,
+        visible: previewUiVisible(el),
+        rect: { x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
+      };
+    }
+
+    function runPreviewUi(action, params = {}) {
+      if (action === "tree") {
+        const maxDepth = Math.min(Math.max(Number(params.maxDepth) || 6, 1), 12);
+        const maxNodes = Math.min(Math.max(Number(params.maxNodes) || 120, 1), 400);
+        let count = 0;
+        const walk = (el, depth) => {
+          if (count >= maxNodes) return null;
+          count++;
+          const node = previewUiNode(el);
+          if (depth < maxDepth) {
+            const children = [];
+            for (const ch of el.children) {
+              const built = walk(ch, depth + 1);
+              if (built) children.push(built);
+              if (count >= maxNodes) break;
+            }
+            if (children.length) node.children = children;
+          }
+          return node;
+        };
+        const tree = walk(rootEl, 0);
+        return { ok: true, result: { nodeCount: count, truncated: count >= maxNodes, tree } };
+      }
+      if (action === "query") {
+        const testId = typeof params.testId === "string" ? params.testId : "";
+        if (!testId) return { ok: true, result: { status: "failed", reason: "invalid_params", matchCount: 0 } };
+        const escaped = (typeof CSS !== "undefined" && CSS.escape) ? CSS.escape(testId) : testId.replace(/["\\]/g, "\\$&");
+        const matches = [...rootEl.querySelectorAll(`[data-testid="${escaped}"]`)];
+        if (matches.length === 0) return { ok: true, result: { status: "failed", reason: "not_found", matchCount: 0 } };
+        if (matches.length > 1) return { ok: true, result: { status: "failed", reason: "duplicate_test_id", matchCount: matches.length } };
+        const node = previewUiNode(matches[0]);
+        if (!node.visible) return { ok: true, result: { status: "failed", reason: "not_visible", matchCount: 1, node } };
+        return { ok: true, result: { status: "ok", matchCount: 1, node } };
+      }
+      return { ok: false, error: "unsupported" };
+    }
+
+    window.addEventListener("message", (ev) => {
+      if (window.parent === window || ev.source !== window.parent) return;
+      const msg = ev.data;
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "ewe:dev:preview:fixture" && activePlayer) {
+        if (msg.kind === "agent" && msg.payload) {
+          activeAgentState = msg.payload;
+          activePlayer.hostEvent("v1.agent.changed", structuredClone(activeAgentState));
+        } else if (msg.kind === "theme" && msg.payload) {
+          activeThemeState = msg.payload;
+          applyThemeFn?.(activeThemeState);
+          activePlayer.hostEvent("v1.theme.changed", structuredClone(activeThemeState));
+        } else {
+          if (msg.fixture?.agent) {
+            activeAgentState = msg.fixture.agent;
+            activePlayer.hostEvent("v1.agent.changed", structuredClone(activeAgentState));
+          }
+          if (msg.fixture?.theme) {
+            activeThemeState = msg.fixture.theme;
+            applyThemeFn?.(activeThemeState);
+            activePlayer.hostEvent("v1.theme.changed", structuredClone(activeThemeState));
+          }
+        }
+        return;
+      }
+      if (msg.type === "ewe:dev:preview:ui" && typeof msg.requestId === "string" && activeCfg) {
+        const res = runPreviewUi(msg.action, msg.params || {});
+        window.parent.postMessage({
+          type: "ewe:dev:preview:ui:reply",
+          requestId: msg.requestId,
+          previewId: String(activeCfg.previewId || ""),
+          loadId: Number(activeCfg.loadId || 1),
+          ok: Boolean(res.ok),
+          result: res.result ?? null,
+          error: res.error ?? null,
+        }, "*");
+      }
+    });
 
     function setState(state, detail = "") {
       docEl.dataset.previewState = state;
@@ -102,6 +224,7 @@
         return;
       }
 
+      activeCfg = cfg;
       docEl.dataset.previewId = String(cfg.previewId || "");
       docEl.dataset.revision = String(cfg.revision || "");
       docEl.dataset.loadId = String(cfg.loadId || 1);
@@ -117,6 +240,8 @@
         source: "fixture",
         tokens: {},
       };
+      activeAgentState = agentState;
+      activeThemeState = themeState;
       function applyThemeStyles(themeObj) {
         const bg = themeObj?.tokens?.background || (themeObj?.is_dark === false ? "#f7f6f3" : "#151515");
         const fg = themeObj?.tokens?.foreground || (themeObj?.is_dark === false ? "#1c1b18" : "#f0efec");
@@ -125,6 +250,7 @@
         document.body.style.color = fg;
         rootEl.style.background = bg;
       }
+      applyThemeFn = applyThemeStyles;
       applyThemeStyles(themeState);
 
       const nshBase = String(cfg.nshBase || "/nsh").replace(/\/+$/, "");
@@ -134,10 +260,10 @@
 
       function mockHostCall(method) {
         if (method === "v1.agent.active.get") {
-          return Promise.resolve(structuredClone(agentState));
+          return Promise.resolve(structuredClone(activeAgentState || agentState));
         }
         if (method === "v1.theme.get") {
-          return Promise.resolve(structuredClone(themeState));
+          return Promise.resolve(structuredClone(activeThemeState || themeState));
         }
         return Promise.reject(new Error(`preview host denies method: ${method}`));
       }
@@ -154,12 +280,45 @@
           return;
         }
 
-        const bundleResp = await fetch(bundleUrl, { cache: "no-store", credentials: "omit" });
-        if (!bundleResp.ok) {
-          renderError("error", "加载候选产物失败", `HTTP ${bundleResp.status}`);
-          return;
+        let jsCode = "";
+        let harnessCode = null;
+        if (window.parent !== window) {
+          const initData = await new Promise((resolve, reject) => {
+            const timer = setTimeout(() => reject(new Error("preview init timeout")), 15000);
+            const onInit = (ev) => {
+              if (ev.source !== window.parent || ev.data?.type !== "ewe:dev:preview:init") return;
+              if (String(ev.data.previewId || "") !== String(cfg.previewId || "")) return;
+              clearTimeout(timer);
+              window.removeEventListener("message", onInit);
+              resolve(ev.data);
+            };
+            window.addEventListener("message", onInit);
+            window.parent.postMessage({
+              type: "ewe:dev:preview:ready",
+              previewId: String(cfg.previewId || ""),
+            }, "*");
+          });
+          jsCode = String(initData.jsCode || "");
+          harnessCode = typeof initData.harnessCode === "string" && initData.harnessCode
+            ? initData.harnessCode
+            : null;
+        } else {
+          const bundleResp = await fetch(bundleUrl, { cache: "no-store", credentials: "omit" });
+          if (!bundleResp.ok) {
+            renderError("error", "加载候选产物失败", `HTTP ${bundleResp.status}`);
+            return;
+          }
+          jsCode = await bundleResp.text();
+
+          if (typeof cfg.harnessUrl === "string" && cfg.harnessUrl) {
+            const harnessResp = await fetch(cfg.harnessUrl, { cache: "no-store", credentials: "omit" });
+            if (!harnessResp.ok) {
+              renderError("error", "加载预览 Harness 失败", `HTTP ${harnessResp.status}`);
+              return;
+            }
+            harnessCode = await harnessResp.text();
+          }
         }
-        const jsCode = await bundleResp.text();
 
         const { createPlayer } = await import(`${nshBase}/nsh.js`);
         const params = {
@@ -169,9 +328,17 @@
             is_dark: Boolean(themeState.is_dark),
             source: themeState.source || "fixture",
           },
+          ...(harnessCode
+            ? {
+                __ewe_preview_ext_key: cfg.modKey || "preview-extension",
+                __ewe_preview_ext_id: cfg.modId || "mod.local.preview",
+                __ewe_preview_ext_code: jsCode,
+              }
+            : {}),
         };
-        const capsJson =
-          cfg.declaredCaps && typeof cfg.declaredCaps === "object"
+        const capsJson = harnessCode
+          ? JSON.stringify({ host: true })
+          : cfg.declaredCaps && typeof cfg.declaredCaps === "object"
             ? JSON.stringify(cfg.declaredCaps)
             : "";
 
@@ -198,6 +365,7 @@
           },
         });
 
+        activePlayer = player;
         try {
           player.hostEvent("v1.theme.changed", structuredClone(themeState));
           player.hostEvent("v1.agent.changed", structuredClone(agentState));
@@ -205,12 +373,13 @@
           console.error("[dev-preview] initial hostEvent failed:", err);
         }
 
+        const entryCode = harnessCode || jsCode;
         const modBlobUrl = URL.createObjectURL(
-          new Blob([jsCode], { type: "text/javascript;charset=utf-8" })
+          new Blob([entryCode], { type: "text/javascript;charset=utf-8" })
         );
         try {
           await player.runModule(modBlobUrl, {
-            appId: cfg.modId || cfg.modKey || "preview-mod",
+            appId: harnessCode ? "dev.ewe.preview" : (cfg.modId || cfg.modKey || "preview-mod"),
             capabilities: capsJson,
             params,
           });
@@ -223,29 +392,45 @@
           setState("runtime_error", startupError?.message || String(startupError));
         } else {
           setState("mounted");
-          if (cmdUrl) {
+          if (cmdUrl && window.parent === window) {
             (async function pollCommands() {
+              let pollSeq = 0;
+              let consecutiveErrors = 0;
               while (true) {
                 let resp;
                 try {
-                  resp = await fetch(cmdUrl, { cache: "no-store", credentials: "omit" });
+                  const sep = cmdUrl.includes("?") ? "&" : "?";
+                  resp = await fetch(`${cmdUrl}${sep}seq=${++pollSeq}`, {
+                    cache: "no-store",
+                    credentials: "omit",
+                  });
                 } catch {
-                  break;
+                  consecutiveErrors++;
+                  if (consecutiveErrors > 5) break;
+                  await new Promise((r) => setTimeout(r, 80));
+                  continue;
                 }
+                consecutiveErrors = 0;
                 if (resp.status === 204) continue;
-                if (!resp.ok) break;
+                if (resp.status === 401 || resp.status === 410) break;
+                if (!resp.ok) {
+                  await new Promise((r) => setTimeout(r, 80));
+                  continue;
+                }
                 let cmd;
                 try {
                   cmd = await resp.json();
                 } catch {
-                  break;
+                  continue;
                 }
                 if (cmd && cmd.type === "fixture") {
                   if (cmd.kind === "agent" && cmd.payload) {
                     agentState = cmd.payload;
+                    activeAgentState = cmd.payload;
                     player.hostEvent("v1.agent.changed", structuredClone(agentState));
                   } else if (cmd.kind === "theme" && cmd.payload) {
                     themeState = cmd.payload;
+                    activeThemeState = cmd.payload;
                     applyThemeStyles(themeState);
                     player.hostEvent("v1.theme.changed", structuredClone(themeState));
                   }

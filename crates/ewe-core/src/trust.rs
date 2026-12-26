@@ -23,11 +23,17 @@ pub struct WorkspaceProjectScan {
     /// 每个 `.ewe/mods/<name>` 声明的 `capabilities.host` 方法列表，供可信审批界面展示。
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub mod_capabilities: BTreeMap<String, Vec<String>>,
+    /// 单树新格式工作区项目扩展目录（`.ewe/extensions/<name>/extension.json`），独立于旧 `.ewe/mods/`。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_dirs: Vec<String>,
 }
 
 impl WorkspaceProjectScan {
     pub fn is_empty(&self) -> bool {
-        self.bot_files.is_empty() && self.settings_file.is_none() && self.mod_dirs.is_empty()
+        self.bot_files.is_empty()
+            && self.settings_file.is_none()
+            && self.mod_dirs.is_empty()
+            && self.extension_dirs.is_empty()
     }
 
     pub fn requested_capabilities(&self) -> Vec<String> {
@@ -37,6 +43,9 @@ impl WorkspaceProjectScan {
         }
         if self.settings_file.is_some() {
             caps.push("settings".to_string());
+        }
+        if !self.extension_dirs.is_empty() {
+            caps.push("extensions".to_string());
         }
         if !self.mod_dirs.is_empty() {
             caps.push("mods".to_string());
@@ -90,6 +99,7 @@ impl ProjectTrustStore {
         let mut settings_file: Option<String> = None;
         let mut mod_dirs = Vec::new();
         let mut mod_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut extension_dirs = Vec::new();
         let mut fingerprint_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
         // 0. 扫描 `.agents/settings.json`（跳过符号链接，单文件上限 256 KiB）
@@ -207,6 +217,54 @@ impl ProjectTrustStore {
             }
         }
 
+        // 3. 扫描单树工作区扩展 `.ewe/extensions/<name>/`（要求存在 extension.json，全目录普通文件纳入 BLAKE3 摘要；
+        //    与旧 `.ewe/mods/` 隔离，旧 `"mods"` 授权绝不自动升级为 `"extensions"`）。
+        let extensions_dir = canonical_root.join(".ewe/extensions");
+        if let Ok(meta) = fs::symlink_metadata(&extensions_dir)
+            && !meta.file_type().is_symlink()
+            && meta.is_dir()
+            && let Ok(rd) = fs::read_dir(&extensions_dir)
+        {
+            let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            entries.sort();
+            for dir in entries {
+                let Ok(m) = fs::symlink_metadata(&dir) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() || !m.is_dir() {
+                    continue;
+                }
+                let manifest = dir.join("extension.json");
+                let Ok(mm) = fs::symlink_metadata(&manifest) else {
+                    continue;
+                };
+                if mm.file_type().is_symlink() || !mm.is_file() {
+                    continue;
+                }
+                let name = dir
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_string();
+                if name.is_empty() || name.starts_with('.') {
+                    continue;
+                }
+                let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut total_bytes = 0usize;
+                if collect_mod_files_bounded(
+                    &dir,
+                    &format!(".ewe/extensions/{name}"),
+                    MAX_FILES_PER_MOD,
+                    MAX_BYTES_PER_MOD,
+                    &mut total_bytes,
+                    &mut collected,
+                ) {
+                    extension_dirs.push(name);
+                    fingerprint_entries.extend(collected);
+                }
+            }
+        }
+
         let digest = compute_digest(&fingerprint_entries);
         Ok(WorkspaceProjectScan {
             root: canonical_root,
@@ -215,7 +273,26 @@ impl ProjectTrustStore {
             settings_file,
             mod_dirs,
             mod_capabilities,
+            extension_dirs,
         })
+    }
+
+    /// 返回当前已获准加载 `"extensions"` 能力的项目 `.ewe/extensions` 目录列表（实时复核当前磁盘摘要未漂移）。
+    /// 旧 `"mods"` 授权绝不自动升级为 `"extensions"`。
+    pub fn trusted_extension_roots(&self) -> Vec<PathBuf> {
+        let mut roots = Vec::new();
+        for rec in self.trusted.values() {
+            if !rec.capabilities.contains("extensions") {
+                continue;
+            }
+            let Ok(scan) = Self::scan_workspace(&rec.root) else {
+                continue;
+            };
+            if scan.digest == rec.digest && !scan.extension_dirs.is_empty() {
+                roots.push(rec.root.join(".ewe/extensions"));
+            }
+        }
+        roots
     }
 
     /// 返回当前已获准加载 `"mods"` 能力的项目 `.ewe/mods` 目录列表（实时复核当前磁盘摘要未漂移）。
@@ -474,6 +551,70 @@ mod tests {
         let tampered = ProjectTrustStore::scan_workspace(&repo).unwrap();
         assert_ne!(scan.digest, tampered.digest);
         assert!(!store.is_trusted(&tampered, "settings"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_extensions_require_fresh_approval_and_do_not_inherit_legacy_mods_trust() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-trust-ext-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo = dir.join("repo");
+        fs::create_dir_all(repo.join(".ewe/mods/legacy-one")).unwrap();
+        fs::write(
+            repo.join(".ewe/mods/legacy-one/mod.json"),
+            r#"{"id":"mod.local.legacy-one","name":"legacy-one","version":"0.1.0","entry":"index.tsx"}"#,
+        )
+        .unwrap();
+        fs::write(repo.join(".ewe/mods/legacy-one/index.tsx"), "mount(() => null);").unwrap();
+        fs::create_dir_all(repo.join(".ewe/extensions/new-ext")).unwrap();
+        fs::write(
+            repo.join(".ewe/extensions/new-ext/extension.json"),
+            r#"{"id":"mod.local.new-ext","name":"new-ext","version":"0.1.0","entry":"index.tsx"}"#,
+        )
+        .unwrap();
+        fs::write(
+            repo.join(".ewe/extensions/new-ext/index.tsx"),
+            "export default function NewExt() { return null; }\n",
+        )
+        .unwrap();
+
+        let trust_file = dir.join("state/trusted_projects.json");
+        let mut store = ProjectTrustStore::load_or_new(&trust_file);
+        let scan = ProjectTrustStore::scan_workspace(&repo).unwrap();
+        assert_eq!(scan.extension_dirs, vec!["new-ext"]);
+        assert_eq!(scan.mod_dirs, vec!["legacy-one"]);
+        assert!(scan.requested_capabilities().contains(&"extensions".to_string()));
+
+        // Approving legacy "mods" MUST NOT grant "extensions"!
+        store
+            .approve(&scan.root, &scan.digest, vec!["mods".into()])
+            .unwrap();
+        assert!(!store.is_trusted(&scan, "extensions"));
+        assert!(store.trusted_extension_roots().is_empty());
+
+        // Explicit "extensions" approval grants .ewe/extensions and invalidates on edit.
+        store
+            .approve(&scan.root, &scan.digest, vec!["extensions".into()])
+            .unwrap();
+        assert!(store.is_trusted(&scan, "extensions"));
+        assert_eq!(
+            store.trusted_extension_roots(),
+            vec![scan.root.join(".ewe/extensions")]
+        );
+
+        fs::write(
+            repo.join(".ewe/extensions/new-ext/index.tsx"),
+            "export default function Tampered() { return null; }\n",
+        )
+        .unwrap();
+        assert!(store.trusted_extension_roots().is_empty());
 
         let _ = fs::remove_dir_all(&dir);
     }

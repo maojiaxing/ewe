@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # 跨端 Mod TSX -> JS bundle 编译与权限预审（Desktop & Web 均可启用）
-bundler = ["dep:nsh-bundler", "dep:nsh-core", "dep:nsh-base", "dep:oxc", "dep:tempfile"]
+bundler = ["dep:blake3", "dep:nsh-bundler", "dep:nsh-core", "dep:nsh-base", "dep:oxc", "dep:tempfile"]
 # 桌面端本地自签 `.nshpkg` 打包（仅 Desktop 需要）
 nshpkg = ["bundler", "dep:nsh-package"]
 
@@ -21,6 +21,7 @@ tokio.workspace = true
 notify.workspace = true
 log.workspace = true
 
+blake3 = { workspace = true, optional = true }
 oxc = { version = "=0.153.0", default-features = false, features = ["ast_visit"], optional = true }
 tempfile = { version = "3.27", optional = true }
 nsh-bundler = { workspace = true, features = ["bundle"], optional = true }

@@ -1,0 +1,7 @@
+{
+  "id": "frame.ewe.panel-launcher",
+  "name": "Panel Launcher",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "frameOverlay": false
+}

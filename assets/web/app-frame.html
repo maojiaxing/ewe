@@ -1,0 +1,299 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>html,body,#app{height:100%;margin:0;overflow:hidden}</style>
+<div id="app"></div>
+<script type="module">
+const channel = new MessageChannel();
+const port = channel.port1;
+const pending = new Map();
+let player, seq = 0, appStarted = false;
+
+function call(method, data) {
+  return new Promise((resolve, reject) => {
+    const id = ++seq;
+    pending.set(id, {resolve, reject});
+    port.postMessage({type:'call', id, method, data});
+  });
+}
+function report(error) {
+  port.postMessage({type:'error', error:String(error.stack || error)});
+}
+
+function isSensitiveElement(el) {
+  if (!el || el.nodeType !== 1) return false;
+  if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password') return true;
+  if (el.dataset?.sensitive === 'true') return true;
+  const ac = String(el.getAttribute('autocomplete') || '').toLowerCase();
+  return ac.includes('password') || ac.includes('one-time-code');
+}
+
+function isElementVisible(el) {
+  if (!el || !el.isConnected) return false;
+  const rect = el.getBoundingClientRect();
+  if (rect.width <= 0 || rect.height <= 0) return false;
+  if (rect.right <= 0 || rect.bottom <= 0 || rect.left >= innerWidth || rect.top >= innerHeight) return false;
+  const style = getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse' || Number(style.opacity) === 0) {
+    return false;
+  }
+  if (typeof el.checkVisibility === 'function' && !el.checkVisibility({opacityProperty:true, visibilityProperty:true})) {
+    return false;
+  }
+  return true;
+}
+
+function isElementHitTestable(el) {
+  if (!el || !isElementVisible(el)) return false;
+  const rect = el.getBoundingClientRect();
+  const cx = rect.left + rect.width / 2;
+  const cy = rect.top + rect.height / 2;
+  if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return false;
+  const hit = document.elementFromPoint(cx, cy);
+  return Boolean(hit && (hit === el || el.contains(hit)));
+}
+
+function describeElement(el) {
+  const rect = el.getBoundingClientRect();
+  const tag = el.tagName.toLowerCase();
+  const sensitive = isSensitiveElement(el);
+  let text = '';
+  if (!sensitive) {
+    if (tag === 'input' || tag === 'textarea') {
+      text = String(el.value ?? '').slice(0, 512);
+    } else {
+      text = String(el.innerText ?? el.textContent ?? '').trim().slice(0, 512);
+    }
+  }
+  const role =
+    el.getAttribute('role') ||
+    (tag === 'button' ? 'button' : tag === 'input' || tag === 'textarea' ? 'textbox' : null);
+  const visible = isElementVisible(el);
+  const obscured = visible && !isElementHitTestable(el);
+  return {
+    testId: el.getAttribute('data-testid') || null,
+    tag,
+    role,
+    text,
+    visible,
+    obscured,
+    enabled: !el.disabled && el.getAttribute('aria-disabled') !== 'true',
+    rect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height },
+  };
+}
+
+// 严格按 blockId 定位可见槽位根及明确归属该槽位的弹层（绝不退化为全页面搜索）。
+function findSlotRoots(blockId) {
+  if (!blockId || typeof blockId !== 'string') return [];
+  const roots = [];
+  const slotSel = `[data-testid="${CSS.escape('ewe-slot:' + blockId)}"]`;
+  const primary = document.querySelector(slotSel);
+  if (primary && isElementVisible(primary)) roots.push(primary);
+  const ownerSel = `[data-ewe-owner-slot="${CSS.escape(blockId)}"]`;
+  for (const overlay of document.querySelectorAll(ownerSel)) {
+    if (isElementVisible(overlay) && !roots.includes(overlay)) {
+      roots.push(overlay);
+    }
+  }
+  return roots;
+}
+
+function belongsToRoot(node, root) {
+  if (root.hasAttribute('data-ewe-owner-slot')) {
+    const nearestSlot = node.closest('[data-testid^="ewe-slot:"]');
+    return !nearestSlot || nearestSlot === root;
+  }
+  return node.closest('[data-testid^="ewe-slot:"]') === root;
+}
+
+function findScopedByTestId(blockId, testId) {
+  if (!testId || typeof testId !== 'string') return [];
+  const roots = findSlotRoots(blockId);
+  const matches = [];
+  const seen = new Set();
+  for (const root of roots) {
+    if (root.getAttribute('data-testid') === testId && !seen.has(root)) {
+      seen.add(root);
+      matches.push(root);
+    }
+    for (const el of root.querySelectorAll('[data-testid]')) {
+      if (el.getAttribute('data-testid') === testId && belongsToRoot(el, root) && !seen.has(el)) {
+        seen.add(el);
+        matches.push(el);
+      }
+    }
+  }
+  return matches;
+}
+
+function buildScopedTree(root, maxDepth, maxNodes) {
+  let count = 0;
+  let truncated = false;
+  function walk(el, depth) {
+    if (count >= maxNodes) {
+      truncated = true;
+      return null;
+    }
+    count += 1;
+    const node = describeElement(el);
+    if (depth < maxDepth) {
+      const children = [];
+      for (const ch of el.children) {
+        const t = ch.tagName.toLowerCase();
+        if (t === 'script' || t === 'style') continue;
+        // 避免跨进嵌套子槽位
+        if (ch !== root && ch.getAttribute('data-testid')?.startsWith('ewe-slot:')) continue;
+        const childNode = walk(ch, depth + 1);
+        if (childNode) children.push(childNode);
+        if (truncated) break;
+      }
+      if (children.length > 0) node.children = children;
+    } else if (el.children.length > 0) {
+      truncated = true;
+    }
+    return node;
+  }
+  return { tree: walk(root, 0), nodeCount: count, truncated };
+}
+
+function runDevUi(blockId, action, params = {}) {
+  if (!appStarted) return { ok: false, result: null, error: 'stale' };
+  const roots = findSlotRoots(blockId);
+  if (roots.length === 0) {
+    return { ok: true, result: { status: 'failed', reason: 'slot_not_visible', matchCount: 0 }, error: null };
+  }
+  if (action === 'tree') {
+    const maxDepth = Math.max(1, Math.min(12, Number(params.maxDepth) || 6));
+    const maxNodes = Math.max(1, Math.min(200, Number(params.maxNodes) || 100));
+    return { ok: true, result: buildScopedTree(roots[0], maxDepth, maxNodes), error: null };
+  }
+  const testId = typeof params.testId === 'string' ? params.testId : '';
+  const matches = findScopedByTestId(blockId, testId);
+  if (action === 'query') {
+    return {
+      ok: true,
+      result: {
+        matchCount: matches.length,
+        node: matches.length === 1 ? describeElement(matches[0]) : null,
+      },
+      error: null,
+    };
+  }
+  if (matches.length === 0) {
+    return { ok: true, result: { status: 'failed', reason: 'not_found' }, error: null };
+  }
+  if (matches.length > 1) {
+    return { ok: true, result: { status: 'failed', reason: 'duplicate_test_id', matchCount: matches.length }, error: null };
+  }
+  const el = matches[0];
+  if (!isElementVisible(el)) {
+    return { ok: true, result: { status: 'failed', reason: 'not_visible' }, error: null };
+  }
+  if (el.disabled || el.getAttribute('aria-disabled') === 'true') {
+    return { ok: true, result: { status: 'failed', reason: 'disabled' }, error: null };
+  }
+  if (action === 'click') {
+    if (!isElementHitTestable(el)) {
+      return { ok: true, result: { status: 'failed', reason: 'obscured' }, error: null };
+    }
+    const rect = el.getBoundingClientRect();
+    const evInit = {
+      bubbles: true, cancelable: true, composed: true,
+      button: 0, buttons: 1,
+      clientX: rect.left + rect.width / 2,
+      clientY: rect.top + rect.height / 2,
+    };
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointermove', { ...evInit, buttons: 0 }));
+      el.dispatchEvent(new PointerEvent('pointerdown', evInit));
+    }
+    el.dispatchEvent(new MouseEvent('mousemove', { ...evInit, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent('mousedown', evInit));
+    if (typeof el.focus === 'function') el.focus();
+    if (typeof PointerEvent === 'function') {
+      el.dispatchEvent(new PointerEvent('pointerup', { ...evInit, buttons: 0 }));
+    }
+    el.dispatchEvent(new MouseEvent('mouseup', evInit));
+    el.click();
+    return { ok: true, result: { status: 'ok' }, error: null };
+  }
+  if (action === 'focus') {
+    if (!isElementHitTestable(el)) {
+      return { ok: true, result: { status: 'failed', reason: 'obscured' }, error: null };
+    }
+    const target = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el : el.querySelector('input, textarea') || el;
+    if (typeof target.focus === 'function') target.focus();
+    return { ok: true, result: { status: 'ok' }, error: null };
+  }
+  if (action === 'input') {
+    if (!isElementHitTestable(el)) {
+      return { ok: true, result: { status: 'failed', reason: 'obscured' }, error: null };
+    }
+    const target = el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' ? el : el.querySelector('input, textarea');
+    if (!target || isSensitiveElement(target)) {
+      return { ok: true, result: { status: 'failed', reason: 'not_editable' }, error: null };
+    }
+    const value = String(params.text ?? '');
+    const proto = target.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(target, value);
+    else target.value = value;
+    target.dispatchEvent(new Event('input', { bubbles: true }));
+    target.dispatchEvent(new Event('change', { bubbles: true }));
+    return { ok: true, result: { status: 'ok' }, error: null };
+  }
+  if (action === 'scroll') {
+    const deltaY = Number.isFinite(Number(params.deltaY)) ? Number(params.deltaY) : 200;
+    el.scrollTop = (el.scrollTop || 0) + deltaY;
+    el.dispatchEvent(new Event('scroll', { bubbles: false }));
+    return { ok: true, result: { status: 'ok' }, error: null };
+  }
+  return { ok: false, result: null, error: 'unsupported' };
+}
+
+// Keep lookups inside one visible slot. An unowned overlay is never a search root.
+window.querySlot = (blockId, testId) => {
+  const matches = findScopedByTestId(blockId, testId);
+  if (matches.length !== 1) return null;
+  return isElementHitTestable(matches[0]) ? matches[0] : null;
+};
+window.devUi = (blockId, action, params) => runDevUi(blockId, action, params);
+
+port.onmessage = async ({data}) => {
+  try {
+    if (data.type === 'reply') {
+      const request = pending.get(data.id);
+      pending.delete(data.id);
+      if (data.error) request?.reject(Error(data.error)); else request?.resolve(data.data);
+    } else if (data.type === 'events') {
+      for (const [name, value] of data.events) player?.hostEvent(name, value);
+    } else if (data.type === 'extension') {
+      player.hostEvent(data.code ? 'v1.extension.reloaded' : 'v1.extension.removed', data);
+    } else if (data.type === 'dev:ui') {
+      const out = runDevUi(data.blockId, data.action, data.params || {});
+      port.postMessage({
+        type: 'dev:ui:reply',
+        requestId: data.requestId,
+        previewId: data.previewId || '',
+        loadId: data.loadId || 1,
+        ok: out.ok,
+        result: out.result,
+        error: out.error,
+      });
+    } else if (data.type === 'init' && !player) {
+      const { createPlayer } = await import('/nsh/nsh.js');
+      player = await createPlayer(document.querySelector('#app'), {
+        wasm:new URL('/nsh/nsh.wasm', location.href).href, baseURL:new URL('/nsh/', location.href).href,
+        embedded:true, idiom:'desktop', overlay:false, dark:Boolean(data.params.__ewe_theme_meta?.is_dark),
+        onError:report, host:{call, post:(method, value) => call(method, value).catch(report)},
+      });
+      const url = URL.createObjectURL(new Blob([data.code], {type:'text/javascript'}));
+      try {
+        await player.runModule(url, {appId:'dev.ewe.desktop', capabilities:'{"host":true}', params:data.params});
+      } finally { URL.revokeObjectURL(url); }
+      appStarted = true;
+      port.postMessage({type:'started'});
+    }
+  } catch (error) { report(error); }
+};
+parent.postMessage({type:'ready', generation:Number(new URLSearchParams(location.search).get('generation'))}, location.origin, [channel.port2]);
+</script>

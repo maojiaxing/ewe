@@ -62,6 +62,33 @@ async fn dev_defaults_without_mock_enables_bridge_while_keeping_defaults_read_on
     ctx.shutdown();
 }
 
+#[test]
+fn runtime_rejects_incomplete_and_stale_assets() {
+    use ewe_devtools::preview_worker::{
+        NSH_WEB_VERSION, OFFICIAL_BROWSER_JS_FILES, is_runtime_dir_complete,
+    };
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path();
+    std::fs::create_dir(dir.join("browser")).unwrap();
+    for file in ["nsh.wasm.gz", "nsh.js"] {
+        std::fs::write(dir.join(file), "").unwrap();
+    }
+    for file in OFFICIAL_BROWSER_JS_FILES {
+        std::fs::write(dir.join("browser").join(file), "").unwrap();
+    }
+    let manifest = dir.join("manifest.json");
+    std::fs::write(&manifest, r#"{"nshPlatformWebVersion":"0.10.1"}"#).unwrap();
+    assert!(!is_runtime_dir_complete(dir));
+    std::fs::write(
+        &manifest,
+        serde_json::json!({"nshPlatformWebVersion": NSH_WEB_VERSION}).to_string(),
+    )
+    .unwrap();
+    assert!(is_runtime_dir_complete(dir));
+    std::fs::remove_file(dir.join("browser/rewrite.js")).unwrap();
+    assert!(!is_runtime_dir_complete(dir));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn on_demand_preview_worker_subprocess_lifecycle() {
     use ewe_devtools::preview::StandalonePreviewPayload;
@@ -92,6 +119,7 @@ async fn on_demand_preview_worker_subprocess_lifecycle() {
         load_id: 1,
         declared_caps: json!({"host": ["v1.agent.active.get"]}),
         js_code: "console.log('preview-ok');".into(),
+        harness_code: None,
         fixture_name: "two-sessions".into(),
         agent: json!({"sessions": []}),
         theme: json!({"is_dark": true, "tokens": {}}),
@@ -111,6 +139,13 @@ async fn on_demand_preview_worker_subprocess_lifecycle() {
         sock.read_to_string(&mut out).await.unwrap();
         out
     }
+
+    let rewrite = http_req(
+        port,
+        &format!("GET /nsh/browser/rewrite.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"),
+    )
+    .await;
+    assert!(rewrite.starts_with("HTTP/1.1 200"), "{rewrite}");
 
     // 3. 生产 API 不存在于独立预览子进程中（返回 404）
     let api_resp = http_req(

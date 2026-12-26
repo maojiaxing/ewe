@@ -1,0 +1,11 @@
+{
+  "id": "mod.local.activity",
+  "name": "Activity",
+  "version": "0.2.0",
+  "entry": "index.tsx",
+  "panel": {
+    "title": "Activity",
+    "icon": "activity",
+    "expandable": true
+  }
+}

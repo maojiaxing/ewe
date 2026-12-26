@@ -6,16 +6,17 @@
 
 | 需求 | 先读 |
 |---|---|
-| 聊天消息、工具活动、输入框 | `mods/conversation/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
-| 会话列表、左栏与右栏 | `mods/navigator/session-rail.tsx`、`mods/navigator/index.tsx`、`mods/toolbox/index.tsx`、`mods/tasks/index.tsx` |
-| 设置、搜索、命令面板 | `frame/settings/`、`frame/search/`、`frame/palette/` 的 `index.tsx` |
-| 布局、主题、默认设置、快捷键 | `layouts/main.json`、`layouts/studio.json`、`themes/`、`settings.json`、`keys.json` |
+| 主应用壳层、融合顶栏、布局槽位、热更新框架 | `app/index.tsx`、`app/chrome.tsx`、`app/web.tsx`、`app/desktop.tsx` |
+| 聊天消息、工具活动、输入框 | `extensions/conversation/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
+| 会话列表、左栏、右栏与面板扩展 | `extensions/navigator/session-rail.tsx`、`extensions/navigator/index.tsx`、`extensions/toolbox/index.tsx`、`extensions/tasks/index.tsx`、`extensions/review/index.tsx`、`extensions/details/index.tsx`、`extensions/activity/index.tsx`、`extensions/memory/index.tsx`、`extensions/subagent-pane/index.tsx` |
+| 设置、搜索、命令面板、开发者工具、面板启动器 | `frame/settings/`、`frame/search/`、`frame/palette/`、`frame/devtools/`、`frame/panel-launcher/` 的 `index.tsx` |
+| 布局、主题、默认设置、快捷键 | `layouts/main.json`、`themes/`、`settings.json`、`keys.json` |
 
 ## 按需读取 Skill
 
 | 任务 | Skill |
 |---|---|
-| 选路（默认工作台 vs 独立扩展）、目录与 `mod.json` 权限 | [mod-authoring](../.agents/skills/mod-authoring/SKILL.md) |
+| 选路（默认工作台 vs 独立扩展）、目录与 `extension.json` 规范 | [mod-authoring](../.agents/skills/mod-authoring/SKILL.md) |
 | 编写或评审 NSH + `ewe` SDK 界面代码（TSX、主题、响应式、`testID`） | [ui-spec](../.agents/skills/ui-spec/SKILL.md) |
 | 用真实证据观测与核验界面（`inspect`、诊断、夹具、`verify`、截图） | [ui-inspect](../.agents/skills/ui-inspect/SKILL.md) |
 | 仅用户明确要求独立扩展时：隔离草稿 → 预览 → 提案启用与复核 | [mod-evolution](../.agents/skills/mod-evolution/SKILL.md) |
@@ -27,35 +28,48 @@
 - 具体观测与验收纪律（五类事实、三层布局、隔离预览夹具与 `unverified` 汇报）见 [ui-inspect](../.agents/skills/ui-inspect/SKILL.md)；独立扩展只在获准的 `workDir` 编辑，不得自动写入正式配置，见 [mod-evolution](../.agents/skills/mod-evolution/SKILL.md)。
 
 ## 目录规范
-- `layouts/<name>.json`：声明窗口树结构（`row`、`column`、`stack`、`block`）。
-- `mods/<name>/`：每个 UI 面板一个目录，包含 `mod.json` 与入口文件 `index.tsx`（或 `index.ts`）。
+- `app/`：单树主应用源码（`index.tsx`、`chrome.tsx`、`web.tsx`、`desktop.tsx`），内置随二进制分发，不复制到用户配置目录。
+- `layouts/<name>.json`：声明窗口树结构（`row`、`column`、`stack`、`panel_slot`、`block`），槽位使用 `"extension": "<key>"`（同时兼容历史 `"mod"` 字段）。
+- `extensions/<name>/`：每个 UI 面板扩展一个目录，包含 `extension.json` 与入口 `index.tsx`（`export default` 组件，可选 `export function setup()`，禁止调用 `mount()`）。
+- `frame/<screen>/`：跨布局框架扩展，包含 `extension.json` 与 `index.tsx`，由宿主启动时重建。
 - `keys.json`：将快捷键映射到命名命令。
 - `ewe.d.ts`：宿主内置 `ewe` SDK 模块的类型声明（自动同步，请勿手动编辑）。
 
-## `ewe` SDK
-在任意 Mod 中直接 `import` 后同步调用主题与公共组件：
+## `ewe` SDK（单一 VM 共享运行时）
+主应用在单一 NSH VM 中初始化一份 `ewe` 运行时，所有扩展通过 `SdkMode::Shim` 共享同一份响应式状态与主题：
 ```tsx
-import { agent, theme, themeMeta } from "ewe";
-import { Button, Input, Link, Select } from "ewe/ui";
+import { agent, theme, themeMeta, useStorage, usePanelProps, runCommand } from "ewe";
+import { View, Button, Input, Link, Select, TitleBarRegion } from "ewe/ui";
+import { Text } from "nsh";
 
-const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
-const sessions = agent.sessions(); // 响应式会话列表；或调用 agent.send / agent.steer / agent.setActive 等
+export default function MyPanel() {
+  const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
+  const sessions = agent.sessions(); // 响应式会话列表
+  const storage = useStorage(); // 按槽位路径自动隔离的副本存储
+  return (
+    <View testID="my-panel" class="flex-1 p-4" style={{ backgroundColor: colors.chrome }}>
+      <Text style={{ color: colors.foreground }}>{`会话 ${sessions.length}`}</Text>
+    </View>
+  );
+}
 ```
-Mod 和 Frame 从 `ewe/ui` 导入 `View`、`Image`、`Animated`、`createMotion`、`Easing`、`effect` 及已有的主题控件。SDK 负责主题适配，`Spinner` 等业务组件由各 Mod 组合实现。未封装的能力（如 `mount`、`signal`）仍从 `nsh` 导入。
+扩展从 `ewe/ui` 导入 `View`、`Image`、`Button`、`Icon`、`Input`、`Link`、`Select`、`TextView`、`TitleBarRegion`、`Animated`、`createMotion`、`Easing`、`effect`。基础原语（如 `Text`、`signal`、`ErrorBoundary`）从 `nsh` 导入；**扩展内禁止调用 `mount()`**。
 
-## 可用宿主命令（通过 `host.call("v1.command.run", { name, args })` 调用）
-- `layout.switch` `{ "name": "main" | "studio" | "<custom>" }`：切换当前激活布局。
-- `layout.toggle_between` `{ "layouts": ["main", "studio"] }`：在给定布局列表中顺序往返切换（默认绑定 `mod+shift+l`）。
-- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `navigator`、`toolbox`）。
-- `layout.resize` `{ "id": "<node-id>", "px": <number> }`：调整指定布局节点的像素宽/高度并持久化到交互状态（Web 外壳面板分隔条拖拽自动调用）。
+## 可用宿主命令（通过 `runCommand(name, args)` 或 `host.call("v1.command.run", { name, args })` 调用）
+- `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。
+- `layout.toggle` `{ "id": "<node-id>" }`：切换指定布局节点的 `hidden` 状态（如 `navigator`、`pane-details`）。
+- `layout.resize` `{ "id": "<node-id>", "px": <number> }`：调整指定布局节点的像素宽/高度并持久化到交互状态。
 - `stack.select` `{ "stackId": "<stack-id>", "blockId": "<child-id>" }`：切换 `stack` 节点当前显示的页签。
-- `theme.toggle` `{}`：切换宿主亮/暗色主题并透传到所有活跃 Mod。
-- `frame.open` / `frame.close` `{ "screen": "search" | "palette" | "settings" }`：打开或关闭跨布局框架界面。
+- `workspace.panel.open` / `workspace.panel.close`：打开或关闭 `workspace-side` 侧栏中的指定面板扩展。
+- `theme.toggle` `{}`：切换宿主亮/暗色主题并即时响应到单树全部扩展。
+- `frame.open` / `frame.close` `{ "screen": "search" | "palette" | "settings" | "devtools" }`：打开或关闭跨布局框架界面。
 
 ## Agent 与业务域方法
-- 推荐使用 `import { agent } from "ewe"`（或 `"ewe/agent"`）调用 Agent 能力（底层对应 `v1.agent.*` 权限，仍需在 `mod.json` 的 `capabilities.host` 中声明所需方法）。
-- `v1.projects.*` / `v1.bots.*`：管理项目上下文与 `@bot` 角色。
+- 推荐使用 `import { agent } from "ewe"`（或 `"ewe/agent"`）调用 Agent 能力；业务事件订阅使用 `onHostEvent(name, fn)`，命令调用使用 `runCommand(name, args)`。
+- `v1.projects.*` / `v1.bots.*` / `v1.tasks.*` / `v1.memory.*`：管理项目上下文、`@bot` 角色、任务与记忆。
 
-## 沙箱与热重载规则
-- 已加载布局热重载校验失败时保留旧布局。Web DevTools 模式下，已挂载的 Mod 在新版编译失败时保留旧帧；新页面无旧帧可用，换帧后挂载失败也不保证回退。不要将保存文件或编译通过当成已显示。
-- Mod 仅支持纯 TSX/JS 与静态资源，不支持包含 `Cargo.toml` 或 Rust 代码；所有宿主调用必须在 `mod.json` 的 `capabilities.host` 中显式声明。
+## 安全边界、热更新与迁移规则
+- **共享运行时完整业务权限**：进入工作台的扩展共享主应用业务通道（`ewe.extension.full-business.v1`）；审批 UI 与未验证草稿运行在主应用之外（Desktop `ewe _trusted-ui` 子进程，Web 顶层 `#trusted-approval-bar` + `shell_nonce` + 隔离预览 `/__dev/preview.html`）。
+- **热更新与失败恢复**：布局热重载校验失败时保留旧布局；扩展编译失败或 `setup()` 抛错时保留旧版本；渲染阶段异常由槽位 `ErrorBoundary` 隔离，不影响同树其他面板。不要将保存文件或编译通过当成已显示。
+- **源码限制**：扩展仅支持纯 TSX/JS 与静态资源，不支持 `Cargo.toml` / Rust 代码、动态 `import()`、跨扩展 `@ewe-ext/*` 或父目录越界导入。
+- **历史兼容**：用户已有 `~/.config/ewe/mods/` 与 `.ewe/mods/` 只读保留不删除；工作区 `.ewe/extensions/` 需重新信任。

@@ -12,7 +12,7 @@
 - `layout tree` 只返回授权槽位到根的路径和页面观测，`mods list` 也只列该槽位。`diagnostics` 保留最近 500 条构建、挂载和运行时错误，单页 100 条；不返回原始编译器源码片段、异常正文或业务数据。布局错误暂以 `layout.hasError` 表示。版本是宿主代次内的观测编号，不能用于批准发布。
 - [M2 草稿与检查](../../README.md#web-devtools隔离草稿与检查m2)：仅支持主布局的原厂右栏占位符和两个普通文件，`mod.json` ≤16 KiB、`index.tsx` ≤256 KiB。静态导入限 `nsh` 和内置 `ewe` SDK。独立临时目录真实打包，使用 BLAKE3 绑定源码、布局基线、SDK、Web 运行时文件、权限和产物。候选仅作检查证据，不执行；当前需可读的磁盘运行时。目录保护和摘要不等于同账户 Shell 隔离。仅人工配对，未提供 ACP 写入或凭据通道。
 - 每份授权最多记录 256 个操作 ID；重复 ID 参数一致时返回当次结果，当前状态另查 `draft status`。草稿不跨授权自动恢复。`events` 单独保留最近 500 条摘要，每次最多 100 条；`--follow` 由 CLI 在同一连接上按游标持续拉取，每页复核授权。草稿事件按授权的生产槽位筛选，不提供业务参数、返回值、草稿路径或源码。
-- [Linux 浏览器回归](../../tests/devtools-web.cjs)：先构建 Web 版 ewe 和官方运行时；使用可解析 `playwright` 的 Node 环境及 Chromium、util-linux `script`，执行 `EWE_TEST_NSH=/绝对路径/nsh-web node tests/devtools-web.cjs`。测试使用临时 HOME，覆盖草稿去重、非法入口、越权、链接、TSX 失败修复、缓存丢失、基线失效、正式配置逐文件不变和丢弃，并分别断言两个页面在同一 TSX 错误下的挂载证据。编译成功后才换帧，但尚未实现新帧挂载失败时恢复旧帧。
+- [Linux 浏览器回归](../../tests/devtools-web.cjs)：先构建 Web 版 ewe 和官方运行时；通过内置零依赖原生 CDP 客户端（`tests/lib/cdp-browser.cjs`，无需 Playwright 或任何 npm 包）与本机 Chromium、util-linux `script` 执行 `EWE_TEST_NSH=/绝对路径/nsh-web node tests/devtools-web.cjs`（追加 `--defaults` 同时验收 `--dev-defaults` 专属内置 CDP 主工作台自检 `dev.workbench.check`）。测试使用临时 HOME，覆盖草稿去重、非法入口、越权、链接、TSX 失败修复、缓存丢失、基线失效、正式配置逐文件不变、隔离预览、验收反例、受信任启用与回滚。
 - NSH 0.9.0 的实际 Web WASM 未导出 `nsh_test_answer`（`takesTests=false`）。Chromium 能定位 `<View testID="session-count"><Text>会话 2</Text></View>` 的真实可见文本；直接用裸文本作 View 子节点会得到空元素。此测试验证换版，不是同一实例的响应式夹具验收。
 
 ## 1. 独立扩展的交付目标与边界（非当前主线）

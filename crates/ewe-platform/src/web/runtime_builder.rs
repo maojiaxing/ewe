@@ -3,7 +3,7 @@
 //!   编译完整版 `nsh-platform-web`；
 //! - 实际探测 `clang` 是否支持 `wasm32-unknown-unknown`（规避 macOS 系统 Apple Clang 无 wasm32 后端问题），
 //!   按序回退到 Homebrew LLVM `clang`/`llvm-ar` 或 `zig cc -target wasm32-freestanding` + `zig ar`；
-//! - 使用纯 Rust `flate2` 将产物压缩为 `nsh.wasm.gz`，并从 Cargo registry 同步同版本 7 个官方浏览器 JS 文件；
+//! - 使用纯 Rust `flate2` 将产物压缩为 `nsh.wasm.gz`，并从 Cargo registry 同步同版本官方浏览器 JS 文件；
 //! - 生成 `manifest.json` 记录版本与体积信息，供 `ewe web build-runtime` / `ewe web upgrade-runtime` 原生调用。
 
 use anyhow::{Context, Result, bail};
@@ -21,14 +21,7 @@ use std::sync::{
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::broadcast;
 
-pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
-    "runtime.js",
-    "bootstrap.js",
-    "page.js",
-    "realm.js",
-    "loader.js",
-    "web-bridge.js",
-];
+pub use ewe_devtools::preview_worker::{OFFICIAL_BROWSER_JS_FILES, is_runtime_dir_complete};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -378,6 +371,7 @@ fn find_cargo_registry_npw_dir(version_hint: Option<&str>) -> Option<PathBuf> {
             if exact.join("web").is_dir() {
                 return Some(exact);
             }
+            continue;
         }
         if let Ok(sub) = fs::read_dir(&index_dir) {
             for entry in sub.flatten() {
@@ -521,16 +515,6 @@ pub fn detect_workspace_root(start: &Path) -> Option<PathBuf> {
 pub fn read_manifest(dir: &Path) -> Option<WebRuntimeManifest> {
     let raw = fs::read_to_string(dir.join("manifest.json")).ok()?;
     serde_json::from_str(&raw).ok()
-}
-
-/// 检查指定目录是否具备完整的官方 Web 运行时资产（`nsh.wasm.gz`/`nsh.wasm` + 7 个 JS）。
-pub fn is_runtime_dir_complete(dir: &Path) -> bool {
-    let has_wasm = dir.join("nsh.wasm.gz").is_file() || dir.join("nsh.wasm").is_file();
-    let has_entry = dir.join("nsh.js").is_file();
-    let has_browser = OFFICIAL_BROWSER_JS_FILES
-        .iter()
-        .all(|f| dir.join("browser").join(f).is_file());
-    has_wasm && has_entry && has_browser
 }
 
 fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {

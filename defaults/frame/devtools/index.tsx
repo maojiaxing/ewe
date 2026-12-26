@@ -1,5 +1,5 @@
-import { host, mount, Scroll, signal, Text } from "nsh";
-import { theme } from "ewe";
+import { Scroll, signal, Text } from "nsh";
+import { call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
 import { Button, Icon, View } from "ewe/ui";
 
 type TabId = "Runtime" | "Mods" | "Layout" | "Console" | "Preview" | "Tests";
@@ -23,7 +23,12 @@ type PanelSnapshot = {
     sourceRevision?: string | null;
     builtRevision?: string | null;
     builtVersion?: string | null;
-    latestAttempt?: { revision?: string; phase?: string; status?: string; diagnosticId?: number } | null;
+    latestAttempt?: {
+      revision?: string;
+      phase?: string;
+      status?: string;
+      diagnosticId?: number;
+    } | null;
     instances?: Array<{
       viewId?: string;
       blockId?: string;
@@ -53,11 +58,14 @@ type PanelSnapshot = {
   tests?: Array<Record<string, any>>;
 };
 
-function flattenLayout(node: any, depth = 0): Array<{ depth: number; line: string; hidden: boolean }> {
+function flattenLayout(
+  node: any,
+  depth = 0,
+): Array<{ depth: number; line: string; hidden: boolean }> {
   if (!node || typeof node !== "object") return [];
   const kind = node.type ?? "node";
   const id = node.id ? `#${node.id}` : "";
-  const mod = node.content?.mod ? ` → ${node.content.mod}` : "";
+  const mod = node.content?.extension || node.content?.mod ? ` → ${node.content.extension || node.content.mod}` : "";
   const hidden = Boolean(node.hidden);
   const tag = hidden ? " [hidden]" : "";
   const out = [{ depth, line: `${kind}${id}${mod}${tag}`, hidden }];
@@ -69,68 +77,67 @@ function flattenLayout(node: any, depth = 0): Array<{ depth: number; line: strin
   return out;
 }
 
-function DevToolsFrame() {
+export default function DevToolsFrame() {
   const colors = theme();
-  const params = (host.params ?? {}) as Record<string, unknown>;
+  const params = usePanelProps<{
+    embedded?: boolean;
+    surface?: boolean;
+    primaryStackId?: string;
+  }>();
   const embedded = Boolean(params.embedded);
   const isSurface = Boolean(params.surface);
-  const stackId = typeof params.stackId === "string" ? params.stackId : null;
   const surfaceStackId =
     typeof params.primaryStackId === "string" ? params.primaryStackId : "workspace-primary";
+
   const activeTab = signal<TabId>("Runtime");
   const snapshot = signal<PanelSnapshot | null>(null);
   const errorText = signal<string | null>(null);
   const loading = signal(false);
+  let disposed = false;
 
-  const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
-  const selectStackTab = (blockId: string) => {
-    if (!stackId) return;
-    host.call("v1.command.run", {
-      name: "stack.select",
-      args: { stackId, blockId },
-    });
-  };
-  const collapsePanel = () => {
-    host.call("v1.command.run", {
-      name: "layout.toggle",
-      args: { id: stackId ?? "toolbox" },
-    });
-  };
+  const close = () => call("v1.command.run", { name: "frame.close", args: {} });
 
   const refresh = async () => {
     loading.set(true);
     errorText.set(null);
     try {
-      const data = await host.call<PanelSnapshot>("v1.devtools.panel.get", {});
-      snapshot.set(data);
+      const data = await call<PanelSnapshot>("v1.devtools.panel.get", {});
+      if (!disposed) snapshot.set(data);
     } catch (err: any) {
       try {
-        const state = await host.call<any>("v1.state.get", {});
-        snapshot.set({
-          enabled: false,
-          runtime: { hostPlatform: "desktop", mode: "user" },
-          layout: { active: state?.active_layout ?? "main", available: [] },
-          mods: [],
-          console: { diagnostics: [], events: [], totalDiagnostics: 0, totalEvents: 0 },
-          previews: [],
-          tests: [],
-        });
+        const state = await call<any>("v1.state.get", {});
+        if (!disposed) {
+          snapshot.set({
+            enabled: false,
+            runtime: { hostPlatform: "desktop", mode: "user" },
+            layout: { active: state?.active_layout ?? "main", available: [] },
+            mods: [],
+            console: { diagnostics: [], events: [], totalDiagnostics: 0, totalEvents: 0 },
+            previews: [],
+            tests: [],
+          });
+        }
       } catch {
-        errorText.set(String(err?.message ?? err ?? "Failed to load DevTools snapshot"));
+        if (!disposed) {
+          errorText.set(String(err?.message ?? err ?? "Failed to load DevTools snapshot"));
+        }
       }
     } finally {
-      loading.set(false);
+      if (!disposed) loading.set(false);
     }
   };
 
-  host.on("v1.frame.focus", () => {
-    refresh();
+  onHostEvent("v1.frame.focus", () => {
+    if (!disposed) void refresh();
   });
-  host.on("v1.state.changed", () => {
-    refresh();
+  onHostEvent("v1.state.changed", () => {
+    if (!disposed) void refresh();
+  });
+  onCleanup(() => {
+    disposed = true;
   });
 
-  refresh();
+  void refresh();
 
   const Row = (label: string, value: string) => (
     <View class="flex-row items-center justify-between py-1.5 gap-3">
@@ -178,7 +185,8 @@ function DevToolsFrame() {
               style={{ backgroundColor: colors.surface, borderColor: colors.border }}
             >
               <Text class="text-xs" style={{ color: colors.muted }}>
-                DevTools observation is disabled. Start with `ewe --devtools` or `ewe web --devtools` for live telemetry.
+                DevTools observation is disabled. Start with `ewe --devtools` or `ewe web
+                --devtools` for live telemetry.
               </Text>
             </View>
           ) : null}
@@ -359,8 +367,16 @@ function DevToolsFrame() {
             >
               {Row("Preview", `${p.previewId ?? "?"} (${p.state ?? "unknown"})`)}
               {Row("Mod / Revision", `${p.modKey ?? "?"} @ ${p.revision ?? "?"}`)}
-              {Row("View / Fixture", `${p.viewId ?? "?"} · ${p.fixture ?? "—"} (#${p.fixtureSeq ?? 0})`)}
-              {Row("Visible", p.visible ? `yes (${Math.round(p.width ?? 0)}×${Math.round(p.height ?? 0)})` : "no")}
+              {Row(
+                "View / Fixture",
+                `${p.viewId ?? "?"} · ${p.fixture ?? "—"} (#${p.fixtureSeq ?? 0})`,
+              )}
+              {Row(
+                "Visible",
+                p.visible
+                  ? `yes (${Math.round(p.width ?? 0)}×${Math.round(p.height ?? 0)})`
+                  : "no",
+              )}
             </View>
           ))}
         </View>
@@ -414,7 +430,6 @@ function DevToolsFrame() {
         borderColor: colors.border,
       }}
     >
-      {/* Header */}
       <View
         class={
           isSurface
@@ -448,7 +463,7 @@ function DevToolsFrame() {
           </Text>
         </View>
         <View class="flex-row items-center gap-1.5">
-          <Button variant="ghost" class="h-7 px-2 rounded-md" onPress={refresh}>
+          <Button variant="ghost" class="h-7 px-2 rounded-md" onPress={() => void refresh()}>
             <Text class="font-mono text-xs" style={{ color: colors.muted }}>
               {loading() ? "Refreshing..." : "Refresh"}
             </Text>
@@ -459,7 +474,7 @@ function DevToolsFrame() {
               testID="system-back-agent"
               class="h-7 px-2 rounded-md"
               onPress={() =>
-                host.call("v1.command.run", {
+                void call("v1.command.run", {
                   name: "stack.select",
                   args: { stackId: surfaceStackId, blockId: "pane-chat" },
                 })
@@ -470,14 +485,13 @@ function DevToolsFrame() {
               </Text>
             </Button>
           ) : !embedded ? (
-            <Button variant="icon" onPress={close}>
+            <Button variant="icon" onPress={() => void close()}>
               <Icon name="close" size={16} color={colors.muted} />
             </Button>
           ) : null}
         </View>
       </View>
 
-      {/* Tabs */}
       <View class="border-b" style={{ borderColor: colors.border }}>
         <Scroll horizontal>
           <View class="flex-row items-center px-3 py-1.5 gap-1">
@@ -506,7 +520,6 @@ function DevToolsFrame() {
         </Scroll>
       </View>
 
-      {/* Body */}
       <Scroll class="flex-1">
         {isSurface ? (
           <View class="w-full flex-col items-center px-6 py-5">
@@ -519,7 +532,6 @@ function DevToolsFrame() {
         )}
       </Scroll>
 
-      {/* Footer */}
       {!embedded && !isSurface ? (
         <View
           class="flex-row items-center justify-between px-4 py-2 border-t"
@@ -536,5 +548,3 @@ function DevToolsFrame() {
     </View>
   );
 }
-
-mount(DevToolsFrame);

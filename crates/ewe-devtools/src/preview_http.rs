@@ -81,6 +81,7 @@ struct StandaloneTicket {
     reusable: bool,
     html_consumed: bool,
     bundle_consumed: bool,
+    harness_consumed: bool,
     state_consumed: bool,
     state_tx: Option<oneshot::Sender<StandaloneMountReceipt>>,
     cmd_tx: mpsc::Sender<Value>,
@@ -135,6 +136,7 @@ impl StandaloneTicketStore {
                 reusable,
                 html_consumed: false,
                 bundle_consumed: false,
+                harness_consumed: false,
                 state_consumed: false,
                 state_tx: Some(tx),
                 cmd_tx: cmd_tx.clone(),
@@ -173,6 +175,7 @@ impl StandaloneTicketStore {
                 reusable,
                 html_consumed: false,
                 bundle_consumed: false,
+                harness_consumed: false,
                 state_consumed: false,
                 state_tx: None,
                 cmd_tx,
@@ -210,6 +213,22 @@ impl StandaloneTicketStore {
             entry.bundle_consumed = true;
         }
         Some(entry.payload.js_code.clone())
+    }
+
+    /// 消费单树扩展预览所需的 Preview Harness（`SdkMode::Runtime`）票据。
+    pub fn take_harness(&self, token: &str) -> Option<String> {
+        let now = Instant::now();
+        let mut tickets = self.tickets.lock().unwrap();
+        tickets.retain(|_, t| !t.is_expired(now));
+        let entry = tickets.get_mut(token)?;
+        if (!entry.reusable && entry.harness_consumed) || entry.is_expired(now) {
+            return None;
+        }
+        let code = entry.payload.harness_code.clone()?;
+        if !entry.reusable {
+            entry.harness_consumed = true;
+        }
+        Some(code)
     }
 
     /// 一次性接收独立预览页的挂载终态回执（`/__dev/preview.state`）。
@@ -319,6 +338,7 @@ pub fn render_preview_html(
         "loadId": payload.load_id,
         "declaredCaps": payload.declared_caps,
         "bundleUrl": format!("/__dev/preview.bundle.js?ticket={ticket}"),
+        "harnessUrl": payload.harness_code.as_ref().map(|_| format!("/__dev/preview.harness.js?ticket={ticket}")),
         "stateUrl": format!("/__dev/preview.state?ticket={ticket}"),
         "cmdUrl": format!("/__dev/preview.cmd?ticket={ticket}"),
         "nshBase": "/nsh",
@@ -414,6 +434,38 @@ pub fn handle_preview_bundle(
     )
 }
 
+pub fn handle_preview_harness(
+    store: &StandaloneTicketStore,
+    ticket: Option<&str>,
+) -> PreviewHttpResponse {
+    let Some(ticket) = ticket.filter(|t| is_valid_preview_ticket(t)) else {
+        return PreviewHttpResponse::new(
+            401,
+            "Unauthorized",
+            vec![("Cache-Control", "no-store")],
+            b"invalid preview ticket",
+        );
+    };
+    let Some(harness_code) = store.take_harness(ticket) else {
+        return PreviewHttpResponse::new(
+            404,
+            "Not Found",
+            vec![("Cache-Control", "no-store")],
+            b"preview harness unavailable",
+        );
+    };
+    PreviewHttpResponse::new(
+        200,
+        "OK",
+        vec![
+            ("Content-Type", "text/javascript; charset=utf-8"),
+            ("Cache-Control", "no-store"),
+            ("X-Content-Type-Options", "nosniff"),
+        ],
+        harness_code.into_bytes(),
+    )
+}
+
 pub fn handle_preview_state(
     store: &StandaloneTicketStore,
     ticket: Option<&str>,
@@ -478,6 +530,7 @@ mod tests {
             load_id: 1,
             declared_caps: json!([]),
             js_code: "console.log('ok');".into(),
+            harness_code: None,
             fixture_name: "two-sessions".into(),
             agent: json!({}),
             theme: json!({}),

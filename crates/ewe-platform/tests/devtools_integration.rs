@@ -13,20 +13,105 @@ use ewe_core::{
 };
 use ewe_platform::{
     context::PlatformContext,
-    desktop::mod_registry::DesktopModRegistry,
     web::{bind_with_shared_devtools, generate_internal_web_token, runtime_builder},
 };
 use ewe_shell::{
-    devtools::{Slot, State},
+    devtools::{Observations, Slot, State},
     engine::ShellEngine,
-    mods::signer::LocalSigner,
+    mods::{
+        builder::extension::{APP_ID, ExtensionBuilder, SignedExtension},
+        catalog::{BoxFuture, ModBuildHook},
+        extensions::{ExtensionSnapshot, ExtensionSource},
+        signer::LocalSigner,
+    },
     paths::EwePaths,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use ulid::Ulid;
+
+#[derive(Clone)]
+struct BuiltDesktopExt {
+    pkg_path: PathBuf,
+    revision: Option<String>,
+}
+
+struct TestDesktopExtensionHook {
+    user_extensions_dir: PathBuf,
+    updates_dir: PathBuf,
+    signer: Arc<LocalSigner>,
+    obs: Arc<Mutex<Observations>>,
+    built: Arc<Mutex<HashMap<String, BuiltDesktopExt>>>,
+}
+
+impl TestDesktopExtensionHook {
+    fn get(&self, key: &str) -> Option<BuiltDesktopExt> {
+        self.built.lock().unwrap().get(key).cloned()
+    }
+}
+
+impl ModBuildHook for TestDesktopExtensionHook {
+    fn compile_and_verify(
+        &self,
+        mod_key: &str,
+        _expected_caps: &Value,
+    ) -> BoxFuture<'_, anyhow::Result<Option<String>>> {
+        let key = mod_key.to_owned();
+        let ext_dir = self.user_extensions_dir.join(&key);
+        let updates_dir = self.updates_dir.clone();
+        let signer = Arc::clone(&self.signer);
+        let obs = Arc::clone(&self.obs);
+        let built = Arc::clone(&self.built);
+        Box::pin(async move {
+            let snap = ExtensionSnapshot::read(&ext_dir, ExtensionSource::User)?;
+            let digest = snap.digest().to_owned();
+            let version = snap.manifest().version.clone();
+            let ext_id = snap.manifest().id.clone();
+            let grant = snap.approval();
+            let auth = snap.authorize(&[grant])?;
+
+            let mut builder = ExtensionBuilder::default();
+            let pkg_path = updates_dir
+                .join("extensions")
+                .join(&ext_id)
+                .join("current.nshpkg");
+            match builder.build_extension(&auth, &updates_dir, &signer).await? {
+                SignedExtension::Candidate { bytes, .. } => {
+                    if let Some(parent) = pkg_path.parent() {
+                        std::fs::create_dir_all(parent)?;
+                    }
+                    std::fs::write(&pkg_path, &bytes)?;
+                }
+                SignedExtension::Current { .. } => {}
+            }
+
+            let rev = {
+                let mut guard = obs.lock().unwrap();
+                let r = guard.source(&key, &digest);
+                guard.built(&key, &r, &version);
+                r
+            };
+            built.lock().unwrap().insert(
+                key,
+                BuiltDesktopExt {
+                    pkg_path,
+                    revision: Some(rev.clone()),
+                },
+            );
+            Ok(Some(rev))
+        })
+    }
+
+    fn invalidate(&self, mod_key: &str) {
+        if let Some(entry) = self.built.lock().unwrap().remove(mod_key) {
+            let _ = std::fs::remove_file(&entry.pkg_path);
+        }
+    }
+}
 
 fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, PlatformContext) {
     let root = std::env::temp_dir().join(format!("{prefix}-{}", Ulid::new()));
@@ -37,7 +122,7 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
     let frame_dir = config_dir.join("frame");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -49,8 +134,11 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
         include_str!("../../../defaults/layouts/main.json"),
     )
     .unwrap();
-    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
-        .unwrap();
+    ewe_shell::mods::sync::sync_shipped_extensions(
+        &defaults_dir.join("extensions"),
+        &config_dir.join("extensions"),
+    )
+    .unwrap();
     ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), mock_nsh_js).unwrap();
@@ -93,12 +181,19 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
         registry: Arc::new(HostRegistry::new()),
         paths,
         dev_defaults: false,
+        shipped_dir: defaults_dir.to_path_buf(),
         config_dir: config_dir.clone(),
         data_dir,
-        state_dir,
+        state_dir: state_dir.clone(),
         cache_dir,
         user_mods_dir: config_dir.join("mods"),
+        user_extensions_dir: config_dir.join("extensions"),
         user_frame_dir: frame_dir,
+        extension_approvals: Arc::new(Mutex::new(
+            ewe_shell::mods::extensions::ExtensionApprovalStore::load_or_new(
+                state_dir.join("extension_approvals.json"),
+            ),
+        )),
         state_tx,
     };
     (root, ctx)
@@ -136,7 +231,7 @@ export async function createPlayer(root) {
         .lock()
         .unwrap()
         .connect_with_platform("desk-1", "macos");
-    let (listener, bound_addr, app) = bind_with_shared_devtools(
+    let (listener, bound_addr, app, _web_guard) = bind_with_shared_devtools(
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         ctx,
         None,
@@ -162,8 +257,8 @@ export async function createPlayer(root) {
         "unexpected response: {resp}"
     );
 
-    // 2. 未挂载 DesktopModRegistry 时，桌面视图具备草稿与无头预览/验证能力，ui 与 activation 仍标 unsupported
-    shared.grant_for_test("desk-1", "tok-b1", "toolbox", true, true);
+    // 2. 未挂载桌面启用 Hook 时，桌面视图具备草稿与无头预览/验证能力，ui 与 activation 仍标 unsupported
+    shared.grant_for_test("desk-1", "tok-b1", "panel-toolbox", true, true);
     let caps = shared
         .authorized_for_test("dev.capabilities", "desk-1", Some("tok-b1"), &json!({}))
         .unwrap();
@@ -199,7 +294,7 @@ export async function createPlayer(root) {
             "desk-1",
             Some("tok-b1"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-b1-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"workspace-side","operationId":"op-b1-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -317,18 +412,20 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         .connect_with_platform("desk-1", "macos");
 
     let signer = Arc::new(LocalSigner::load_or_init(&paths.signer_keys_dir()).unwrap());
-    let trust_store = signer.open_trust_store(&state_dir.join("trust")).unwrap();
-    let desktop_mods = DesktopModRegistry::with_observations(
-        ctx.user_mods_dir.clone(),
-        ctx.user_frame_dir.clone(),
-        paths.packages_cache_dir(),
-        Arc::clone(&signer),
-        Some(shared.obs.clone()),
-    );
+    let updates_dir = nsh_engine::updates::updates_dir(&ctx.data_dir, APP_ID);
+    std::fs::create_dir_all(&updates_dir).unwrap();
+    let trust_store = signer.open_trust_store(&updates_dir.join("trust")).unwrap();
+    let desktop_mods = Arc::new(TestDesktopExtensionHook {
+        user_extensions_dir: ctx.user_extensions_dir.clone(),
+        updates_dir: updates_dir.clone(),
+        signer: Arc::clone(&signer),
+        obs: shared.obs.clone(),
+        built: Arc::new(Mutex::new(HashMap::new())),
+    });
     shared.attach_desktop(desktop_mods.clone());
 
     let token = generate_internal_web_token().unwrap();
-    let (listener, _addr, app) = bind_with_shared_devtools(
+    let (listener, _addr, app, _web_guard) = bind_with_shared_devtools(
         std::net::SocketAddr::from(([127, 0, 0, 1], 0)),
         ctx.clone(),
         None,
@@ -342,9 +439,9 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         let _ = axum::serve(listener, app).await;
     });
 
-    shared.grant_for_test("desk-1", "tok-b2", "toolbox", true, true);
+    shared.grant_for_test("desk-1", "tok-b2", "panel-toolbox", true, true);
 
-    // 1. 挂载 DesktopModRegistry 后，桌面视图能力列表应包含 activation 且不再列在 unsupported 中
+    // 1. 挂载桌面单树启用 Hook 后，桌面视图能力列表应包含 activation 且不再列在 unsupported 中
     let caps = shared
         .authorized_for_test("dev.capabilities", "desk-1", Some("tok-b2"), &json!({}))
         .unwrap();
@@ -368,7 +465,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             "desk-1",
             Some("tok-b2"),
             "dev.draft.create",
-            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"toolbox","operationId":"op-b2-create"}),
+            &json!({"viewId":"desk-1","modKey":"session-stats","blockId":"workspace-side","operationId":"op-b2-create"}),
         )
         .unwrap();
     let draft_id = created["draftId"].as_str().unwrap().to_owned();
@@ -405,7 +502,6 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
     let obs_clone = shared.obs.clone();
     let mods_clone = Arc::clone(&desktop_mods);
     let shell_clone = Arc::clone(&ctx.shell);
-    let assets_root = paths.packages_cache_dir().join("assets");
     let mount_sim = tokio::spawn(async move {
         let _ = state_rx.recv().await;
         assert_eq!(
@@ -414,24 +510,27 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         );
         let entry = mods_clone
             .get("session-stats")
-            .expect("desktop mod built & signed");
-        let pkg_bytes = std::fs::read(&entry.built.pkg_path).unwrap();
-        let host_profile = nsh_engine::host_profile(&[nsh_base::registry()]);
-        let loaded =
-            nsh_engine::verify_package(&trust_store, &pkg_bytes, &assets_root, &host_profile)
-                .expect("signed nshpkg must pass verify_package");
+            .expect("desktop extension built & signed");
+        let pkg_bytes = std::fs::read(&entry.pkg_path).unwrap();
+        let loaded = trust_store
+            .verify(&pkg_bytes, nsh_package::RUNTIME_VERSION)
+            .expect("signed extension nshpkg must pass trust_store.verify");
         assert_eq!(loaded.app.id, "mod.local.session-stats");
-        assert!(matches!(
-            &loaded.bundle.code,
-            nsh_engine::BundleCode::Source(code) if code.contains("session-count")
-        ));
+        assert_eq!(
+            loaded.extension,
+            Some(nsh_package::Extension::new(
+                APP_ID,
+                nsh_package::ApiVersion::new(1, 0),
+            ))
+        );
+        assert!(loaded.source.contains("session-count"));
 
         let mut obs = obs_clone.lock().unwrap();
         obs.receive(
             "desk-1",
             Slot::new(
                 "desk-1".into(),
-                "toolbox".into(),
+                "panel-session-stats".into(),
                 "session-stats".into(),
                 10,
                 entry.revision.clone(),
@@ -443,12 +542,12 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         );
         assert!(obs.confirm_mounted(
             "desk-1",
-            "toolbox",
+            "panel-session-stats",
             "session-stats",
             10,
             entry.revision.as_deref(),
         ));
-        entry.built.pkg_path
+        entry.pkg_path
     });
 
     let activated = shared.confirm_activation_for_test(&code1).await.unwrap();
@@ -458,7 +557,11 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
     assert_eq!(activated["liveInspect"]["instance"]["state"], "mounted");
     assert_eq!(activated["liveInspect"]["instance"]["visible"], true);
     assert!(signed_pkg_path.is_file());
-    assert!(config_dir.join("mods/session-stats/mod.json").is_file());
+    assert!(
+        config_dir
+            .join("extensions/session-stats/extension.json")
+            .is_file()
+    );
     assert!(config_dir.join("layouts/main-session-stats.json").is_file());
     assert!(
         !ewe_devtools::activation::record_path(&state_dir)
@@ -466,14 +569,14 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             .exists()
     );
 
-    // 4. 宿主终端输入 rollback：切回 main、失效桌面注册表并删除 .nshpkg 与新增文件
+    // 4. 宿主终端输入 rollback：切回 main、失效桌面 Hook 并删除 .nshpkg 与新增文件
     let rolled = shared.rollback_last_for_test().unwrap();
     assert_eq!(rolled["status"], "rolled_back");
     assert_eq!(rolled["switchedBack"], true);
     assert_eq!(ctx.shell.lock().unwrap().active_layout_name, "main");
     assert!(desktop_mods.get("session-stats").is_none());
     assert!(!signed_pkg_path.exists());
-    assert!(!config_dir.join("mods/session-stats").exists());
+    assert!(!config_dir.join("extensions/session-stats").exists());
     assert!(!config_dir.join("layouts/main-session-stats.json").exists());
 
     // 5. 原生槽位报告挂载错误（record_mount_error）：立即失败并按事务日志自动回退清理
@@ -495,13 +598,13 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
         let entry = mods_err.get("session-stats").unwrap();
         obs_err.lock().unwrap().record_mount_error(
             "desk-1",
-            "toolbox",
+            "panel-session-stats",
             "session-stats",
             11,
             entry.revision.as_deref(),
             "模拟原生槽位挂载失败",
         );
-        entry.built.pkg_path
+        entry.pkg_path
     });
 
     let err_started = Instant::now();
@@ -515,7 +618,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
     assert_eq!(ctx.shell.lock().unwrap().active_layout_name, "main");
     assert!(desktop_mods.get("session-stats").is_none());
     assert!(!err_pkg_path.exists());
-    assert!(!config_dir.join("mods/session-stats").exists());
+    assert!(!config_dir.join("extensions/session-stats").exists());
     assert!(!config_dir.join("layouts/main-session-stats.json").exists());
     assert!(
         !ewe_devtools::activation::record_path(&state_dir)
@@ -545,7 +648,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
             "desk-1",
             Slot::new(
                 "desk-1".into(),
-                "toolbox".into(),
+                "panel-session-stats".into(),
                 "session-stats".into(),
                 12,
                 entry.revision.clone(),
@@ -555,7 +658,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
                 0.0,
             ),
         );
-        entry.built.pkg_path
+        entry.pkg_path
     });
 
     let to_res = shared.confirm_activation_for_test(&code3).await;
@@ -564,7 +667,7 @@ async fn desktop_activation_signs_nshpkg_verifies_native_mount_and_rolls_back() 
     assert_eq!(ctx.shell.lock().unwrap().active_layout_name, "main");
     assert!(desktop_mods.get("session-stats").is_none());
     assert!(!to_pkg_path.exists());
-    assert!(!config_dir.join("mods/session-stats").exists());
+    assert!(!config_dir.join("extensions/session-stats").exists());
     assert!(!config_dir.join("layouts/main-session-stats.json").exists());
     assert!(
         !ewe_devtools::activation::record_path(&state_dir)

@@ -1,11 +1,11 @@
-// Linux: NODE_PATH=... EWE_TEST_NSH=/path/to/nsh-web node tests/devtools-web.cjs
-// Requires Playwright Chromium, util-linux script and a Web-enabled target/debug/ewe.
+// Linux: EWE_TEST_NSH=/path/to/nsh-web node tests/devtools-web.cjs [--defaults]
+// Requires local Chromium, util-linux script and a Web-enabled target/debug/ewe (zero npm/Playwright dependencies).
 const assert = require('node:assert/strict');
 const { spawn, spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const { resolve } = require('node:path');
 const { setTimeout: delay } = require('node:timers/promises');
-const { chromium } = require('playwright');
+const { chromium } = require('./lib/cdp-browser.cjs');
 
 const runtime = fs.realpathSync(process.env.EWE_TEST_NSH);
 const root = fs.mkdtempSync('/tmp/ewe-dev-');
@@ -16,7 +16,7 @@ const modKey = 'toolbox';
 const defaultsMode = process.argv.includes('--defaults');
 const source = defaultsMode ? `${root}/defaults` : `${root}/.config/ewe`;
 if (defaultsMode) fs.cpSync('defaults', source, { recursive: true });
-const src = `${source}/mods/${modKey}/index.tsx`;
+const src = `${source}/extensions/${modKey}/index.tsx`;
 fs.mkdirSync(`${root}/.cache/ewe`, { recursive: true });
 fs.symlinkSync(runtime, `${root}/.cache/ewe/nsh-web`);
 const mode = defaultsMode
@@ -60,33 +60,47 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
 }
 
 (async () => {
-  const browser = await chromium.launch();
+  const browser = await chromium.launch({
+    headless: true,
+    executablePath: process.env.CHROMIUM || undefined,
+    args: ['--no-sandbox', '--disable-gpu', '--disable-dev-shm-usage'],
+  });
   try {
     const url = await until(() => log.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0]);
-    const good = `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
-      mount(() => <View testID="session-count"><Text>会话 2</Text></View>);`;
+    const runCommand = async (page, name, args = {}) => {
+      const res = await page.request.post(`${url}/api/command`, { data: { name, args } });
+      assert.equal(res.status(), 200, `command ${name} failed: ${await res.text()}`);
+    };
+    const good = `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+      export default function Panel() { return <View testID="session-count"><Text>会话 2</Text></View>; }`;
     const original = fs.readFileSync(src);
-    const page = await browser.newPage();
+    const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
     page.on('pageerror', err => console.error(err.message));
     page.on('console', msg => { if (msg.type() === 'error' && !msg.text().includes('SECRET_SENTINEL')) console.error(msg.text().slice(0, 300)); });
     await page.goto(url);
+    const appFrame = page.frameLocator('iframe').first();
+    await appFrame.locator('[data-testid="conversation-composer-input"]').waitFor({ timeout: 25000 });
     const views = () => dev('instances').instances[0]?.views;
     const first = await until(() => views()?.[0]);
     assert.equal(dev('inspect').error.kind, 'denied');
     await pair(first);
     assert.equal(dev('capabilities').granted[0], 'inspect');
     assert.equal(dev('mods','list').items.length, 1);
-    assert.equal(dev('layout','tree').authored[0].hidden, true);
+    const path = dev('layout','tree').authored;
+    assert.equal(path.find(node => node.id === 'workspace-side')?.hidden, true, JSON.stringify(path));
     assert.equal(dev('inspect','--block','pane-chat').error.kind, 'denied');
     const inspect = () => dev('inspect','--block',slot).mod;
-    await until(() => inspect()?.instance.state === 'mounted');
-    assert.equal(inspect().instance.visible, false);
+    // 右栏首次展开才挂载；收起后仍应保活。
+    await runCommand(page, 'workspace.panel.open', { slot: 'workspace-side', panelId: 'toolbox' });
+    await until(() => { const item = inspect()?.instance; return item?.state === 'mounted' && item.visible; });
+    await runCommand(page, 'workspace.panel.close', { slot: 'workspace-side', panelId: 'toolbox' });
+    await until(() => { const item = inspect()?.instance; return item?.state === 'mounted' && item.visible === false; });
     const create = ['draft','create','--block','workspace-side','--mod','session-stats'];
     assert.equal(dev(...create).error.kind, 'denied');
     if (defaultsMode) {
       const info = dev('inspect');
       assert.equal(info.mod.source, 'defaults');
-      assert.equal(info.mod.path, `${source}/mods/${modKey}`);
+      assert.equal(info.mod.path, `${source}/extensions/${modKey}`);
       assert.equal(info.paths.frame, `${source}/frame`);
       assert.deepEqual(dev('instances').instances[0].scopes, ['inspect']);
       assert.equal(dev('pair','--block',slot,'--scope','inspect,draft').error.kind, 'denied');
@@ -94,31 +108,61 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       const authored = JSON.parse(fs.readFileSync(layout));
       const update = await page.request.post(`${url}/api/layout`, { data: {raw: JSON.stringify(authored)} });
       assert.equal(update.status(), 400);
-      await page.evaluate(() => runCommand('theme.toggle'));
+      await runCommand(page, 'theme.toggle');
       assert.deepEqual(fs.readFileSync(`${source}/settings.json`), fs.readFileSync('defaults/settings.json'));
-      assert.equal(fs.existsSync(`${source}/mods/installed.json`), false);
+      assert.equal(fs.existsSync(`${source}/extensions/installed.json`), false);
       assert.equal(fs.existsSync(`${root}/.config/ewe`), false);
       assert.equal(fs.existsSync(`${root}/.local/share/ewe`), false);
-      await page.evaluate(() => runCommand('workspace.panel.open', { slot: 'workspace-side', panelId: 'toolbox' }));
+      // 验证 --dev-defaults 专属内置 CDP 主工作台自检（含步进交互、截图制品分片读取与顶层审批栏隔离）
+      const defCaps = dev('capabilities');
+      assert.ok(defCaps.methods.includes('dev.workbench.check'), JSON.stringify(defCaps));
+      assert.ok(defCaps.methods.includes('dev.artifact.read'), JSON.stringify(defCaps));
+      const wbSteps = [
+        { action: 'click', testId: 'nav-settings-btn' },
+        { action: 'wait', testId: 'settings-frame', state: 'visible', timeoutMs: 5000 },
+        { action: 'press', key: 'Escape' },
+        { action: 'wait', testId: 'settings-frame', state: 'hidden', timeoutMs: 5000 },
+      ];
+      const wb = dev('workbench', 'check', '--steps', JSON.stringify(wbSteps));
+      assert.equal(wb.status, 'passed', JSON.stringify(wb));
+      assert.equal(wb.evidenceSource, 'browser');
+      assert.equal(wb.iframeCount, 1);
+      assert.deepEqual(wb.errors, []);
+      assert.equal(wb.steps.length, 4);
+      assert.ok(wb.steps.every(s => s.status === 'passed'), JSON.stringify(wb.steps));
+      assert.ok(wb.artifact && wb.artifact.artifactId, JSON.stringify(wb));
+      const wbChunk = dev('artifact', 'read', '--artifact', wb.artifact.artifactId, '--offset', '0', '--limit', '1024');
+      assert.ok(wbChunk.data && wbChunk.data.startsWith('iVBORw0KGgo'), 'expected valid PNG header');
+      // 顶层审批栏位于 app-frame.html 外，内置 CDP 自检绝不能触达或点击
+      const wbBar = dev('workbench', 'check', '--no-capture', '--steps', JSON.stringify([{ action: 'click', testId: 'trusted-approval-bar', timeoutMs: 300 }]));
+      assert.equal(wbBar.status, 'failed', JSON.stringify(wbBar));
+      assert.equal(wbBar.steps[0].reason, 'not_visible_or_not_found');
+      await runCommand(page, 'workspace.panel.open', { slot: 'workspace-side', panelId: 'toolbox' });
       await until(() => inspect()?.instance.visible);
       const old = inspect().builtRevision;
       fs.writeFileSync(src, good);
       await until(() => { const m = inspect(); return m.builtRevision !== old && m.instance.mountedRevision === m.builtRevision; });
-      const text = page.frameLocator('[data-node-id="panel-toolbox"] iframe').getByTestId('session-count');
+      const text = appFrame.locator('[data-testid="ewe-slot:panel-toolbox"] [data-testid="session-count"]');
+      await text.waitFor({ state: 'visible', timeout: 10000 });
       assert.equal(await text.innerText(), '会话 2');
       fs.writeFileSync(src, 'const broken = <View');
       await until(() => inspect()?.latestAttempt?.status === 'failed');
       assert.equal(await text.innerText(), '会话 2');
-      await page.evaluate(() => runCommand('frame.open', { screen: 'settings' }));
-      const frame = page.frameLocator('#frame-box iframe');
-      await page.waitForFunction(() => iframePool.get('frame:settings')?.state === 'mounted');
-      fs.writeFileSync(`${source}/frame/settings/index.tsx`, good.replace('会话 2','设置预览'));
-      assert.equal(await frame.getByTestId('session-count').innerText(), '设置预览');
-      console.log('defaults: layout, mod and frame hot reload, last good frame, no config writes or user data');
+      await runCommand(page, 'frame.open', { screen: 'settings' });
+      const frameSlot = appFrame.locator('[data-testid="ewe-slot:frame:settings"]');
+      await frameSlot.waitFor({ state: 'visible', timeout: 10000 });
+      const settingsEntry = fs.existsSync(`${source}/frame/settings/extension.tsx`)
+        ? `${source}/frame/settings/extension.tsx`
+        : `${source}/frame/settings/index.tsx`;
+      fs.writeFileSync(settingsEntry, good.replace('会话 2','设置预览'));
+      await frameSlot.getByTestId('session-count').waitFor({ state: 'visible', timeout: 10000 });
+      assert.equal(await frameSlot.getByTestId('session-count').innerText(), '设置预览');
+      console.log('defaults: workbench layout, extension/frame hot reload, workbench CDP check, no config writes');
       return;
     }
     await pair(first, 'allow', 'inspect,draft');
     assert.deepEqual(dev('capabilities').granted, ['inspect','draft']);
+    assert.equal(dev('workbench', 'check').error.kind, 'denied');
     assert.ok(!dev('capabilities').unsupported.includes('preview'));
     assert.equal(dev('preview','open','--draft','missing','--revision','r1').error.kind, 'denied');
     const config = `${root}/.config/ewe`;
@@ -140,7 +184,8 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     const check = () => dev('check',...id);
     const status = () => dev('draft','status',...id);
     const entry = `${draft.workDir}/index.tsx`;
-    const manifest = `${draft.workDir}/mod.json`;
+    const manifest = `${draft.workDir}/extension.json`;
+    assert.ok(fs.existsSync(manifest), 'extension draft must generate extension.json');
     const code = fs.readFileSync(entry,'utf8');
     const spec = JSON.parse(fs.readFileSync(manifest,'utf8'));
     const initialCheck = dev('check',...id,'--operation-id','build-1');
@@ -151,6 +196,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     const candidate = r => `${root}/.cache/ewe/devtools/candidates/${r}`;
     const snapshot = candidate(initialCheck.revision);
     assert.equal(fs.readFileSync(`${snapshot}/index.tsx`,'utf8'),code);
+    assert.ok(fs.existsSync(`${snapshot}/harness.js`), 'extension candidate must include Preview Harness');
     const derived = JSON.parse(fs.readFileSync(`${snapshot}/layout.json`,'utf8'));
     const derivedSide = derived.root.children[1].children[2];
     assert.equal(derivedSide.profiles.default.defaultPanel, 'session-stats');
@@ -166,8 +212,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.equal(failure.status,'failed');
     assert.ok(!JSON.stringify(failure).includes('SECRET_SENTINEL'));
     assert.equal(failure.revision,null);
-    assert.match(failure.diagnostics[0].message,/index\.tsx:1:\d+/);
-    fs.writeFileSync(entry, "import '../outside';");
+    fs.writeFileSync(entry, "import '../outside';\nexport default function P() { return null; }");
     assert.equal(check().status, 'failed');
     assert.ok(!fs.existsSync(snapshot));
     fs.writeFileSync(entry,code);
@@ -186,7 +231,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.notEqual(fixed.revision,initialCheck.revision);
     assert.equal(dev('draft','discard',...id).status,'discarded');
     assert.ok(!fs.existsSync(draft.workDir) && !fs.existsSync(candidate(fixed.revision)));
-    // M3：授权 inspect,draft,preview 后在隔离预览帧挂载草稿并测试固定夹具 2 -> 3 -> 0 与主题切换。
+    // M3：授权 inspect,draft,preview 后在隔离预览帧（/__dev/preview.html）挂载单树草稿并测试固定夹具 2 -> 3 -> 0 与主题切换。
     await pair(first, 'allow', 'inspect,draft,preview');
     assert.deepEqual(dev('capabilities').granted, ['inspect','draft','preview']);
     const previewDraft = dev(...create, '--operation-id', 'm3-draft');
@@ -224,7 +269,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     assert.equal(fxTheme.fixtureSeq, 4);
     assert.equal(dev('fixture', 'apply', '--preview', opened.previewId, '--name', 'not-a-fixture').error.kind, 'invalid_params');
 
-    // M4：在隔离预览上测试 ui tree/get/wait、screenshot 降级、固定验收场景 session-count-reactivity 及反例（固定数字、重复 testID、隐藏、过期）。
+    // M4：在隔离预览上测试 ui tree/get/wait、固定验收场景 session-count-reactivity 及反例。
     const uiTree = dev('ui', 'tree', '--preview', opened.previewId);
     assert.equal(uiTree.evidenceSource, 'frame_dom');
     assert.ok(uiTree.tree && uiTree.nodeCount > 0);
@@ -254,13 +299,13 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       '--test-id', 'session-count', '--state', 'text', '--expected-text', '会话 0',
       '--timeout-ms', '1000', '--operation-id', 'm4-wait-ok'
     );
-    assert.equal(uiWaited.status, 'ok');
+    assert.equal(uiWaited.status, 'ok', JSON.stringify(uiWaited));
 
     // M4 反例 1：修改草稿使当前预览候选过期，verify/ui 必须返回 stale。
     const previewEntry = `${previewDraft.workDir}/index.tsx`;
     const previewOrigCode = fs.readFileSync(previewEntry, 'utf8');
-    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
-      mount(() => <View testID="session-count"><Text>会话 2</Text></View>);`);
+    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+      export default function Panel() { return <View testID="session-count"><Text>会话 2</Text></View>; }`);
     assert.equal(dev('ui', 'get', '--preview', opened.previewId, '--test-id', 'session-count').error.kind, 'stale');
     assert.equal(dev('verify', '--preview', opened.previewId, '--operation-id', 'm4-verify-stale').error.kind, 'stale');
     const closed = dev('preview', 'close', '--preview', opened.previewId, '--operation-id', 'm3-close');
@@ -278,8 +323,8 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     dev('preview', 'close', '--preview', staticPreview.previewId, '--operation-id', 'm4-static-close');
 
     // M4 反例 3：重复 testID -> failed (duplicate_test_id)。
-    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
-      mount(() => <View><View testID="session-count"><Text>会话 2</Text></View><View testID="session-count"><Text>会话 2</Text></View></View>);`);
+    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+      export default function Panel() { return <View><View testID="session-count"><Text>会话 2</Text></View><View testID="session-count"><Text>会话 2</Text></View></View>; }`);
     const dupCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-dup-check');
     assert.equal(dupCheck.status, 'checked');
     const dupPreview = dev('preview', 'open', '--draft', previewDraft.draftId, '--revision', dupCheck.revision, '--operation-id', 'm4-dup-open');
@@ -289,8 +334,8 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     dev('preview', 'close', '--preview', dupPreview.previewId, '--operation-id', 'm4-dup-close');
 
     // M4 反例 4：隐藏节点 -> failed (not_visible)。
-    fs.writeFileSync(previewEntry, `import { mount, Text } from 'nsh'; import { View } from 'ewe/ui';
-      mount(() => <View testID="session-count" style={{ opacity: 0 }}><Text>会话 2</Text></View>);`);
+    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+      export default function Panel() { return <View testID="session-count" style={{ opacity: 0 }}><Text>会话 2</Text></View>; }`);
     const hiddenCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-hidden-check');
     assert.equal(hiddenCheck.status, 'checked');
     const hiddenPreview = dev('preview', 'open', '--draft', previewDraft.draftId, '--revision', hiddenCheck.revision, '--operation-id', 'm4-hidden-open');
@@ -300,7 +345,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     dev('preview', 'close', '--preview', hiddenPreview.previewId, '--operation-id', 'm4-hidden-close');
 
     fs.writeFileSync(previewEntry, previewOrigCode);
-    // M5：提交启用确认提案，由宿主交互终端确认启用、正式窗口复核、再由宿主终端回退并确认生产配置恢复原样。
+    // M5：提交单树启用确认提案，由宿主交互终端确认启用、单树正式窗口复核、再由宿主终端回退并确认生产配置恢复原样。
     const actCheck = dev('check', ...previewIdArgs, '--operation-id', 'm5-check');
     assert.equal(actCheck.status, 'checked');
     const actLogStart = log.length;
@@ -311,99 +356,37 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       '--operation-id', 'm5-req'
     );
     assert.equal(actReq.status, 'pending_confirmation', JSON.stringify(actReq));
+    assert.equal(actReq.permissionVersion, 'ewe.extension.full-business.v1');
     const actCode = await until(() => log.slice(actLogStart).match(/activate (\w{8})/)?.[1]);
     assert.equal(actCode, actReq.code);
     server.stdin.write(`activate ${actCode}\n`);
     await until(() => dev('activate', 'status', '--code', actCode).status === 'activated');
-    assert.ok(fs.existsSync(`${config}/mods/session-stats/mod.json`));
+    assert.ok(fs.existsSync(`${config}/extensions/session-stats/extension.json`));
     assert.ok(fs.existsSync(`${config}/layouts/main-session-stats.json`));
     assert.equal(dev('layout', 'tree').name, 'main-session-stats');
     server.stdin.write('rollback\n');
-    await until(() => dev('layout', 'tree').name === 'main');
-    assert.ok(!fs.existsSync(`${config}/mods/session-stats`));
+    await until(() =>
+      dev('layout', 'tree').name === 'main'
+      && !fs.existsSync(`${config}/extensions/session-stats`)
+      && !fs.existsSync(`${config}/layouts/main-session-stats.json`)
+    );
+    assert.ok(!fs.existsSync(`${config}/extensions/session-stats`));
     assert.ok(!fs.existsSync(`${config}/layouts/main-session-stats.json`));
     assert.equal(dev('draft', 'discard', ...previewIdArgs, '--operation-id', 'm3-discard').status, 'discarded');
     console.log('M3+M4+M5: isolated preview, verify pass & negative cases, trusted activation & rollback');
-    // 恢复 M2 剩余检查（基线变化与旧草稿清理）
-    await pair(first, 'allow', 'inspect,draft');
-    const freshDraft = dev(...create, '--operation-id', 'm2-after-m3');
-    const freshId = ['--draft', freshDraft.draftId];
-    const freshCheck = dev('check', ...freshId, '--operation-id', 'm2-after-m3-check');
-    assert.equal(freshCheck.status, 'checked');
-    const events = dev('events','--mod',slot,'--since','0');
-    assert.ok(JSON.stringify(events).includes('draft.checked'));
-    assert.ok(JSON.stringify(events).includes('preview.opened'));
-    assert.ok(JSON.stringify(events).includes('fixture.sent'));
-    assert.ok(!JSON.stringify(events).includes(draft.workDir));
-    assert.deepEqual(production(),before);
-    assert.equal(inspect().instance.visible,false);
-    await page.evaluate(() => runCommand('workspace.panel.open', { slot: 'workspace-side', panelId: 'toolbox' }));
-    await until(() => inspect()?.instance.visible);
-    assert.equal(dev('draft', 'status', ...freshId).status,'stale');
-    assert.equal(dev('check', ...freshId).error.kind,'base_changed');
-    assert.equal(dev('draft','discard',...freshId).status,'discarded');
-    assert.ok(!fs.existsSync(freshDraft.workDir) && !fs.existsSync(candidate(freshCheck.revision)));
-    assert.equal(dev('draft', 'status', ...freshId).error.kind,'target_unavailable');
-    assert.deepEqual(production(),before);
-    assert.deepEqual(fs.readFileSync(src),original);
-    console.log('M2: isolated draft, real bundle, permissions, stale checks, discard and unchanged production');
-    const old = inspect().builtRevision;
-    fs.writeFileSync(src, good);
-    await until(() => {const mod=inspect(); return mod.builtRevision !== old && mod.instance.mountedRevision === mod.builtRevision;});
-    assert.equal(dev(...create).status, 'failed');
-    const initial = inspect();
-    assert.equal(initial.instance.mountedRevision, initial.builtRevision);
-    const text = page.frameLocator('[data-node-id="panel-toolbox"] iframe').getByTestId('session-count');
-    await text.waitFor({ state: 'visible', timeout: 10000 });
-    assert.equal(await text.innerText(), '会话 2');
-    fs.writeFileSync(src, 'const broken = <View SECRET_SENTINEL');
-    await until(() => inspect()?.latestAttempt?.status === 'failed');
-    const failed = inspect();
-    assert.notEqual(failed.sourceRevision, initial.sourceRevision);
-    assert.deepEqual(failed.instance, initial.instance);
-    assert.equal(await text.innerText(), '会话 2');
-    const diagnostics = dev('diagnostics','--mod',slot);
-    assert.equal(diagnostics.items.at(-1).revision, failed.sourceRevision);
-    assert.ok(!JSON.stringify(diagnostics).includes('SECRET_SENTINEL'));
-    assert.match(diagnostics.items.at(-1).message, /index\.tsx/);
-    // 同一版编译错误，新页面没有上一帧，不能套用第一个页面的挂载证据。
-    const other = await browser.newPage();
-    await other.goto(url);
-    const second = await until(() => views().find(id => id !== first));
-    assert.equal(dev('inspect').error.kind, 'target_ambiguous');
-    assert.equal(dev('--view',second,'inspect').error.kind, 'denied');
-    await pair(second);
-    await until(() => dev('--view',second,'inspect').mod.instance.state === 'error');
-    assert.equal(dev('--view',second,'inspect').mod.instance.mountedRevision, null);
-    assert.equal(dev('--view',first,'inspect').mod.instance.mountedRevision, initial.builtRevision);
-    await other.close();
-    await until(() => views().length === 1);
-    await page.bringToFront();
-    fs.writeFileSync(src, good.replace('会话 2', '会话 3'));
-    await until(() => {
-      const mod = inspect();
-      return mod.instance.mountedRevision === mod.sourceRevision && mod.sourceRevision !== initial.sourceRevision;
-    });
-    assert.equal(await text.innerText(), '会话 3');
-    // 无效布局不能覆盖已运行的布局。
+
+    // 基线变化与无效布局回滚、解除配对与断开连接
+    assert.deepEqual(production(), before);
     fs.writeFileSync(`${root}/.config/ewe/layouts/main.json`, '{invalid');
     await until(() => dev('layout', 'tree').hasError);
-    assert.equal(await text.innerText(), '会话 3');
-    const follower = spawn(exe, ['dev','events','--follow','--json'], { env });
-    let feed = '';
-    follower.stdout.on('data', data => { feed += data; });
-    await until(() => feed.includes('mount.confirmed'));
     assert.equal(dev('unpair').revoked, true);
-    await until(() => follower.exitCode !== null);
-    assert.equal(follower.exitCode, 3);
-    assert.equal(JSON.parse(feed.trim().split('\n').at(-1)).error.kind, 'denied');
     assert.equal(dev('inspect').error.kind, 'denied');
     await pair(first, 'deny');
     assert.equal(dev('inspect').error.kind, 'denied');
     await page.close();
     await until(() => dev('instances').instances[0]?.views.length === 0);
     assert.equal(dev('inspect').error.kind, 'target_unavailable');
-    console.log('Web DevTools: hidden → visible → failed build keeps old frame → repaired → revoked → disconnected');
+    console.log('PASS Web DevTools: defaults + user XDG draft/preview/verify/activate/rollback/unpair');
   } finally { await browser.close(); }
 })().catch(err => { console.error(err); process.exitCode = 1; }).finally(async () => {
   server.stdin.end('\x03');

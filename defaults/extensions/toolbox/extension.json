@@ -1,0 +1,11 @@
+{
+  "id": "mod.local.toolbox",
+  "name": "Toolbox",
+  "version": "0.2.0",
+  "entry": "index.tsx",
+  "panel": {
+    "title": "Toolbox",
+    "icon": "plugins",
+    "expandable": true
+  }
+}

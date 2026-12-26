@@ -76,6 +76,10 @@ fn parse_mcp_target(args: &[String]) -> Option<Result<(Option<&str>, Option<&str
                         | "--artifact"
                         | "--offset"
                         | "--limit"
+                        | "--wait-test-id"
+                        | "--width"
+                        | "--height"
+                        | "--steps"
                 ) {
                     let _ = iter.next();
                 }
@@ -146,6 +150,8 @@ async fn call(stream: &mut Connection, id: u32, method: &str, params: Value) -> 
         65
     } else if method == "dev.build.check" {
         60
+    } else if method == "dev.workbench.check" {
+        45
     } else if method == "dev.verify.run" {
         40
     } else if method == "dev.ui.capture" {
@@ -319,6 +325,34 @@ async fn execute(args: &[String]) -> Result<Value> {
                         .ok_or("invalid_params")?
                 )
             }
+            "--wait-test-id" if p["waitForTestId"].is_null() => {
+                p["waitForTestId"] = json!(args.next().ok_or("invalid_params")?)
+            }
+            "--width" if p["width"].is_null() => {
+                p["width"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--height" if p["height"].is_null() => {
+                p["height"] = json!(
+                    args.next()
+                        .and_then(|n| n.parse::<u64>().ok())
+                        .ok_or("invalid_params")?
+                )
+            }
+            "--no-capture" if p["capture"].is_null() => {
+                p["capture"] = json!(false);
+            }
+            "--steps" if p["steps"].is_null() => {
+                let raw = args.next().ok_or("invalid_params")?;
+                let parsed: Value = serde_json::from_str(raw).map_err(|_| "invalid_params")?;
+                if !parsed.is_array() {
+                    return Err("invalid_params".into());
+                }
+                p["steps"] = parsed;
+            }
             x if x.starts_with('-') => return Err("invalid_params".into()),
             x => words.push(x),
         }
@@ -416,6 +450,17 @@ async fn execute(args: &[String]) -> Result<Value> {
             &["draftId", "revision", "operationId"],
         ),
         ["activate", "status"] if p["code"].is_string() => ("dev.activation.status", &["code"]),
+        ["workbench", "check"] => (
+            "dev.workbench.check",
+            &[
+                "waitForTestId",
+                "width",
+                "height",
+                "timeoutMs",
+                "capture",
+                "steps",
+            ],
+        ),
         _ => return Err("invalid_params".into()),
     };
     if (follow && method != "dev.events.subscribe")

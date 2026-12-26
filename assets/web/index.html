@@ -1,2560 +1,397 @@
-<!DOCTYPE html>
-<html lang="zh-CN">
-<head>
-  <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>ewe — Personal Agent Shell</title>
-  <style>
-    * { box-sizing: border-box; }
-    html, body {
-      margin: 0;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      background: #151515;
-      color: #f0efec;
-    }
-    #shell-root {
-      display: flex;
-      flex-direction: column;
-      width: 100%;
-      height: 100%;
-      overflow: hidden;
-      position: relative;
-    }
-    /* === 顶层 40px 融合顶栏（Scheme A，与 Desktop renderer.rs 同构） === */
-    #top-chrome {
-      height: 40px;
-      flex: 0 0 40px;
-      display: flex;
-      align-items: center;
-      padding: 0 8px;
-      gap: 6px;
-      border-bottom: 1px solid var(--chrome-border, #2c2c29);
-      background: var(--chrome-bg, #191918);
-      color: var(--chrome-fg, #f0efec);
-      user-select: none;
-      position: relative;
-      z-index: 50;
-    }
-    .chrome-cluster {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      flex-shrink: 0;
-    }
-    .chrome-btn {
-      position: relative;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      height: 28px;
-      min-width: 28px;
-      padding: 0 6px;
-      border-radius: 6px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--chrome-muted, #a7a6a1);
-      font-size: 12px;
-      cursor: pointer;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-    .chrome-btn:hover:not(:disabled) {
-      background: var(--chrome-hover, rgba(255, 255, 255, 0.08));
-      color: var(--chrome-fg, #f0efec);
-    }
-    .chrome-btn.active {
-      background: var(--chrome-active, rgba(217, 119, 87, 0.16));
-      color: var(--chrome-fg, #f0efec);
-    }
-    .chrome-btn:disabled {
-      opacity: 0.35;
-      cursor: default;
-    }
-    .chrome-btn svg {
-      width: 15px;
-      height: 15px;
-      stroke: currentColor;
-      fill: none;
-      stroke-width: 1.75;
-      stroke-linecap: round;
-      stroke-linejoin: round;
-      flex-shrink: 0;
-    }
-    .nav-dot {
-      position: absolute;
-      top: 4px;
-      right: 4px;
-      width: 6px;
-      height: 6px;
-      border-radius: 999px;
-      display: none;
-    }
-    .nav-dot.working { display: block; background: var(--chrome-accent, #d97757); }
-    .nav-dot.waiting { display: block; background: #f59e0b; }
-    .mode-capsule {
-      display: inline-flex;
-      align-items: center;
-      padding: 2px;
-      border-radius: 7px;
-      background: var(--chrome-surface, #222220);
-      border: 1px solid var(--chrome-border, #2c2c29);
-      margin-left: 4px;
-      flex-shrink: 0;
-    }
-    .mode-seg {
-      height: 22px;
-      padding: 0 9px;
-      border: 0;
-      border-radius: 5px;
-      background: transparent;
-      color: var(--chrome-muted, #a7a6a1);
-      font-size: 11.5px;
-      font-weight: 500;
-      cursor: pointer;
-      transition: background 0.12s ease, color 0.12s ease;
-    }
-    .mode-seg.active {
-      background: var(--chrome-bg, #151515);
-      color: var(--chrome-fg, #f0efec);
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.2);
-    }
-    #chrome-center {
-      flex: 1 1 auto;
-      min-width: 0;
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      padding: 0 8px;
-    }
-    #chrome-title {
-      font-size: 12.5px;
-      font-weight: 500;
-      color: var(--chrome-fg, #f0efec);
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      max-width: 360px;
-    }
-    #chrome-right {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-shrink: 0;
-    }
-    .chrome-divider {
-      width: 1px;
-      height: 16px;
-      background: var(--chrome-border, #2c2c29);
-      margin: 0 2px;
-      flex-shrink: 0;
-    }
-    /* === 宽窄双态 PanelTabBar（宽屏嵌在顶栏右段，窄屏下沉到 workspace-side 顶部） === */
-    .panel-tabbar {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      min-width: 0;
-      overflow: hidden;
-    }
-    .panel-tabbar.docked {
-      height: 36px;
-      flex: 0 0 36px;
-      padding: 0 8px;
-      border-bottom: 1px solid var(--chrome-border, #2c2c29);
-      background: var(--chrome-bg, #191918);
-      justify-content: space-between;
-    }
-    .panel-tabs-list {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      min-width: 0;
-      overflow-x: auto;
-      scrollbar-width: none;
-    }
-    .panel-tabs-list::-webkit-scrollbar { display: none; }
-    .panel-tab {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      height: 26px;
-      padding: 0 8px;
-      border-radius: 6px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--chrome-muted, #a7a6a1);
-      font-size: 11.5px;
-      cursor: pointer;
-      white-space: nowrap;
-      flex-shrink: 0;
-    }
-    .panel-tab:hover {
-      background: var(--chrome-hover, rgba(255, 255, 255, 0.06));
-      color: var(--chrome-fg, #f0efec);
-    }
-    .panel-tab.active {
-      background: var(--chrome-surface, #242422);
-      border-color: var(--chrome-border, #32322e);
-      color: var(--chrome-fg, #f0efec);
-      font-weight: 500;
-    }
-    .panel-tab-close {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      width: 14px;
-      height: 14px;
-      border-radius: 3px;
-      opacity: 0.6;
-      font-size: 11px;
-      line-height: 1;
-    }
-    .panel-tab-close:hover {
-      opacity: 1;
-      background: rgba(255, 255, 255, 0.14);
-    }
-    .panel-tabbar-actions {
-      display: flex;
-      align-items: center;
-      gap: 2px;
-      flex-shrink: 0;
-    }
-    /* === 级联弹出菜单（☰ / ··· / +） === */
-    #chrome-menu-backdrop {
-      position: fixed;
-      inset: 0;
-      z-index: 95;
-      display: none;
-    }
-    #chrome-menu-backdrop.open { display: block; }
-    .chrome-menu {
-      position: fixed;
-      min-width: 210px;
-      padding: 4px;
-      border-radius: 9px;
-      background: var(--chrome-popover, #1f1f1d);
-      border: 1px solid var(--chrome-border, #333330);
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-      color: var(--chrome-fg, #f0efec);
-      font-size: 12px;
-      z-index: 96;
-    }
-    .chrome-menu-item {
-      position: relative;
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 16px;
-      width: 100%;
-      padding: 6px 10px;
-      border: 0;
-      border-radius: 6px;
-      background: transparent;
-      color: inherit;
-      font-size: 12px;
-      text-align: left;
-      cursor: pointer;
-    }
-    .chrome-menu-item:hover:not(:disabled) {
-      background: var(--chrome-hover, rgba(255, 255, 255, 0.08));
-    }
-    .chrome-menu-item:disabled {
-      opacity: 0.4;
-      cursor: default;
-    }
-    .chrome-menu-shortcut {
-      font-size: 11px;
-      color: var(--chrome-muted, #8e8d87);
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    .chrome-menu-sep {
-      height: 1px;
-      margin: 4px 6px;
-      background: var(--chrome-border, #2f2f2c);
-    }
-    .chrome-submenu {
-      display: none;
-      position: absolute;
-      top: -4px;
-      left: calc(100% + 4px);
-      min-width: 210px;
-      padding: 4px;
-      border-radius: 9px;
-      background: var(--chrome-popover, #1f1f1d);
-      border: 1px solid var(--chrome-border, #333330);
-      box-shadow: 0 14px 36px rgba(0, 0, 0, 0.45);
-      z-index: 97;
-    }
-    .chrome-menu-item.has-sub:hover > .chrome-submenu {
-      display: block;
-    }
+<!doctype html>
+<meta charset="utf-8">
+<title>ewe · 单树开发工作台</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body, iframe { margin: 0; border: 0; width: 100%; height: 100%; display: block; }
+  #status {
+    position: fixed; top: 0; right: 0; max-width: 80%; padding: 5px 8px;
+    background: Canvas; color: CanvasText; font: 13px system-ui; z-index: 9000;
+  }
+  #status:empty { display: none; }
+  #trusted-approval-bar {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    z-index: 9999; display: none; flex-direction: column; gap: 8px;
+    max-width: min(860px, calc(100vw - 24px)); min-width: 320px;
+    padding: 10px 14px; border-radius: 10px;
+    background: #1e1e1c; color: #f0efec; border: 1px solid #d97757;
+    box-shadow: 0 8px 28px rgba(0,0,0,0.45);
+    font: 12px/1.45 system-ui, -apple-system, sans-serif;
+  }
+  #trusted-approval-bar.open { display: flex; }
+  .trusted-approval-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .trusted-approval-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .trusted-approval-actions button {
+    padding: 4px 10px; border-radius: 6px; border: 1px solid #3a3a36;
+    background: #2a2a27; color: #f0efec; font: 12px system-ui; cursor: pointer;
+  }
+  .trusted-approval-actions button.primary {
+    background: #d97757; border-color: #d97757; color: #fff;
+  }
+  .trusted-approval-actions button:disabled { opacity: 0.5; cursor: default; }
+  #preview-dock {
+    position: fixed; right: 16px; bottom: 16px; z-index: 9500;
+    display: none; flex-direction: column; gap: 10px; max-height: calc(100vh - 72px);
+  }
+  #preview-dock.open { display: flex; }
+  .preview-card {
+    width: 380px; height: 480px; display: flex; flex-direction: column;
+    border-radius: 10px; overflow: hidden; border: 1px solid #3a3a36;
+    background: #181816; box-shadow: 0 12px 32px rgba(0,0,0,0.45);
+  }
+  .preview-card-bar {
+    height: 30px; padding: 0 10px; display: flex; align-items: center; justify-content: space-between;
+    font: 11px system-ui; color: #c8c7c2; background: #222220; border-bottom: 1px solid #333;
+  }
+  .preview-card iframe { flex: 1; width: 100%; height: 100%; border: 0; }
+</style>
+<iframe title="ewe 工作台" sandbox="allow-scripts"></iframe>
+<div id="preview-dock" aria-label="Isolated Extension Previews"></div>
+<div id="trusted-approval-bar" data-testid="trusted-approval-bar" role="dialog" aria-label="Host Trusted Approval"></div>
+<div id="status" role="status">正在加载工作台…</div>
+<script type="module">
+const frame = document.querySelector('iframe');
+const status = document.querySelector('#status');
+const token = new URLSearchParams(location.search).get('token');
+const endpoint = new URL('/ws', location.href);
+endpoint.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+if (token) endpoint.searchParams.set('token', token);
+const ws = new WebSocket(endpoint);
+const send = message => ws.send(JSON.stringify(message));
+const viewport = () => send({type:'viewport', width:innerWidth});
+let port, params, appRevision, generation = 0, request = 0, started = false;
+const events = new Map();
+const revisions = new Map();
+const idsByKey = new Map();
+const previewDock = document.querySelector('#preview-dock');
+const previewPool = new Map();
 
-    /* === y >= 40 布局内容区 === */
-    #app {
-      position: relative;
-      flex: 1 1 auto;
-      min-height: 0;
-      width: 100%;
-      display: flex;
-      flex-direction: column;
-      overflow: hidden;
-    }
-    .nsh-row { display: flex; flex-direction: row; min-width: 0; min-height: 0; }
-    .nsh-col { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
-    .nsh-slot { position: relative; min-width: 0; min-height: 0; overflow: hidden; display: flex; flex-direction: column; }
-    .nsh-slot iframe { width: 100%; height: 100%; border: 0; display: block; flex: 1; background: transparent; }
-    .nsh-resizer { position: relative; flex: 0 0 6px; z-index: 20; touch-action: none; user-select: none; }
-    .nsh-resizer.row { width: 6px; margin: 0 -3px; cursor: col-resize; }
-    .nsh-resizer.col { height: 6px; margin: -3px 0; cursor: row-resize; }
-    .nsh-resizer::after {
-      content: ""; position: absolute; border-radius: 999px; opacity: 0;
-      background: var(--resizer-accent, #d97757); transition: opacity 0.12s ease;
-    }
-    .nsh-resizer.row::after { top: 0; bottom: 0; left: 2px; width: 2px; }
-    .nsh-resizer.col::after { left: 0; right: 0; top: 2px; height: 2px; }
-    .nsh-resizer:hover::after, .nsh-resizer.dragging::after { opacity: 0.85; }
-    body.is-resizing-row, body.is-resizing-row * { cursor: col-resize !important; user-select: none !important; }
-    body.is-resizing-col, body.is-resizing-col * { cursor: row-resize !important; user-select: none !important; }
-    body.is-resizing-row iframe, body.is-resizing-col iframe { pointer-events: none !important; }
-    .pane-veil {
-      position: absolute; inset: 0; pointer-events: none; transition: opacity 0.15s ease;
-    }
-    .nsh-floating {
-      position: absolute; z-index: 40; width: 290px; height: 340px;
-      border-radius: 10px; overflow: hidden; box-shadow: 0 12px 32px rgba(0, 0, 0, 0.35);
-      transition: transform 0.2s ease;
-    }
-    .nsh-floating.edge-right { right: 8px; bottom: 16px; transform: translateX(calc(100% - var(--peek, 28px))); }
-    .nsh-floating.edge-right:hover { transform: translateX(0); }
-    .nsh-floating.edge-left { left: 8px; bottom: 16px; transform: translateX(calc(-100% + var(--peek, 28px))); }
-    .nsh-floating.edge-left:hover { transform: translateX(0); }
-    .nsh-floating iframe { width: 100%; height: 100%; border: 0; display: block; }
-    #frame-overlay {
-      position: fixed; inset: 0; z-index: 80; display: none; align-items: flex-start; justify-content: center;
-      padding-top: 72px; background: rgba(0, 0, 0, 0.52); backdrop-filter: blur(2px);
-    }
-    #frame-overlay.open { display: flex; }
-    #frame-overlay.screen-search { align-items: center; padding-top: 0; }
-    #frame-box {
-      width: 520px; max-width: 92vw; height: 400px; border-radius: 14px; overflow: hidden;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.58);
-    }
-    #frame-overlay.screen-search #frame-box { width: 660px; max-width: 92vw; height: 530px; max-height: 82vh; border-radius: 16px; }
-    #frame-overlay.screen-settings #frame-box { width: 840px; max-width: 92vw; height: 600px; max-height: 86vh; border-radius: 16px; }
-    #frame-overlay.screen-palette #frame-box { width: 540px; max-width: 92vw; height: 400px; max-height: 80vh; border-radius: 14px; }
-    #frame-overlay.screen-devtools #frame-box { width: 940px; max-width: 94vw; height: 640px; max-height: 88vh; border-radius: 16px; }
-    #frame-box iframe { width: 100%; height: 100%; border: 0; display: block; }
-    #boot-overlay {
-      --boot-bg: #151515;
-      --boot-dim: rgba(240, 239, 236, 0.36);
-      --boot-bright: #f0efec;
-      position: fixed; inset: 0; z-index: 100;
-      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px;
-      background: var(--boot-bg); color: #a7a6a1;
-      opacity: 1; transition: opacity 0.2s ease, background 0.2s ease;
-    }
-    #boot-overlay.veil {
-      background: color-mix(in srgb, var(--boot-bg) 58%, transparent);
-      backdrop-filter: blur(4px);
-    }
-    #boot-overlay.hidden { opacity: 0; pointer-events: none; }
-    .boot-spinner {
-      width: 28px; height: 28px; border-radius: 50%;
-      border: 2.5px solid rgba(240, 239, 236, 0.14);
-      border-top-color: #d97757;
-      animation: nsh-spin 0.75s linear infinite;
-    }
-    #boot-status { display: inline-flex; align-items: baseline; gap: 1px; font-size: 13px; font-weight: 500; letter-spacing: 0.02em; }
-    #boot-label {
-      background: linear-gradient(90deg, var(--boot-dim) 0%, var(--boot-dim) 38%, var(--boot-bright) 50%, var(--boot-dim) 62%, var(--boot-dim) 100%);
-      background-size: 240% 100%; background-position: 100% 0;
-      -webkit-background-clip: text; background-clip: text; color: transparent;
-      animation: nsh-spotlight 1.8s ease-in-out infinite;
-    }
-    .boot-dots { display: inline-flex; color: var(--boot-bright); }
-    .boot-dots span { display: inline-block; opacity: 0.38; animation: nsh-dot-bounce 1.2s ease-in-out infinite; }
-    .boot-dots span:nth-child(2) { animation-delay: 0.16s; }
-    .boot-dots span:nth-child(3) { animation-delay: 0.32s; }
-    @keyframes nsh-spin { to { transform: rotate(360deg); } }
-    @keyframes nsh-spotlight { 0% { background-position: 100% 0; } 100% { background-position: 0% 0; } }
-    @keyframes nsh-dot-bounce { 0%, 60%, 100% { transform: translateY(0); opacity: 0.38; } 30% { transform: translateY(-3px); opacity: 1; } }
-    #conn-banner {
-      position: fixed; top: 48px; right: 14px; z-index: 120; padding: 5px 11px; border-radius: 999px;
-      font-size: 11px; background: #20201f; color: #f0efec; border: 1px solid #353532;
-      display: none; pointer-events: none;
-    }
-    #conn-banner.visible { display: block; }
-    #auth-overlay {
-      position: fixed; inset: 0; z-index: 150; display: none;
-      align-items: center; justify-content: center;
-      background: rgba(15, 15, 15, 0.78); backdrop-filter: blur(8px);
-    }
-    #auth-overlay.open { display: flex; }
-    #auth-card {
-      width: 400px; max-width: 92vw; padding: 20px 22px; border-radius: 14px;
-      background: #1b1b1a; color: #f0efec; border: 1px solid #333330;
-      box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
-      display: flex; flex-direction: column; gap: 12px;
-    }
-    #auth-card h2 { margin: 0; font-size: 15px; font-weight: 600; }
-    #auth-card p { margin: 0; font-size: 12px; color: #a7a6a1; line-height: 1.5; }
-    #auth-card form { display: flex; gap: 8px; }
-    #auth-token-input {
-      flex: 1; padding: 8px 10px; border-radius: 8px; border: 1px solid #3a3a36;
-      background: #121211; color: #f0efec; font-size: 13px; outline: none;
-      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    }
-    #auth-token-input:focus { border-color: #d97757; }
-    #auth-submit { padding: 8px 14px; border-radius: 8px; border: 0; cursor: pointer; background: #d97757; color: #fff; font-size: 12px; font-weight: 600; }
-    #auth-error { font-size: 12px; color: #f87171; min-height: 16px; }
-    #dev-preview-dock {
-      position: fixed; right: 16px; top: 48px; bottom: 16px; z-index: 90;
-      display: none; flex-direction: column; gap: 10px; pointer-events: none;
-    }
-    #dev-preview-dock.open { display: flex; }
-    .dev-preview-panel {
-      pointer-events: auto; width: 320px; flex: 1; min-height: 220px;
-      border-radius: 12px; overflow: hidden; display: flex; flex-direction: column;
-      background: #1c1c1c; border: 1px solid #3a3a36;
-      box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
-    }
-    .dev-preview-header {
-      display: flex; align-items: center; justify-content: space-between;
-      padding: 6px 10px; font-size: 11px; color: #a7a6a1;
-      border-bottom: 1px solid #2e2e2b; background: #151515;
-    }
-    .dev-preview-panel iframe { width: 100%; flex: 1; border: 0; display: block; background: transparent; }
-    #trusted-approval-bar {
-      position: fixed; top: 48px; left: 50%; transform: translateX(-50%); z-index: 110;
-      display: none; flex-direction: column; gap: 8px; max-width: min(680px, 92vw);
-      padding: 10px 14px; border-radius: 12px; background: #1e1e1c; color: #f0efec;
-      border: 1px solid #d97757; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.55);
-      font-size: 12px; line-height: 1.45;
-    }
-    #trusted-approval-bar.open { display: flex; }
-    .trusted-approval-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-    .trusted-approval-actions { display: flex; gap: 6px; flex-shrink: 0; }
-    .trusted-approval-actions button {
-      border: 1px solid #3a3a36; border-radius: 7px; padding: 4px 10px; font-size: 12px;
-      cursor: pointer; background: #2a2a27; color: #f0efec;
-    }
-    .trusted-approval-actions button.primary { background: #d97757; border-color: #d97757; color: #fff; font-weight: 600; }
-  </style>
-</head>
-<body>
-  <div id="shell-root">
-    <header id="top-chrome" data-testid="top-chrome">
-      <div class="chrome-cluster" id="chrome-nav">
-        <button class="chrome-btn" id="btn-app-menu" data-testid="chrome-menu-btn" title="菜单" aria-label="Menu">
-          <svg viewBox="0 0 24 24"><line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/></svg>
-        </button>
-        <button class="chrome-btn" id="btn-sidebar-toggle" data-testid="chrome-sidebar-btn" title="切换侧栏 (Mod+B)" aria-label="Toggle Sidebar">
-          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>
-          <span class="nav-dot" id="sidebar-nav-dot"></span>
-        </button>
-        <button class="chrome-btn" id="btn-history-back" data-testid="chrome-back-btn" title="后退 (Alt+Left)" aria-label="Back" disabled>
-          <svg viewBox="0 0 24 24"><polyline points="15 18 9 12 15 6"/></svg>
-        </button>
-        <button class="chrome-btn" id="btn-history-forward" data-testid="chrome-forward-btn" title="前进 (Alt+Right)" aria-label="Forward" disabled>
-          <svg viewBox="0 0 24 24"><polyline points="9 18 15 12 9 6"/></svg>
-        </button>
-      </div>
-      <div class="mode-capsule" role="tablist" aria-label="Workspace Mode">
-        <button class="mode-seg active" id="btn-mode-chat" data-testid="chrome-mode-chat" role="tab">Chat</button>
-        <button class="mode-seg" id="btn-mode-studio" data-testid="chrome-mode-studio" role="tab">Studio</button>
-      </div>
-      <div id="chrome-center">
-        <span id="chrome-title" data-testid="chrome-title">ewe</span>
-        <button class="chrome-btn" id="btn-title-more" data-testid="chrome-title-more" title="会话操作" aria-label="Session Actions">
-          <svg viewBox="0 0 24 24"><circle cx="5" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="12" cy="12" r="1.5" fill="currentColor" stroke="none"/><circle cx="19" cy="12" r="1.5" fill="currentColor" stroke="none"/></svg>
-        </button>
-      </div>
-      <div id="chrome-right">
-        <button class="chrome-btn" id="btn-details-toggle" data-testid="chrome-details-btn" title="Details (Mod+Shift+D)" aria-label="Toggle Details">
-          <svg viewBox="0 0 24 24"><line x1="8" y1="6" x2="20" y2="6"/><line x1="8" y1="12" x2="20" y2="12"/><line x1="8" y1="18" x2="20" y2="18"/><circle cx="4" cy="6" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="12" r="1" fill="currentColor" stroke="none"/><circle cx="4" cy="18" r="1" fill="currentColor" stroke="none"/></svg>
-        </button>
-        <div id="chrome-side-divider" class="chrome-divider" style="display:none"></div>
-        <div id="chrome-side-tabs" class="panel-tabbar" data-testid="chrome-side-tabs" style="display:none"></div>
-        <button class="chrome-btn" id="btn-side-toggle" data-testid="chrome-side-btn" title="Side Panel (Mod+\)" aria-label="Toggle Side Panel">
-          <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="15" y1="4" x2="15" y2="20"/></svg>
-        </button>
-      </div>
-    </header>
-    <div id="app"></div>
-  </div>
-  <div id="chrome-menu-backdrop"></div>
-  <div id="trusted-approval-bar" data-testid="trusted-approval-bar" role="dialog" aria-label="Host Trusted Approval"></div>
-  <div id="dev-preview-dock" aria-label="Isolated Mod Preview"></div>
-  <div id="boot-overlay" role="status" aria-live="polite">
-    <div class="boot-spinner" aria-hidden="true"></div>
-    <div id="boot-status"><span id="boot-label">Loading</span><span class="boot-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span></div>
-  </div>
-  <div id="conn-banner">Connecting to ewe host…</div>
-  <div id="auth-overlay">
-    <div id="auth-card">
-      <h2>需要访问令牌</h2>
-      <p>当前 ewe Web 服务监听在非本机地址，请输入启动日志中的 <code>--web-token</code> 或随机访问令牌（也可直接通过 <code>?token=...</code> 打开）。</p>
-      <form id="auth-form">
-        <input id="auth-token-input" type="password" placeholder="ewe_..." autocomplete="off" />
-        <button id="auth-submit" type="submit">连接</button>
-      </form>
-      <div id="auth-error"></div>
-    </div>
-  </div>
-  <div id="frame-overlay"><div id="frame-box"></div></div>
+function syncPreviewDock() {
+  previewDock.classList.toggle('open', previewPool.size > 0);
+}
+function openPreview(msg) {
+  if (!msg?.previewId || !msg?.previewUrl) return;
+  closePreview(msg.previewId);
+  const card = document.createElement('div');
+  card.className = 'preview-card';
+  card.setAttribute('data-preview-id', msg.previewId);
+  const bar = document.createElement('div');
+  bar.className = 'preview-card-bar';
+  bar.textContent = `Preview · ${msg.modKey || 'extension'} (${String(msg.revision || '').slice(0, 8)})`;
+  const pframe = document.createElement('iframe');
+  pframe.setAttribute('sandbox', 'allow-scripts');
+  pframe.title = `Preview ${msg.modKey || ''}`;
+  pframe.src = msg.previewUrl;
+  card.appendChild(bar);
+  card.appendChild(pframe);
+  previewDock.appendChild(card);
+  previewPool.set(msg.previewId, {
+    card,
+    iframe: pframe,
+    previewId: msg.previewId,
+    loadId: msg.loadId || 1,
+    revision: msg.revision || '',
+    jsCode: msg.jsCode || '',
+    harnessCode: msg.harnessCode || null,
+  });
+  syncPreviewDock();
+}
+function closePreview(previewId) {
+  const entry = previewPool.get(previewId);
+  if (!entry) return;
+  entry.card.remove();
+  previewPool.delete(previewId);
+  syncPreviewDock();
+}
 
-  <script>
-    const modBundleCache = new Map();
-    const modFetchInFlight = new Map();
-
-    function isMethodAllowed(method, patterns) {
-      if (!method || !Array.isArray(patterns)) return false;
-      for (const p of patterns) {
-        if (p === "*") return true;
-        if (p.endsWith("*") && method.startsWith(p.slice(0, -1))) return true;
-        if (p === method) return true;
-      }
-      return false;
+async function get(path) {
+  const response = await fetch(path, {cache:'no-store', headers:token ? {Authorization:'Bearer ' + token} : {}});
+  if (!response.ok) throw Error(`${path}: ${response.status}`);
+  return response;
+}
+function load() {
+  port?.close();
+  port = null;
+  started = false;
+  revisions.clear();
+  frame.src = '/app-frame.html?generation=' + ++generation;
+}
+async function sync() {
+  const serial = ++request;
+  try {
+    const manifest = await (await get('/api/extensions')).json();
+    if (serial !== request) return;
+    if (!manifest.app) throw Error(manifest.error);
+    if (appRevision !== manifest.app) {
+      appRevision = manifest.app;
+      load();
+      return;
     }
-
-    function flattenThemeTokens(themeObj) {
-      const tokens = themeObj?.tokens || {};
-      const flat = {};
-      for (const [k, v] of Object.entries(tokens)) {
-        if (typeof v === "string") flat[k] = v;
-      }
-      if (Array.isArray(tokens.ansi)) {
-        tokens.ansi.forEach((hex, idx) => {
-          if (typeof hex === "string") flat[`ansi${idx}`] = hex;
-        });
-      }
-      return flat;
+    if (!started) return;
+    status.textContent = manifest.error || '';
+    const activeKeys = new Set();
+    for (const item of manifest.extensions) {
+      activeKeys.add(item.key);
+      idsByKey.set(item.key, item.id);
+      if (item.error) status.textContent = `${item.key}: ${item.error}`;
+      if (revisions.get(item.key) === item.rev) continue;
+      const code = item.rev ? await (await get(`/api/extensions?key=${encodeURIComponent(item.key)}&rev=${encodeURIComponent(item.rev)}`)).text() : null;
+      if (serial !== request) return;
+      revisions.set(item.key, item.rev);
+      port.postMessage({type:'extension', ...item, code});
     }
-
-    function buildModLaunchParams(props) {
-      const params = props && typeof props === "object" ? { ...props } : {};
-      if (store.theme) {
-        params.__ewe_theme = flattenThemeTokens(store.theme);
-        params.__ewe_theme_meta = {
-          name: store.theme.name || "light",
-          is_dark: Boolean(store.theme.is_dark),
-          source: store.theme.source || "default",
-        };
-      }
-      return params;
-    }
-
-    async function fetchModBundle(modName) {
-      if (modBundleCache.has(modName)) return modBundleCache.get(modName);
-      if (modFetchInFlight.has(modName)) return modFetchInFlight.get(modName);
-      const url = `/api/mods/${modName.split("/").map(encodeURIComponent).join("/")}`;
-      const headers = {};
-      const tok = getAuthToken();
-      if (tok) headers["Authorization"] = `Bearer ${tok}`;
-
-      const promise = (async () => {
-        const res = await fetch(url, { headers, cache: "no-store" });
-        if (res.status === 401) {
-          setAuthOverlay(true, "访问令牌无效或已过期，请重新输入。");
-          throw new Error("unauthorized");
-        }
-        const payload = await res.json().catch(() => null);
-        if (!res.ok || !payload?.ok) {
-          throw new Error(payload?.error || `HTTP ${res.status} 加载 Mod 失败`);
-        }
-        if (modFetchInFlight.get(modName) === promise) modBundleCache.set(modName, payload);
-        return payload;
-      })();
-
-      modFetchInFlight.set(modName, promise);
-      try {
-        return await promise;
-      } finally {
-        if (modFetchInFlight.get(modName) === promise) modFetchInFlight.delete(modName);
+    for (const oldKey of [...revisions.keys()]) {
+      if (!activeKeys.has(oldKey)) {
+        const oldId = idsByKey.get(oldKey) || `mod.local.${oldKey}`;
+        revisions.delete(oldKey);
+        idsByKey.delete(oldKey);
+        port.postMessage({type:'extension', key: oldKey, id: oldId, rev: null, code: null});
       }
     }
+  } catch (error) {
+    if (serial === request) status.textContent = String(error);
+  }
+}
 
-    function projectAgentSessionCount(raw) {
-      const count = Array.isArray(raw?.sessions) ? raw.sessions.length : 0;
-      const sessions = [];
-      for (let i = 0; i < count; i++) {
-        sessions.push({ id: `session-${i + 1}`, messages: [], pending_permissions: [], subagent_runs: [] });
-      }
-      return { activeConversationId: "", conversation: null, sessions };
+window.addEventListener('message', async event => {
+  if (event.origin === 'null' && event.data?.type === 'ewe:dev:preview:ready') {
+    const entry = previewPool.get(event.data.previewId);
+    if (entry && event.source === entry.iframe.contentWindow) {
+      entry.iframe.contentWindow.postMessage({
+        type: 'ewe:dev:preview:init',
+        previewId: entry.previewId,
+        jsCode: entry.jsCode,
+        harnessCode: entry.harnessCode,
+      }, '*');
     }
-
-    function eventPayloadForEntry(entry, name, payload) {
-      if (
-        name === "v1.theme.changed" ||
-        name === "v1.keys.changed" ||
-        name === "v1.frame.focus" ||
-        name === "v1.frame.keydown" ||
-        name === "v1.workspace.mode.changed" ||
-        name === "v1.workspace.panels.changed" ||
-        name === "v1.window.chrome.changed"
-      ) {
-        return { deliver: true, payload };
-      }
-      const allowed = entry.allowedMethods || [];
-      if (name === "v1.agent.changed") {
-        const scope = entry.agentScope || "none";
-        if (scope === "count_only") {
-          return { deliver: true, payload: projectAgentSessionCount(payload) };
-        }
-        return { deliver: scope === "full", payload };
-      }
-      if (name === "v1.agent.subagent.changed") {
-        const scope = entry.agentScope || "none";
-        return { deliver: scope === "full" && isMethodAllowed("v1.agent.subagent.get", allowed), payload };
-      }
-      const requiredMethod = {
-        "v1.state.changed": "v1.state.get",
-        "v1.settings.changed": "v1.settings.get",
-        "v1.projects.changed": "v1.projects.list",
-        "v1.bots.changed": "v1.bots.list",
-        "v1.agent.profiles.changed": "v1.agent.profiles.list",
-        "v1.connection.changed": "v1.connection.get",
-        "v1.terminals.changed": "v1.terminal.list",
-        "v1.tasks.changed": "v1.task.checkpoint.list",
-        "v1.memory.changed": "v1.memory.index",
-        "v1.model_families.changed": "v1.model_families.list",
-      }[name];
-      if (!requiredMethod) return { deliver: true, payload };
-      return { deliver: isMethodAllowed(requiredMethod, allowed), payload };
+    return;
+  }
+  if (event.origin === 'null' && event.data?.type === 'ewe:dev:preview:state') {
+    const entry = previewPool.get(event.data.previewId);
+    if (entry && event.source === entry.iframe.contentWindow) {
+      send({ type: 'dev_preview_state', payload: event.data });
     }
-
-    function sendFilteredEvent(entry, name, payload) {
-      if (!entry?.iframe?.contentWindow) return;
-      const res = eventPayloadForEntry(entry, name, payload);
-      if (!res.deliver) return;
-      entry.iframe.contentWindow.postMessage({ type: "nsh:host:event", name, payload: res.payload }, "*");
+    return;
+  }
+  if (event.origin === 'null' && event.data?.type === 'ewe:dev:preview:ui:reply') {
+    const entry = previewPool.get(event.data.previewId);
+    if (entry && event.source === entry.iframe.contentWindow) {
+      send({ type: 'dev_ui_reply', payload: event.data });
     }
-
-    async function deliverModToEntry(entry) {
-      const { instanceId, modName, loadId } = entry;
-      if (!entry.ready || !store.theme || entry.started) return;
-      entry.started = true;
-      try {
-        const bundle = await fetchModBundle(modName);
-        if (iframePool.get(instanceId) !== entry) return;
-        entry.allowedMethods = bundle.allowedMethods || [];
-        entry.agentScope = bundle.agentScope || "none";
-        entry.revision = typeof bundle.revision === "string" ? bundle.revision : null;
-        reportSlot(entry);
-        entry.iframe.contentWindow?.postMessage(
-          {
-            type: "nsh:mod:load",
-            instanceId, modName, loadId, revision: entry.revision,
-            observe: Boolean(devViewId && !instanceId.startsWith("frame:")),
-            modId: bundle.modId,
-            fingerprint: bundle.fingerprint,
-            declaredCaps: bundle.declaredCaps || {},
-            jsCode: bundle.jsCode,
-            params: buildModLaunchParams(entry.props),
-            nshBase: `${location.origin}/nsh`,
-          },
-          "*"
-        );
-        broadcastToEntry(entry);
-      } catch (err) {
-        if (iframePool.get(instanceId) !== entry) return;
-        console.error(`[shell] load mod ${modName} failed:`, err);
-        entry.state = "error";
-        reportSlot(entry);
-        updateBootOverlay();
-        entry.iframe.contentWindow?.postMessage(
-          {
-            type: "nsh:mod:load",
-            instanceId, modName, loadId, revision: entry.revision,
-            error: err?.message || String(err),
-            params: buildModLaunchParams(entry.props),
-            nshBase: `${location.origin}/nsh`,
-          },
-          "*"
-        );
-      }
-    }
-
-    const DEFAULT_GLOBAL_KEYS = {
-      "mod+k": ["frame.open", { screen: "search" }],
-      "mod+shift+p": ["frame.open", { screen: "palette" }],
-      "mod+,": ["frame.open", { screen: "settings" }],
-      "mod+b": ["layout.toggle", { id: "navigator" }],
-      "mod+shift+d": ["workspace.details.toggle", {}],
-      "mod+\\": ["workspace.panel.toggle", { slot: "workspace-side" }],
-      "mod+shift+enter": ["workspace.panel.expand.toggle", { slot: "workspace-side" }],
-      "mod+shift+l": ["workspace.mode.toggle", {}],
-      "alt+arrowleft": ["workspace.history.go", { delta: -1 }],
-      "alt+arrowright": ["workspace.history.go", { delta: 1 }],
-    };
-
-    const store = {
-      state: null,
-      theme: null,
-      settings: null,
-      keys: { global: { ...DEFAULT_GLOBAL_KEYS } },
-      effectiveLayout: null,
-      authoredLayout: null,
-      workspaceMode: { mode: "chat" },
-      workspacePanels: null,
-      chrome: null,
-      agent: null,
-      agentProfiles: null,
-      connection: null,
-      terminals: null,
-      projects: null,
-      bots: null,
-      tasks: null,
-      memory: null,
-      modelFamilies: null,
-    };
-
-    function effectiveGlobalKeys() {
-      return { ...DEFAULT_GLOBAL_KEYS, ...(store.keys?.global || {}) };
-    }
-
-    const iframePool = new Map();
-    const nodeElMap = new Map();
-    const previewPool = new Map();
-    const wsPending = new Map();
-    const wsOutbox = [];
-    let ws = null;
-    let wsSeq = 0;
-    let loadSeq = 0;
-    let devViewId = null;
-    let slotResize = null;
-    let slotIntersection = null;
-    let slotStyle = null;
-    let renderScheduled = false;
-    let lastLayoutName = null;
-    let lastFrameScreen = null;
-    let runtimeBuilding = false;
-    let hostReconnecting = false;
-    let initialBootDone = false;
-    let dockedSideTabBar = null;
-
-    function isBootOverlayActive() {
-      const overlay = document.getElementById("boot-overlay");
-      return Boolean(overlay && !overlay.classList.contains("hidden"));
-    }
-
-    function isElementInteractiveInShell(el) {
-      if (!el || !el.isConnected || document.hidden || isBootOverlayActive()) return false;
-      const rect = el.getBoundingClientRect();
-      if (rect.width <= 0 || rect.height <= 0) return false;
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      if (cx < 0 || cy < 0 || cx >= innerWidth || cy >= innerHeight) return false;
-      const hit = document.elementFromPoint(cx, cy);
-      return Boolean(hit && (hit === el || el.contains(hit)));
-    }
-
-    function reportSlot(entry, state = entry.state) {
-      const { instanceId: blockId, modName: modKey, iframe, loadId, revision } = entry;
-      if (!devViewId || blockId.startsWith("frame:") || ws?.readyState !== WebSocket.OPEN) return;
-      const rect = iframe.getBoundingClientRect();
-      const { width, height } = rect;
-      const visible = state !== "parked" && iframe.isConnected && !document.hidden &&
-        !isBootOverlayActive() &&
-        width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
-        rect.left < innerWidth && rect.top < innerHeight &&
-        (iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
-          getComputedStyle(iframe).visibility === "visible");
-      const raw = JSON.stringify({
-        type: "ewe:dev:slot", viewId: devViewId, blockId, modKey, loadId,
-        revision, state, visible, width, height,
+    return;
+  }
+  if (event.source !== frame.contentWindow || event.origin !== 'null' || event.data?.type !== 'ready' ||
+      event.data.generation !== generation || !event.ports[0] || port) return;
+  const channel = port = event.ports[0];
+  channel.onmessage = ({data}) => {
+    if (port !== channel) return;
+    if (data?.type === 'call' && typeof data.method === 'string' && Number.isSafeInteger(data.id)) {
+      send({type:'call', generation, id:data.id, method:data.method, data:data.data});
+    } else if (data?.type === 'dev:ui:reply' && typeof data.requestId === 'string') {
+      send({
+        type: 'dev_ui_reply',
+        payload: {
+          type: 'ewe:dev:preview:ui:reply',
+          requestId: data.requestId,
+          previewId: data.previewId || '',
+          loadId: Number(data.loadId) || 1,
+          ok: Boolean(data.ok),
+          result: data.result ?? null,
+          error: data.error ?? null,
+        },
       });
-      if (entry.lastReport === raw) return;
-      ws.send(raw);
-      entry.lastReport = raw;
+    } else if (data?.type === 'started') {
+      started = true;
+      channel.postMessage({type:'events', events:[...events]});
+      sync();
+    } else if (data?.type === 'error') {
+      status.textContent = String(data.error);
     }
+  };
+  try {
+    const code = await (await get('/api/app.js?rev=' + appRevision)).text();
+    if (port === channel) channel.postMessage({type:'init', code, params});
+  } catch (error) { if (port === channel) status.textContent = String(error); }
+});
 
-    function reportSlots() {
-      if (devViewId) for (const entry of iframePool.values()) reportSlot(entry);
-    }
-
-    function setDevView(viewId) {
-      if (viewId === devViewId) return;
-      devViewId = viewId;
-      slotResize?.disconnect();
-      slotIntersection?.disconnect();
-      slotStyle?.disconnect();
-      slotResize = viewId ? new ResizeObserver(reportSlots) : null;
-      slotIntersection = viewId ? new IntersectionObserver(reportSlots) : null;
-      slotStyle = viewId ? new MutationObserver(reportSlots) : null;
-      slotStyle?.observe(document.getElementById("app"), {
-        subtree: true, attributeFilter: ["class", "style", "hidden"],
-      });
-      if (viewId) {
-        console.info("[ewe dev] Web view:", viewId);
-        document.addEventListener("visibilitychange", reportSlots);
-      } else {
-        document.removeEventListener("visibilitychange", reportSlots);
-        closeAllPreviews();
-      }
-      for (const entry of iframePool.values()) {
-        if (entry.instanceId.startsWith("frame:")) continue;
-        entry.lastReport = null;
-        entry.iframe.contentWindow?.postMessage({
-          type: "nsh:mod:observe", loadId: entry.loadId, observe: Boolean(viewId),
-        }, "*");
-        if (!viewId) continue;
-        slotResize.observe(entry.iframe);
-        slotIntersection.observe(entry.iframe);
-        reportSlot(entry, "loading");
-        reportSlot(entry);
-      }
-    }
-
-    function updateBootOverlay() {
-      const overlay = document.getElementById("boot-overlay");
-      const labelEl = document.getElementById("boot-label");
-      if (!overlay) return;
-      const wasHidden = overlay.classList.contains("hidden");
-
-      if (runtimeBuilding) {
-        labelEl.textContent = "Building";
-        overlay.classList.remove("veil", "hidden");
-      } else if (hostReconnecting) {
-        labelEl.textContent = "Reconnecting";
-        overlay.classList.toggle("veil", initialBootDone);
-        overlay.classList.remove("hidden");
-      } else {
-        if (!initialBootDone) {
-          const visibleEntries = Array.from(iframePool.entries())
-            .filter(([id, entry]) => !id.startsWith("frame:") && entry.iframe.offsetParent !== null)
-            .map(([, entry]) => entry);
-          const checkEntries = visibleEntries.length > 0
-            ? visibleEntries
-            : Array.from(iframePool.entries()).filter(([id]) => !id.startsWith("frame:")).map(([, e]) => e);
-          if (checkEntries.length > 0 && checkEntries.every((e) => e.state !== "loading")) {
-            initialBootDone = true;
-          }
-        }
-        if (initialBootDone) {
-          overlay.classList.add("hidden");
-        } else {
-          labelEl.textContent = "Loading";
-          overlay.classList.remove("veil", "hidden");
-        }
-      }
-
-      if (overlay.classList.contains("hidden") !== wasHidden) {
-        reportSlots();
-        for (const p of previewPool.values()) reportPreview(p);
-      }
-    }
-
-    function resolveColor(tokens, val) {
-      if (!tokens) return val || "transparent";
-      if (!val) return tokens.background;
-      if (val.startsWith("#")) return val;
-      if (val.startsWith("ansi") && Array.isArray(tokens.ansi)) {
-        const i = Number(val.slice(4));
-        if (tokens.ansi[i]) return tokens.ansi[i];
-      }
-      return tokens[val] || tokens.background;
-    }
-
-    function readSizePx(node) {
-      if (!node || node.size == null) return null;
-      return typeof node.size === "number" ? node.size : (node.size.px ?? null);
-    }
-
-    function enrichedSnapshot(rawState) {
-      if (!rawState) return null;
-      return {
-        ...rawState,
-        layout_option_defs: store.effectiveLayout?.options || {},
-      };
-    }
-
-    function setConnBanner(text) {
-      const el = document.getElementById("conn-banner");
-      if (!text) el.classList.remove("visible");
-      else { el.textContent = text; el.classList.add("visible"); }
-    }
-
-    function sendWsFrame(frame) {
-      const raw = JSON.stringify(frame);
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(raw);
-      else wsOutbox.push(raw);
-    }
-
-    function callHost(method, data = {}) {
-      return new Promise((resolve, reject) => {
-        const callId = `shell-${++wsSeq}`;
-        wsPending.set(callId, { resolve, reject, method });
-        sendWsFrame({ callId, method, data });
-      });
-    }
-
-    function callShell(method, data = {}) {
-      return callHost(method, data).catch((err) => {
-        console.error("Shell host call failed:", method, err);
-      });
-    }
-
-    function runCommand(name, args = {}) {
-      return callHost("v1.command.run", { name, args }).catch((err) => {
-        console.error("Command failed:", name, err);
-      });
-    }
-
-    function broadcastToEntry(entry) {
-      if (!entry?.iframe?.contentWindow) return;
-      const snap = enrichedSnapshot(store.state);
-      if (snap) sendFilteredEvent(entry, "v1.state.changed", snap);
-      if (store.theme) sendFilteredEvent(entry, "v1.theme.changed", store.theme);
-      if (store.settings) sendFilteredEvent(entry, "v1.settings.changed", store.settings);
-      sendFilteredEvent(entry, "v1.keys.changed", { global: effectiveGlobalKeys() });
-      if (store.workspaceMode) sendFilteredEvent(entry, "v1.workspace.mode.changed", store.workspaceMode);
-      if (store.workspacePanels) sendFilteredEvent(entry, "v1.workspace.panels.changed", store.workspacePanels);
-      if (store.chrome) sendFilteredEvent(entry, "v1.window.chrome.changed", store.chrome);
-      if (store.agent) sendFilteredEvent(entry, "v1.agent.changed", store.agent);
-      if (store.projects) sendFilteredEvent(entry, "v1.projects.changed", store.projects);
-      if (store.bots) sendFilteredEvent(entry, "v1.bots.changed", store.bots);
-      if (store.agentProfiles) sendFilteredEvent(entry, "v1.agent.profiles.changed", store.agentProfiles);
-      if (store.connection) sendFilteredEvent(entry, "v1.connection.changed", store.connection);
-      if (store.terminals) sendFilteredEvent(entry, "v1.terminals.changed", store.terminals);
-      if (store.tasks) sendFilteredEvent(entry, "v1.tasks.changed", store.tasks);
-      if (store.memory) sendFilteredEvent(entry, "v1.memory.changed", store.memory);
-      if (store.modelFamilies) sendFilteredEvent(entry, "v1.model_families.changed", store.modelFamilies);
-    }
-
-    function broadcastEvent(name, payload) {
-      for (const entry of iframePool.values()) {
-        sendFilteredEvent(entry, name, payload);
-      }
-    }
-
-    function broadcastState() {
-      for (const entry of iframePool.values()) {
-        broadcastToEntry(entry);
-      }
-    }
-
-    function getOrCreateFrame(instanceId, modName, props) {
-      if (iframePool.has(instanceId)) {
-        const existing = iframePool.get(instanceId);
-        if (existing.modName === modName) {
-          existing.props = props || {};
-          return existing.iframe;
-        }
-        removeEntry(existing);
-        reportSlot(existing, "parked");
-      }
-      const iframe = document.createElement("iframe");
-      iframe.sandbox = "allow-scripts";
-      const loadId = ++loadSeq;
-      const qs = new URLSearchParams({ instanceId, mod: modName, loadId });
-      iframe.src = `mod-frame.html?${qs.toString()}`;
-      iframePool.set(instanceId, {
-        iframe, instanceId, modName, loadId,
-        props: props || {},
-        ready: false,
-        started: false,
-        state: "loading",
-        revision: null,
-        allowedMethods: [],
-      });
-      if (!instanceId.startsWith("frame:")) {
-        slotResize?.observe(iframe);
-        slotIntersection?.observe(iframe);
-      }
-      return iframe;
-    }
-
-    function removeEntry(entry) {
-      slotResize?.unobserve(entry.iframe);
-      slotIntersection?.unobserve(entry.iframe);
-      iframePool.delete(entry.instanceId);
-    }
-
-    async function reloadEntry(entry, prefetch = false) {
-      const { instanceId, iframe, modName, props } = entry;
-      if (prefetch && devViewId && ["mounted", "runtime_error"].includes(entry.state)) {
-        const socket = ws;
-        let bundle;
-        try {
-          bundle = await fetchModBundle(modName);
-        } catch (err) {
-          console.error(`[shell] reload mod ${modName} failed:`, err);
-          return;
-        }
-        if (ws !== socket || !devViewId || iframePool.get(instanceId) !== entry ||
-            modBundleCache.get(modName) !== bundle) return;
-      }
-      removeEntry(entry);
-      const next = getOrCreateFrame(instanceId, modName, props);
-      next.style.display = iframe.style.display;
-      iframe.replaceWith(next);
-      reportSlot(iframePool.get(instanceId));
-    }
-
-    function findNodeById(node, id) {
-      if (!node) return null;
-      if (node.id === id) return node;
-      for (const ch of node.children || []) {
-        const hit = findNodeById(ch, id);
-        if (hit) return hit;
-      }
-      return null;
-    }
-
-    /* === 级联菜单系统（☰ / ··· / +） === */
-    function closeChromeMenu() {
-      const backdrop = document.getElementById("chrome-menu-backdrop");
-      if (!backdrop) return;
-      backdrop.classList.remove("open");
-      backdrop.innerHTML = "";
-    }
-
-    function buildMenuNode(items) {
-      const frag = document.createDocumentFragment();
-      for (const item of items) {
-        if (item.separator) {
-          const sep = document.createElement("div");
-          sep.className = "chrome-menu-sep";
-          frag.appendChild(sep);
-          continue;
-        }
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "chrome-menu-item" + (item.submenu ? " has-sub" : "");
-        if (item.disabled) btn.disabled = true;
-        const label = document.createElement("span");
-        label.textContent = item.label;
-        btn.appendChild(label);
-        if (item.submenu) {
-          const arrow = document.createElement("span");
-          arrow.className = "chrome-menu-shortcut";
-          arrow.textContent = "▸";
-          btn.appendChild(arrow);
-          const sub = document.createElement("div");
-          sub.className = "chrome-submenu";
-          sub.appendChild(buildMenuNode(item.submenu));
-          btn.appendChild(sub);
-        } else {
-          if (item.shortcut) {
-            const sc = document.createElement("span");
-            sc.className = "chrome-menu-shortcut";
-            sc.textContent = item.shortcut;
-            btn.appendChild(sc);
-          }
-          btn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            closeChromeMenu();
-            if (typeof item.action === "function") item.action();
+ws.onmessage = ({data}) => {
+  const message = JSON.parse(data);
+  switch (message?.type) {
+    case 'init':
+      params = message.params;
+      viewport();
+      window.addEventListener('resize', viewport);
+      if (message.ready) sync(); else status.textContent = '正在准备 NSH 运行时…';
+      break;
+    case 'runtime': case 'changed': sync(); break;
+    case 'events':
+      for (const [name, value] of message.events) events.set(name, value);
+      port?.postMessage(message);
+      break;
+    case 'reply': if (message.generation === generation) port?.postMessage(message); break;
+    case 'dev_preview': {
+      const p = message.payload;
+      if (!p) break;
+      if (p.type === 'ewe:dev:preview:open') {
+        openPreview(p);
+      } else if (p.type === 'ewe:dev:preview:close' && typeof p.previewId === 'string') {
+        closePreview(p.previewId);
+      } else if (p.type === 'ewe:dev:preview:fixture' && typeof p.previewId === 'string') {
+        previewPool.get(p.previewId)?.iframe.contentWindow?.postMessage(p, '*');
+      } else if (p.type === 'ewe:dev:preview:ui') {
+        const entry = typeof p.previewId === 'string' ? previewPool.get(p.previewId) : null;
+        if (entry) {
+          entry.iframe.contentWindow?.postMessage(p, '*');
+        } else if (port) {
+          port.postMessage({
+            type: 'dev:ui',
+            requestId: p.requestId,
+            previewId: p.previewId,
+            loadId: p.loadId,
+            blockId: p.blockId || p.params?.blockId || '',
+            action: p.action,
+            params: p.params || {},
           });
         }
-        frag.appendChild(btn);
       }
-      return frag;
+      break;
     }
-
-    function openChromeMenu(anchorEl, items, alignRight = false) {
-      const backdrop = document.getElementById("chrome-menu-backdrop");
-      if (!backdrop) return;
-      backdrop.innerHTML = "";
-      const menu = document.createElement("div");
-      menu.className = "chrome-menu";
-      menu.appendChild(buildMenuNode(items));
-      backdrop.appendChild(menu);
-      backdrop.classList.add("open");
-
-      const rect = anchorEl.getBoundingClientRect();
-      const menuRect = menu.getBoundingClientRect();
-      let left = alignRight ? rect.right - menuRect.width : rect.left;
-      left = Math.max(8, Math.min(window.innerWidth - menuRect.width - 8, left));
-      const top = Math.min(window.innerHeight - menuRect.height - 8, rect.bottom + 4);
-      menu.style.left = `${Math.round(left)}px`;
-      menu.style.top = `${Math.round(top)}px`;
-    }
-
-    document.getElementById("chrome-menu-backdrop").addEventListener("click", (ev) => {
-      if (ev.target.id === "chrome-menu-backdrop") closeChromeMenu();
-    });
-
-    /* === PanelTabBar 渲染（宽屏合并进顶栏右段 vs 窄屏下沉至 workspace-side 顶部） === */
-    function renderPanelTabBarInto(container, chrome, isDocked) {
-      container.innerHTML = "";
-      if (!chrome || !chrome.sideOpen) {
-        container.style.display = "none";
-        return;
-      }
-      container.style.display = "flex";
-      const list = document.createElement("div");
-      list.className = "panel-tabs-list";
-      const panelMap = new Map((chrome.panels || []).map((p) => [p.id, p]));
-      const openTabs = chrome.openTabs || [];
-
-      for (const tabId of openTabs) {
-        const meta = panelMap.get(tabId) || { id: tabId, title: tabId };
-        const tabBtn = document.createElement("button");
-        tabBtn.type = "button";
-        tabBtn.className = "panel-tab" + (chrome.activePanelId === tabId ? " active" : "");
-        tabBtn.dataset.testid = `side-tab-${tabId}`;
-        const label = document.createElement("span");
-        label.textContent = meta.title || tabId;
-        tabBtn.appendChild(label);
-        const closeBtn = document.createElement("span");
-        closeBtn.className = "panel-tab-close";
-        closeBtn.textContent = "×";
-        closeBtn.title = "关闭标签页";
-        closeBtn.addEventListener("click", (ev) => {
-          ev.stopPropagation();
-          callShell("v1.workspace.panel.close", { slot: "workspace-side", panelId: tabId });
-        });
-        tabBtn.appendChild(closeBtn);
-        tabBtn.addEventListener("click", () => {
-          callShell("v1.workspace.panel.open", { slot: "workspace-side", panelId: tabId });
-        });
-        list.appendChild(tabBtn);
-      }
-
-      if (openTabs.length === 0) {
-        const emptyLabel = document.createElement("span");
-        emptyLabel.style.fontSize = "11.5px";
-        emptyLabel.style.color = "var(--chrome-muted, #a7a6a1)";
-        emptyLabel.style.padding = "0 6px";
-        emptyLabel.textContent = "Panels";
-        list.appendChild(emptyLabel);
-      }
-      container.appendChild(list);
-
-      const actions = document.createElement("div");
-      actions.className = "panel-tabbar-actions";
-
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.className = "chrome-btn";
-      addBtn.dataset.testid = "side-tab-add";
-      addBtn.title = "打开面板";
-      addBtn.innerHTML = `<svg viewBox="0 0 24 24"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>`;
-      addBtn.addEventListener("click", () => {
-        const items = (chrome.panels || []).map((p) => ({
-          label: p.title || p.id,
-          shortcut: p.shortcut || "",
-          action: () => callShell("v1.workspace.panel.open", { slot: "workspace-side", panelId: p.id }),
-        }));
-        if (items.length === 0) {
-          items.push({ label: "暂无可用面板", disabled: true });
-        }
-        openChromeMenu(addBtn, items, true);
-      });
-      actions.appendChild(addBtn);
-
-      if (chrome.canExpand) {
-        const expandBtn = document.createElement("button");
-        expandBtn.type = "button";
-        expandBtn.className = "chrome-btn" + (chrome.expanded ? " active" : "");
-        expandBtn.dataset.testid = "side-tab-expand";
-        expandBtn.title = chrome.expanded ? "还原分栏 (Esc)" : "铺满工作区 (Mod+Shift+Enter)";
-        expandBtn.innerHTML = chrome.expanded
-          ? `<svg viewBox="0 0 24 24"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`
-          : `<svg viewBox="0 0 24 24"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`;
-        expandBtn.addEventListener("click", () => {
-          callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: !chrome.expanded });
-        });
-        actions.appendChild(expandBtn);
-      }
-
-      if (isDocked) {
-        const closeDockBtn = document.createElement("button");
-        closeDockBtn.type = "button";
-        closeDockBtn.className = "chrome-btn";
-        closeDockBtn.title = "收起侧栏";
-        closeDockBtn.innerHTML = `<svg viewBox="0 0 24 24"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>`;
-        closeDockBtn.addEventListener("click", () => {
-          callShell("v1.workspace.panel.close", { slot: "workspace-side" });
-        });
-        actions.appendChild(closeDockBtn);
-      }
-
-      container.appendChild(actions);
-    }
-
-    function renderTopChrome() {
-      const chrome = store.chrome;
-      if (!chrome) return;
-
-      const sidebarBtn = document.getElementById("btn-sidebar-toggle");
-      const navDot = document.getElementById("sidebar-nav-dot");
-      const backBtn = document.getElementById("btn-history-back");
-      const fwdBtn = document.getElementById("btn-history-forward");
-      const modeChat = document.getElementById("btn-mode-chat");
-      const modeStudio = document.getElementById("btn-mode-studio");
-      const titleEl = document.getElementById("chrome-title");
-      const titleMoreBtn = document.getElementById("btn-title-more");
-      const detailsBtn = document.getElementById("btn-details-toggle");
-      const sideDivider = document.getElementById("chrome-side-divider");
-      const headerTabs = document.getElementById("chrome-side-tabs");
-      const sideBtn = document.getElementById("btn-side-toggle");
-
-      sidebarBtn.classList.toggle("active", !chrome.sidebarHidden);
-      navDot.className = "nav-dot";
-      if (chrome.sidebarHidden && chrome.navDot === "waiting") navDot.classList.add("waiting");
-      else if (chrome.sidebarHidden && chrome.navDot === "working") navDot.classList.add("working");
-
-      backBtn.disabled = !chrome.canGoBack;
-      fwdBtn.disabled = !chrome.canGoForward;
-
-      modeChat.classList.toggle("active", chrome.mode !== "studio");
-      modeStudio.classList.toggle("active", chrome.mode === "studio");
-
-      titleEl.textContent = chrome.activeTitle || "ewe";
-      const isChatSurface = chrome.activeSurface === "pane-chat";
-      titleMoreBtn.style.display = isChatSurface ? "inline-flex" : "none";
-      detailsBtn.style.display = isChatSurface ? "inline-flex" : "none";
-      sideBtn.style.display = isChatSurface ? "inline-flex" : "none";
-
-      detailsBtn.classList.toggle("active", Boolean(chrome.detailsOpen));
-      sideBtn.classList.toggle("active", Boolean(chrome.sideOpen));
-
-      const merge = Boolean(chrome.mergeSideTabsInHeader && chrome.sideOpen && isChatSurface);
-      sideDivider.style.display = merge ? "block" : "none";
-      if (merge) {
-        renderPanelTabBarInto(headerTabs, chrome, false);
-      } else {
-        headerTabs.style.display = "none";
-        headerTabs.innerHTML = "";
-      }
-
-      if (dockedSideTabBar) {
-        if (chrome.sideOpen && isChatSurface && !merge) {
-          renderPanelTabBarInto(dockedSideTabBar, chrome, true);
-        } else {
-          dockedSideTabBar.style.display = "none";
-          dockedSideTabBar.innerHTML = "";
-        }
-      }
-    }
-
-    // 顶栏静态事件绑定
-    document.getElementById("btn-app-menu").addEventListener("click", (ev) => {
-      const btn = ev.currentTarget;
-      const mode = store.chrome?.mode || "chat";
-      openChromeMenu(btn, [
-        {
-          label: "File",
-          submenu: [
-            {
-              label: "New Session",
-              shortcut: "Mod+N",
-              action: () => {
-                runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-                callShell("v1.agent.active.set", { scope: mode });
-              },
-            },
-            {
-              label: "New Project...",
-              action: () => runCommand("frame.open", { screen: "settings", tab: "projects" }),
-            },
-            { separator: true },
-            { label: "Settings", shortcut: "Mod+,", action: () => runCommand("frame.open", { screen: "settings" }) },
-          ],
-        },
-        {
-          label: "Edit",
-          submenu: [
-            { label: "Search", shortcut: "Mod+K", action: () => runCommand("frame.open", { screen: "search" }) },
-          ],
-        },
-        {
-          label: "View",
-          submenu: [
-            { label: "Toggle Sidebar", shortcut: "Mod+B", action: () => runCommand("layout.toggle", { id: "navigator" }) },
-            { label: "Toggle Details", shortcut: "Mod+Shift+D", action: () => callShell("v1.workspace.details.toggle", {}) },
-            { label: "Toggle Side Panel", shortcut: "Mod+\\", action: () => runCommand("workspace.panel.toggle", { slot: "workspace-side" }) },
-            { label: "Expand Side Panel", shortcut: "Mod+Shift+Enter", action: () => runCommand("workspace.panel.expand.toggle", { slot: "workspace-side" }) },
-            { separator: true },
-            { label: "Command Palette", shortcut: "Mod+Shift+P", action: () => runCommand("frame.open", { screen: "palette" }) },
-            { label: "Toggle Theme", action: () => runCommand("theme.toggle", {}) },
-            { label: "System / DevTools", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }) },
-          ],
-        },
-        {
-          label: "Go",
-          submenu: [
-            { label: "Back", shortcut: "Alt+Left", disabled: !store.chrome?.canGoBack, action: () => callShell("v1.workspace.history.go", { delta: -1 }) },
-            { label: "Forward", shortcut: "Alt+Right", disabled: !store.chrome?.canGoForward, action: () => callShell("v1.workspace.history.go", { delta: 1 }) },
-            { separator: true },
-            { label: "Chat", action: () => { callShell("v1.workspace.mode.set", { mode: "chat" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
-            { label: "Studio", action: () => { callShell("v1.workspace.mode.set", { mode: "studio" }); runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" }); } },
-            { label: "Inbox", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-review" }) },
-            { label: "Tasks", action: () => runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-tasks" }) },
-          ],
-        },
-        {
-          label: "Help",
-          submenu: [
-            { label: "Keyboard Shortcuts", action: () => runCommand("frame.open", { screen: "palette" }) },
-            { label: "About ewe", disabled: true },
-          ],
-        },
-      ]);
-    });
-
-    document.getElementById("btn-sidebar-toggle").addEventListener("click", () => {
-      runCommand("layout.toggle", { id: "navigator" });
-    });
-    document.getElementById("btn-history-back").addEventListener("click", () => {
-      callShell("v1.workspace.history.go", { delta: -1 });
-    });
-    document.getElementById("btn-history-forward").addEventListener("click", () => {
-      callShell("v1.workspace.history.go", { delta: 1 });
-    });
-    document.getElementById("btn-mode-chat").addEventListener("click", () => {
-      callShell("v1.workspace.mode.set", { mode: "chat" });
-    });
-    document.getElementById("btn-mode-studio").addEventListener("click", () => {
-      callShell("v1.workspace.mode.set", { mode: "studio" });
-    });
-    document.getElementById("btn-details-toggle").addEventListener("click", () => {
-      callShell("v1.workspace.details.toggle", {});
-    });
-    document.getElementById("btn-side-toggle").addEventListener("click", () => {
-      runCommand("workspace.panel.toggle", { slot: "workspace-side" });
-    });
-    document.getElementById("btn-title-more").addEventListener("click", (ev) => {
-      const conv = store.agent?.conversation;
-      const cid = conv?.id || store.chrome?.activeConversationId;
-      if (!cid) return;
-      const concluded = Boolean(conv?.concluded);
-      openChromeMenu(ev.currentTarget, [
-        {
-          label: "重命名会话...",
-          action: () => {
-            const nextTitle = window.prompt("输入新会话标题", conv?.title || "");
-            if (nextTitle && nextTitle.trim()) {
-              callShell("v1.agent.update", { conversationId: cid, title: nextTitle.trim() });
-            }
-          },
-        },
-        {
-          label: concluded ? "恢复进行中" : "归档 (Conclude)",
-          action: () => callShell("v1.agent.update", { conversationId: cid, concluded: !concluded }),
-        },
-        {
-          label: store.chrome?.detailsOpen ? "隐藏 Details" : "显示 Details",
-          action: () => callShell("v1.workspace.details.toggle", {}),
-        },
-        { separator: true },
-        {
-          label: "删除会话",
-          action: () => {
-            if (window.confirm("确定删除此会话？（仅删除当前会话，不级联删除独立子线程）")) {
-              callShell("v1.agent.delete", { conversationId: cid });
-            }
-          },
-        },
-      ]);
-    });
-
-    /* === 增量 DOM 调和布局渲染（按 node.id 复用节点与 iframe，零重载） === */
-    function createResizer(dir, prevId, nextId) {
-      const isRow = dir === "row";
-      const prop = isRow ? "width" : "height";
-      const minPane = isRow ? 160 : 120;
-      const minFlex = isRow ? 240 : 160;
-      const handle = document.createElement("div");
-      handle.className = `nsh-resizer ${isRow ? "row" : "col"}`;
-      handle.setAttribute("role", "separator");
-      handle.setAttribute("aria-orientation", isRow ? "vertical" : "horizontal");
-      handle.dataset.resizerPrev = prevId;
-      handle.dataset.resizerNext = nextId;
-
-      const getTargets = () => {
-        const root = store.effectiveLayout?.root;
-        const pNode = findNodeById(root, prevId);
-        const nNode = findNodeById(root, nextId);
-        return {
-          prevFixed: readSizePx(pNode) != null,
-          nextFixed: readSizePx(nNode) != null,
-        };
-      };
-
-      handle.addEventListener("dblclick", () => {
-        const authoredRoot = store.authoredLayout?.root;
-        const { prevFixed, nextFixed } = getTargets();
-        if (prevFixed) {
-          const authoredPx = readSizePx(findNodeById(authoredRoot, prevId));
-          if (authoredPx != null) runCommand("layout.resize", { id: prevId, px: Math.round(authoredPx) });
-        }
-        if (nextFixed) {
-          const authoredPx = readSizePx(findNodeById(authoredRoot, nextId));
-          if (authoredPx != null) runCommand("layout.resize", { id: nextId, px: Math.round(authoredPx) });
-        }
-      });
-
-      handle.addEventListener("pointerdown", (ev) => {
-        if (ev.button !== 0) return;
-        const container = handle.parentElement;
-        if (!container) return;
-        const prevEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(prevId)}"]`);
-        const nextEl = container.querySelector(`:scope > [data-node-id="${CSS.escape(nextId)}"]`);
-        if (!prevEl || !nextEl) return;
-
-        const { prevFixed, nextFixed } = getTargets();
-        if (!prevFixed && !nextFixed) return;
-
-        ev.preventDefault();
-        handle.setPointerCapture(ev.pointerId);
-        handle.classList.add("dragging");
-        const bodyClass = isRow ? "is-resizing-row" : "is-resizing-col";
-        document.body.classList.add(bodyClass);
-
-        const startCoord = isRow ? ev.clientX : ev.clientY;
-        const startPrev = isRow ? prevEl.getBoundingClientRect().width : prevEl.getBoundingClientRect().height;
-        const startNext = isRow ? nextEl.getBoundingClientRect().width : nextEl.getBoundingClientRect().height;
-        const prevMin = Math.min(minPane, startPrev);
-        const nextMin = Math.min(minPane, startNext);
-
-        let curPrev = startPrev;
-        let curNext = startNext;
-        let moved = false;
-
-        const onMove = (moveEv) => {
-          const delta = (isRow ? moveEv.clientX : moveEv.clientY) - startCoord;
-          if (Math.abs(delta) > 0.5) moved = true;
-          if (prevFixed && !nextFixed) {
-            const maxPrev = Math.max(prevMin, startPrev + startNext - minFlex);
-            curPrev = Math.max(prevMin, Math.min(maxPrev, startPrev + delta));
-            prevEl.style[prop] = `${Math.round(curPrev)}px`;
-          } else if (!prevFixed && nextFixed) {
-            const maxNext = Math.max(nextMin, startNext + startPrev - minFlex);
-            curNext = Math.max(nextMin, Math.min(maxNext, startNext - delta));
-            nextEl.style[prop] = `${Math.round(curNext)}px`;
-          } else {
-            const total = startPrev + startNext;
-            curPrev = Math.max(prevMin, Math.min(total - nextMin, startPrev + delta));
-            curNext = total - curPrev;
-            prevEl.style[prop] = `${Math.round(curPrev)}px`;
-            nextEl.style[prop] = `${Math.round(curNext)}px`;
-          }
-        };
-
-        const finish = (endEv) => {
-          handle.removeEventListener("pointermove", onMove);
-          handle.removeEventListener("pointerup", finish);
-          handle.removeEventListener("pointercancel", finish);
-          if (handle.hasPointerCapture(endEv.pointerId)) handle.releasePointerCapture(endEv.pointerId);
-          handle.classList.remove("dragging");
-          document.body.classList.remove(bodyClass);
-          if (!moved) return;
-          if (prevFixed) runCommand("layout.resize", { id: prevId, px: Math.round(curPrev) });
-          if (nextFixed) runCommand("layout.resize", { id: nextId, px: Math.round(curNext) });
-        };
-
-        handle.addEventListener("pointermove", onMove);
-        handle.addEventListener("pointerup", finish);
-        handle.addEventListener("pointercancel", finish);
-      });
-
-      return handle;
-    }
-
-    function applyNodeGeometry(el, node, parentDir, tokens, forceHidden = false) {
-      const hidden = Boolean(node.hidden) || forceHidden;
-      el.style.display = hidden ? "none" : "flex";
-      const pxSize = readSizePx(node);
-      if (pxSize != null) {
-        el.style[parentDir === "row" ? "width" : "height"] = `${pxSize}px`;
-        el.style[parentDir === "row" ? "height" : "width"] = "";
-        el.style.flex = node.flex ? String(node.flex) : "";
-        el.style.flexShrink = "0";
-      } else {
-        // 铺满态（size -> null, flex -> 1）时必须显式清除旧内联 width/height！
-        el.style.width = "";
-        el.style.height = "";
-        el.style.flexShrink = "";
-        el.style.flex = node.flex != null ? String(node.flex) : "1";
-      }
-      if (node.background) el.style.background = resolveColor(tokens, node.background);
-      if (node.padding) el.style.padding = `${node.padding}px`;
-      if (node.type === "row" || node.type === "column") {
-        const effGap = node.pane ? node.pane.gap : node.gap;
-        el.style.gap = effGap ? `${effGap}px` : "";
-      }
-    }
-
-    function reconcileNode(node, parentDir, tokens, liveIds, parentPaneFrame = null, forceHidden = false) {
-      if (!node) return null;
-      liveIds.add(node.id);
-      let el = nodeElMap.get(node.id);
-
-      if (node.type === "row" || node.type === "column") {
-        const expectedClass = node.type === "row" ? "nsh-row" : "nsh-col";
-        if (!el || !el.classList.contains(expectedClass)) {
-          el = document.createElement("div");
-          el.className = expectedClass;
-          el.dataset.nodeId = node.id;
-          nodeElMap.set(node.id, el);
-        }
-        el.dataset.parentDir = parentDir;
-        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
-
-        const childPf = node.pane || parentPaneFrame;
-        const children = node.children || [];
-        const allowResize = node.resizable !== false;
-        const desired = [];
-        let prevChild = null;
-        for (const ch of children) {
-          const childEl = reconcileNode(ch, node.type, tokens, liveIds, childPf, false);
-          if (!childEl) continue;
-          if (allowResize && prevChild) {
-            let resizer = el.querySelector(
-              `:scope > .nsh-resizer[data-resizer-prev="${CSS.escape(prevChild.id)}"][data-resizer-next="${CSS.escape(ch.id)}"]`
-            );
-            if (!resizer) resizer = createResizer(node.type, prevChild.id, ch.id);
-            const showResizer =
-              !prevChild.hidden &&
-              !ch.hidden &&
-              (readSizePx(prevChild) != null || readSizePx(ch) != null);
-            resizer.style.display = showResizer ? "block" : "none";
-            desired.push(resizer);
-          }
-          desired.push(childEl);
-          prevChild = ch;
-        }
-        reconcileChildrenOrder(el, desired);
-        return el;
-      }
-
-      if (node.type === "stack") {
-        if (!el || !el.classList.contains("nsh-col")) {
-          el = document.createElement("div");
-          el.className = "nsh-col";
-          el.dataset.nodeId = node.id;
-          nodeElMap.set(node.id, el);
-        }
-        el.dataset.parentDir = parentDir;
-        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
-
-        const desired = [];
-        // 为 workspace-side 内置可下沉 PanelTabBar（宽屏自动 display:none，零破坏 iframe）
-        if (node.id === "workspace-side") {
-          if (!dockedSideTabBar) {
-            dockedSideTabBar = document.createElement("div");
-            dockedSideTabBar.className = "panel-tabbar docked";
-            dockedSideTabBar.dataset.testid = "docked-side-tabs";
-            dockedSideTabBar.style.display = "none";
-          }
-          desired.push(dockedSideTabBar);
-        }
-
-        const children = node.children || [];
-        const activeId = children.some((c) => c.id === node.active)
-          ? node.active
-          : children[0]?.id;
-
-        for (const ch of children) {
-          const isActive = ch.id === activeId;
-          const childEl = reconcileNode(ch, "column", tokens, liveIds, parentPaneFrame, !isActive);
-          if (childEl) {
-            childEl.style.flex = "1";
-            childEl.style.minHeight = "0";
-            desired.push(childEl);
-          }
-        }
-        reconcileChildrenOrder(el, desired);
-        return el;
-      }
-
-      if (node.type === "block") {
-        if (!el || !el.classList.contains("nsh-slot")) {
-          el = document.createElement("div");
-          el.className = "nsh-slot";
-          el.dataset.nodeId = node.id;
-          nodeElMap.set(node.id, el);
-        }
-        el.dataset.parentDir = parentDir;
-        applyNodeGeometry(el, node, parentDir, tokens, forceHidden);
-
-        // 仅当该槽位可见或已经创建过 iframe 时挂载 iframe（避免未打开的面板提前占用大量 WASM 内存）
-        const isActuallyHidden = Boolean(node.hidden) || forceHidden;
-        if (!isActuallyHidden || iframePool.has(node.id)) {
-          const frame = getOrCreateFrame(node.id, node.content.mod, node.content.props);
-          if (frame.parentElement !== el) {
-            el.appendChild(frame);
-          }
-        }
-        return el;
-      }
-
-      return null;
-    }
-
-    function reconcileChildrenOrder(parent, desired) {
-      const desiredSet = new Set(desired);
-      for (const existing of Array.from(parent.children)) {
-        if (!desiredSet.has(existing)) {
-          existing.remove();
-        }
-      }
-      // 尽量原地移动/插入，避免移动已包含 iframe 的元素导致浏览器重载 iframe
-      for (let i = 0; i < desired.length; i++) {
-        const target = desired[i];
-        const current = parent.children[i];
-        if (current === target) continue;
-        if (target.parentElement !== parent) {
-          parent.insertBefore(target, current || null);
-        }
-      }
-    }
-
-    function applyThemeColorsToShell(tokens) {
-      if (!tokens) return;
-      const rootStyle = document.documentElement.style;
-      rootStyle.background = tokens.background;
-      document.body.style.background = tokens.background;
-      document.body.style.color = tokens.foreground;
-      rootStyle.setProperty("--chrome-bg", tokens.chrome || tokens.surface || tokens.background);
-      rootStyle.setProperty("--chrome-surface", tokens.surface || tokens.chrome || "#222220");
-      rootStyle.setProperty("--chrome-popover", tokens.popover || tokens.surface || "#1f1f1d");
-      rootStyle.setProperty("--chrome-border", tokens.border || "#2c2c29");
-      rootStyle.setProperty("--chrome-fg", tokens.foreground || "#f0efec");
-      rootStyle.setProperty("--chrome-muted", tokens.muted || "#a7a6a1");
-      rootStyle.setProperty("--chrome-accent", tokens.accent || "#d97757");
-      rootStyle.setProperty("--chrome-hover", store.theme?.is_dark ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.06)");
-      rootStyle.setProperty("--chrome-active", store.theme?.is_dark ? "rgba(217,119,87,0.18)" : "rgba(198,97,63,0.14)");
-      if (tokens.accent) rootStyle.setProperty("--resizer-accent", tokens.accent);
-      const box = document.getElementById("frame-box");
-      if (box) box.style.border = `1px solid ${tokens.border}`;
-      const bootOverlay = document.getElementById("boot-overlay");
-      if (bootOverlay) {
-        if (tokens.background) bootOverlay.style.setProperty("--boot-bg", tokens.background);
-        bootOverlay.style.color = tokens.muted || tokens.foreground;
-        if (tokens.foreground) {
-          bootOverlay.style.setProperty("--boot-bright", tokens.foreground);
-          bootOverlay.style.setProperty("--boot-dim", `color-mix(in srgb, ${tokens.foreground} 36%, transparent)`);
-        }
-        const sp = bootOverlay.querySelector(".boot-spinner");
-        if (sp) {
-          sp.style.borderColor = tokens.border || "rgba(240, 239, 236, 0.14)";
-          sp.style.borderTopColor = tokens.accent || tokens.foreground || "#d97757";
-        }
-      }
-    }
-
-    function renderFrameOverlay(tokens) {
-      const screen = store.state?.active_frame_screen || null;
-      const overlay = document.getElementById("frame-overlay");
-      const box = document.getElementById("frame-box");
-      if (tokens) box.style.border = `1px solid ${tokens.border}`;
-      overlay.classList.toggle("screen-search", screen === "search");
-      overlay.classList.toggle("screen-settings", screen === "settings");
-      overlay.classList.toggle("screen-palette", screen === "palette");
-      overlay.classList.toggle("screen-devtools", screen === "devtools");
-      if (screen === lastFrameScreen) return;
-      lastFrameScreen = screen;
-
-      for (const ch of Array.from(box.children)) {
-        ch.style.display = "none";
-      }
-      if (!screen) {
-        overlay.classList.remove("open");
-        return;
-      }
-      overlay.classList.add("open");
-      const frame = getOrCreateFrame(`frame:${screen}`, `frame/${screen}`, {});
-      if (frame.parentElement !== box) {
-        box.appendChild(frame);
-      }
-      frame.style.display = "block";
-      setTimeout(() => {
-        frame.focus();
-        frame.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.frame.focus", payload: { screen } }, "*");
-      }, 20);
-    }
-
-    function mountLayout() {
-      if (!store.effectiveLayout || !store.theme || !store.state) return;
-      const tokens = store.theme.tokens;
-      applyThemeColorsToShell(tokens);
-
-      const app = document.getElementById("app");
-      if (lastLayoutName !== null && lastLayoutName !== store.effectiveLayout.name) {
-        app.innerHTML = "";
-        nodeElMap.clear();
-        dockedSideTabBar = null;
-        for (const [id, entry] of iframePool) {
-          if (id.startsWith("frame:")) continue;
-          removeEntry(entry);
-          reportSlot(entry, "parked");
-        }
-      }
-      lastLayoutName = store.effectiveLayout.name;
-
-      const liveIds = new Set();
-      const rootEl = reconcileNode(store.effectiveLayout.root, "column", tokens, liveIds);
-      if (rootEl) {
-        rootEl.style.width = "100%";
-        rootEl.style.height = "100%";
-        if (rootEl.parentElement !== app) {
-          app.innerHTML = "";
-          app.appendChild(rootEl);
-        }
-      }
-
-      // 回收布局中彻底移除的旧槽位
-      for (const [id, el] of nodeElMap) {
-        if (!liveIds.has(id)) {
-          el.remove();
-          nodeElMap.delete(id);
-          const entry = iframePool.get(id);
-          if (entry) {
-            removeEntry(entry);
-            reportSlot(entry, "parked");
-          }
-        }
-      }
-
-      renderTopChrome();
-      renderFrameOverlay(tokens);
-      reportSlots();
-      const snap = enrichedSnapshot(store.state);
-      if (snap) broadcastEvent("v1.state.changed", snap);
-    }
-
-    function scheduleRender() {
-      if (renderScheduled) return;
-      renderScheduled = true;
-      queueMicrotask(() => {
-        renderScheduled = false;
-        mountLayout();
-      });
-    }
-
-    /* === Isolated Dev Preview Dock === */
-    function syncPreviewDockVisibility() {
-      const dock = document.getElementById("dev-preview-dock");
-      if (!dock) return;
-      dock.classList.toggle("open", previewPool.size > 0);
-    }
-
-    function reportPreview(entry) {
-      if (!devViewId || ws?.readyState !== WebSocket.OPEN) return;
-      const rect = entry.iframe.getBoundingClientRect();
-      const { width, height } = rect;
-      const visible = entry.state !== "closed" && entry.iframe.isConnected && !document.hidden &&
-        !isBootOverlayActive() &&
-        width > 0 && height > 0 && rect.right > 0 && rect.bottom > 0 &&
-        rect.left < innerWidth && rect.top < innerHeight &&
-        (entry.iframe.checkVisibility?.({ checkOpacity: true, checkVisibilityCSS: true }) ??
-          getComputedStyle(entry.iframe).visibility === "visible");
-      const raw = JSON.stringify({
-        type: "ewe:dev:preview:state",
-        previewId: entry.previewId,
-        loadId: entry.loadId,
-        revision: entry.revision,
-        state: entry.state,
-        visible,
-        width,
-        height,
-        error: entry.error || null,
-      });
-      if (entry.lastReport === raw) return;
-      ws.send(raw);
-      entry.lastReport = raw;
-    }
-
-    function openPreview(msg) {
-      const dock = document.getElementById("dev-preview-dock");
-      if (!dock || !devViewId || typeof msg.previewId !== "string") return;
-      closePreview(msg.previewId, false);
-      const panel = document.createElement("div");
-      panel.className = "dev-preview-panel";
-      panel.dataset.previewId = msg.previewId;
-      const header = document.createElement("div");
-      header.className = "dev-preview-header";
-      header.textContent = `Preview · ${msg.modKey} (${msg.revision.slice(0, 8)})`;
-      const iframe = document.createElement("iframe");
-      iframe.sandbox = "allow-scripts";
-      const instanceId = `preview:${msg.previewId}`;
-      const qs = new URLSearchParams({ instanceId, mod: msg.modKey, loadId: String(msg.loadId) });
-      iframe.src = `mod-frame.html?${qs.toString()}`;
-      panel.appendChild(header);
-      panel.appendChild(iframe);
-      dock.appendChild(panel);
-
-      const entry = {
-        previewId: msg.previewId,
-        instanceId,
-        modKey: msg.modKey,
-        modId: msg.modId,
-        revision: msg.revision,
-        loadId: msg.loadId,
-        declaredCaps: msg.declaredCaps || {},
-        jsCode: msg.jsCode || "",
-        agentState: msg.fixture?.agent || { activeConversationId: "", conversation: null, sessions: [] },
-        themeState: msg.fixture?.theme || null,
-        panel,
-        iframe,
-        ready: false,
-        started: false,
-        state: "loading",
-        error: null,
-        lastReport: null,
-        pendingUi: new Set(),
-        resizeObs: new ResizeObserver(() => reportPreview(entry)),
-      };
-      entry.resizeObs.observe(iframe);
-      previewPool.set(msg.previewId, entry);
-      syncPreviewDockVisibility();
-      reportPreview(entry);
-    }
-
-    function deliverPreviewBundle(entry) {
-      if (!entry.ready || entry.started) return;
-      entry.started = true;
-      const theme = entry.themeState;
-      const params = {
-        __ewe_theme: theme ? flattenThemeTokens(theme) : {},
-        __ewe_theme_meta: theme
-          ? { name: theme.name, is_dark: Boolean(theme.is_dark), source: theme.source }
-          : { name: "preview-dark", is_dark: true, source: "fixture" },
-      };
-      entry.iframe.contentWindow?.postMessage(
-        {
-          type: "nsh:mod:load",
-          instanceId: entry.instanceId,
-          modName: entry.modKey,
-          loadId: entry.loadId,
-          revision: entry.revision,
-          observe: true,
-          modId: entry.modId,
-          declaredCaps: entry.declaredCaps,
-          jsCode: entry.jsCode,
-          params,
-          nshBase: `${location.origin}/nsh`,
-        },
-        "*"
-      );
-      if (theme) {
-        entry.iframe.contentWindow?.postMessage(
-          { type: "nsh:host:event", name: "v1.theme.changed", payload: theme },
-          "*"
-        );
-      }
-      entry.iframe.contentWindow?.postMessage(
-        { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
-        "*"
-      );
-    }
-
-    function applyPreviewFixture(msg) {
-      const entry = previewPool.get(msg.previewId);
-      if (!entry || entry.loadId !== msg.loadId) return;
-      if (msg.kind === "agent") {
-        entry.agentState = msg.payload;
-        entry.iframe.contentWindow?.postMessage(
-          { type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState },
-          "*"
-        );
-      } else if (msg.kind === "theme") {
-        entry.themeState = msg.payload;
-        entry.iframe.contentWindow?.postMessage(
-          { type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState },
-          "*"
-        );
-      }
-      reportPreview(entry);
-    }
-
-    function closePreview(previewId, notify = true) {
-      const entry = previewPool.get(previewId);
-      if (!entry) return;
-      previewPool.delete(previewId);
-      entry.pendingUi?.clear();
-      entry.resizeObs?.disconnect();
-      entry.state = "closed";
-      if (notify) reportPreview(entry);
-      entry.panel.remove();
-      syncPreviewDockVisibility();
-    }
-
-    function sendPreviewUiReply(payload) {
-      if (!devViewId || ws?.readyState !== WebSocket.OPEN) return;
-      ws.send(JSON.stringify({ type: "ewe:dev:preview:ui:reply", ...payload }));
-    }
-
-    function handlePreviewUiRequest(msg) {
-      if (!devViewId || typeof msg.requestId !== "string" || typeof msg.previewId !== "string") return;
-      const entry = previewPool.get(msg.previewId);
-      if (!entry) {
-        sendPreviewUiReply({ requestId: msg.requestId, previewId: msg.previewId, loadId: msg.loadId, ok: false, error: "target_unavailable" });
-        return;
-      }
-      if (entry.loadId !== msg.loadId || entry.state !== "mounted" || !entry.iframe.contentWindow) {
-        sendPreviewUiReply({ requestId: msg.requestId, previewId: entry.previewId, loadId: entry.loadId, ok: false, error: "stale" });
-        return;
-      }
-      reportPreview(entry);
-      if ((msg.action === "click" || msg.action === "input" || msg.action === "scroll") &&
-          !isElementInteractiveInShell(entry.iframe)) {
-        sendPreviewUiReply({ requestId: msg.requestId, previewId: entry.previewId, loadId: entry.loadId, ok: true, result: { status: "failed", reason: "obscured" } });
-        return;
-      }
-      entry.pendingUi.add(msg.requestId);
-      entry.iframe.contentWindow.postMessage(
-        {
-          type: "ewe:dev:preview:ui",
-          requestId: msg.requestId,
-          instanceId: entry.instanceId,
-          modName: entry.modKey,
-          loadId: entry.loadId,
-          action: msg.action,
-          params: msg.params || {},
-        },
-        "*"
-      );
-    }
-
-    function closeAllPreviews() {
-      for (const id of [...previewPool.keys()]) closePreview(id, false);
-    }
-
-    function handlePreviewMessage(ev, m) {
-      if (typeof m.instanceId !== "string" || !m.instanceId.startsWith("preview:")) return false;
-      const previewId = m.instanceId.slice("preview:".length);
-      const entry = previewPool.get(previewId);
-      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modKey) return true;
-      if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return true;
-      if (m.type === "nsh:mod:ready") {
-        entry.ready = true;
-        deliverPreviewBundle(entry);
-        return true;
-      }
-      if (m.type === "nsh:mod:mounted" || m.type === "nsh:mod:error" || m.type === "nsh:mod:runtime_error") {
-        if (!entry.started || m.revision !== entry.revision) return true;
-        if (m.type === "nsh:mod:runtime_error") {
-          if (entry.state !== "mounted") return true;
-          entry.state = "runtime_error";
-        } else {
-          if (entry.state !== "loading") return true;
-          entry.state = m.type === "nsh:mod:mounted" ? "mounted" : "error";
-        }
-        reportPreview(entry);
-        if (entry.state === "mounted") {
-          if (entry.themeState) entry.iframe.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.theme.changed", payload: entry.themeState }, "*");
-          entry.iframe.contentWindow?.postMessage({ type: "nsh:host:event", name: "v1.agent.changed", payload: entry.agentState }, "*");
-        }
-        return true;
-      }
-      if (m.type === "ewe:dev:preview:ui:reply") {
-        if (typeof m.requestId !== "string" || !entry.pendingUi.has(m.requestId)) return true;
-        entry.pendingUi.delete(m.requestId);
-        reportPreview(entry);
-        sendPreviewUiReply({
-          requestId: m.requestId, previewId: entry.previewId, loadId: entry.loadId,
-          ok: Boolean(m.ok), result: m.result ?? null, error: typeof m.error === "string" ? m.error : null,
-        });
-        return true;
-      }
-      if (m.type === "nsh:host:call") {
-        const reply = (payload) =>
-          entry.iframe.contentWindow?.postMessage({ type: "nsh:host:reply", callId: m.callId, ...payload }, "*");
-        if (m.method === "v1.agent.active.get") reply({ ok: true, data: entry.agentState });
-        else if (m.method === "v1.theme.get") reply({ ok: true, data: entry.themeState });
-        else reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
-        return true;
-      }
-      return true;
-    }
-
-    function handleServerMessage(msg) {
-      if (!msg) return;
-      if (msg.type === "ewe:dev:view" && typeof msg.viewId === "string" && msg.viewId) {
-        setDevView(msg.viewId);
-        return;
-      }
-      if (msg.type === "ewe:dev:preview:open") { openPreview(msg); return; }
-      if (msg.type === "ewe:dev:preview:fixture") { applyPreviewFixture(msg); return; }
-      if (msg.type === "ewe:dev:preview:close" && typeof msg.previewId === "string") { closePreview(msg.previewId, false); return; }
-      if (msg.type === "ewe:dev:preview:ui") { handlePreviewUiRequest(msg); return; }
-
-      if (msg.type === "nsh:host:event") {
-        if (msg.name === "v1.layout.changed" && msg.payload) {
-          store.effectiveLayout = msg.payload.effective;
-          store.authoredLayout = msg.payload.authored;
-          scheduleRender();
-        } else if (msg.name === "v1.theme.changed") {
-          store.theme = msg.payload;
-          applyThemeColorsToShell(store.theme?.tokens);
-          broadcastEvent("v1.theme.changed", store.theme);
-          for (const entry of iframePool.values()) deliverModToEntry(entry);
-          scheduleRender();
-        } else if (msg.name === "v1.settings.changed") {
-          store.settings = msg.payload;
-          broadcastEvent("v1.settings.changed", store.settings);
-        } else if (msg.name === "v1.keys.changed" && msg.payload) {
-          store.keys = msg.payload;
-          broadcastEvent("v1.keys.changed", { global: effectiveGlobalKeys() });
-        } else if (msg.name === "v1.state.changed") {
-          store.state = msg.payload;
-          scheduleRender();
-        } else if (msg.name === "v1.workspace.mode.changed") {
-          store.workspaceMode = msg.payload;
-          broadcastEvent("v1.workspace.mode.changed", store.workspaceMode);
-        } else if (msg.name === "v1.workspace.panels.changed") {
-          store.workspacePanels = msg.payload;
-          broadcastEvent("v1.workspace.panels.changed", store.workspacePanels);
-        } else if (msg.name === "v1.window.chrome.changed") {
-          store.chrome = msg.payload;
-          renderTopChrome();
-          broadcastEvent("v1.window.chrome.changed", store.chrome);
-        } else if (msg.name === "v1.agent.changed") {
-          store.agent = msg.payload;
-          broadcastEvent("v1.agent.changed", store.agent);
-        } else if (msg.name === "v1.agent.subagent.changed") {
-          broadcastEvent("v1.agent.subagent.changed", msg.payload);
-        } else if (msg.name === "v1.projects.changed") {
-          store.projects = msg.payload;
-          broadcastEvent("v1.projects.changed", store.projects);
-        } else if (msg.name === "v1.bots.changed") {
-          store.bots = msg.payload;
-          broadcastEvent("v1.bots.changed", store.bots);
-        } else if (msg.name === "v1.agent.profiles.changed") {
-          store.agentProfiles = msg.payload;
-          broadcastEvent("v1.agent.profiles.changed", store.agentProfiles);
-        } else if (msg.name === "v1.connection.changed") {
-          store.connection = msg.payload;
-          broadcastEvent("v1.connection.changed", store.connection);
-        } else if (msg.name === "v1.terminals.changed") {
-          store.terminals = msg.payload;
-          broadcastEvent("v1.terminals.changed", store.terminals);
-        } else if (msg.name === "v1.tasks.changed") {
-          store.tasks = msg.payload;
-          broadcastEvent("v1.tasks.changed", store.tasks);
-        } else if (msg.name === "v1.memory.changed") {
-          store.memory = msg.payload;
-          broadcastEvent("v1.memory.changed", store.memory);
-        } else if (msg.name === "v1.model_families.changed") {
-          store.modelFamilies = msg.payload;
-          broadcastEvent("v1.model_families.changed", store.modelFamilies);
-        } else if (msg.name === "v1.mod.reloaded" && msg.payload?.key) {
-          const reloadedKey = msg.payload.key;
-          modBundleCache.delete(reloadedKey);
-          modFetchInFlight.delete(reloadedKey);
-          for (const entry of [...iframePool.values()]) {
-            if (entry.modName === reloadedKey) reloadEntry(entry, true);
-          }
-        } else if (msg.name === "v1.web_runtime.ready") {
-          runtimeBuilding = false;
-          initialBootDone = false;
-          for (const entry of [...iframePool.values()]) reloadEntry(entry);
-          updateBootOverlay();
-        }
-        return;
-      }
-
-      if (msg.type === "nsh:host:reply" && wsPending.has(msg.callId)) {
-        const pending = wsPending.get(msg.callId);
-        wsPending.delete(msg.callId);
-        const data = pending.method === "v1.state.get" ? enrichedSnapshot(msg.data) : msg.data;
-        if (pending.iframe) {
-          pending.iframe.contentWindow?.postMessage(
-            { type: "nsh:host:reply", callId: pending.origCallId, ok: msg.ok, data, error: msg.error },
-            "*"
-          );
-        } else if (msg.ok) {
-          pending.resolve(data);
-        } else {
-          pending.reject(msg.error);
-        }
-      }
-    }
-
-    function sendViewportWidth() {
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        ws.send(JSON.stringify({ type: "ewe:shell:viewport", width: window.innerWidth }));
-      }
-    }
-
-    let viewportResizeTimer = null;
-    window.addEventListener("resize", () => {
-      if (viewportResizeTimer) clearTimeout(viewportResizeTimer);
-      viewportResizeTimer = setTimeout(sendViewportWidth, 80);
-    });
-
-    const AUTH_STORAGE_KEY = "ewe_web_token";
-
-    function initAuthTokenFromUrl() {
-      try {
-        const url = new URL(location.href);
-        let tok = url.searchParams.get("token");
-        if (tok && tok.trim()) {
-          sessionStorage.setItem(AUTH_STORAGE_KEY, tok.trim());
-          url.searchParams.delete("token");
-          history.replaceState(null, "", url.pathname + url.search + url.hash);
-          return tok.trim();
-        }
-        if (location.hash && location.hash.startsWith("#token=")) {
-          tok = decodeURIComponent(location.hash.slice("#token=".length)).trim();
-          if (tok) {
-            sessionStorage.setItem(AUTH_STORAGE_KEY, tok);
-            history.replaceState(null, "", url.pathname + url.search);
-            return tok;
-          }
-        }
-      } catch {}
-      return getAuthToken();
-    }
-
-    function getAuthToken() {
-      try { return (sessionStorage.getItem(AUTH_STORAGE_KEY) || "").trim(); } catch { return ""; }
-    }
-
-    function setAuthOverlay(open, errMsg) {
-      const overlay = document.getElementById("auth-overlay");
-      const errEl = document.getElementById("auth-error");
-      if (!overlay) return;
-      errEl.textContent = errMsg || "";
-      if (open) {
-        overlay.classList.add("open");
-        const input = document.getElementById("auth-token-input");
-        if (input) setTimeout(() => input.focus(), 0);
-      } else {
-        overlay.classList.remove("open");
-      }
-    }
-
-    initAuthTokenFromUrl();
-    const authForm = document.getElementById("auth-form");
-    if (authForm) {
-      authForm.addEventListener("submit", (e) => {
-        e.preventDefault();
-        const input = document.getElementById("auth-token-input");
-        const tok = (input?.value || "").trim();
-        if (!tok) { setAuthOverlay(true, "请输入有效令牌"); return; }
-        try { sessionStorage.setItem(AUTH_STORAGE_KEY, tok); } catch {}
-        setAuthOverlay(false, "");
-        connectWs();
-      });
-    }
-
-    async function checkAuthRequired(token) {
-      try {
-        const headers = token ? { Authorization: `Bearer ${token}` } : {};
-        const resp = await fetch("/api/state", { headers });
-        return resp.status === 401;
-      } catch {
-        return false;
-      }
-    }
-
-    let reconnectTimer = null;
-
-    function connectWs() {
-      if (reconnectTimer) { clearTimeout(reconnectTimer); reconnectTimer = null; }
-      const proto = location.protocol === "https:" ? "wss:" : "ws:";
-      const token = getAuthToken();
-      const qs = token ? `?token=${encodeURIComponent(token)}` : "";
-      const url = `${proto}//${location.host}/ws${qs}`;
-      if (!hostReconnecting && initialBootDone) setConnBanner("Connecting to ewe host…");
-
-      let opened = false;
-      const sock = new WebSocket(url);
-      setDevView(null);
-      ws = sock;
-
-      sock.addEventListener("open", () => {
-        if (ws !== sock) return;
-        opened = true;
-        hostReconnecting = false;
-        setAuthOverlay(false, "");
-        setConnBanner("");
-        updateBootOverlay();
-        sendViewportWidth();
-        while (wsOutbox.length > 0 && sock.readyState === WebSocket.OPEN) {
-          sock.send(wsOutbox.shift());
-        }
-      });
-
-      sock.addEventListener("message", (ev) => {
-        if (ws !== sock || sock.readyState !== WebSocket.OPEN) return;
-        try { handleServerMessage(JSON.parse(ev.data)); } catch (err) { console.error("Failed to parse host message:", err); }
-      });
-
-      sock.addEventListener("close", async () => {
-        if (ws !== sock) return;
-        setDevView(null);
-        wsOutbox.length = 0;
-        for (const [id, pending] of wsPending.entries()) {
-          wsPending.delete(id);
-          if (pending.iframe) {
-            pending.iframe.contentWindow?.postMessage({ type: "nsh:host:reply", callId: pending.origCallId, ok: false, error: "Disconnected" }, "*");
-          } else {
-            pending.reject("Disconnected");
-          }
-        }
-        const authRequired = !opened && await checkAuthRequired(token);
-        if (ws !== sock) return;
-        if (authRequired) {
-          hostReconnecting = false;
-          updateBootOverlay();
-          setConnBanner("Authentication required");
-          setAuthOverlay(true, token ? "令牌无效或已过期，请重新输入。" : "");
-          return;
-        }
-        hostReconnecting = true;
-        setConnBanner("");
-        updateBootOverlay();
-        reconnectTimer = setTimeout(connectWs, 1500);
-      });
-    }
-
-    function findKnownIframeEntry(win) {
-      for (const entry of iframePool.values()) {
-        if (entry.iframe.contentWindow === win) return entry;
-      }
-      return null;
-    }
-
-    // 沙箱插件 iframe 仅允许在自身处于聚焦态时转发无副作用的壳层 UI 导航快捷键，
-    // 禁止伪造 mod+n（新建/切换会话）或任意宿主写操作命令。
-    const IFRAME_KEY_ALLOWED_COMMANDS = new Set([
-      "frame.open",
-      "frame.close",
-      "layout.toggle",
-      "workspace.details.toggle",
-      "workspace.panel.toggle",
-      "workspace.panel.expand.toggle",
-      "workspace.mode.toggle",
-      "workspace.history.go",
-    ]);
-    const IFRAME_KEY_ALLOWED_SCREENS = new Set(["search", "palette", "settings"]);
-
-    window.addEventListener("message", (ev) => {
-      const m = ev.data;
-      if (!m) return;
-      if (handlePreviewMessage(ev, m)) return;
-
-      if (m.type === "nsh:host:keydown") {
-        const sourceEntry = findKnownIframeEntry(ev.source);
-        if (!sourceEntry || document.activeElement !== sourceEntry.iframe) return;
-        if (typeof m.chord !== "string") return;
-        const chord = m.chord.trim().toLowerCase();
-        if (!chord) return;
-        if (chord === "escape") {
-          if (store.state?.active_frame_screen) {
-            runCommand("frame.close");
-            return;
-          }
-          if (store.chrome?.expanded) {
-            callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false });
-            return;
-          }
-        }
-        dispatchGlobalChord(chord, { fromIframe: true });
-        return;
-      }
-
-      const entry = iframePool.get(m.instanceId);
-      if (!entry || !ev.source || ev.source !== entry.iframe.contentWindow || m.modName !== entry.modName) return;
-      if (m.type !== "nsh:host:call" && m.loadId !== entry.loadId) return;
-
-      if (m.type === "nsh:mod:ready") {
-        entry.ready = true;
-        deliverModToEntry(entry);
-        return;
-      }
-      if (m.type === "nsh:runtime:building") {
-        runtimeBuilding = true;
-        updateBootOverlay();
-        return;
-      }
-      if (m.type === "nsh:mod:error" || m.type === "nsh:mod:mounted" || m.type === "nsh:mod:runtime_error") {
-        if (!entry.started || m.revision !== entry.revision) return;
-        if (m.type === "nsh:mod:runtime_error") {
-          if (!devViewId || entry.state !== "mounted") return;
-          entry.state = "runtime_error";
-        } else {
-          if (entry.state !== "loading") return;
-          entry.state = m.type === "nsh:mod:mounted" ? "mounted" : "error";
-        }
-        reportSlot(entry);
-        updateBootOverlay();
-        if (entry.state === "mounted") broadcastToEntry(entry);
-        return;
-      }
-
-      if (m.type !== "nsh:host:call") return;
-      const reply = (p) => entry.iframe.contentWindow.postMessage({ type: "nsh:host:reply", callId: m.callId, ...p }, "*");
-      const allowed = entry.allowedMethods?.length
-        ? entry.allowedMethods
-        : (modBundleCache.get(entry.modName)?.allowedMethods || []);
-      if (!isMethodAllowed(m.method, allowed)) {
-        return reply({ ok: false, error: { code: "ERR_ACCESS_DENIED", resource: m.method } });
-      }
-
-      const wsCallId = `mod-${++wsSeq}`;
-      wsPending.set(wsCallId, { iframe: entry.iframe, origCallId: m.callId, method: m.method });
-      sendWsFrame({
-        callId: wsCallId,
-        method: m.method,
-        data: m.data || {},
-        modKey: entry.modName,
-        copyId: m.instanceId,
-      });
-    });
-
-    function normalizeKeyName(e) {
-      const code = e.code || "";
-      if (code.startsWith("Key") && code.length === 4) return code.slice(3).toLowerCase();
-      if (code.startsWith("Digit") && code.length === 6) return code.slice(5);
-      const codeMap = {
-        Comma: ",", Period: ".", Slash: "/", Backslash: "\\", Semicolon: ";", Quote: "'",
-        BracketLeft: "[", BracketRight: "]", Minus: "-", Equal: "=", Backquote: "`",
-        Space: "space", Escape: "escape", Tab: "tab", Enter: "enter",
-        ArrowLeft: "arrowleft", ArrowRight: "arrowright", ArrowUp: "arrowup", ArrowDown: "arrowdown",
-      };
-      if (codeMap[code]) return codeMap[code];
-      const key = (e.key || "").toLowerCase();
-      if (!key || ["meta", "control", "alt", "shift", "process", "dead", "unidentified"].includes(key)) return null;
-      return key;
-    }
-
-    function formatKeyChord(e) {
-      const parts = [];
-      if (e.metaKey || e.ctrlKey) parts.push("mod");
-      if (e.altKey) parts.push("alt");
-      if (e.shiftKey) parts.push("shift");
-      const key = normalizeKeyName(e);
-      if (!key) return null;
-      parts.push(key);
-      return parts.join("+");
-    }
-
-    function resolveKeyTarget(target) {
-      if (typeof target === "string") return { name: target, args: {} };
-      if (Array.isArray(target) && typeof target[0] === "string") {
-        return { name: target[0], args: target[1] || {} };
-      }
-      return null;
-    }
-
-    function dispatchGlobalChord(chord, { fromIframe = false } = {}) {
-      if (chord === "mod+n") {
-        if (fromIframe) return false;
-        const mode = store.chrome?.mode || "chat";
-        runCommand("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-        callShell("v1.agent.active.set", { scope: mode });
-        return true;
-      }
-      const globalMap = effectiveGlobalKeys();
-      const matchedKey = Object.keys(globalMap).find((k) => {
-        const kl = k.toLowerCase();
-        if (kl === chord) return true;
-        if (kl === "alt+left" && chord === "alt+arrowleft") return true;
-        if (kl === "alt+right" && chord === "alt+arrowright") return true;
-        return false;
-      });
-      if (!matchedKey) return false;
-      const cmd = resolveKeyTarget(globalMap[matchedKey]);
-      if (!cmd) return false;
-      if (fromIframe) {
-        if (!IFRAME_KEY_ALLOWED_COMMANDS.has(cmd.name)) return false;
-        if (cmd.name === "frame.open" && !IFRAME_KEY_ALLOWED_SCREENS.has(cmd.args?.screen)) {
-          return false;
-        }
-      }
-      if (cmd.name === "frame.open" && cmd.args?.screen && store.state?.active_frame_screen === cmd.args.screen) {
-        runCommand("frame.close");
-      } else {
-        runCommand(cmd.name, cmd.args);
-      }
-      return true;
-    }
-
-    window.addEventListener("keydown", (e) => {
-      const screen = store.state?.active_frame_screen;
-      if (e.key === "Escape" || e.code === "Escape") {
-        if (document.getElementById("chrome-menu-backdrop")?.classList.contains("open")) {
-          e.preventDefault();
-          closeChromeMenu();
-          return;
-        }
-        if (screen) {
-          e.preventDefault();
-          runCommand("frame.close");
-          return;
-        }
-        if (store.chrome?.expanded) {
-          e.preventDefault();
-          callShell("v1.workspace.panel.expand", { slot: "workspace-side", expanded: false });
-          return;
-        }
-      }
-      const chord = formatKeyChord(e);
-      if (chord && !e.repeat && dispatchGlobalChord(chord)) {
-        e.preventDefault();
-        return;
-      }
-      if (screen && ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Tab", "/", "Enter"].includes(e.key)) {
-        const frameEntry = iframePool.get(`frame:${screen}`);
-        if (frameEntry?.iframe?.contentWindow) {
-          e.preventDefault();
-          frameEntry.iframe.focus();
-          frameEntry.iframe.contentWindow.postMessage(
-            { type: "nsh:host:event", name: "v1.frame.keydown", payload: { key: e.key, code: e.code } },
-            "*"
-          );
-        }
-      }
-    }, true);
-
-    document.getElementById("frame-overlay").onclick = (e) => {
-      if (e.target.id === "frame-overlay") runCommand("frame.close");
+  }
+};
+ws.onclose = () => { status.textContent = '工作台连接已断开，请重新加载'; };
+
+// 受信任顶层审批条：shell_nonce 仅存于同源顶层文档闭包内，绝不通过 postMessage 或 WS 传入业务沙箱。
+(function initTrustedShellApprovalBar() {
+  const SHELL_NONCE = "__EWE_SHELL_NONCE__";
+  if (!SHELL_NONCE || SHELL_NONCE === "__EWE_" + "SHELL_NONCE__") return;
+  const bar = document.getElementById("trusted-approval-bar");
+  if (!bar) return;
+
+  async function shellFetch(path, body) {
+    const opts = {
+      method: body ? "POST" : "GET",
+      headers: { "X-Ewe-Shell-Nonce": SHELL_NONCE },
+      credentials: "same-origin",
     };
+    if (body) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    const res = await fetch(path, opts);
+    if (!res.ok) return null;
+    return res.json();
+  }
 
-    (function initTrustedShellApprovalBar() {
-      const SHELL_NONCE = "__EWE_SHELL_NONCE__";
-      if (!SHELL_NONCE || SHELL_NONCE === "__EWE_" + "SHELL_NONCE__") return;
-      const bar = document.getElementById("trusted-approval-bar");
-      if (!bar) return;
+  function makeRow(text, buttons) {
+    const row = document.createElement("div");
+    row.className = "trusted-approval-row";
+    const span = document.createElement("span");
+    span.textContent = text;
+    const actions = document.createElement("div");
+    actions.className = "trusted-approval-actions";
+    for (const b of buttons) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      if (b.primary) btn.className = "primary";
+      if (b.testId) btn.setAttribute("data-testid", b.testId);
+      btn.textContent = b.label;
+      btn.onclick = async () => {
+        btn.disabled = true;
+        lastSig = "";
+        try { await b.onClick(); } finally { await poll(); }
+      };
+      actions.appendChild(btn);
+    }
+    row.appendChild(span);
+    row.appendChild(actions);
+    return row;
+  }
 
-      async function shellFetch(path, body) {
-        const opts = {
-          method: body ? "POST" : "GET",
-          headers: { "X-Ewe-Shell-Nonce": SHELL_NONCE },
-          credentials: "same-origin",
-        };
-        if (body) {
-          opts.headers["Content-Type"] = "application/json";
-          opts.body = JSON.stringify(body);
-        }
-        const res = await fetch(path, opts);
-        if (!res.ok) return null;
-        return res.json();
+  let lastSig = "";
+
+  async function poll() {
+    try {
+      const data = await shellFetch("/__dev/shell/approvals");
+      if (!data) return;
+      const sig = JSON.stringify([
+        data.pendingPair || null,
+        data.pendingActivation || null,
+        data.untrustedProjects || [],
+        data.activeAgentGrant || null,
+      ]);
+      if (sig === lastSig) return;
+      lastSig = sig;
+      bar.textContent = "";
+      let count = 0;
+
+      if (data.pendingPair) {
+        const p = data.pendingPair;
+        count++;
+        bar.appendChild(makeRow(
+          `DevTools 配对请求 (${p.code})：目标 ${p.viewId} / ${p.blockId}，范围 ${p.scope}`,
+          [
+            { label: "允许", primary: true, testId: "pair-allow-btn", onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: true }) },
+            { label: "拒绝", testId: "pair-deny-btn", onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: false }) },
+          ]
+        ));
       }
 
-      function makeRow(text, buttons) {
-        const row = document.createElement("div");
-        row.className = "trusted-approval-row";
-        const span = document.createElement("span");
-        span.textContent = text;
-        const actions = document.createElement("div");
-        actions.className = "trusted-approval-actions";
-        for (const b of buttons) {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          if (b.primary) btn.className = "primary";
-          if (b.testId) btn.setAttribute("data-testid", b.testId);
-          btn.textContent = b.label;
-          btn.onclick = async () => {
-            btn.disabled = true;
-            lastSig = "";
-            try { await b.onClick(); } finally { await poll(); }
-          };
-          actions.appendChild(btn);
-        }
-        row.appendChild(span);
-        row.appendChild(actions);
-        return row;
+      if (data.pendingActivation) {
+        const a = data.pendingActivation;
+        count++;
+        const digestShort = String(a.digest || "").slice(0, 16);
+        const permModel = a.permissionVersion || "ewe.extension.full-business.v1";
+        bar.appendChild(makeRow(
+          `正式启用提案 (${a.code})：扩展 ${a.modKey} → 布局 ${a.layoutName} · 权限模型 ${permModel}（可读取全部业务状态并调用业务 API）· 摘要 ${digestShort}`,
+          [
+            { label: "确认启用", primary: true, testId: "activate-allow-btn", onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: true }) },
+            { label: "拒绝", testId: "activate-deny-btn", onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: false }) },
+          ]
+        ));
       }
 
-      let lastSig = "";
-
-      async function poll() {
-        try {
-          const data = await shellFetch("/__dev/shell/approvals");
-          if (!data) return;
-          const sig = JSON.stringify([
-            data.pendingPair || null,
-            data.pendingActivation || null,
-            data.untrustedProjects || [],
-            data.activeAgentGrant || null,
-          ]);
-          if (sig === lastSig) return;
-          lastSig = sig;
-          bar.textContent = "";
-          let count = 0;
-
-          if (data.pendingPair) {
-            const p = data.pendingPair;
-            count++;
-            bar.appendChild(makeRow(
-              `DevTools 配对请求 (${p.code})：目标 ${p.viewId} / ${p.blockId}，范围 ${p.scope}`,
-              [
-                { label: "允许", primary: true, onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: true }) },
-                { label: "拒绝", onClick: () => shellFetch("/__dev/shell/decide", { kind: "pair", code: p.code, allow: false }) },
-              ]
-            ));
-          }
-
-          if (data.pendingActivation) {
-            const a = data.pendingActivation;
-            count++;
-            const caps = JSON.stringify(a.declaredCaps || {});
-            const scope = a.runtimeDataScope || "";
-            bar.appendChild(makeRow(
-              `正式启用提案 (${a.code})：Mod ${a.modKey} → 布局 ${a.layoutName} · 权限 ${caps} · 数据范围：${scope}`,
-              [
-                { label: "确认启用", primary: true, onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: true }) },
-                { label: "拒绝", onClick: () => shellFetch("/__dev/shell/decide", { kind: "activate", code: a.code, allow: false }) },
-              ]
-            ));
-          }
-
-          for (const proj of (data.untrustedProjects || [])) {
-            count++;
-            const modItems = (proj.modDirs || []).map(m => {
-              const caps = (proj.modCapabilities && proj.modCapabilities[m]) || [];
-              return caps.length > 0 ? `.ewe/mods/${m} [${caps.join(", ")}]` : `.ewe/mods/${m}`;
-            });
-            const items = [...(proj.botFiles || []), ...modItems].join(", ");
-            bar.appendChild(makeRow(
-              `未信任工作区扩展：${proj.root}（${items}）`,
-              [
-                {
-                  label: "信任并加载",
-                  primary: true,
-                  testId: "trust-approve-btn",
-                  onClick: () => shellFetch("/__dev/shell/trust", {
-                    action: "approve",
-                    root: proj.root,
-                    digest: proj.digest,
-                    capabilities: ["bots", "mods"],
-                  }),
-                },
-              ]
-            ));
-          }
-
-          if (data.activeAgentGrant) {
-            const g = data.activeAgentGrant;
-            count++;
-            bar.appendChild(makeRow(
-              `当前会话 ${g.sessionId} 已授权 DevTools MCP（槽位 ${g.blockId} · 范围 ${g.scope}）`,
-              [
-                {
-                  label: "撤销会话授权",
-                  testId: "agent-grant-revoke-btn",
-                  onClick: () => shellFetch("/__dev/shell/agent-grant", {
-                    action: "revoke",
-                    sessionId: g.sessionId,
-                  }),
-                },
-              ]
-            ));
-          }
-
-          bar.classList.toggle("open", count > 0);
-        } catch (_) {}
+      for (const proj of (data.untrustedProjects || [])) {
+        count++;
+        const extItems = (proj.extensionDirs || []).map(m => `.ewe/extensions/${m}`);
+        const legacyItems = (proj.modDirs || []).map(m => `.ewe/mods/${m} (旧格式只读)`);
+        const items = [...(proj.botFiles || []), ...extItems, ...legacyItems].join(", ");
+        const caps = [];
+        if ((proj.botFiles || []).length) caps.push("bots");
+        if (proj.settingsFile) caps.push("settings");
+        if (extItems.length) caps.push("extensions");
+        bar.appendChild(makeRow(
+          `未信任项目 (${proj.root})：${items}（包含扩展将获得单树完整业务权限）`,
+          [
+            { label: "信任该项目", primary: true, testId: "trust-approve-btn", onClick: () => shellFetch("/__dev/shell/trust", { action: "approve", root: proj.root, digest: proj.digest, capabilities: caps.length ? caps : ["bots", "extensions"] }) },
+          ]
+        ));
       }
 
-      poll();
-      setInterval(poll, 2000);
-    })();
+      if (data.activeAgentGrant) {
+        const g = data.activeAgentGrant;
+        count++;
+        bar.appendChild(makeRow(
+          `当前会话 ${g.sessionId} 已授权 DevTools MCP（槽位 ${g.blockId} · 范围 ${g.scope}）`,
+          [
+            {
+              label: "撤销会话授权",
+              testId: "agent-grant-revoke-btn",
+              onClick: () => shellFetch("/__dev/shell/agent-grant", {
+                action: "revoke",
+                sessionId: g.sessionId,
+              }),
+            },
+          ]
+        ));
+      }
 
-    connectWs();
-  </script>
-</body>
-</html>
+      bar.classList.toggle("open", count > 0);
+    } catch (_) {}
+  }
+
+  poll();
+  setInterval(poll, 2000);
+})();
+</script>

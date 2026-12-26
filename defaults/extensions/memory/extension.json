@@ -1,0 +1,11 @@
+{
+  "id": "mod.local.memory",
+  "name": "Memory",
+  "version": "0.2.0",
+  "entry": "index.tsx",
+  "panel": {
+    "title": "Memory",
+    "icon": "brain",
+    "expandable": true
+  }
+}

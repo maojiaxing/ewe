@@ -127,7 +127,11 @@ impl ShellEngine {
                             continue;
                         }
                         // 过滤声明 `"frameOverlay": false` 的内嵌帧（如 `frame/panel-launcher`）
-                        let manifest_path = path.join("mod.json");
+                        let manifest_path = if path.join("extension.json").is_file() {
+                            path.join("extension.json")
+                        } else {
+                            path.join("mod.json")
+                        };
                         let is_overlay = fs::read_to_string(&manifest_path)
                             .ok()
                             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -207,6 +211,14 @@ impl ShellEngine {
             if sibling_mods != mods_scan_dirs[0] && sibling_mods.is_dir() {
                 mods_scan_dirs.push(sibling_mods);
             }
+            let sibling_ext = frame_parent.join("extensions");
+            if sibling_ext.is_dir() {
+                mods_scan_dirs.push(sibling_ext);
+            }
+        }
+        let user_ext = config_dir.join("extensions");
+        if user_ext.is_dir() {
+            mods_scan_dirs.push(user_ext);
         }
         let scan_refs: Vec<&Path> = mods_scan_dirs.iter().map(PathBuf::as_path).collect();
         let panel_catalog = scan_panel_catalog(&scan_refs);

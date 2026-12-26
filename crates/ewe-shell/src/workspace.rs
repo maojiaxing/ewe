@@ -822,7 +822,11 @@ pub fn scan_panel_catalog(mods_dirs: &[&Path]) -> HashMap<String, PanelMetadata>
             if key.starts_with('.') {
                 continue;
             }
-            let manifest_path = path.join("mod.json");
+            let manifest_path = if path.join("extension.json").is_file() {
+                path.join("extension.json")
+            } else {
+                path.join("mod.json")
+            };
             let Ok(raw) = fs::read_to_string(&manifest_path) else {
                 continue;
             };
@@ -882,9 +886,9 @@ mod tests {
         fs::create_dir_all(&state_dir).unwrap();
         let authored: LayoutDocument =
             serde_json::from_str(include_str!("../../../defaults/layouts/main.json")).unwrap();
-        let defaults_mods = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../defaults/mods");
-        let catalog = scan_panel_catalog(&[defaults_mods.as_path()]);
+        let defaults_exts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../defaults/extensions");
+        let catalog = scan_panel_catalog(&[defaults_exts.as_path()]);
 
         let mut ws = WorkspaceState::load(&state_dir, catalog);
         ws.update_context(

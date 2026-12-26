@@ -1,0 +1,6 @@
+{
+  "id": "mod.local.conversation",
+  "name": "Conversation",
+  "version": "0.3.2",
+  "entry": "index.tsx"
+}

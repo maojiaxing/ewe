@@ -1,9 +1,19 @@
-import { mount, Scroll, Text } from "nsh";
+import { Scroll, Text } from "nsh";
 import { theme, useWorkspacePanel, workspace } from "ewe";
 import { Button, Icon, type IconName, View } from "ewe/ui";
 
 const VALID_ICONS = new Set<string>([
-  "layers", "activity", "brain", "plugins", "terminal", "monitor", "fileText", "info", "sliders", "cpu", "inbox",
+  "layers",
+  "activity",
+  "brain",
+  "plugins",
+  "terminal",
+  "monitor",
+  "fileText",
+  "info",
+  "sliders",
+  "cpu",
+  "inbox",
 ]);
 
 function resolveIcon(name?: string | null): IconName {
@@ -11,7 +21,7 @@ function resolveIcon(name?: string | null): IconName {
   return "plugins";
 }
 
-function PanelLauncherFrame() {
+export default function PanelLauncherFrame() {
   const ctx = useWorkspacePanel("workspace-side");
 
   const openPanel = (panelId: string) => {
@@ -80,5 +90,3 @@ function PanelLauncherFrame() {
     </View>
   );
 }
-
-mount(PanelLauncherFrame);

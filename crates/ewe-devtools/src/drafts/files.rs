@@ -132,14 +132,18 @@ mod unix_fs {
                 let file = entry.file_name().to_str()?;
                 let limit = match file {
                     "." | ".." => continue,
-                    "mod.json" => 16 * 1024,
+                    "mod.json" | "extension.json" => 16 * 1024,
                     "index.tsx" => 256 * 1024,
                     _ => anyhow::bail!("unsupported file"),
                 };
                 ensure!(entry.file_type() == FileType::RegularFile);
                 files.insert(file.into(), read_at(&dir, file, limit)?);
             }
-            ensure!(files.len() == 2);
+            ensure!(
+                files.len() == 2
+                    && files.contains_key("index.tsx")
+                    && (files.contains_key("mod.json") ^ files.contains_key("extension.json"))
+            );
             Ok(files)
         }
 
@@ -275,14 +279,18 @@ mod win_fs {
                     .to_str()
                     .ok_or_else(|| anyhow::anyhow!("invalid file name"))?;
                 let limit = match file {
-                    "mod.json" => 16 * 1024,
+                    "mod.json" | "extension.json" => 16 * 1024,
                     "index.tsx" => 256 * 1024,
                     _ => anyhow::bail!("unsupported file"),
                 };
                 let (bytes, _) = win::read_regular_no_reparse(&dir_path.join(file), limit, false)?;
                 files.insert(file.into(), bytes);
             }
-            ensure!(files.len() == 2);
+            ensure!(
+                files.len() == 2
+                    && files.contains_key("index.tsx")
+                    && (files.contains_key("mod.json") ^ files.contains_key("extension.json"))
+            );
             // 复核目录链路未在读取窗口内被替换
             self.verify()?;
             let (_, work_after) = win::open_dir_no_reparse(&work_path, false)?;

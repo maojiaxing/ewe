@@ -1,26 +1,26 @@
 # ewe (`/juː/`) — Your Personal Shell
 
-ewe 是基于 `longbridge/nsh 0.10.1` 的跨平台个人工作台与 Mod 宿主，面向 macOS、Windows 和 Web，通过 `ewe-bridges` 对接 `sheepcote` 等后端系统。
+ewe 是基于 `longbridge/nsh 0.11.0` 的跨平台个人工作台与单树扩展（Extensions）宿主，面向 macOS、Windows 和 Web，通过 `ewe-bridges` 对接 `sheepcote` 等后端系统。
 
-## Workspace 架构（3 核心 Crate + 薄双端适配）
+## Workspace 架构（核心 Crate + 单一 VM 单渲染树双端适配）
 
 1. **`crates/ewe-core`（业务领域核心 + 宿主能力总线）**
    - `host.rs`：去中心化 `HostModule` 与唯一 `HostRegistry`（Desktop 与 Web 共享同一套 `v1.*` 分发总线，零重复路由）。
    - `bridge.rs`：后端无关的 `Bridge` trait、`DomainEvent`、`TerminalStatus`、`AgentTurnState` 与 `TurnControlDecision`。
-   - `snapshot.rs` & `copy_store.rs`：**`LiveSnapshotStore`** 按需脏检测与 **`COPY_SEQ`** 副本存储隔离（`store-<hash>.json` + `CopyCommandRouter`）。
-   - `project.rs` / `bot.rs` / `terminal.rs` / `agent.rs`：核心业务域（Projects、`@tag` Bots、终端会话、Agent 对话与权限审批状态机）。
+   - `snapshot.rs` & `copy_store.rs`：**`LiveSnapshotStore`** 按需脏检测与 **`COPY_SEQ`** 副本存储隔离（`store-<hash>.json` + `CopyCommandRouter`，保留历史 `mods-data/` 路径兼容）。
+   - `project.rs` / `bot.rs` / `terminal.rs` / `agent.rs` / `trust.rs`：核心业务域（Projects、`@tag` Bots、终端会话、Agent 对话、权限审批状态机与工作区 `.ewe/extensions/` 独立信任校验）。
 2. **`crates/ewe-shell`（跨端统一 UI 壳层，Desktop & Web 复用）**
    - `paths.rs`：遵循 XDG Base Directory 规范的目录体系（`$XDG_CONFIG_HOME/ewe`、`$XDG_DATA_HOME/ewe`、`$XDG_STATE_HOME/ewe`、`$XDG_CACHE_HOME/ewe`）与默认配置种子初始化。
-   - `layout.rs` / `theme.rs` / `keys.rs`：声明式布局树（`PaneFrame`、XDG state 调和、`options/set`、`last_good` 回滚）、`light` / `night` 双主题与 23 个语义 Token 自动推导、统一 `keys.json` 快捷键绑定。
-   - `mods/`：`installed.json` 指纹同步、`frame/` 强制重建、`ModInstancePool` 保活池、跨端 Mod 编译与权限审计（默认 `bundler` 输出 JS bundle，桌面端可选 `nshpkg` 签包）。
+   - `layout.rs` / `theme.rs` / `keys.rs`：声明式布局树（`PaneFrame`、XDG state 调和、`options/set`、`last_good` 回滚，兼容 `"extension"` 与历史 `"mod"` 字段）、`light` / `night` 双主题与 23 个语义 Token 自动推导、统一 `keys.json` 快捷键绑定。
+   - `mods/`：`ExtensionBuilder` 共享运行时构建与 `SdkMode::Runtime` / `SdkMode::Shim` SDK、`.installed-extensions.json` 指纹同步、`ExtensionApprovalStore` 批准记录、`frame/` 强制重建、桌面 `.nshpkg` 签包与版本防回滚。
    - `engine.rs` & `module.rs`：`ShellEngine` 与 `ShellModule`（将全部 UI 壳层能力注册到 `HostRegistry`）。
 3. **`crates/ewe-bridges`（可插拔外部系统桥接层）**
    - `feature = "sheepcote"`：`sheepcote` OpenRPC（Channel 0 + 15s 心跳）与 `Ch >= 1` 帧化二进制流桥接，实现 `ewe_core::bridge::Bridge` 与 `SheepcoteModule`。
-4. **根包 `ewe`（薄组装层 + 双端适配）**
-   - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`。
-   - `src/desktop/`（`feature = "desktop"`）：NSH 原生布局渲染、macOS/Windows 槽位与 `HostChannel <-> HostRegistry` 桥接。
-   - `src/web/`（`feature = "web"`）：Axum HTTP/WS 协议适配（控制面委派 `HostRegistry`）+ 编译期内嵌 `assets/web/`（支持 `--web-dir` 覆盖热调试）。
-   - `defaults/mods/*`（`navigator`、`conversation`、`toolbox`）与 `defaults/frame/*`（`search`、`palette`、`settings`、`devtools`）。
+4. **`crates/ewe-platform` & 根包 `ewe`（薄组装层 + 单一 VM 单渲染树双端宿主）**
+   - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`，优先执行崩溃事务恢复再同步 `defaults/extensions/`。
+   - `crates/ewe-platform/src/desktop/host.rs`（`feature = "desktop"`）：桌面工作台宿主（单顶层 NSH Surface、单 QuickJS VM + 单 `HostChannel`），由 NSH 原生 `Extensions` 运行已签 `.nshpkg`；审批与隔离审阅窗口由按需拉起的 `ewe _trusted-ui` 子进程承载。
+   - `crates/ewe-platform/src/web/host.rs`（`feature = "web"`）：Web 工作台宿主（薄顶层同源 `index.html`，持有 WS、`shell_nonce`、`#trusted-approval-bar` 与隔离预览停靠区 + 唯一全屏 `<iframe sandbox="allow-scripts" src="/app-frame.html">` 运行单 WASM `defaults/app` 与 Blob 扩展，无分槽 `iframe`）。
+   - `defaults/app/`（单树主应用与统一顶栏）、`defaults/extensions/*`（9 个内置面板扩展）与 `defaults/frame/*`（5 个跨布局框架扩展：`devtools`、`palette`、`panel-launcher`、`search`、`settings`）。
 
 ## Sheepcote 本机节点
 
@@ -56,16 +56,21 @@ cargo run
 
 # 纯 Web 宿主（离线示例会话可追加 --mock）
 cargo run --no-default-features --features web -- web --dev-defaults --addr 127.0.0.1:8080
-# 打开页面后，在另一终端检查已有的聊天区域
+# 打开页面后，在另一终端检查已有的聊天区域并运行内置 CDP 主工作台自检（零外部脚本）
 target/debug/ewe dev instances --json
 target/debug/ewe dev pair --block conversation --scope inspect --json
 # 在启动宿主的终端核对并确认配对码
 target/debug/ewe dev inspect --block conversation --json
+target/debug/ewe dev workbench check --json
+# 若需读取自检截取的整页 PNG，可用返回的 artifactId 执行：
+# target/debug/ewe dev artifact read --artifact <ARTIFACT_ID> --json
 ```
 
-`--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/mods/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。
+`--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/app/`、`defaults/extensions/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。
 
 非 Release 构建默认把配置/数据/状态隔离在 `target/ewe-dev/`（复用 XDG `cache_dir` 以保留 `nsh-web` 运行时缓存），并保持 Sheepcote Bridge 可用；追加 `--mock` 可切换为离线临时目录与示例会话；追加 `--no-dev-defaults` 可测试用户配置同步或独立扩展草稿（追加 `--xdg` 使用真实 XDG 目录）。宿主不向 `defaults/` 源码目录同步文件或保存设置，拒绝布局写入和独立草稿授权。源码编辑本身会保留并热加载，**只用于可信源码，不是执行陌生代码的沙箱**。Release 构建仍默认使用用户 XDG 配置且关闭 DevTools。
+
+> **旧版 Mod 目录迁移说明**：升级到单树扩展架构后，新扩展同步至 `$XDG_CONFIG_HOME/ewe/extensions/`；原有的 `$XDG_CONFIG_HOME/ewe/mods/` 与项目 `.ewe/mods/` 保留在磁盘只读不删除也不自动加载，项目内 `.ewe/extensions/` 需重新信任（不继承旧 `.ewe/mods/` 授权）。
 
 ## Web DevTools：本机只读检查（Unix）
 
@@ -89,23 +94,27 @@ ewe dev unpair --json
 
 `mod.sourceRevision`、`mod.builtRevision` 和 `mod.instance.mountedRevision` 分别表示观测到的源码、最近成功构建和该页面已确认挂载的版本。结合 `latestAttempt`、`instance.visible` 判断新版失败时是否仍显示旧版。未收到回执时不推断成功。详见[设计与当前限制](docs/designs/devtools_design.md)。
 
-## Web DevTools：隔离草稿与检查（M2）
+## Web DevTools：隔离草稿、预览与单树启用（M2–M5）
 
-仅支持默认 `main` 布局未定制的 `toolbox`。先按上面的方式启动宿主、打开页面，在另一终端申请包含草稿操作的新授权：
+仅支持默认 `main` 布局未定制的 `workspace-side` / `toolbox`。先按上面的方式启动宿主（非 Release 构建加 `--no-dev-defaults --devtools`）、打开页面，在另一终端申请包含草稿与预览操作的新授权：
 
 ```bash
-ewe dev pair --block toolbox --scope inspect,draft --json
-# 在宿主终端核对并确认，随后创建独立草稿
-ewe dev draft create --mod session-stats --block toolbox --json
-# 用返回的 draftId 替换 D；只在 workDir 内编辑 index.tsx
+ewe dev pair --block toolbox --scope inspect,draft,preview --json
+# 在宿主终端核对并确认，随后创建独立扩展草稿
+ewe dev draft create --mod session-stats --block workspace-side --json
+# 用返回的 draftId 替换 D；只在 workDir 内编辑 index.tsx（export default 响应式组件，禁止调用 mount()）
 ewe dev check --draft D --json
 ewe dev draft status --draft D --json
+ewe dev preview open --draft D --revision <R> --json
+ewe dev verify --preview <P> --json
+ewe dev preview close --preview <P> --json
+# 验收通过后提交启用提案，由宿主终端或顶层受信任审批栏人工确认
+ewe dev activate request --draft D --revision <R> --json
 # 确认不再需要草稿及其候选时才执行
 ewe dev draft discard --draft D --json
 ```
 
-- 创建返回 `workDir`、只读 `sdk` 和 [Skill](.agents/skills/mod-evolution/SKILL.md) 路径（编译期内嵌进可执行文件，运行时同目录落盘 `mod-authoring`、`ui-spec`、`ui-inspect`）。模板只允许 `mod.json` 和 `index.tsx`，不支持安装包或外部资源。检查使用现有 Web 运行时文件，不自动触发运行时下载。
-- `checked` 仅表示已生成隔离的源码、派生布局、权限与真实 bundle 快照，**未做 TS 类型检查、未运行、未发布**。检查失败返回 `failed` 和诊断（退出码 1）；输入、基线或候选变化后 `status` 报 `stale`（退出码 4）。每次新检查会清除上一次候选，成功才生成新 `revision`。布局基线变化需要重新创建草稿。
-- M3 预览能力当前标记为 `unsupported`，夹具接口尚未实现：同页 sandbox iframe 不能提供候选代码所需的网络、导航及 CPU / 内存隔离。真实 NSH + Chromium 的 M2 回归不是预览验收证据；不要将候选复制到正式 Mod 目录运行。
-- 同一授权中，创建、检查和丢弃按 `--operation-id` 去重。超时先查询状态，不要直接重放。页面重连、过期、撤销、重新配对或宿主退出后，旧草稿不自动接管；磁盘文件保留在 `<state>/devtools/drafts/` 和 `<cache>/devtools/candidates/`。如需通过 CLI 清理，请在授权仍有效时丢弃。
-- 当前只开放人工调用和补丁审阅。不要把宽权限 Shell 当成草稿沙箱；也不要将候选复制进实际 Mod 监听目录来代替预览。
+- 创建返回 `workDir`、只读 `sdk` 和 [Skill](.agents/skills/mod-evolution/SKILL.md) 路径（编译期内嵌进可执行文件，运行时同目录落盘 `mod-authoring`、`ui-spec`、`ui-inspect`）。模板只允许 `extension.json` 和 `index.tsx`，不支持安装包或外部资源。检查使用现有 Web 运行时文件，不自动触发运行时下载。
+- `checked` 表示已生成隔离的源码、派生布局与单树 `SdkMode::Shim` bundle 快照（**未做 TS 类型检查、未运行、未发布**）。隔离预览页 `/__dev/preview.html` 通过 `Preview Harness` 装载同一份 bundle 并仅注入合成夹具，不暴露生产业务通道。
+- 正式启用前宿主会显式披露完整业务权限（`ewe.extension.full-business.v1`），仅在用户在宿主终端（`activate <CODE>`）或受信任壳层（Web 顶层 `#trusted-approval-bar` / Desktop `ewe _trusted-ui`）确认后才发布到 `extensions/<name>`、写入批准记录并完成热加载复核；失败或输入 `rollback` 时按事务日志回退清理。
+- 同一授权中，创建、检查、预览、启用和丢弃按 `--operation-id` 去重。超时先查询状态，不要直接重放。页面重连、过期、撤销、重新配对或宿主退出后，旧草稿不自动接管；磁盘文件保留在 `<state>/devtools/drafts/` 和 `<cache>/devtools/candidates/`。如需通过 CLI 清理，请在授权仍有效时丢弃。

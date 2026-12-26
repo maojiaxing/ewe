@@ -1,0 +1,12 @@
+{
+  "id": "mod.local.subagent-pane",
+  "name": "Subagents",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "panel": {
+    "title": "Subagents",
+    "icon": "layers",
+    "shortcut": "mod+shift+a",
+    "expandable": true
+  }
+}

@@ -1,0 +1,6 @@
+{
+  "id": "mod.local.details",
+  "name": "Details",
+  "version": "0.1.0",
+  "entry": "index.tsx"
+}

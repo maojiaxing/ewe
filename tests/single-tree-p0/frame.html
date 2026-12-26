@@ -1,0 +1,31 @@
+<!doctype html><style>html,body,#app{margin:0;height:100%}</style><div id="app"></div>
+<script type="module">
+import { createPlayer } from "/nsh/nsh.js";
+const channel = new MessageChannel();
+const port = channel.port1;
+const error = e => port.postMessage({ failure: String(e.stack || e) });
+parent.postMessage("ready", location.origin, [channel.port2]);
+let player;
+port.onmessage = async ({data}) => {
+  try {
+    if (!data.app) {
+      if (data.pulse) player.hostEvent("pulse", null);
+      player.hostEvent("run", data);
+      return;
+    }
+    player = await createPlayer(document.querySelector("#app"), {
+      wasm: new URL("/nsh/nsh.wasm", location.href).href,
+      baseURL: new URL("/nsh/", location.href).href,
+      embedded: true, idiom: "desktop", overlay: false, onError: error,
+      host: { post(name, value) { if (name === "report") port.postMessage(value); } },
+    });
+    const url = URL.createObjectURL(new Blob([data.app], {type:"text/javascript"}));
+    try {
+      await player.runModule(url, {appId: "dev.ewe.desktop", capabilities: '{"host":true}'});
+    } finally {
+      URL.revokeObjectURL(url);
+    }
+    port.postMessage({origin: self.origin});
+  } catch (e) { error(e); }
+};
+</script>

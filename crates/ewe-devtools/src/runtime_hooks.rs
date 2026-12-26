@@ -27,6 +27,13 @@ impl DevContext {
     pub fn notify_state_changed(&self) {
         let _ = self.state_tx.send(());
     }
+
+    pub fn uses_extensions(&self) -> bool {
+        self.user_mods_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            == Some("extensions")
+    }
 }
 
 /// Web NSH runtime probe hook (read-only; never triggers an implicit runtime build).

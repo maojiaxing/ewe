@@ -87,6 +87,10 @@ pub(crate) struct ActivationRecord {
     pub staging_dir: PathBuf,
     pub revision: String,
     pub candidate_digest: String,
+    #[serde(default)]
+    pub permission_version: Option<String>,
+    #[serde(default)]
+    pub manifest_file: Option<String>,
     pub file_digests: BTreeMap<String, String>,
     pub stage: ActivationStage,
     #[serde(default)]
@@ -105,6 +109,7 @@ pub(super) struct PendingProposal {
     pub layout_name: String,
     pub original_layout: String,
     pub declared_caps: Value,
+    pub permission_version: Option<String>,
     pub created_at: Instant,
 }
 
@@ -361,7 +366,8 @@ fn safe_cleanup_artifacts(record: &ActivationRecord) -> Result<()> {
             entries.len() == 2,
             "新增 Mod 目录出现额外文件，拒绝自动删除"
         );
-        for (file, limit) in [("mod.json", 16 * 1024), ("index.tsx", 256 * 1024)] {
+        let manifest_file = record.manifest_file.as_deref().unwrap_or("mod.json");
+        for (file, limit) in [(manifest_file, 16 * 1024), ("index.tsx", 256 * 1024)] {
             let Some(expected) = record.file_digests.get(file) else {
                 bail!("未决记录缺少 {file} 摘要");
             };
@@ -463,7 +469,7 @@ fn write_staging_files(staging_dir: &Path, candidate: &drafts::ActivationCandida
         }
     };
     for (name, bytes) in [
-        ("mod.json", &candidate.mod_json),
+        (candidate.manifest_file.as_str(), &candidate.mod_json),
         ("index.tsx", &candidate.index_tsx),
     ] {
         write_staged(&mod_stage.join(name), bytes)?;
@@ -592,6 +598,7 @@ impl Service {
             layout_name: candidate.layout_name.clone(),
             original_layout: original_layout.clone(),
             declared_caps: candidate.declared_caps.clone(),
+            permission_version: candidate.permission_version.clone(),
             created_at: Instant::now(),
         };
 
@@ -613,6 +620,20 @@ impl Service {
             .filter(|v| v.is_array())
             .cloned()
             .unwrap_or_else(|| json!(["theme_readability", "external_browser_screenshot"]));
+        let runtime_data_scope = if candidate.permission_version.is_some() {
+            "单树完整业务权限（可读取全部业务状态并调用业务 API）"
+        } else {
+            "仅脱敏会话计数投影（不含会话正文、路径、终端或审批数据）与主题色"
+        };
+        let ext_dir_name = if self.ctx.uses_extensions() {
+            "extensions"
+        } else {
+            "mods"
+        };
+        let manifest_rel = format!(
+            "{ext_dir_name}/{}/{}",
+            candidate.mod_key, candidate.manifest_file
+        );
         let summary = json!({
             "code": code,
             "status": "pending_confirmation",
@@ -621,16 +642,17 @@ impl Service {
             "draftId": draft_id,
             "revision": revision,
             "digest": candidate.digest,
+            "permissionVersion": candidate.permission_version,
             "modKey": candidate.mod_key,
             "layoutName": candidate.layout_name,
             "originalLayout": original_layout,
             "newFiles": [
-                format!("mods/{}/mod.json", candidate.mod_key),
-                format!("mods/{}/index.tsx", candidate.mod_key),
+                manifest_rel,
+                format!("{ext_dir_name}/{}/index.tsx", candidate.mod_key),
                 format!("layouts/{}.json", candidate.layout_name),
             ],
             "declaredCaps": candidate.declared_caps,
-            "runtimeDataScope": "仅脱敏会话计数投影（不含会话正文、路径、终端或审批数据）与主题色",
+            "runtimeDataScope": runtime_data_scope,
             "verified": passed_verify.is_some(),
             "verifyRunId": passed_verify.as_ref().and_then(|v| v["runId"].as_str()),
             "verifyEvidenceSource": passed_verify.as_ref().and_then(|v| v["evidenceSource"].as_str()),
@@ -643,10 +665,10 @@ impl Service {
         eprintln!(
             "[devtools] 正式启用确认请求 ({code})：\n  \
              目标实例={} / {}={view}\n  \
-             新增 Mod={} (revision={}, digest={})\n  \
+             新增扩展={} (revision={}, digest={})\n  \
              新增派生布局={}（原布局={}，不覆盖原文件）\n  \
              声明权限={}\n  \
-             正式运行时可见数据：脱敏会话计数投影 + 主题色\n  \
+             正式运行时可见数据：{runtime_data_scope}\n  \
              自动验收={}（未验证项：配色可读性人工确认）\n  \
              在宿主终端输入 `activate {code}` 确认启用，`reject {code}` 拒绝；启用后可输入 `rollback` 撤销。",
             self.id,
@@ -788,7 +810,9 @@ impl Service {
             &proposal.draft_id,
             &proposal.revision,
         )?;
-        if candidate.digest != proposal.digest || candidate.declared_caps != proposal.declared_caps
+        if candidate.digest != proposal.digest
+            || candidate.declared_caps != proposal.declared_caps
+            || candidate.permission_version != proposal.permission_version
         {
             return Err("base_changed");
         }
@@ -810,7 +834,7 @@ impl Service {
         }
 
         let file_digests = BTreeMap::from([
-            ("mod.json".into(), digest(&candidate.mod_json)),
+            (candidate.manifest_file.clone(), digest(&candidate.mod_json)),
             ("index.tsx".into(), digest(&candidate.index_tsx)),
             ("layout.json".into(), digest(&candidate.layout_json)),
         ]);
@@ -826,6 +850,8 @@ impl Service {
             staging_dir: staging_dir.clone(),
             revision: candidate.revision.clone(),
             candidate_digest: candidate.digest.clone(),
+            permission_version: candidate.permission_version.clone(),
+            manifest_file: Some(candidate.manifest_file.clone()),
             file_digests,
             stage: ActivationStage::Prepared,
             error: None,
@@ -944,6 +970,15 @@ impl Service {
             {
                 drop(shell);
                 return self.fail_and_rollback(&mut record, "recovery_required");
+            }
+            if verify_block != drafts::SLOT {
+                let _ = shell.dispatch_command(CommandInvocation {
+                    name: "workspace.panel.open".into(),
+                    args: json!({
+                        "slot": drafts::SLOT,
+                        "panelId": candidate.mod_key,
+                    }),
+                });
             }
         }
         self.ctx.notify_state_changed();
@@ -1084,6 +1119,23 @@ fn rollback_switch_and_cleanup(
             && shell.layouts.contains_key(&record.original_layout)
         {
             let _ = shell.dispatch_command(CommandInvocation {
+                name: "workspace.panel.close".into(),
+                args: json!({
+                    "slot": drafts::SLOT,
+                    "panelId": record.mod_key,
+                }),
+            });
+            if shell
+                .workspace_panels_snapshot(Some(drafts::SLOT))
+                .open_tabs
+                .is_empty()
+            {
+                let _ = shell.dispatch_command(CommandInvocation {
+                    name: "workspace.panel.close".into(),
+                    args: json!({ "slot": drafts::SLOT }),
+                });
+            }
+            let _ = shell.dispatch_command(CommandInvocation {
                 name: "layout.switch".into(),
                 args: json!({"name": record.original_layout}),
             });
@@ -1152,6 +1204,8 @@ mod tests {
             staging_dir,
             revision: "r1".into(),
             candidate_digest: "d1".into(),
+            permission_version: None,
+            manifest_file: Some("mod.json".into()),
             file_digests: BTreeMap::from([
                 ("mod.json".into(), digest(mod_json)),
                 ("index.tsx".into(), digest(index_tsx)),
@@ -1205,6 +1259,49 @@ mod tests {
         let outcome = recover_pending_activation(&state_dir, &rec.config_root);
         assert!(matches!(outcome, RecoveryOutcome::RecoveryRequired(_)));
         assert!(rec.mod_dir.join("index.tsx").exists());
+    }
+
+    #[test]
+    fn recovery_supports_extension_json_and_preserves_user_edits() {
+        let tmp = TempDir::new();
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut rec = mk_record(tmp.path(), ActivationStage::LayoutPublished);
+        let ext_json = br#"{"id":"mod.local.session-stats","name":"session-stats","version":"0.1.0","entry":"index.tsx"}"#;
+        let index_tsx = b"export default function Panel() { return null; }";
+        let layout_json = include_bytes!("../../../defaults/layouts/main.json");
+        rec.permission_version = Some(ewe_shell::mods::extensions::PERMISSION_VERSION.into());
+        rec.manifest_file = Some("extension.json".into());
+        rec.file_digests = BTreeMap::from([
+            ("extension.json".into(), digest(ext_json)),
+            ("index.tsx".into(), digest(index_tsx)),
+            ("layout.json".into(), digest(layout_json)),
+        ]);
+
+        fs::create_dir_all(&rec.mod_dir).unwrap();
+        fs::create_dir_all(&rec.staging_dir).unwrap();
+        fs::write(rec.mod_dir.join("extension.json"), ext_json).unwrap();
+        fs::write(rec.mod_dir.join("index.tsx"), index_tsx).unwrap();
+        fs::write(&rec.layout_path, layout_json).unwrap();
+        write_record_atomic(&state_dir, &rec).unwrap();
+
+        assert_eq!(
+            recover_pending_activation(&state_dir, &rec.config_root),
+            RecoveryOutcome::Cleaned
+        );
+        assert!(!rec.mod_dir.exists());
+        assert!(!rec.layout_path.exists());
+
+        // Modified extension.json must never be auto-deleted
+        fs::create_dir_all(&rec.mod_dir).unwrap();
+        fs::write(rec.mod_dir.join("extension.json"), b"{\"edited\":true}").unwrap();
+        fs::write(rec.mod_dir.join("index.tsx"), index_tsx).unwrap();
+        write_record_atomic(&state_dir, &rec).unwrap();
+        assert!(matches!(
+            recover_pending_activation(&state_dir, &rec.config_root),
+            RecoveryOutcome::RecoveryRequired(_)
+        ));
+        assert!(rec.mod_dir.join("extension.json").exists());
     }
 
     #[test]
@@ -1417,7 +1514,7 @@ mod tests {
         let cache_dir = tmp.path().join("cache");
         let frame_dir = config_dir.join("frame");
         fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(config_dir.join("mods")).unwrap();
+        fs::create_dir_all(config_dir.join("extensions")).unwrap();
         fs::create_dir_all(&frame_dir).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
@@ -1431,9 +1528,9 @@ mod tests {
         )
         .unwrap();
         let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        ewe_shell::mods::sync::sync_shipped_mods(
-            &defaults_dir.join("mods"),
-            &config_dir.join("mods"),
+        ewe_shell::mods::sync::sync_shipped_extensions(
+            &defaults_dir.join("extensions"),
+            &config_dir.join("extensions"),
         )
         .unwrap();
         ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
@@ -1465,7 +1562,7 @@ mod tests {
                 data_dir,
                 state_dir: state_dir.clone(),
                 cache_dir,
-                user_mods_dir: config_dir.join("mods"),
+                user_mods_dir: config_dir.join("extensions"),
                 user_frame_dir: frame_dir,
                 state_tx: state_tx.clone(),
             },
@@ -1594,14 +1691,14 @@ mod tests {
         mount_task.await.unwrap();
         assert_eq!(activated["status"], "activated");
         assert_eq!(shell.lock().unwrap().active_layout_name, "main-session-stats");
-        assert!(config_dir.join("mods/session-stats/mod.json").is_file());
+        assert!(config_dir.join("extensions/session-stats/extension.json").is_file());
         assert!(config_dir.join("layouts/main-session-stats.json").is_file());
 
         let rolled = svc.rollback_last_from_host_tty().unwrap();
         assert_eq!(rolled["status"], "rolled_back");
         assert_eq!(rolled["switchedBack"], true);
         assert_eq!(shell.lock().unwrap().active_layout_name, "main");
-        assert!(!config_dir.join("mods/session-stats").exists());
+        assert!(!config_dir.join("extensions/session-stats").exists());
         assert!(!config_dir.join("layouts/main-session-stats.json").exists());
 
         // B. ModPublished 后并发出现冲突 layout.json：
@@ -1638,7 +1735,7 @@ mod tests {
         let conflict_res = svc.confirm_activation_from_host_tty(&code2).await;
         assert_eq!(conflict_res, Err("base_changed"));
         assert!(invalidated.load(Ordering::SeqCst));
-        assert!(!config_dir.join("mods/session-stats").exists());
+        assert!(!config_dir.join("extensions/session-stats").exists());
         assert!(!record_path(&state_dir).unwrap().exists());
         assert_eq!(fs::read(&conflict_path).unwrap(), conflict_bytes);
         assert_eq!(shell.lock().unwrap().active_layout_name, "main");

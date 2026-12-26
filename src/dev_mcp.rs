@@ -245,14 +245,48 @@ const TOOLS: &[ToolSpec] = &[
         required: &["code"],
         with_view: true,
     },
+    ToolSpec {
+        name: "ewe_dev_workbench_check",
+        method: "dev.workbench.check",
+        description: "Dev-defaults only: run a headless Chromium CDP self-check against the loopback workbench (strictly isolated from /__dev/shell/* and top-level approval bar), returning console/runtime errors, step results, and an optional PNG artifactId.",
+        keys: &[
+            "waitForTestId",
+            "width",
+            "height",
+            "timeoutMs",
+            "capture",
+            "steps",
+        ],
+        required: &[],
+        with_view: true,
+    },
 ];
 
 fn field_schema(key: &str) -> Value {
     match key {
-        "since" | "timeoutMs" | "maxDepth" | "maxNodes" | "offset" | "limit" => {
+        "since" | "timeoutMs" | "maxDepth" | "maxNodes" | "offset" | "limit" | "width"
+        | "height" => {
             json!({"type": "integer", "minimum": 0})
         }
         "deltaY" => json!({"type": "number"}),
+        "capture" => json!({"type": "boolean"}),
+        "steps" => json!({
+            "type": "array",
+            "maxItems": 16,
+            "items": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["click", "input", "wait", "press"]},
+                    "testId": {"type": "string"},
+                    "text": {"type": "string"},
+                    "state": {"type": "string", "enum": ["visible", "hidden", "text"]},
+                    "expectedText": {"type": "string"},
+                    "timeoutMs": {"type": "integer", "minimum": 100},
+                    "key": {"type": "string", "enum": ["Escape", "Enter", "Tab", "Backspace"]}
+                },
+                "required": ["action"]
+            }
+        }),
         "action" => json!({"type": "string", "enum": ["click", "input", "scroll", "wait"]}),
         _ => json!({"type": "string"}),
     }
@@ -315,10 +349,11 @@ fn tool_result(payload: Value, is_error: bool) -> Value {
 
 fn validate_field(key: &str, value: &Value) -> bool {
     match key {
-        "since" | "timeoutMs" | "maxDepth" | "maxNodes" | "offset" | "limit" => {
-            value.as_u64().is_some()
-        }
+        "since" | "timeoutMs" | "maxDepth" | "maxNodes" | "offset" | "limit" | "width"
+        | "height" => value.as_u64().is_some(),
         "deltaY" => value.as_f64().is_some_and(f64::is_finite),
+        "capture" => value.is_boolean(),
+        "steps" => value.is_array(),
         "action" => matches!(value.as_str(), Some("click" | "input" | "scroll" | "wait")),
         _ => value.is_string(),
     }

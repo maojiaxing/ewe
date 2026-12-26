@@ -213,3 +213,14 @@ export function Select(props: SelectProps): any;
 
 /** Themed markdown / rich text view wrapping `nsh/base` `<TextView />`. */
 export function TextView(props: TextViewProps): any;
+
+export interface TitleBarRegionProps {
+  inset?: "both" | "left" | "right" | "none";
+  class?: string;
+  style?: Record<string, any>;
+  testID?: string;
+  children?: any;
+}
+
+/** Cross-platform 40px integrated title bar region respecting macOS traffic lights / Windows system controls. */
+export function TitleBarRegion(props: TitleBarRegionProps): any;

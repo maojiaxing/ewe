@@ -334,6 +334,230 @@ pub fn derive_layout(
     candidate.derive(authored)
 }
 
+/// 共享运行时扩展草稿模板与校验（使用 `extension.json` + `export default` 组件，
+/// 不再使用 `capabilities.host`，显式声明 `ewe.extension.full-business.v1` 完整业务权限）。
+#[cfg(feature = "bundler")]
+pub mod extension {
+    use super::{mod_id, validate_name};
+    use crate::mods::extensions::PERMISSION_VERSION;
+    use anyhow::{Result, anyhow, ensure};
+    use serde::{Deserialize, Serialize};
+    use serde_json::{Value, json};
+    use std::collections::BTreeMap;
+
+    const EXT_SOURCE: &str = r#"import { Text } from "nsh";
+import { agent, theme } from "ewe";
+import { View } from "ewe/ui";
+
+export default function SessionStats() {
+  const colors = theme();
+  return (
+    <View testID="session-count" class="flex-1 p-4" style={{ backgroundColor: colors.chrome }}>
+      <Text style={{ color: colors.foreground }}>{`会话 ${agent.sessions().length}`}</Text>
+    </View>
+  );
+}
+"#;
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExtensionDraftManifest {
+        id: String,
+        name: String,
+        version: String,
+        entry: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        panel: Option<ExtensionDraftPanel>,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ExtensionDraftPanel {
+        title: Option<String>,
+        icon: Option<String>,
+        shortcut: Option<String>,
+        expandable: Option<bool>,
+    }
+
+    pub fn template(name: &str) -> BTreeMap<String, Vec<u8>> {
+        let manifest = ExtensionDraftManifest {
+            id: mod_id(name),
+            name: name.to_owned(),
+            version: "0.1.0".into(),
+            entry: "index.tsx".into(),
+            panel: Some(ExtensionDraftPanel {
+                title: Some(name.to_owned()),
+                icon: Some("plugins".into()),
+                shortcut: None,
+                expandable: Some(true),
+            }),
+        };
+        BTreeMap::from([
+            (
+                "extension.json".into(),
+                serde_json::to_vec_pretty(&manifest).unwrap(),
+            ),
+            ("index.tsx".into(), EXT_SOURCE.as_bytes().to_vec()),
+        ])
+    }
+
+    pub fn validate_manifest(name: &str, bytes: &[u8]) -> Result<Value> {
+        validate_name(name)?;
+        let raw: Value =
+            serde_json::from_slice(bytes).map_err(|_| anyhow!("extension.json 格式无效"))?;
+        ensure!(raw.is_object(), "extension.json 必须是对象");
+        ensure!(
+            raw.get("capabilities").is_none(),
+            "单树扩展草稿不再使用 capabilities.host，请移除后在审批时确认完整业务权限"
+        );
+        ensure!(
+            raw.get("dependencies").is_none(),
+            "单树扩展草稿不支持 dependencies"
+        );
+        let manifest: ExtensionDraftManifest = serde_json::from_slice(bytes)
+            .map_err(|_| anyhow!("extension.json 格式或字段不符合扩展草稿模板"))?;
+        ensure!(
+            manifest.id == mod_id(name) && manifest.name == name && manifest.version == "0.1.0",
+            "extension.json 的标识、名称或版本与模板不符"
+        );
+        ensure!(
+            manifest.entry == "index.tsx",
+            "extension.json 入口必须是 index.tsx"
+        );
+        Ok(json!({
+            "permissionVersion": PERMISSION_VERSION,
+            "fullBusinessAccess": true,
+            "disclosure": "可读取全部业务状态并调用业务 API"
+        }))
+    }
+
+    /// 校验单树扩展草稿源码：保持严格导入白名单，不因改用 Shim 而放宽。
+    pub fn validate_source(source: &str) -> Result<()> {
+        use oxc::{
+            allocator::Allocator, ast::AstKind, ast_visit::Visit, parser::Parser, span::SourceType,
+            syntax::module_record::ImportImportName,
+        };
+        const ALLOWED_IMPORTS: &[&str] = &["nsh", "ewe", "ewe/ui", "ewe/agent", "ewe/theme"];
+        let alloc = Allocator::default();
+        let parsed = Parser::new(&alloc, source, SourceType::tsx()).parse();
+        ensure!(parsed.diagnostics.is_empty(), "草稿源码存在语法错误");
+        let record = &parsed.module_record;
+        ensure!(
+            record.dynamic_imports.is_empty(),
+            "扩展草稿不允许动态 import()"
+        );
+        for spec in record.requested_modules.keys() {
+            ensure!(
+                ALLOWED_IMPORTS.contains(&spec.as_str()),
+                "扩展草稿不允许导入 `{}`",
+                spec.as_str()
+            );
+        }
+        #[derive(Default)]
+        struct Guard<'a> {
+            mount_aliases: Vec<&'a str>,
+            nsh_ns: Vec<&'a str>,
+            mount_call: bool,
+            require_ref: bool,
+            depth: usize,
+        }
+        impl<'a> Visit<'a> for Guard<'_> {
+            fn enter_node(&mut self, node: AstKind<'a>) {
+                match node {
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_) => self.depth += 1,
+                    AstKind::IdentifierReference(id) if id.name == "require" => {
+                        self.require_ref = true
+                    }
+                    AstKind::CallExpression(call) if self.depth == 0 => {
+                        let callee = call.callee.get_inner_expression();
+                        self.mount_call |= self
+                            .mount_aliases
+                            .iter()
+                            .any(|n| callee.is_specific_id(n))
+                            || self
+                                .nsh_ns
+                                .iter()
+                                .any(|n| callee.is_specific_member_access(n, "mount"));
+                    }
+                    _ => {}
+                }
+            }
+            fn leave_node(&mut self, node: AstKind<'a>) {
+                if matches!(
+                    node,
+                    AstKind::Function(_) | AstKind::ArrowFunctionExpression(_)
+                ) {
+                    self.depth -= 1;
+                }
+            }
+        }
+        let mut guard = Guard::default();
+        guard.mount_aliases.push("mount");
+        for import in &record.import_entries {
+            if import.module_request.name == "nsh" {
+                match &import.import_name {
+                    ImportImportName::Name(n) if n.name == "mount" => {
+                        guard.mount_aliases.push(import.local_name.name.as_str());
+                    }
+                    ImportImportName::Name(n) if n.name == "host" => {
+                        anyhow::bail!("扩展草稿不得直接导入 nsh 的 host，请使用 ewe SDK");
+                    }
+                    ImportImportName::NamespaceObject => {
+                        guard.nsh_ns.push(import.local_name.name.as_str());
+                    }
+                    _ => {}
+                }
+            }
+        }
+        guard.visit_program(&parsed.program);
+        ensure!(
+            !guard.mount_call,
+            "请移除顶层 mount(...)，改为 export default 组件"
+        );
+        ensure!(!guard.require_ref, "扩展草稿仅支持静态 ES 导入");
+        ensure!(
+            record
+                .local_export_entries
+                .iter()
+                .chain(&record.indirect_export_entries)
+                .any(|e| !e.is_type && e.export_name.default_export_span().is_some()),
+            "扩展草稿入口必须包含 export default 组件"
+        );
+        Ok(())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn extension_draft_template_validates_and_rejects_legacy_caps_or_bad_imports() {
+            let files = template("session-stats");
+            assert!(files.contains_key("extension.json"));
+            assert!(files.contains_key("index.tsx"));
+            let perms = validate_manifest("session-stats", &files["extension.json"]).unwrap();
+            assert_eq!(perms["permissionVersion"], PERMISSION_VERSION);
+            assert_eq!(perms["fullBusinessAccess"], true);
+            validate_source(std::str::from_utf8(&files["index.tsx"]).unwrap()).unwrap();
+
+            // Reject capabilities.host & dependencies
+            let bad_caps = br#"{"id":"mod.local.session-stats","name":"session-stats","version":"0.1.0","entry":"index.tsx","capabilities":{"host":["v1.theme.get"]}}"#;
+            assert!(validate_manifest("session-stats", bad_caps).is_err());
+
+            // Reject disallowed imports, host import, mount(), and missing default export
+            for bad in [
+                r#"import { mount, Text } from "nsh"; mount(() => <Text>x</Text>); export default function A() {}"#,
+                r#"import { host } from "nsh"; export default function A() { return host; }"#,
+                r#"import { workspace } from "ewe/workspace"; export default function A() { return workspace; }"#,
+                r#"import { Text } from "nsh"; export function NotDefault() { return <Text>x</Text>; }"#,
+                r#"export default function A() { return import("./evil"); }"#,
+            ] {
+                assert!(validate_source(bad).is_err(), "{bad}");
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

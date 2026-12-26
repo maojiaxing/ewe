@@ -284,6 +284,16 @@ impl Service {
         method: &str,
         p: &Value,
     ) -> RpcResult {
+        if method == "dev.artifact.read" && self.ctx.dev_defaults {
+            {
+                let ctl = self.control.lock().unwrap();
+                let _ = ctl.grant(view, token, Instant::now())?;
+            }
+            if !self.obs.lock().unwrap().connected(view) {
+                return Err("target_unavailable");
+            }
+            return self.artifact_read(view, p);
+        }
         if !self.is_web_view(view)
             && matches!(method, "dev.ui.tree" | "dev.ui.query" | "dev.ui.interact")
         {
@@ -713,7 +723,7 @@ impl Service {
         {
             let candidate =
                 drafts::load_checked_candidate(self, workspace, &info.draft_id, &info.revision)?;
-            let payload = super::preview::PreviewHub::build_standalone_payload(
+            let mut payload = super::preview::PreviewHub::build_standalone_payload(
                 info.preview_id.clone(),
                 candidate.mod_key,
                 info.revision.clone(),
@@ -723,6 +733,7 @@ impl Service {
                 &info.fixture,
                 &info.theme_mode,
             )?;
+            payload.harness_code = candidate.harness_code;
             let session = self.open_headless_preview(payload, viewport).await?;
             let shot_res = session.page().capture_screenshot(clip).await;
             session.close().await;
@@ -858,7 +869,7 @@ impl Service {
             };
             let candidate =
                 drafts::load_checked_candidate(self, workspace, &draft_id, &expected_revision)?;
-            let payload = super::preview::PreviewHub::build_standalone_payload(
+            let mut payload = super::preview::PreviewHub::build_standalone_payload(
                 preview_id.to_owned(),
                 candidate.mod_key,
                 expected_revision.clone(),
@@ -868,6 +879,7 @@ impl Service {
                 "two-sessions",
                 "theme-dark",
             )?;
+            payload.harness_code = candidate.harness_code;
 
             match self.open_headless_preview_session(payload, viewport).await {
                 Ok(session) => {

@@ -46,8 +46,8 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 fn is_valid_defaults_tree(dir: &Path) -> bool {
     dir.join("layouts/main.json").is_file()
-        && dir.join("mods").is_dir()
         && dir.join("frame").is_dir()
+        && (dir.join("extensions").is_dir() || dir.join("mods").is_dir())
 }
 
 fn detect_target_dev_root(
@@ -142,6 +142,10 @@ fn resolve_launch_plan(
         is_debug && is_valid_defaults_tree(&shipped_dir)
     };
 
+    let use_mock_scratch = mock && cli_data_dir.is_none() && cli_state_dir.is_none();
+    let dev_root = (is_debug && !use_xdg)
+        .then(|| detect_target_dev_root(current_exe, env_target_dir, &shipped_dir))
+        .flatten();
     let want_devtools = if is_build_runtime {
         if explicit_devtools {
             anyhow::bail!("DevTools 仅支持 ewe --devtools 或 ewe web --devtools");
@@ -171,16 +175,12 @@ fn resolve_launch_plan(
     }
 
     // 非 Release 构建默认把配置/数据/状态隔离到 `<target>/ewe-dev/`，cache 复用 XDG 以保留 nsh-web 编译缓存
-    let mut paths = if is_debug && !use_xdg {
-        if let Some(dev_root) = detect_target_dev_root(current_exe, env_target_dir, &shipped_dir) {
-            EwePaths {
-                config_dir: dev_root.join("config"),
-                data_dir: dev_root.join("data"),
-                state_dir: dev_root.join("state"),
-                cache_dir: xdg.cache_dir,
-            }
-        } else {
-            xdg
+    let mut paths = if let Some(dev_root) = dev_root {
+        EwePaths {
+            config_dir: dev_root.join("config"),
+            data_dir: dev_root.join("data"),
+            state_dir: dev_root.join("state"),
+            cache_dir: xdg.cache_dir,
         }
     } else {
         xdg
@@ -198,8 +198,6 @@ fn resolve_launch_plan(
     if let Some(dir) = cli_cache_dir {
         paths.cache_dir = dir;
     }
-
-    let use_mock_scratch = mock && cli_data_dir.is_none() && cli_state_dir.is_none();
 
     Ok(LaunchPlan {
         shipped_dir,
@@ -284,6 +282,14 @@ fn main() -> Result<()> {
         }
         #[cfg(not(any(feature = "web", feature = "desktop")))]
         anyhow::bail!("当前构建未启用 DevTools 预览子进程支持");
+    }
+    if args.first().is_some_and(|s| s == "_trusted-ui") {
+        #[cfg(feature = "desktop")]
+        {
+            return ewe::desktop::trusted_ui::run_subprocess(&args[1..]);
+        }
+        #[cfg(not(feature = "desktop"))]
+        anyhow::bail!("当前构建未启用 `desktop` feature，不支持 _trusted-ui 子进程");
     }
     if args.first().is_some_and(|s| s == "_handoff") {
         env_logger::Builder::from_env(
@@ -586,7 +592,9 @@ fn main() -> Result<()> {
                 let res = rt.block_on(async move {
                     ctx.spawn_bridge_projector();
                     let res = tokio::select! {
-                        res = ewe::web::serve_with_devtools_and_ready(addr, pctx, web_dir, web_token, devtools, on_ready) => res,
+                        res = ewe::web::serve_with_devtools_and_ready(
+                            addr, pctx, web_dir, web_token, devtools, on_ready,
+                        ) => res,
                         _ = wait_shutdown_signal() => Ok(()),
                     };
                     ctx.shutdown();
@@ -612,17 +620,14 @@ fn main() -> Result<()> {
                 ctx.spawn_bridge_projector();
                 let pctx = ctx.platform_context();
                 drop(_rt_guard);
-                let res = ewe::desktop::run(
-                    pctx,
-                    ewe::desktop::DesktopOptions {
-                        web_addr,
-                        web_dir,
-                        web_token,
-                        devtools,
-                        on_ready,
-                    },
-                    rt,
-                );
+                let opts = ewe::desktop::DesktopOptions {
+                    web_addr,
+                    web_dir,
+                    web_token,
+                    devtools,
+                    on_ready,
+                };
+                let res = ewe::desktop::run(pctx, opts, rt);
                 ctx.shutdown();
                 res
             }
@@ -652,7 +657,9 @@ fn main() -> Result<()> {
                     rt.block_on(async move {
                         ctx.spawn_bridge_projector();
                         let res = tokio::select! {
-                            res = ewe::web::serve_with_devtools_and_ready(addr, pctx, web_dir, web_token, devtools, on_ready) => res,
+                            res = ewe::web::serve_with_devtools_and_ready(
+                                addr, pctx, web_dir, web_token, devtools, on_ready,
+                            ) => res,
                             _ = wait_shutdown_signal() => Ok(()),
                         };
                         ctx.shutdown();
@@ -684,10 +691,35 @@ mod tests {
     fn make_defaults_tree(root: &Path) -> PathBuf {
         let d = root.join("defaults");
         std::fs::create_dir_all(d.join("layouts")).unwrap();
-        std::fs::create_dir_all(d.join("mods")).unwrap();
+        std::fs::create_dir_all(d.join("extensions")).unwrap();
         std::fs::create_dir_all(d.join("frame")).unwrap();
         std::fs::write(d.join("layouts/main.json"), "{}").unwrap();
         d
+    }
+
+    #[test]
+    fn launch_plan_supports_dev_defaults_and_user_modes_with_loopback_devtools_guard() {
+        let plan = |args: &[&str]| {
+            let args = args.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            resolve_launch_plan(&args, true, None, None, sample_xdg())
+        };
+        let dev_plan = plan(&["web", "--dev-defaults", "--mock"]).unwrap();
+        assert!(dev_plan.dev_defaults && dev_plan.devtools);
+        let user_plan = plan(&["web", "--no-dev-defaults", "--xdg"]).unwrap();
+        assert!(!user_plan.dev_defaults && !user_plan.devtools);
+        let user_dev = plan(&["web", "--no-dev-defaults", "--xdg", "--devtools"]).unwrap();
+        assert!(!user_dev.dev_defaults && user_dev.devtools);
+        assert!(
+            plan(&[
+                "web",
+                "--dev-defaults",
+                "--mock",
+                "--devtools",
+                "--addr",
+                "0.0.0.0:8080"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

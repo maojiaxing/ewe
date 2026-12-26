@@ -153,7 +153,7 @@ pub struct BorderSpec {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaneHeaderSpec {
-    #[serde(rename = "mod")]
+    #[serde(rename = "mod", alias = "extension")]
     pub mod_name: String,
     #[serde(default = "default_header_height", deserialize_with = "de_f32")]
     pub height: f32,
@@ -236,7 +236,7 @@ pub struct FloatingBlock {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PanelSlotPanelRef {
-    #[serde(rename = "mod")]
+    #[serde(rename = "mod", alias = "extension")]
     pub mod_name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
@@ -353,20 +353,51 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 #[serde(untagged)]
 pub enum BlockContent {
     Mod {
         #[serde(rename = "mod")]
         mod_name: String,
-        #[serde(default)]
         props: serde_json::Value,
     },
     Tab {
         tab: String, // e.g. "active"
-        #[serde(default)]
         pane: PaneFrame,
     },
+}
+
+impl<'de> Deserialize<'de> for BlockContent {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        // 在区分 Mod / Tab 之前解析别名，避免 untagged 回退到 Tab 吞掉重复字段错误。
+        #[derive(Deserialize)]
+        struct Fields {
+            #[serde(rename = "mod", alias = "extension")]
+            mod_name: Option<String>,
+            #[serde(default)]
+            props: serde_json::Value,
+            #[serde(flatten)]
+            rest: serde_json::Value,
+        }
+        #[derive(Deserialize)]
+        struct Tab {
+            tab: String,
+            #[serde(default)]
+            pane: PaneFrame,
+        }
+
+        let fields = Fields::deserialize(deserializer)?;
+        if let Some(mod_name) = fields.mod_name {
+            return Ok(Self::Mod {
+                mod_name,
+                props: fields.props,
+            });
+        }
+        let Tab { tab, pane } = Tab::deserialize(fields.rest).map_err(serde::de::Error::custom)?;
+        Ok(Self::Tab { tab, pane })
+    }
 }
 
 impl BlockContent {
@@ -441,6 +472,45 @@ impl LayoutClickState {
 }
 
 impl LayoutDocument {
+    /// 仅新工作台显式使用；普通 Serialize 仍向旧工作台输出 `mod`。
+    pub fn to_extension_json(&self) -> serde_json::Result<serde_json::Value> {
+        use serde_json::Value;
+
+        fn rename(reference: &mut Value) {
+            if let Some(object) = reference.as_object_mut()
+                && let Some(name) = object.remove("mod")
+            {
+                object.insert("extension".into(), name);
+            }
+        }
+
+        // 只沿布局结构遍历，props、颜色等用户数据中也可能有名为 mod 的键。
+        fn visit(node: &mut Value) {
+            for path in ["/content", "/pane/header", "/content/pane/header"] {
+                if let Some(reference) = node.pointer_mut(path) {
+                    rename(reference);
+                }
+            }
+            if let Some(profiles) = node.get_mut("profiles").and_then(Value::as_object_mut) {
+                for profile in profiles.values_mut() {
+                    if let Some(panels) = profile["panels"].as_array_mut() {
+                        panels.iter_mut().for_each(rename);
+                    }
+                }
+            }
+            if let Some(children) = node.get_mut("children").and_then(Value::as_array_mut) {
+                children.iter_mut().for_each(visit);
+            }
+        }
+
+        let mut doc = serde_json::to_value(self)?;
+        visit(&mut doc["root"]);
+        if let Some(floating) = doc["floating"].as_array_mut() {
+            floating.iter_mut().for_each(visit);
+        }
+        Ok(doc)
+    }
+
     pub fn validate(&self) -> Result<()> {
         let name = self.name.trim();
         if name.is_empty()
@@ -463,7 +533,7 @@ impl LayoutDocument {
                 bail!("布局树存在重复节点 id: {}", fl.id);
             }
             if fl.content.mod_name().unwrap_or("").trim().is_empty() {
-                bail!("floating `{}` 缺少 content.mod", fl.id);
+                bail!("floating `{}` 缺少 content.mod 或 content.extension", fl.id);
             }
         }
         Ok(())
@@ -748,7 +818,7 @@ fn validate_node(node: &LayoutNode, seen: &mut HashSet<String>) -> Result<()> {
         }
         LayoutNode::Block { content, .. } => match content {
             BlockContent::Mod { mod_name, .. } if mod_name.trim().is_empty() => {
-                bail!("block `{id}` 缺少 content.mod");
+                bail!("block `{id}` 缺少 content.mod 或 content.extension");
             }
             BlockContent::Tab { tab, .. } if tab.trim().is_empty() => {
                 bail!("block `{id}` 缺少 content.tab");
@@ -762,7 +832,9 @@ fn validate_node(node: &LayoutNode, seen: &mut HashSet<String>) -> Result<()> {
             for (profile_key, profile) in profiles {
                 for pref in &profile.panels {
                     if pref.mod_name.trim().is_empty() {
-                        bail!("panel_slot `{id}` 的 profile `{profile_key}` 存在空 mod 名称");
+                        bail!(
+                            "panel_slot `{id}` 的 profile `{profile_key}` 存在空 mod/extension 名称"
+                        );
                     }
                 }
             }
@@ -1103,6 +1175,80 @@ mod tests {
         let reparsed: LayoutDocument = serde_json::from_slice(&bytes).unwrap();
         reparsed.validate().unwrap();
         assert_eq!(reparsed.name, "main");
+    }
+
+    #[test]
+    fn extension_layout_output_is_explicit_and_scoped_to_references() {
+        use serde_json::json;
+
+        let props = json!({"mod": "user", "extension": 1, "content": {"mod": "nested"}});
+        let doc: LayoutDocument = serde_json::from_value(json!({
+            "name": "mixed", "colors": {"mod": "blue"},
+            "root": {"type": "row", "id": "root", "children": [
+                {"type": "block", "id": "chat", "content": {"extension": "chat", "props": props}},
+                {"type": "panel_slot", "id": "side", "slot": "side", "profiles": {
+                    "default": {"panels": [{"mod": "first"}]},
+                    "custom": {"panels": [{"extension": "second", "props": props}]}
+                }},
+                {"type": "block", "id": "tab", "content": {"tab": "active", "pane": {"header": {"extension": "header"}}}}
+            ]},
+            "floating": [{"id": "float", "edge": "right", "align": "top", "content": {"extension": "tools"}}]
+        })).unwrap();
+        doc.validate().unwrap();
+        let legacy = serde_json::to_value(&doc).unwrap();
+        let new = doc.to_extension_json().unwrap();
+        for (path, name) in [
+            ("/root/children/0/content", "chat"),
+            ("/root/children/1/profiles/default/panels/0", "first"),
+            ("/root/children/1/profiles/custom/panels/0", "second"),
+            ("/root/children/2/content/pane/header", "header"),
+            ("/floating/0/content", "tools"),
+        ] {
+            let old_ref = legacy.pointer(path).unwrap();
+            let new_ref = new.pointer(path).unwrap();
+            assert_eq!(old_ref["mod"], name);
+            assert!(old_ref.get("extension").is_none());
+            assert_eq!(new_ref["extension"], name);
+            assert!(new_ref.get("mod").is_none());
+        }
+        assert_eq!(new["root"]["children"][0]["content"]["props"], props);
+        assert_eq!(new["colors"]["mod"], "blue");
+        let reparsed: LayoutDocument = serde_json::from_value(new).unwrap();
+        assert_eq!(serde_json::to_value(reparsed).unwrap(), legacy);
+    }
+
+    #[test]
+    fn conflicting_references_cannot_fall_back_to_tab_or_hide_in_a_profile() {
+        use serde_json::json;
+
+        let conflict = json!({"mod": "x", "extension": "x", "tab": "active"});
+        #[derive(Deserialize)]
+        struct Flattened {
+            #[serde(flatten)]
+            _content: BlockContent,
+        }
+        assert!(serde_json::from_value::<Flattened>(json!({"extension": "x"})).is_ok());
+        assert!(serde_json::from_value::<Flattened>(conflict.clone()).is_err());
+        assert!(
+            serde_json::from_value::<LayoutNode>(json!({
+                "type": "block", "id": "chat", "content": conflict
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<FloatingBlock>(json!({
+                "id": "float", "edge": "right", "align": "top", "content": conflict
+            }))
+            .is_err()
+        );
+        assert!(
+            serde_json::from_value::<LayoutNode>(json!({
+                "type": "panel_slot", "id": "side", "slot": "side", "profiles": {
+                    "custom": {"panels": [{"extension": "x", "mod": "y"}]}
+                }
+            }))
+            .is_err()
+        );
     }
 
     #[test]

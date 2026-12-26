@@ -50,6 +50,8 @@ pub struct StandalonePreviewPayload {
     pub load_id: u64,
     pub declared_caps: Value,
     pub js_code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_code: Option<String>,
     pub fixture_name: String,
     pub agent: Value,
     pub theme: Value,
@@ -657,6 +659,11 @@ impl PreviewHub {
         self.tickets.take_bundle(token)
     }
 
+    /// 消费单树 Preview Harness 票据（仅单树扩展预览携带 `harness_code`）。
+    pub fn take_standalone_harness(&self, token: &str) -> Option<String> {
+        self.tickets.take_harness(token)
+    }
+
     /// 一次性接收独立预览页的挂载终态回执（`/__dev/preview.state`）。
     pub fn receive_standalone_state(
         &self,
@@ -708,6 +715,7 @@ impl PreviewHub {
             load_id,
             declared_caps,
             js_code,
+            harness_code: None,
             fixture_name: agent_fixture.to_owned(),
             agent,
             theme,
@@ -721,6 +729,7 @@ impl PreviewHub {
             vec![
                 "/__dev/preview.html".into(),
                 "/__dev/preview.bundle.js".into(),
+                "/__dev/preview.harness.js".into(),
                 "/__dev/preview.state".into(),
                 "/__dev/preview.cmd".into(),
                 "/nsh/".into(),
@@ -967,6 +976,7 @@ impl Service {
                 load_id,
                 candidate.declared_caps.clone(),
                 candidate.js_code.clone(),
+                candidate.harness_code.clone(),
                 "two-sessions",
                 "theme-dark",
             )
@@ -998,6 +1008,7 @@ impl Service {
             error: None,
             closed: false,
         };
+        let open_preview_url = entry.preview_url.clone();
         let snap = entry.snapshot();
         self.previews
             .previews
@@ -1016,6 +1027,8 @@ impl Service {
                 "loadId": load_id,
                 "declaredCaps": candidate.declared_caps,
                 "jsCode": candidate.js_code,
+                "harnessCode": candidate.harness_code,
+                "previewUrl": open_preview_url,
                 "fixture": {
                     "name": "two-sessions",
                     "seq": 1,
@@ -1125,13 +1138,14 @@ impl Service {
         load_id: u64,
         declared_caps: Value,
         js_code: String,
+        harness_code: Option<String>,
         agent_fixture: &str,
         theme_fixture: &str,
     ) -> Result<(String, String), &'static str> {
         if !self.has_web_preview() {
             return Err("unsupported");
         }
-        let payload = PreviewHub::build_standalone_payload(
+        let mut payload = PreviewHub::build_standalone_payload(
             preview_id.to_owned(),
             mod_key.to_owned(),
             revision.to_owned(),
@@ -1141,6 +1155,7 @@ impl Service {
             agent_fixture,
             theme_fixture,
         )?;
+        payload.harness_code = harness_code;
         let (port, handle) = if let Some(addr) = self.web_addr() {
             if !addr.ip().is_loopback() {
                 return Err("denied");
@@ -1167,7 +1182,7 @@ impl Service {
         Ok((url, handle.ticket))
     }
 
-    /// 编译指定 Git worktree 中的单个默认 Mod（`defaults/mods/<modKey>` 或 `defaults/frame/<screen>`），
+    /// 编译指定 Git worktree 中的单个默认扩展（`defaults/extensions/<modKey>` 或 `defaults/frame/<screen>`），
     /// 并通过 `_dev-preview` / loopback Web 签发断网隔离的临时审阅链接 `previewUrl`（10 分钟有效，不触碰生产会话）。
     fn preview_worktree(&self, view: &str, token: Option<&str>, p: &Value) -> RpcResult {
         let obj = p.as_object().ok_or("invalid_params")?;
@@ -1227,13 +1242,41 @@ impl Service {
         let fp = ewe_shell::mods::sync::fingerprint_dir(&mod_dir).map_err(|_| "invalid_params")?;
         let revision = format!("wt-{}", &fp[..fp.len().min(12)]);
         let folder_name = mod_key.strip_prefix("frame/").unwrap_or(mod_key);
-        let bundled = tokio::runtime::Handle::current()
-            .block_on(ewe_shell::mods::builder::bundle_mod_dir(
-                folder_name,
-                &mod_dir,
-                1,
-            ))
-            .map_err(|_| "build_failed")?;
+        let (declared_caps, js_code, harness_code) = if mod_dir.join("extension.json").is_file() {
+            let source = if mod_key.starts_with("frame/") {
+                ewe_shell::mods::extensions::ExtensionSource::Frame
+            } else {
+                ewe_shell::mods::extensions::ExtensionSource::Builtin
+            };
+            let (js, harness) = tokio::runtime::Handle::current()
+                .block_on(async {
+                    let snapshot =
+                        ewe_shell::mods::extensions::ExtensionSnapshot::read(&mod_dir, source)?;
+                    let grant = snapshot.approval();
+                    let authorized = snapshot.authorize(&[grant])?;
+                    let mut builder =
+                        ewe_shell::mods::builder::extension::ExtensionBuilder::default();
+                    let built = builder
+                        .extension(
+                            &authorized,
+                            ewe_shell::mods::builder::extension::Target::Web,
+                        )
+                        .await?;
+                    let harness = builder.preview_harness().await?;
+                    anyhow::Ok((built.code.clone(), harness.code.clone()))
+                })
+                .map_err(|_| "build_failed")?;
+            (json!([]), js, Some(harness))
+        } else {
+            let bundled = tokio::runtime::Handle::current()
+                .block_on(ewe_shell::mods::builder::bundle_mod_dir(
+                    folder_name,
+                    &mod_dir,
+                    1,
+                ))
+                .map_err(|_| "build_failed")?;
+            (bundled.declared_caps, bundled.js_code, None)
+        };
 
         let active_count = self
             .previews
@@ -1254,8 +1297,9 @@ impl Service {
             mod_key,
             &revision,
             load_id,
-            json!({ "host": bundled.declared_caps }),
-            bundled.js_code,
+            json!({ "host": declared_caps }),
+            js_code,
+            harness_code,
             agent_fixture,
             theme_fixture,
         )?;
@@ -1485,30 +1529,42 @@ fn resolve_worktree_mod_dir(
     worktree_root: &std::path::Path,
     mod_key: &str,
 ) -> Option<std::path::PathBuf> {
-    let dir = if let Some(screen) = mod_key.strip_prefix("frame/") {
+    let candidates: Vec<std::path::PathBuf> = if let Some(screen) = mod_key.strip_prefix("frame/") {
         if !validate_safe_segment(screen) {
             return None;
         }
-        worktree_root.join("defaults").join("frame").join(screen)
+        vec![worktree_root.join("defaults").join("frame").join(screen)]
     } else {
         if !validate_safe_segment(mod_key) {
             return None;
         }
-        worktree_root.join("defaults").join("mods").join(mod_key)
+        vec![
+            worktree_root
+                .join("defaults")
+                .join("extensions")
+                .join(mod_key),
+            worktree_root.join("defaults").join("mods").join(mod_key),
+        ]
     };
-    let meta = std::fs::symlink_metadata(&dir).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_dir() {
-        return None;
-    }
-    if !dir.join("mod.json").is_file() {
-        return None;
-    }
     let canon_root = worktree_root.canonicalize().ok()?;
-    let canon_dir = dir.canonicalize().ok()?;
-    if !canon_dir.starts_with(&canon_root) {
-        return None;
+    for dir in candidates {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            continue;
+        }
+        if !dir.join("extension.json").is_file() && !dir.join("mod.json").is_file() {
+            continue;
+        }
+        let Ok(canon_dir) = dir.canonicalize() else {
+            continue;
+        };
+        if canon_dir.starts_with(&canon_root) {
+            return Some(canon_dir);
+        }
     }
-    Some(canon_dir)
+    None
 }
 
 /// 校验传入路径是否为当前 Git 仓库已注册的 worktree（包含主工作树），防止读取仓库外任意目录。
@@ -1883,7 +1939,7 @@ mod tests {
                 data_dir,
                 state_dir,
                 cache_dir,
-                user_mods_dir: defaults_dir.join("mods"),
+                user_mods_dir: defaults_dir.join("extensions"),
                 user_frame_dir: defaults_dir.join("frame"),
                 state_tx,
             },

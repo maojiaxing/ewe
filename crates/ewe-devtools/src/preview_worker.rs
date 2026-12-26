@@ -28,8 +28,10 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
+pub const NSH_WEB_VERSION: &str = "0.11.0";
 pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
     "runtime.js",
+    "rewrite.js",
     "bootstrap.js",
     "page.js",
     "realm.js",
@@ -44,7 +46,7 @@ const WORKER_TERMINATE_WAIT: Duration = Duration::from_secs(2);
 const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
 
-/// 通用的磁盘 NSH Web 运行时探测目录顺序（与 `ewe-platform::web::nsh_runtime_search_dirs` 一致）。
+/// 按优先级选择一套完整的运行时，避免跨目录拼接不同版本的 WASM 与 JS。
 pub fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
     if let Some(d) = web_dir {
@@ -60,7 +62,10 @@ pub fn nsh_runtime_search_dirs(cache_dir: &Path, web_dir: Option<&Path>) -> Vec<
     }
     dirs.push(PathBuf::from("assets/web/nsh"));
     dirs.push(cache_dir.join("nsh-web"));
-    dirs
+    dirs.into_iter()
+        .find(|dir| is_runtime_dir_complete(dir))
+        .into_iter()
+        .collect()
 }
 
 pub fn is_runtime_dir_complete(dir: &Path) -> bool {
@@ -69,13 +74,19 @@ pub fn is_runtime_dir_complete(dir: &Path) -> bool {
     let has_browser = OFFICIAL_BROWSER_JS_FILES
         .iter()
         .all(|f| dir.join("browser").join(f).is_file());
-    has_wasm && has_entry && has_browser
+    if !(has_wasm && has_entry && has_browser) {
+        return false;
+    }
+    match fs::read(dir.join("manifest.json")) {
+        Ok(raw) => serde_json::from_slice::<serde_json::Value>(&raw)
+            .is_ok_and(|m| m["nshPlatformWebVersion"] == NSH_WEB_VERSION),
+        // 手动部署的官方资源没有 ewe 构建清单。
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+    }
 }
 
 pub fn is_disk_web_runtime_ready(cache_dir: &Path, web_dir: Option<&Path>) -> bool {
-    nsh_runtime_search_dirs(cache_dir, web_dir)
-        .iter()
-        .any(|dir| is_runtime_dir_complete(dir))
+    !nsh_runtime_search_dirs(cache_dir, web_dir).is_empty()
 }
 
 /// 供纯桌面宿主（未挂载 Web 服务时）探测磁盘 NSH Web 运行时的默认只读钩子。
@@ -773,6 +784,10 @@ async fn handle_http_conn(mut stream: TcpStream, state: Arc<WorkerState>) -> Res
         }
         ("GET", "/__dev/preview.bundle.js") => {
             let resp = preview_http::handle_preview_bundle(&state.tickets, ticket);
+            write_preview_response(&mut stream, resp).await
+        }
+        ("GET", "/__dev/preview.harness.js") => {
+            let resp = preview_http::handle_preview_harness(&state.tickets, ticket);
             write_preview_response(&mut stream, resp).await
         }
         ("POST", "/__dev/preview.state") => {

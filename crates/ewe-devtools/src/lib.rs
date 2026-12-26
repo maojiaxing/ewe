@@ -17,6 +17,7 @@ pub mod telemetry;
 
 mod drafts;
 mod verify;
+mod workbench;
 
 pub use runtime_hooks::{BoxFuture, DevContext, ModBuildHook, WebRuntimeHook};
 

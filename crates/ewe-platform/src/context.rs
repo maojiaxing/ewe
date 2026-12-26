@@ -11,7 +11,12 @@ use ewe_core::{
     terminal::TerminalManager,
     trust::ProjectTrustStore,
 };
-use ewe_shell::{engine::ShellEngine, paths::EwePaths, workspace::WorkspaceContextSnapshot};
+use ewe_shell::{
+    engine::ShellEngine,
+    mods::extensions::ExtensionApprovalStore,
+    paths::EwePaths,
+    workspace::WorkspaceContextSnapshot,
+};
 use serde_json::Value;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -124,12 +129,15 @@ pub struct PlatformContext {
     pub registry: Arc<HostRegistry>,
     pub paths: EwePaths,
     pub dev_defaults: bool,
+    pub shipped_dir: PathBuf,
     pub config_dir: PathBuf,
     pub data_dir: PathBuf,
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub user_mods_dir: PathBuf,
+    pub user_extensions_dir: PathBuf,
     pub user_frame_dir: PathBuf,
+    pub extension_approvals: Arc<Mutex<ExtensionApprovalStore>>,
     /// 桌面端与 Web 端共享的状态变更通知广播
     pub state_tx: broadcast::Sender<()>,
 }
@@ -158,7 +166,7 @@ impl PlatformContext {
         }
     }
 
-    /// 构造供独立 `ewe-devtools` crate 使用的最小宿主上下文视图。
+    /// 构造供独立 `ewe-devtools` crate 使用的最小宿主上下文视图（`user_mods_dir` 指向 `extensions/`）。
     #[cfg(any(feature = "web", feature = "desktop"))]
     pub fn dev_context(&self) -> ewe_devtools::DevContext {
         ewe_devtools::DevContext {
@@ -170,7 +178,7 @@ impl PlatformContext {
             data_dir: self.data_dir.clone(),
             state_dir: self.state_dir.clone(),
             cache_dir: self.cache_dir.clone(),
-            user_mods_dir: self.user_mods_dir.clone(),
+            user_mods_dir: self.user_extensions_dir.clone(),
             user_frame_dir: self.user_frame_dir.clone(),
             state_tx: self.state_tx.clone(),
         }
@@ -192,7 +200,7 @@ impl PlatformContext {
         Self::test_fixture_with_dirs(
             root,
             config_dir,
-            defaults_dir.join("mods"),
+            defaults_dir.join("extensions"),
             defaults_dir.join("frame"),
             false,
         )
@@ -226,6 +234,19 @@ impl PlatformContext {
         if dev_defaults {
             shell.lock().unwrap().read_only_config = true;
         }
+        let shipped_dir = if dev_defaults {
+            config_dir.clone()
+        } else {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults")
+        };
+        let user_extensions_dir = if dev_defaults {
+            config_dir.join("extensions")
+        } else {
+            config_dir.join("extensions")
+        };
+        let extension_approvals = Arc::new(Mutex::new(ExtensionApprovalStore::load_or_new(
+            state_dir.join("extension_approvals.json"),
+        )));
         let (state_tx, _) = broadcast::channel(32);
         Self {
             shell,
@@ -251,12 +272,15 @@ impl PlatformContext {
             registry: Arc::new(HostRegistry::new()),
             paths,
             dev_defaults,
+            shipped_dir,
             config_dir,
             data_dir,
             state_dir,
             cache_dir,
             user_mods_dir,
+            user_extensions_dir,
             user_frame_dir,
+            extension_approvals,
             state_tx,
         }
     }

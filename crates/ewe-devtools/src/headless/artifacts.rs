@@ -155,6 +155,30 @@ impl ArtifactStore {
         self.store_at(cache_dir, view_id, preview, run_id, shot, Instant::now())
     }
 
+    pub(crate) fn store_workbench(
+        &self,
+        cache_dir: &Path,
+        view_id: &str,
+        shot: Screenshot,
+    ) -> Result<Value, &'static str> {
+        let synthetic = PreviewInfo {
+            preview_id: "workbench".into(),
+            draft_id: "dev-defaults".into(),
+            revision: "defaults".into(),
+            load_id: 1,
+            state: "mounted".into(),
+            visible: true,
+            width: shot.width as f64,
+            height: shot.height as f64,
+            fixture: "live".into(),
+            fixture_seq: 0,
+            theme_mode: "live".into(),
+            headless: true,
+            closed: false,
+        };
+        self.store_at(cache_dir, view_id, &synthetic, None, shot, Instant::now())
+    }
+
     fn store_at(
         &self,
         cache_dir: &Path,

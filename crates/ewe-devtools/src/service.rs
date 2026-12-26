@@ -5,7 +5,7 @@ use crate::{
     headless::cdp,
     inspect_socket as ipc, preview, preview_worker,
     runtime_hooks::{DevContext, ModBuildHook, WebRuntimeHook},
-    telemetry, verify,
+    telemetry, verify, workbench,
 };
 use anyhow::{Result, ensure};
 use ewe_shell::devtools::{Observations, block_path};
@@ -843,11 +843,15 @@ impl Service {
                     .unwrap_or(Err("recovery_required"))
                 }
             } else if verify::METHODS.contains(&method) {
-                if !self.supports_draft_and_preview(view) {
+                if method == "dev.artifact.read" && self.ctx.dev_defaults {
+                    self.ui_or_verify(view, auth.as_deref(), method, p).await
+                } else if !self.supports_draft_and_preview(view) {
                     Err("unsupported")
                 } else {
                     self.ui_or_verify(view, auth.as_deref(), method, p).await
                 }
+            } else if workbench::METHODS.contains(&method) {
+                self.workbench_check(view, auth.as_deref(), p).await
             } else if activation::METHODS.contains(&method) {
                 if !self.supports_activation(view) {
                     Err("unsupported")
@@ -1311,10 +1315,20 @@ impl Service {
                     }));
                 }
                 if ctx.dev_defaults {
+                    let has_workbench_cdp = self.cdp.browser_path().is_some()
+                        && self.web_addr().is_some_and(|a| a.ip().is_loopback());
+                    let mut methods: Vec<&str> = METHODS.to_vec();
+                    let mut unsupported = vec!["draft", "preview", "capture", "verify", "activation"];
+                    if has_workbench_cdp {
+                        methods.extend_from_slice(workbench::METHODS);
+                        methods.push("dev.artifact.read");
+                    } else {
+                        unsupported.push("workbench");
+                    }
                     return Ok(
-                        json!({"platform":"web","mode":"defaults","methods":METHODS,"granted":["inspect"],
+                        json!({"platform":"web","mode":"defaults","methods":methods,"granted":["inspect"],
                         "blockId":block,"sdk":sdk,"registeredHostMethods":ctx.registry.method_names(),"modules":ctx.registry.module_names(),
-                        "unsupported":["draft","preview","capture","verify","activation"]}),
+                        "unsupported":unsupported}),
                     );
                 }
                 let granted = if capture {
@@ -1591,7 +1605,7 @@ impl Service {
         let candidate =
             drafts::load_checked_candidate(self, &workspace, &info.draft_id, &info.revision)
                 .map_err(|kind| anyhow::anyhow!("候选产物不可用（{kind}）"))?;
-        let payload = preview::PreviewHub::build_standalone_payload(
+        let mut payload = preview::PreviewHub::build_standalone_payload(
             info.preview_id.clone(),
             candidate.mod_key.clone(),
             info.revision.clone(),
@@ -1602,6 +1616,7 @@ impl Service {
             &info.theme_mode,
         )
         .map_err(|kind| anyhow::anyhow!("构造预览载荷失败（{kind}）"))?;
+        payload.harness_code = candidate.harness_code;
         let (port, handle) = if let Some(addr) = self.web_addr() {
             let handle = self
                 .previews
@@ -1719,7 +1734,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
     let cache_dir = root.join("cache");
     let frame_dir = config_dir.join("frame");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -1744,7 +1759,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
         data_dir,
         state_dir,
         cache_dir,
-        user_mods_dir: config_dir.join("mods"),
+        user_mods_dir: config_dir.join("extensions"),
         user_frame_dir: frame_dir,
         state_tx,
     };
@@ -1876,7 +1891,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
     let frame_dir = config_dir.join("frame");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -1887,8 +1902,11 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
         include_str!("../../../defaults/layouts/main.json"),
     )
     .unwrap();
-    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
-        .unwrap();
+    ewe_shell::mods::sync::sync_shipped_extensions(
+        &defaults_dir.join("extensions"),
+        &config_dir.join("extensions"),
+    )
+    .unwrap();
     ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), "export function createPlayer(){}").unwrap();
@@ -1911,7 +1929,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
         data_dir,
         state_dir,
         cache_dir: cache_dir.clone(),
-        user_mods_dir: config_dir.join("mods"),
+        user_mods_dir: config_dir.join("extensions"),
         user_frame_dir: frame_dir,
         state_tx,
     };
@@ -2309,7 +2327,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
     let frame_dir = config_dir.join("frame");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -2320,8 +2338,11 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
         include_str!("../../../defaults/layouts/main.json"),
     )
     .unwrap();
-    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
-        .unwrap();
+    ewe_shell::mods::sync::sync_shipped_extensions(
+        &defaults_dir.join("extensions"),
+        &config_dir.join("extensions"),
+    )
+    .unwrap();
     ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), "export function createPlayer(){}").unwrap();
@@ -2345,7 +2366,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             data_dir: data_dir.clone(),
             state_dir: state_dir.clone(),
             cache_dir: cache_dir.clone(),
-            user_mods_dir: config_dir.join("mods"),
+            user_mods_dir: config_dir.join("extensions"),
             user_frame_dir: frame_dir.clone(),
             state_tx,
         }
@@ -3035,7 +3056,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
             data_dir,
             state_dir: state_dir.clone(),
             cache_dir,
-            user_mods_dir: config_dir.join("mods"),
+            user_mods_dir: config_dir.join("extensions"),
             user_frame_dir: frame_dir,
             state_tx,
         },
@@ -3153,7 +3174,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
     let frame_dir = config_dir.join("frame");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -3167,8 +3188,11 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
     )
     .unwrap();
     let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
-        .unwrap();
+    ewe_shell::mods::sync::sync_shipped_extensions(
+        &defaults_dir.join("extensions"),
+        &config_dir.join("extensions"),
+    )
+    .unwrap();
     ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
 
@@ -3198,7 +3222,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("mods"),
+            user_mods_dir: config_dir.join("extensions"),
             user_frame_dir: frame_dir,
             state_tx,
         },
@@ -3384,7 +3408,7 @@ async fn pair_allows_trusted_host_ui_without_tty_and_cleans_up_on_cancel() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("mods"),
+            user_mods_dir: config_dir.join("extensions"),
             user_frame_dir: frame_dir,
             state_tx,
         },
@@ -3500,7 +3524,7 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
     let frame_dir = config_dir.join("frame");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
+    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
     std::fs::create_dir_all(&frame_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
@@ -3514,8 +3538,11 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
     )
     .unwrap();
     let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-    ewe_shell::mods::sync::sync_shipped_mods(&defaults_dir.join("mods"), &config_dir.join("mods"))
-        .unwrap();
+    ewe_shell::mods::sync::sync_shipped_extensions(
+        &defaults_dir.join("extensions"),
+        &config_dir.join("extensions"),
+    )
+    .unwrap();
     ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
 
@@ -3544,7 +3571,7 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("mods"),
+            user_mods_dir: config_dir.join("extensions"),
             user_frame_dir: frame_dir,
             state_tx,
         },

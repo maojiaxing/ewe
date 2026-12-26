@@ -194,12 +194,13 @@ pub struct DomNodeObservation {
 }
 
 /// 严格的网络放行白名单：仅放行 `http://127.0.0.1:<port>` 下指定路径前缀，
-/// 永远拒绝外网、其他端口、路径穿越、`/api/*` 与 `/ws`。
+/// 永远拒绝外网、其他端口与路径穿越；按模式限制 `/api/*`、`/ws` 或 `/__dev/*`。
 #[derive(Clone, Debug)]
 pub struct FetchPolicy {
     allowed_port: u16,
     allowed_path_prefixes: Vec<String>,
     allow_business_routes: bool,
+    deny_dev_routes: bool,
 }
 
 impl FetchPolicy {
@@ -209,6 +210,25 @@ impl FetchPolicy {
             allowed_port: port,
             allowed_path_prefixes: vec!["/".into()],
             allow_business_routes: true,
+            deny_dev_routes: false,
+        }
+    }
+
+    /// 仅用于 `--dev-defaults` 模式的主工作台无头自检：
+    /// 仅放行本机 loopback 主应用、`/app-frame.html`、`/api/*`、`/nsh/*` 与 `/favicon.ico`，
+    /// 显式阻断所有 `/__dev/*`（审批栏、配对、启用、信任与预览接口）以及一切外网/跨端口请求。
+    pub fn dev_defaults_workbench(port: u16) -> Self {
+        Self {
+            allowed_port: port,
+            allowed_path_prefixes: vec![
+                "/".into(),
+                "/app-frame.html".into(),
+                "/api/".into(),
+                "/nsh/".into(),
+                "/favicon.ico".into(),
+            ],
+            allow_business_routes: true,
+            deny_dev_routes: true,
         }
     }
 
@@ -217,6 +237,7 @@ impl FetchPolicy {
             allowed_port: port,
             allowed_path_prefixes,
             allow_business_routes: false,
+            deny_dev_routes: false,
         }
     }
 
@@ -239,6 +260,9 @@ impl FetchPolicy {
         if lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c") {
             return false;
         }
+        if self.deny_dev_routes && (path == "/__dev" || path.starts_with("/__dev/")) {
+            return false;
+        }
         if !self.allow_business_routes
             && (path == "/api"
                 || path.starts_with("/api/")
@@ -248,7 +272,13 @@ impl FetchPolicy {
             return false;
         }
         self.allowed_path_prefixes.iter().any(|allowed| {
-            if allowed.ends_with('/') {
+            if allowed == "/" {
+                if self.deny_dev_routes {
+                    path == "/"
+                } else {
+                    path.starts_with('/')
+                }
+            } else if allowed.ends_with('/') {
                 path.starts_with(allowed.as_str())
             } else {
                 path == allowed || path.starts_with(&format!("{allowed}/"))
@@ -593,11 +623,19 @@ impl Drop for ProcessGuard {
     }
 }
 
+#[derive(Clone, Debug)]
+struct ChildIframeSession {
+    session_id: String,
+    url: String,
+}
+
+#[derive(Clone)]
 struct SessionRuntime {
     policy: FetchPolicy,
     diagnostics: Arc<Mutex<VecDeque<BrowserDiagnostic>>>,
     load_gen: Arc<AtomicU64>,
     load_notify: Arc<Notify>,
+    child_iframes: Arc<Mutex<Vec<ChildIframeSession>>>,
 }
 
 impl SessionRuntime {
@@ -881,6 +919,7 @@ async fn open_page_on_browser(
         let diagnostics = Arc::new(Mutex::new(VecDeque::new()));
         let load_gen = Arc::new(AtomicU64::new(0));
         let load_notify = Arc::new(Notify::new());
+        let child_iframes = Arc::new(Mutex::new(Vec::new()));
         browser
             .register_session(
                 session_id.clone(),
@@ -889,6 +928,7 @@ async fn open_page_on_browser(
                     diagnostics: diagnostics.clone(),
                     load_gen: load_gen.clone(),
                     load_notify: load_notify.clone(),
+                    child_iframes: child_iframes.clone(),
                 },
             )
             .await?;
@@ -951,6 +991,7 @@ async fn open_page_on_browser(
             diagnostics,
             load_gen,
             load_notify,
+            child_iframes,
             timeouts,
             closed: false,
         })
@@ -986,6 +1027,7 @@ pub struct CdpPage {
     diagnostics: Arc<Mutex<VecDeque<BrowserDiagnostic>>>,
     load_gen: Arc<AtomicU64>,
     load_notify: Arc<Notify>,
+    child_iframes: Arc<Mutex<Vec<ChildIframeSession>>>,
     timeouts: CdpTimeouts,
     closed: bool,
 }
@@ -1233,9 +1275,397 @@ impl CdpPage {
         self.diagnostics.lock().unwrap().iter().cloned().collect()
     }
 
+    /// 为 `--dev-defaults` 单树工作台开启子 iframe 自动附加（捕获 `app-frame.html` 的异常、Fetch 策略与 DOM）。
+    pub async fn enable_iframe_auto_attach(&self) -> Result<(), CdpError> {
+        self.send_checked(
+            "Target.setAutoAttach",
+            json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": false,
+                "flatten": true,
+            }),
+            "set_auto_attach",
+            self.timeouts.command,
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// 统计顶层页面中的 `<iframe>` 数量（只读 DOM 查询，不执行 JS）。
+    pub async fn iframe_count(&self) -> Result<usize, CdpError> {
+        let doc = self
+            .send_checked(
+                "DOM.getDocument",
+                json!({ "depth": 0 }),
+                "dom_get_document",
+                self.timeouts.command,
+            )
+            .await?;
+        let root_id = doc["root"]["nodeId"]
+            .as_i64()
+            .ok_or_else(|| CdpError::Protocol("missing DOM root nodeId".into()))?;
+        let matched = self
+            .send_checked(
+                "DOM.querySelectorAll",
+                json!({ "nodeId": root_id, "selector": "iframe" }),
+                "dom_query_selector_all",
+                self.timeouts.command,
+            )
+            .await?;
+        Ok(matched["nodeIds"].as_array().map_or(0, Vec::len))
+    }
+
+    fn app_frame_session_id(&self) -> Option<String> {
+        let guard = self.child_iframes.lock().unwrap();
+        guard
+            .iter()
+            .find(|c| c.url.contains("/app-frame.html"))
+            .or_else(|| guard.first())
+            .map(|c| c.session_id.clone())
+    }
+
+    async fn iframe_origin_offset(&self) -> (f64, f64) {
+        let Ok(doc) = self
+            .browser
+            .send(
+                Some(&self.session_id),
+                "DOM.getDocument",
+                json!({ "depth": 0 }),
+                "dom_get_document",
+                self.timeouts.command,
+            )
+            .await
+        else {
+            return (0.0, 0.0);
+        };
+        let Some(root_id) = doc["root"]["nodeId"].as_i64() else {
+            return (0.0, 0.0);
+        };
+        let Ok(q) = self
+            .browser
+            .send(
+                Some(&self.session_id),
+                "DOM.querySelector",
+                json!({ "nodeId": root_id, "selector": "iframe" }),
+                "dom_query_selector",
+                self.timeouts.command,
+            )
+            .await
+        else {
+            return (0.0, 0.0);
+        };
+        let Some(node_id) = q["nodeId"].as_i64().filter(|&id| id > 0) else {
+            return (0.0, 0.0);
+        };
+        let Ok(bm) = self
+            .browser
+            .send(
+                Some(&self.session_id),
+                "DOM.getBoxModel",
+                json!({ "nodeId": node_id }),
+                "dom_box_model",
+                self.timeouts.command,
+            )
+            .await
+        else {
+            return (0.0, 0.0);
+        };
+        quad_origin(&bm["model"]["border"]).unwrap_or((0.0, 0.0))
+    }
+
+    async fn query_test_id_in_session(
+        &self,
+        session_id: &str,
+        test_id: &str,
+    ) -> Result<(DomNodeObservation, Option<(i64, f64, f64)>), CdpError> {
+        if test_id.is_empty()
+            || test_id.len() > 128
+            || !test_id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+        {
+            return Err(CdpError::InvalidClip("invalid test_id".into()));
+        }
+        let doc = self
+            .browser
+            .send(
+                Some(session_id),
+                "DOM.getDocument",
+                json!({ "depth": 0 }),
+                "dom_get_document",
+                self.timeouts.command,
+            )
+            .await?;
+        let root_id = doc["root"]["nodeId"]
+            .as_i64()
+            .ok_or_else(|| CdpError::Protocol("missing DOM root nodeId".into()))?;
+        let selector = format!("[data-testid=\"{test_id}\"]");
+        let matched = self
+            .browser
+            .send(
+                Some(session_id),
+                "DOM.querySelectorAll",
+                json!({ "nodeId": root_id, "selector": selector }),
+                "dom_query_selector_all",
+                self.timeouts.command,
+            )
+            .await?;
+        let node_ids = matched["nodeIds"]
+            .as_array()
+            .ok_or_else(|| CdpError::Protocol("missing nodeIds array".into()))?;
+        if node_ids.is_empty() {
+            return Ok((
+                DomNodeObservation {
+                    match_count: 0,
+                    text: None,
+                    visible: false,
+                },
+                None,
+            ));
+        }
+        if node_ids.len() > 1 {
+            return Ok((
+                DomNodeObservation {
+                    match_count: node_ids.len(),
+                    text: None,
+                    visible: false,
+                },
+                None,
+            ));
+        }
+        let Some(node_id) = node_ids[0].as_i64() else {
+            return Err(CdpError::Protocol("invalid nodeId".into()));
+        };
+        let described = self
+            .browser
+            .send(
+                Some(session_id),
+                "DOM.describeNode",
+                json!({ "nodeId": node_id, "depth": -1, "pierce": true }),
+                "dom_describe_node",
+                self.timeouts.command,
+            )
+            .await?;
+        let mut text = String::new();
+        collect_dom_text(&described["node"], &mut text);
+        let text = text.trim().to_owned();
+
+        let (box_visible, center) = match self
+            .browser
+            .send(
+                Some(session_id),
+                "DOM.getBoxModel",
+                json!({ "nodeId": node_id }),
+                "dom_box_model",
+                self.timeouts.command,
+            )
+            .await
+        {
+            Ok(val) => {
+                let vp = *self.viewport.lock().unwrap();
+                let vis = box_intersects_viewport(&val["model"]["border"], vp);
+                let ctr = quad_center(&val["model"]["border"]);
+                (vis, ctr)
+            }
+            Err(CdpError::Timeout(op)) => {
+                self.manager.reset_browser(&self.browser).await;
+                return Err(CdpError::Timeout(op));
+            }
+            Err(_) => (false, None),
+        };
+
+        let style_visible = if box_visible {
+            match self
+                .browser
+                .send(
+                    Some(session_id),
+                    "CSS.getComputedStyleForNode",
+                    json!({ "nodeId": node_id }),
+                    "css_computed_style",
+                    self.timeouts.command,
+                )
+                .await
+            {
+                Ok(val) => computed_style_is_visible(&val["computedStyle"]),
+                Err(CdpError::Timeout(op)) => {
+                    self.manager.reset_browser(&self.browser).await;
+                    return Err(CdpError::Timeout(op));
+                }
+                Err(_) => false,
+            }
+        } else {
+            false
+        };
+
+        let visible = box_visible && style_visible;
+        Ok((
+            DomNodeObservation {
+                match_count: 1,
+                text: Some(text),
+                visible,
+            },
+            center.map(|(cx, cy)| (node_id, cx, cy)),
+        ))
+    }
+
+    /// 严格在单树 `app-frame.html` 沙箱子 iframe 内查询 `[data-testid="..."]`，绝不触碰顶层 `#trusted-approval-bar`。
+    pub async fn query_app_frame_test_id(
+        &self,
+        test_id: &str,
+    ) -> Result<DomNodeObservation, CdpError> {
+        let Some(child_sid) = self.app_frame_session_id() else {
+            return Ok(DomNodeObservation {
+                match_count: 0,
+                text: None,
+                visible: false,
+            });
+        };
+        let (obs, _) = self.query_test_id_in_session(&child_sid, test_id).await?;
+        Ok(obs)
+    }
+
+    /// 严格在 `app-frame.html` 子 iframe 内点击可见的 `[data-testid="..."]` 控件（经只读 DOM + `Input.dispatchMouseEvent`）。
+    pub async fn click_app_frame_test_id(&self, test_id: &str) -> Result<bool, CdpError> {
+        let Some(child_sid) = self.app_frame_session_id() else {
+            return Ok(false);
+        };
+        let (obs, hit) = self.query_test_id_in_session(&child_sid, test_id).await?;
+        let Some((_, cx, cy)) = hit.filter(|_| obs.match_count == 1 && obs.visible) else {
+            return Ok(false);
+        };
+        let (ox, oy) = self.iframe_origin_offset().await;
+        let (x, y) = (ox + cx, oy + cy);
+        for (ev_type, button, clicks) in [
+            ("mouseMoved", "none", 0),
+            ("mousePressed", "left", 1),
+            ("mouseReleased", "left", 1),
+        ] {
+            self.send_checked(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": ev_type,
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "clickCount": clicks,
+                }),
+                "dispatch_mouse",
+                self.timeouts.command,
+            )
+            .await?;
+        }
+        Ok(true)
+    }
+
+    /// 严格在 `app-frame.html` 子 iframe 内聚焦 `[data-testid="..."]`（或其内部 `textarea, input`）并输入文本。
+    pub async fn input_app_frame_test_id(
+        &self,
+        test_id: &str,
+        text: &str,
+    ) -> Result<bool, CdpError> {
+        let Some(child_sid) = self.app_frame_session_id() else {
+            return Ok(false);
+        };
+        let (obs, hit) = self.query_test_id_in_session(&child_sid, test_id).await?;
+        let Some((node_id, cx, cy)) = hit.filter(|_| obs.match_count == 1 && obs.visible) else {
+            return Ok(false);
+        };
+        let focus_node = self
+            .browser
+            .send(
+                Some(&child_sid),
+                "DOM.querySelector",
+                json!({ "nodeId": node_id, "selector": "textarea, input" }),
+                "dom_query_selector",
+                self.timeouts.command,
+            )
+            .await
+            .ok()
+            .and_then(|v| v["nodeId"].as_i64())
+            .filter(|&id| id > 0)
+            .unwrap_or(node_id);
+
+        let (ox, oy) = self.iframe_origin_offset().await;
+        let (x, y) = (ox + cx, oy + cy);
+        for (ev_type, button, clicks) in [
+            ("mouseMoved", "none", 0),
+            ("mousePressed", "left", 1),
+            ("mouseReleased", "left", 1),
+        ] {
+            self.send_checked(
+                "Input.dispatchMouseEvent",
+                json!({
+                    "type": ev_type,
+                    "x": x,
+                    "y": y,
+                    "button": button,
+                    "clickCount": clicks,
+                }),
+                "dispatch_mouse",
+                self.timeouts.command,
+            )
+            .await?;
+        }
+        let _ = self
+            .browser
+            .send(
+                Some(&child_sid),
+                "DOM.focus",
+                json!({ "nodeId": focus_node }),
+                "dom_focus",
+                self.timeouts.command,
+            )
+            .await;
+        self.send_checked(
+            "Input.insertText",
+            json!({ "text": text }),
+            "insert_text",
+            self.timeouts.command,
+        )
+        .await?;
+        Ok(true)
+    }
+
+    /// 发送受限白名单内的 UI 导航按键（`Escape` / `Enter` / `Tab` / `Backspace`）。
+    pub async fn press_key(&self, key: &str) -> Result<(), CdpError> {
+        let (code, vk) = match key {
+            "Escape" => ("Escape", 27),
+            "Enter" => ("Enter", 13),
+            "Tab" => ("Tab", 9),
+            "Backspace" => ("Backspace", 8),
+            _ => return Err(CdpError::InvalidClip("unsupported key".into())),
+        };
+        for ev_type in ["keyDown", "keyUp"] {
+            self.send_checked(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": ev_type,
+                    "key": key,
+                    "code": code,
+                    "windowsVirtualKeyCode": vk,
+                    "nativeVirtualKeyCode": vk,
+                }),
+                "dispatch_key",
+                self.timeouts.command,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
     /// 关闭页面并销毁隔离 `BrowserContext`；超时或断连时立即回收整个浏览器进程组。
     pub async fn close(mut self) -> Result<(), CdpError> {
         self.closed = true;
+        let child_sids: Vec<String> = self
+            .child_iframes
+            .lock()
+            .unwrap()
+            .drain(..)
+            .map(|c| c.session_id)
+            .collect();
+        for sid in child_sids {
+            self.browser.unregister_session(sid).await;
+        }
         self.browser
             .unregister_session(self.session_id.clone())
             .await;
@@ -1532,6 +1962,60 @@ async fn run_ws_driver<S>(
                 let params = &val["params"];
 
                 match method {
+                    "Target.attachedToTarget" => {
+                        let target_type = params["targetInfo"]["type"].as_str().unwrap_or("");
+                        if target_type != "iframe" {
+                            continue;
+                        }
+                        let Some(child_sid) = params["sessionId"].as_str() else {
+                            continue;
+                        };
+                        let url = params["targetInfo"]["url"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_owned();
+                        let child_runtime = session.clone();
+                        session
+                            .child_iframes
+                            .lock()
+                            .unwrap()
+                            .push(ChildIframeSession {
+                                session_id: child_sid.to_owned(),
+                                url,
+                            });
+                        sessions.insert(child_sid.to_owned(), child_runtime);
+                        for (m, p) in [
+                            ("DOM.enable", json!({})),
+                            ("CSS.enable", json!({})),
+                            ("Runtime.enable", json!({})),
+                            ("Log.enable", json!({})),
+                            (
+                                "Fetch.enable",
+                                json!({ "patterns": [{ "urlPattern": "*" }] }),
+                            ),
+                        ] {
+                            internal_id += 1;
+                            let payload = json!({
+                                "id": internal_id,
+                                "sessionId": child_sid,
+                                "method": m,
+                                "params": p,
+                            });
+                            if sink.send(Message::Text(payload.to_string().into())).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    "Target.detachedFromTarget" => {
+                        if let Some(child_sid) = params["sessionId"].as_str() {
+                            session
+                                .child_iframes
+                                .lock()
+                                .unwrap()
+                                .retain(|c| c.session_id != child_sid);
+                            sessions.remove(child_sid);
+                        }
+                    }
                     "Fetch.requestPaused" => {
                         let Some(request_id) = params["requestId"].as_str() else { continue };
                         let url = params["request"]["url"].as_str().unwrap_or("");
@@ -1666,6 +2150,51 @@ fn collect_dom_text(node: &Value, out: &mut String) {
     }
 }
 
+fn quad_origin(quad: &Value) -> Option<(f64, f64)> {
+    let arr = quad.as_array()?;
+    if arr.len() < 8 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    for i in 0..4 {
+        let x = arr[i * 2].as_f64()?;
+        let y = arr[i * 2 + 1].as_f64()?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+    }
+    Some((min_x, min_y))
+}
+
+fn quad_center(quad: &Value) -> Option<(f64, f64)> {
+    let arr = quad.as_array()?;
+    if arr.len() < 8 {
+        return None;
+    }
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    for i in 0..4 {
+        let x = arr[i * 2].as_f64()?;
+        let y = arr[i * 2 + 1].as_f64()?;
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
+        min_x = min_x.min(x);
+        max_x = max_x.max(x);
+        min_y = min_y.min(y);
+        max_y = max_y.max(y);
+    }
+    if max_x <= min_x || max_y <= min_y {
+        return None;
+    }
+    Some(((min_x + max_x) / 2.0, (min_y + max_y) / 2.0))
+}
+
 fn box_intersects_viewport(quad: &Value, vp: Viewport) -> bool {
     let Some(arr) = quad.as_array() else {
         return false;
@@ -1776,6 +2305,28 @@ mod tests {
         assert_eq!(from_path, Some(path_exec));
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn fetch_policy_dev_defaults_workbench_allows_app_and_blocks_dev_shell_and_external() {
+        let policy = FetchPolicy::dev_defaults_workbench(18080);
+        // 允许本机工作台主页面、沙箱帧、业务 API 与 NSH 静态资产
+        assert!(policy.is_allowed("http://127.0.0.1:18080/"));
+        assert!(policy.is_allowed("http://127.0.0.1:18080/app-frame.html"));
+        assert!(policy.is_allowed("http://127.0.0.1:18080/api/app.js"));
+        assert!(policy.is_allowed("http://127.0.0.1:18080/api/extensions?key=navigator"));
+        assert!(policy.is_allowed("http://127.0.0.1:18080/nsh/nsh.wasm"));
+        assert!(policy.is_allowed("http://127.0.0.1:18080/favicon.ico"));
+        // 严格阻断一切 /__dev/*（顶层审批、配对、启用、信任与预览接口）及外网/跨端口/路径穿越
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev/shell/approvals"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev/shell/pair"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev/shell/activate"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev/shell/trust"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev/preview.html?ticket=abc"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/__dev"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18081/"));
+        assert!(!policy.is_allowed("https://example.com/"));
+        assert!(!policy.is_allowed("http://127.0.0.1:18080/api/../__dev/shell/approvals"));
     }
 
     #[test]

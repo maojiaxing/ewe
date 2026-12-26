@@ -82,6 +82,10 @@ impl EwePaths {
         self.config_dir.join("mods")
     }
 
+    pub fn extensions_dir(&self) -> PathBuf {
+        self.config_dir.join("extensions")
+    }
+
     pub fn settings_path(&self) -> PathBuf {
         self.config_dir.join("settings.json")
     }
@@ -462,6 +466,8 @@ mod tests {
 
         fs::create_dir_all(shipped.join("layouts")).unwrap();
         fs::create_dir_all(shipped.join("themes")).unwrap();
+        fs::create_dir_all(shipped.join("app")).unwrap();
+        fs::write(shipped.join("app").join("index.tsx"), "// fixed shell").unwrap();
         fs::write(shipped.join("settings.json"), r#"{"appearance":"light"}"#).unwrap();
         fs::write(shipped.join("keys.json"), r#"{"global":{}}"#).unwrap();
         fs::write(
@@ -487,6 +493,7 @@ mod tests {
         assert!(config.join("keys.json").is_file());
         assert!(config.join("layouts").join("main.json").is_file());
         assert!(config.join("themes").join("light.json").is_file());
+        assert!(!config.join("app").exists());
 
         let _ = fs::remove_dir_all(&shipped);
         let _ = fs::remove_dir_all(&config);
@@ -568,6 +575,8 @@ mod tests {
 
         fs::create_dir_all(shipped.join("layouts")).unwrap();
         fs::create_dir_all(shipped.join("themes")).unwrap();
+        fs::create_dir_all(shipped.join("app")).unwrap();
+        fs::write(shipped.join("app").join("index.tsx"), "// fixed shell").unwrap();
         fs::write(shipped.join("settings.json"), r#"{"appearance":"light"}"#).unwrap();
         fs::write(shipped.join("keys.json"), r#"{"global":{"a":["x",{}]}}"#).unwrap();
         fs::write(shipped.join("layouts/main.json"), r#"{"name":"main","v":1}"#).unwrap();

@@ -9,7 +9,10 @@ use anyhow::{Result, ensure};
 use ewe_shell::{
     draft,
     layout::{LayoutDocument, LayoutNode},
-    mods::{builder::bundle_draft, sdk},
+    mods::{
+        builder::{bundle_draft, extension::ExtensionBuilder},
+        sdk,
+    },
 };
 use files::{Files, Tree, digest, hashes, read, write_new};
 use serde_json::{Value, json};
@@ -66,6 +69,7 @@ pub(super) struct Workspace {
 pub(super) struct CheckedCandidate {
     pub(super) mod_key: String,
     pub(super) js_code: String,
+    pub(super) harness_code: Option<String>,
     pub(super) declared_caps: Value,
 }
 
@@ -202,12 +206,19 @@ pub(super) fn load_checked_candidate(
     }
     let js_bytes = read(&dir.path.join("bundle.js"), 16 * 1024 * 1024).map_err(|_| "stale")?;
     let js_code = String::from_utf8(js_bytes).map_err(|_| "stale")?;
+    let harness_code = if hashes_map.contains_key("harness.js") {
+        let bytes = read(&dir.path.join("harness.js"), 16 * 1024 * 1024).map_err(|_| "stale")?;
+        Some(String::from_utf8(bytes).map_err(|_| "stale")?)
+    } else {
+        None
+    };
     let integrity_bytes =
         read(&dir.path.join("integrity.json"), 1024 * 1024).map_err(|_| "stale")?;
     let integrity: Value = serde_json::from_slice(&integrity_bytes).map_err(|_| "stale")?;
     Ok(CheckedCandidate {
         mod_key: draft.name.clone(),
         js_code,
+        harness_code,
         declared_caps: integrity["declaredCaps"].clone(),
     })
 }
@@ -217,10 +228,12 @@ pub(super) struct ActivationCandidate {
     pub(super) revision: String,
     pub(super) digest: String,
     pub(super) layout_name: String,
+    pub(super) manifest_file: String,
     pub(super) mod_json: Vec<u8>,
     pub(super) index_tsx: Vec<u8>,
     pub(super) layout_json: Vec<u8>,
     pub(super) declared_caps: Value,
+    pub(super) permission_version: Option<String>,
 }
 
 /// 校验并返回已检查且未过期的完整候选包（供 M5 受信任启用确认与发布前复核使用）。
@@ -253,7 +266,13 @@ pub(super) fn load_activation_candidate(
     if !dir.matches(hashes_map) {
         return Err("stale");
     }
-    let mod_json = read(&dir.path.join("mod.json"), 16 * 1024).map_err(|_| "stale")?;
+    let is_extension = hashes_map.contains_key("extension.json");
+    let manifest_file = if is_extension {
+        "extension.json"
+    } else {
+        "mod.json"
+    };
+    let mod_json = read(&dir.path.join(manifest_file), 16 * 1024).map_err(|_| "stale")?;
     let index_tsx = read(&dir.path.join("index.tsx"), 256 * 1024).map_err(|_| "stale")?;
     let layout_json = read(&dir.path.join("layout.json"), 1024 * 1024).map_err(|_| "stale")?;
     let integrity_bytes =
@@ -264,19 +283,37 @@ pub(super) fn load_activation_candidate(
     if layout_doc.validate().is_err() {
         return Err("base_changed");
     }
-    let caps = draft::validate_manifest(&draft.name, &mod_json).map_err(|_| "stale")?;
-    if caps != integrity["declaredCaps"] {
-        return Err("stale");
-    }
+    let (caps, permission_version) = if is_extension {
+        let caps = draft::extension::validate_manifest(&draft.name, &mod_json)
+            .map_err(|_| "stale")?;
+        let src = std::str::from_utf8(&index_tsx).map_err(|_| "stale")?;
+        draft::extension::validate_source(src).map_err(|_| "stale")?;
+        let perm = caps["permissionVersion"]
+            .as_str()
+            .ok_or("stale")?
+            .to_owned();
+        if integrity["permissionVersion"].as_str() != Some(perm.as_str()) {
+            return Err("stale");
+        }
+        (caps, Some(perm))
+    } else {
+        let caps = draft::validate_manifest(&draft.name, &mod_json).map_err(|_| "stale")?;
+        if caps != integrity["declaredCaps"] {
+            return Err("stale");
+        }
+        (caps, None)
+    };
     Ok(ActivationCandidate {
         mod_key: draft.name.clone(),
         revision: revision.to_owned(),
         digest: digest(&integrity_bytes),
         layout_name: layout_doc.name,
+        manifest_file: manifest_file.to_owned(),
         mod_json,
         index_tsx,
         layout_json,
         declared_caps: caps,
+        permission_version,
     })
 }
 
@@ -378,6 +415,7 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     }
     let mut installed = HashSet::from([name.to_owned()]);
     let expected_id = format!("mod.local.{name}");
+    let uses_extensions = ctx.uses_extensions();
     for (root, prefix) in [(&mods, ""), (&frame, "frame/")] {
         for entry in fs::read_dir(root)? {
             let entry = entry?;
@@ -393,8 +431,12 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
                 continue;
             }
             ensure!(!key.eq_ignore_ascii_case(name));
-            let manifest: Value =
-                serde_json::from_slice(&read(&entry.path().join("mod.json"), 65536)?)?;
+            let manifest_path = if uses_extensions && entry.path().join("extension.json").is_file() {
+                entry.path().join("extension.json")
+            } else {
+                entry.path().join("mod.json")
+            };
+            let manifest: Value = serde_json::from_slice(&read(&manifest_path, 65536)?)?;
             ensure!(
                 manifest["id"]
                     .as_str()
@@ -423,7 +465,7 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     }
     let base = json!({"config":config,"main":digest(&raw),"options":options,"effective":effective,
         "sdk":sdk_hash.finalize().to_hex().as_str(),"host":env!("CARGO_PKG_VERSION"),
-        "runtime":"nsh-platform-web@0.10.1/browser","scenario":draft::SCENARIO});
+        "runtime":format!("nsh-platform-web@{}/browser", crate::preview_worker::NSH_WEB_VERSION),"scenario":draft::SCENARIO});
     Ok(Baseline {
         digest: digest(&canonical(base)?),
         layout: canonical(json!(layout))?,
@@ -433,7 +475,13 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
 }
 
 // 与 Web 资源路由保持同样的搜索优先级。只读现有产物，不触发运行时构建。
+// 按 `(path, len, mtime)` 缓存单文件 BLAKE3 摘要，避免调试期 ~100MB nsh.wasm 在高频状态轮询中阻塞数秒。
 fn runtime_digest(svc: &Service) -> Result<String> {
+    use std::sync::OnceLock;
+    use std::time::SystemTime;
+    type FileDigestCache = Mutex<HashMap<PathBuf, (u64, SystemTime, [u8; 32])>>;
+    static CACHE: OnceLock<FileDigestCache> = OnceLock::new();
+
     let runtime = svc
         .web_runtime()
         .ok_or_else(|| anyhow::anyhow!("web runtime unavailable"))?;
@@ -447,6 +495,7 @@ fn runtime_digest(svc: &Service) -> Result<String> {
             .iter()
             .map(|f| format!("browser/{f}")),
     );
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     for name in names {
         let path = roots
             .iter()
@@ -461,10 +510,26 @@ fn runtime_digest(svc: &Service) -> Result<String> {
                 }
             })
             .ok_or_else(|| anyhow::anyhow!("runtime not ready"))?;
-        let mut asset = blake3::Hasher::new();
-        asset.update_reader(File::open(path)?)?;
-        hash.update(name.as_bytes())
-            .update(asset.finalize().as_bytes());
+        let meta = fs::metadata(&path)?;
+        let len = meta.len();
+        let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+        let canon = path.canonicalize().unwrap_or(path);
+        let cached = cache
+            .lock()
+            .unwrap()
+            .get(&canon)
+            .filter(|(l, m, _)| *l == len && *m == mtime)
+            .map(|(_, _, d)| *d);
+        let file_digest = if let Some(d) = cached {
+            d
+        } else {
+            let mut asset = blake3::Hasher::new();
+            asset.update_reader(File::open(&canon)?)?;
+            let d = *asset.finalize().as_bytes();
+            cache.lock().unwrap().insert(canon, (len, mtime, d));
+            d
+        };
+        hash.update(name.as_bytes()).update(&file_digest);
     }
     Ok(hash.finalize().to_hex().to_string())
 }
@@ -474,7 +539,13 @@ fn failure(phase: &str, file: &str, message: &str) -> Value {
 }
 
 impl Draft {
-    fn create(base: Baseline, name: &str, view: &str, id: &str) -> Result<Self> {
+    fn create(
+        base: Baseline,
+        name: &str,
+        view: &str,
+        id: &str,
+        uses_extensions: bool,
+    ) -> Result<Self> {
         let root = files::private_root(&base.state, "drafts")?;
         let tree = Tree::new(root.join(id))?;
         let work = tree.path.join("work").join(name);
@@ -483,10 +554,15 @@ impl Draft {
         let sdk_path = tree.path.join("ewe.d.ts");
         let meta = json!({"draftId":id,"viewId":view,"blockId":SLOT,"modKey":name,"workDir":work,
             "baseDigest":base.digest,"scenario":draft::SCENARIO,"skill":skill,"skills":skill_names(),"sdk":sdk_path});
+        let template_files = if uses_extensions {
+            draft::extension::template(name)
+        } else {
+            draft::template(name)
+        };
         let write = || -> Result<()> {
             files::mkdir(&tree.path.join("work"))?;
             files::mkdir(&work)?;
-            for (file, data) in draft::template(name) {
+            for (file, data) in template_files {
                 write_new(&work.join(file), &data, true)?;
             }
             write_new(&sdk_path, sdk::ewe_type_declarations().as_bytes(), false)?;
@@ -589,35 +665,88 @@ impl Draft {
         svc: &Service,
         authorized: &impl Fn() -> bool,
     ) -> RpcResult {
-        let caps = match draft::validate_manifest(&self.name, &files["mod.json"]) {
-            Ok(caps) => caps,
-            Err(err) => {
-                let msg = err.to_string();
-                let phase = if msg.contains("权限") || msg.contains("capabilities") {
-                    "permission"
-                } else {
-                    "manifest"
-                };
-                return Ok(failure(phase, "mod.json", &msg));
+        let is_extension = files.contains_key("extension.json");
+        let (caps, permission_version, js_code, source_map, harness_code) = if is_extension {
+            let caps = match draft::extension::validate_manifest(
+                &self.name,
+                &files["extension.json"],
+            ) {
+                Ok(c) => c,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let phase = if msg.contains("权限") || msg.contains("capabilities") {
+                        "permission"
+                    } else {
+                        "manifest"
+                    };
+                    return Ok(failure(phase, "extension.json", &msg));
+                }
+            };
+            let src = match std::str::from_utf8(&files["index.tsx"]) {
+                Ok(s) => s,
+                Err(_) => return Ok(failure("source", "index.tsx", "index.tsx 不是有效的 UTF-8")),
+            };
+            if let Err(err) = draft::extension::validate_source(src) {
+                return Ok(failure("source", "index.tsx", &err.to_string()));
             }
-        };
-        if self.tree.snapshot(&self.name).ok().as_ref() != Some(&files) {
-            return Err("stale");
-        }
-        let bundled =
-            match tokio::runtime::Handle::current().block_on(bundle_draft(&self.name, &files)) {
+            if self.tree.snapshot(&self.name).ok().as_ref() != Some(&files) {
+                return Err("stale");
+            }
+            let (bundled, harness) = match tokio::runtime::Handle::current().block_on(async {
+                let mut builder = ExtensionBuilder::default();
+                let ext = builder.extension_draft(&self.name, &files).await?;
+                let harness = builder.preview_harness().await?;
+                Ok::<_, anyhow::Error>((ext, harness))
+            }) {
+                Ok(pair) => pair,
+                Err(err) => {
+                    return Ok(failure("bundle", "index.tsx", &err.to_string()));
+                }
+            };
+            let perm = caps["permissionVersion"]
+                .as_str()
+                .unwrap_or(ewe_shell::mods::extensions::PERMISSION_VERSION)
+                .to_owned();
+            (
+                caps,
+                Some(perm),
+                bundled.code.clone(),
+                bundled.source_map.clone(),
+                Some(harness.code.clone()),
+            )
+        } else {
+            let caps = match draft::validate_manifest(&self.name, &files["mod.json"]) {
+                Ok(caps) => caps,
+                Err(err) => {
+                    let msg = err.to_string();
+                    let phase = if msg.contains("权限") || msg.contains("capabilities") {
+                        "permission"
+                    } else {
+                        "manifest"
+                    };
+                    return Ok(failure(phase, "mod.json", &msg));
+                }
+            };
+            if self.tree.snapshot(&self.name).ok().as_ref() != Some(&files) {
+                return Err("stale");
+            }
+            let bundled = match tokio::runtime::Handle::current()
+                .block_on(bundle_draft(&self.name, &files))
+            {
                 Ok(bundle) => bundle,
                 Err(err) => {
                     return Ok(failure("bundle", "index.tsx", &err.to_string()));
                 }
             };
-        if bundled.declared_caps != caps {
-            return Ok(failure(
-                "permission",
-                "mod.json",
-                "构建产物权限与允许的声明不一致",
-            ));
-        }
+            if bundled.declared_caps != caps {
+                return Ok(failure(
+                    "permission",
+                    "mod.json",
+                    "构建产物权限与允许的声明不一致",
+                ));
+            }
+            (caps, None, bundled.js_code, bundled.source_map, None)
+        };
         if !authorized() {
             return Err("denied");
         }
@@ -628,14 +757,29 @@ impl Draft {
             return Err("stale");
         }
         files.insert("layout.json".into(), base.layout);
-        files.insert("bundle.js".into(), bundled.js_code.into_bytes());
-        if let Some(map) = bundled.source_map {
+        files.insert("bundle.js".into(), js_code.into_bytes());
+        if let Some(map) = source_map {
             files.insert("bundle.js.map".into(), map.into_bytes());
+        }
+        if let Some(harness) = harness_code {
+            files.insert("harness.js".into(), harness.into_bytes());
         }
         let revision = Ulid::new().to_string();
         let runtime = runtime_digest(svc).map_err(|_| "runtime_not_ready")?;
-        let manifest = json!({"revision":revision,"draftId":self.meta["draftId"],"baseDigest":base.digest,"runtime":runtime,
-            "declaredCaps":caps,"files":hashes(&files),"algorithm":"BLAKE3","target":"web"});
+        let mut manifest = json!({
+            "revision": revision,
+            "draftId": self.meta["draftId"],
+            "baseDigest": base.digest,
+            "runtime": runtime,
+            "declaredCaps": caps,
+            "files": hashes(&files),
+            "algorithm": "BLAKE3",
+            "target": "web"
+        });
+        if let Some(perm) = &permission_version {
+            manifest["permissionVersion"] = json!(perm);
+            manifest["manifestFile"] = json!("extension.json");
+        }
         let bytes = canonical(manifest).map_err(|_| "recovery_required")?;
         let hash = digest(&bytes);
         files.insert("integrity.json".into(), bytes);
@@ -760,7 +904,8 @@ impl Service {
                 return Err("denied");
             }
             let id = Ulid::new().to_string();
-            let draft = Draft::create(base, name, view, &id).map_err(|_| "recovery_required")?;
+            let draft = Draft::create(base, name, view, &id, self.ctx.uses_extensions())
+                .map_err(|_| "recovery_required")?;
             let report = draft.report();
             workspace
                 .lock()

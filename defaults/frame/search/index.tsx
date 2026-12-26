@@ -1,7 +1,10 @@
-import { host, mount, Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text } from "nsh";
 import {
   agent,
+  call,
   filterSessionsByScope,
+  onCleanup,
+  onHostEvent,
   theme,
   workspace,
   type Conversation,
@@ -28,33 +31,38 @@ type SearchResult = {
 
 const TABS: SearchTab[] = ["All", "Artifacts", "Sessions", "Code", "Projects", "Scheduled"];
 
-function SearchFrameMod() {
+export default function SearchFrame() {
   const colors = theme();
   const query = signal("");
   const activeTab = signal<SearchTab>("All");
-  const sessions = signal<Conversation[]>([]);
+  const sessions = signal<Conversation[]>(agent.sessions());
   const projects = signal<ProjectItem[]>([]);
+  let disposed = false;
 
   const currentScope = (): SessionScope => workspace.mode();
 
-  const close = () => host.call("v1.command.run", { name: "frame.close", args: {} });
+  const close = () => call("v1.command.run", { name: "frame.close", args: {} });
 
   const refresh = async () => {
     try {
       const state = await agent.getActive();
-      if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
+      if (!disposed && Array.isArray(state?.sessions)) sessions.set(state.sessions);
     } catch {}
     try {
-      const list = await host.call<ProjectItem[]>("v1.projects.list", {});
-      if (Array.isArray(list)) projects.set(list);
+      const list = await call<ProjectItem[]>("v1.projects.list", {});
+      if (!disposed && Array.isArray(list)) projects.set(list);
     } catch {}
   };
 
-  agent.onChange((state) => {
-    if (Array.isArray(state?.sessions)) sessions.set(state.sessions);
+  const offAgent = agent.onChange((state) => {
+    if (!disposed && Array.isArray(state?.sessions)) sessions.set(state.sessions);
   });
-  host.on("v1.projects.changed", (list: any) => {
-    if (Array.isArray(list)) projects.set(list);
+  onHostEvent("v1.projects.changed", (list: any) => {
+    if (!disposed && Array.isArray(list)) projects.set(list);
+  });
+  onCleanup(() => {
+    disposed = true;
+    offAgent();
   });
 
   const results = (): SearchResult[] => {
@@ -110,28 +118,23 @@ function SearchFrameMod() {
   };
 
   const composeNew = async () => {
-    const params: { conversationId: null; scope: SessionScope } = {
-      conversationId: null,
-      scope: currentScope(),
-    };
-    await agent.setActive(params);
+    await agent.setActive({ conversationId: null, scope: currentScope() });
     await close();
   };
 
-  refresh();
+  void refresh();
 
   return (
     <View
+      testID="search-frame"
       class="flex-1 flex-col"
-      style={{
-        backgroundColor: colors.popover,
-      }}
+      style={{ backgroundColor: colors.popover }}
     >
-      {/* Header: Search input + close */}
       <View class="flex-row items-center justify-between px-4 pt-3.5 pb-2 gap-2">
         <Icon name="search" size={16} color={colors.dim} />
         <View class="flex-1">
           <Input
+            testID="search-input"
             value={query()}
             autoFocus
             placeholder="Search"
@@ -145,12 +148,11 @@ function SearchFrameMod() {
             }}
           />
         </View>
-        <Button variant="icon" onPress={close}>
+        <Button testID="search-close" variant="icon" onPress={() => void close()}>
           <Icon name="close" size={16} color={colors.muted} />
         </Button>
       </View>
 
-      {/* Category tabs */}
       <View
         class="flex-row items-center px-4 pb-2.5 gap-1 border-b"
         style={{ borderColor: colors.border }}
@@ -177,7 +179,6 @@ function SearchFrameMod() {
         })}
       </View>
 
-      {/* Results body */}
       <Scroll class="flex-1">
         <View class="flex-1 flex-col p-3 gap-1">
           {results().length === 0 ? (
@@ -194,7 +195,7 @@ function SearchFrameMod() {
               <Button
                 variant="ghost"
                 class="w-full px-3 py-2 rounded-lg flex-col items-start gap-0.5"
-                onPress={item.onSelect}
+                onPress={() => void item.onSelect()}
               >
                 <View class="w-full flex-row items-center justify-between gap-2">
                   <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
@@ -215,7 +216,6 @@ function SearchFrameMod() {
         </View>
       </Scroll>
 
-      {/* Footer keyboard hints */}
       <View
         class="flex-row items-center justify-between px-4 py-2.5 border-t"
         style={{ borderColor: colors.border }}
@@ -223,10 +223,8 @@ function SearchFrameMod() {
         <Text class="text-xs" style={{ color: colors.dim }}>
           Close [Esc] · Change type [← →] · Filters [/]
         </Text>
-        <Button variant="ghost" label="Compose [Tab]" onPress={composeNew} />
+        <Button variant="ghost" label="Compose [Tab]" onPress={() => void composeNew()} />
       </View>
     </View>
   );
 }
-
-mount(SearchFrameMod);

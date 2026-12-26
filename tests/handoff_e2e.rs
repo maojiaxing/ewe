@@ -105,14 +105,7 @@ fn p2_preflight_handoff_reloads_with_marker_keeps_worker_and_rolls_back_on_crash
     fs::create_dir_all(nsh_dir.join("browser")).unwrap();
     fs::write(nsh_dir.join("nsh.wasm"), b"\0asm").unwrap();
     fs::write(nsh_dir.join("nsh.js"), "").unwrap();
-    for f in [
-        "runtime.js",
-        "bootstrap.js",
-        "page.js",
-        "realm.js",
-        "loader.js",
-        "web-bridge.js",
-    ] {
+    for f in ewe_devtools::preview_worker::OFFICIAL_BROWSER_JS_FILES {
         fs::write(nsh_dir.join("browser").join(f), "").unwrap();
     }
     let data_dir = xdg_data.join("ewe");
@@ -267,7 +260,7 @@ fn p2_preflight_handoff_reloads_with_marker_keeps_worker_and_rolls_back_on_crash
     let convs_after_reload: Value =
         serde_json::from_slice(&fs::read(data_dir.join("conversations.json")).unwrap()).unwrap();
     assert!(
-        convs_after_reload
+        convs_after_reload["conversations"]
             .as_array()
             .unwrap()
             .iter()
@@ -332,7 +325,7 @@ fn p2_preflight_handoff_reloads_with_marker_keeps_worker_and_rolls_back_on_crash
     let convs_after_rb: Value =
         serde_json::from_slice(&fs::read(data_dir.join("conversations.json")).unwrap()).unwrap();
     assert!(
-        convs_after_rb
+        convs_after_rb["conversations"]
             .as_array()
             .unwrap()
             .iter()
