@@ -616,92 +616,108 @@ pub fn run_subprocess(args: &[String]) -> Result<()> {
     }
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
-fn run_native_trusted_window(stdout: Arc<Mutex<std::io::Stdout>>) -> Result<()> {
-    use anyhow::ensure;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use nsh_core::desktop::{WindowAttributes, WindowLevel};
-    use nsh_core::element::{Root, desktop as nsh_desktop};
-    use nsh_core::prelude::*;
-    use nsh_engine::HostChannel;
-    #[cfg(target_os = "macos")]
-    use nsh_platform_macos as platform;
-    #[cfg(target_os = "windows")]
-    use nsh_platform_windows as platform;
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
+const TRUSTED_REFRESH_EVENT: &str = "ewe.trusted_ui.refresh";
 
-    const TRUSTED_REFRESH_EVENT: &str = "ewe.trusted_ui.refresh";
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
+#[derive(Default)]
+struct SharedUiState {
+    snapshot: TrustedApprovalSnapshot,
+    review: Option<ReviewWindowSpec>,
+}
 
-    #[cfg(target_os = "macos")]
-    {
-        use nsh_platform_macos::objc2::MainThreadMarker;
-        use nsh_platform_macos::objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
-        if let Some(mtm) = MainThreadMarker::new() {
-            let app = NSApplication::sharedApplication(mtm);
-            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+#[derive(Clone)]
+struct TrustedUiRootProps {
+    shared: Arc<Mutex<SharedUiState>>,
+    stdout: Arc<Mutex<std::io::Stdout>>,
+}
+
+impl PartialEq for TrustedUiRootProps {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.shared, &other.shared) && Arc::ptr_eq(&self.stdout, &other.stdout)
+    }
+}
+
+impl nsh_core::element::Props for TrustedUiRootProps {
+    fn spec(_: &mut nsh_core::element::TsTypes) -> Vec<nsh_core::element::PropSpec> {
+        Vec::new()
+    }
+
+    fn initial() -> Self {
+        Self {
+            shared: Arc::new(Mutex::new(SharedUiState::default())),
+            stdout: Arc::new(Mutex::new(std::io::stdout())),
         }
     }
 
-    #[derive(Default)]
-    struct SharedUiState {
-        snapshot: TrustedApprovalSnapshot,
-        review: Option<ReviewWindowSpec>,
+    fn set(
+        &mut self,
+        name: &str,
+        _: Option<nsh_core::element::AnyValue>,
+    ) -> std::result::Result<bool, nsh_core::element::PropError> {
+        Err(nsh_core::element::PropError(format!(
+            "unknown prop `{name}`"
+        )))
     }
 
-    let shared = Arc::new(Mutex::new(SharedUiState::default()));
-    let shutdown_flag = Arc::new(AtomicBool::new(false));
-    let host = HostChannel::new();
-
-    // 独立 stdin 读取线程：收到指令即刷新受信任 UI；stdin EOF 或 Shutdown 立即终止子进程防孤儿。
-    {
-        let shared = Arc::clone(&shared);
-        let shutdown_flag = Arc::clone(&shutdown_flag);
-        let host = host.clone();
-        std::thread::Builder::new()
-            .name("ewe-trusted-ui-stdin".into())
-            .spawn(move || {
-                let stdin = std::io::stdin();
-                for line in BufReader::new(stdin.lock()).lines() {
-                    let Ok(line) = line else {
-                        break;
-                    };
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() {
-                        continue;
-                    }
-                    let Ok(cmd) = serde_json::from_str::<TrustedUiCommand>(trimmed) else {
-                        continue;
-                    };
-                    match cmd {
-                        TrustedUiCommand::Snapshot { snapshot } => {
-                            shared.lock().unwrap().snapshot = snapshot;
-                            let _ = host.send(TRUSTED_REFRESH_EVENT, serde_json::Value::Null);
-                        }
-                        TrustedUiCommand::ReviewWindow { review } => {
-                            shared.lock().unwrap().review =
-                                review.filter(|r| is_valid_loopback_preview_url(&r.url));
-                            let _ = host.send(TRUSTED_REFRESH_EVENT, serde_json::Value::Null);
-                        }
-                        TrustedUiCommand::Shutdown => {
-                            break;
-                        }
-                    }
-                }
-                shutdown_flag.store(true, Ordering::SeqCst);
-                std::process::exit(0);
-            })?;
+    fn set_slot(&mut self, _: &str, _: Option<nsh_core::element::Slot>) -> bool {
+        false
     }
 
-    let shared_for_root = Arc::clone(&shared);
-    let stdout_for_root = Arc::clone(&stdout);
+    fn set_children(&mut self, _: nsh_core::element::Children) -> bool {
+        false
+    }
+}
 
-    let root: Root = Box::new(move || {
-        let version = create_signal(0u64);
-        let review_open = create_signal(false);
-        let review_title = create_signal(String::from("Isolated Extension Preview"));
-        let review_url = create_signal(String::from("about:blank"));
-        let review_id = create_signal(String::new());
+fn approval_btn(label: &str, primary: bool, on_press: Box<dyn Fn()>) -> nsh_core::prelude::AnyElement {
+    use nsh_core::prelude::*;
 
-        let shared_on_event = Arc::clone(&shared_for_root);
+    let base = view()
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(7.0))
+        .border_1()
+        .on_press(move || on_press());
+    if primary {
+        base.bg(rgb(0xd97757))
+            .border_color(rgb(0xd97757))
+            .child(text(label.to_string()).text_size(px(12.0)).text_color(rgb(0xffffff)))
+            .into_element()
+    } else {
+        base.bg(rgb(0x2a2a27))
+            .border_color(rgb(0x3a3a36))
+            .child(text(label.to_string()).text_size(px(12.0)).text_color(rgb(0xf0efec)))
+            .into_element()
+    }
+}
+
+struct TrustedUiRoot;
+
+impl nsh_core::element::Component for TrustedUiRoot {
+    type Props = TrustedUiRootProps;
+    type Event = nsh_core::element::NoEvent;
+
+    fn view(
+        props: Self::Props,
+        _cx: nsh_core::element::Scope<Self::Event>,
+    ) -> impl nsh_core::prelude::IntoElement {
+        use nsh_core::desktop::{WindowAttributes, WindowLevel};
+        use nsh_core::element::desktop as nsh_desktop;
+        use nsh_core::prelude::*;
+
+        let version = signal(0u64);
+        let review_open = signal(false);
+        let review_title = signal(String::from("Isolated Extension Preview"));
+        let review_url = signal(String::from("about:blank"));
+        let review_id = signal(String::new());
+
+        let shared_on_event = Arc::clone(&props.shared);
         on_host_event(TRUSTED_REFRESH_EVENT, move |_| {
             let guard = shared_on_event.lock().unwrap();
             if let Some(ref spec) = guard.review
@@ -720,38 +736,18 @@ fn run_native_trusted_window(stdout: Arc<Mutex<std::io::Stdout>>) -> Result<()> 
             version.update(|v| *v += 1);
         });
 
-        let shared_render = Arc::clone(&shared_for_root);
-        let stdout_render = Arc::clone(&stdout_for_root);
+        let shared_render = Arc::clone(&props.shared);
+        let stdout_render = Arc::clone(&props.stdout);
 
-        let approval_btn = |label: &str, primary: bool, on_press: Box<dyn Fn()>| -> AnyElement {
-            let base = view()
-                .px(px(10.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .border_1()
-                .on_press(move || on_press());
-            if primary {
-                base.bg(rgb(0xd97757))
-                    .border_color(rgb(0xd97757))
-                    .child(text(label.to_string()).text_size(px(12.0)).text_color(rgb(0xffffff)))
-                    .into_element()
-            } else {
-                base.bg(rgb(0x2a2a27))
-                    .border_color(rgb(0x3a3a36))
-                    .child(text(label.to_string()).text_size(px(12.0)).text_color(rgb(0xf0efec)))
-                    .into_element()
-            }
-        };
+        let mut approval_attrs = WindowAttributes::default();
+        approval_attrs.level = Some(WindowLevel::Floating);
+        approval_attrs.taskbar = Some(false);
 
         let approval_window = nsh_desktop::window()
             .id("trusted-approval")
             .title("ewe · Trusted Approval")
             .default_size(size(px(640.0), px(220.0)))
-            .attributes(WindowAttributes {
-                level: Some(WindowLevel::Floating),
-                taskbar: Some(false),
-                ..Default::default()
-            })
+            .attributes(approval_attrs)
             .content(move || {
                 let shared_body = Arc::clone(&shared_render);
                 let stdout_body = Arc::clone(&stdout_render);
@@ -957,7 +953,7 @@ fn run_native_trusted_window(stdout: Arc<Mutex<std::io::Stdout>>) -> Result<()> 
                     }))
             });
 
-        let stdout_close = Arc::clone(&stdout_for_root);
+        let stdout_close = Arc::clone(&props.stdout);
         let preview_window = nsh_desktop::window()
             .id("trusted-dev-preview")
             .title(review_title)
@@ -1003,7 +999,88 @@ fn run_native_trusted_window(stdout: Arc<Mutex<std::io::Stdout>>) -> Result<()> 
             .child(approval_window)
             .child(preview_window)
             .into_element()
-    });
+    }
+}
+
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "windows")),
+    allow(dead_code)
+)]
+fn build_trusted_ui_root(
+    shared: Arc<Mutex<SharedUiState>>,
+    stdout: Arc<Mutex<std::io::Stdout>>,
+) -> nsh_core::element::Root {
+    nsh_core::element::Root::new::<TrustedUiRoot>(move || TrustedUiRootProps {
+        shared: Arc::clone(&shared),
+        stdout: Arc::clone(&stdout),
+    })
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+fn run_native_trusted_window(stdout: Arc<Mutex<std::io::Stdout>>) -> Result<()> {
+    use anyhow::ensure;
+    use nsh_engine::HostChannel;
+    #[cfg(target_os = "macos")]
+    use nsh_platform_macos as platform;
+    #[cfg(target_os = "windows")]
+    use nsh_platform_windows as platform;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[cfg(target_os = "macos")]
+    {
+        use nsh_platform_macos::objc2::MainThreadMarker;
+        use nsh_platform_macos::objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
+        if let Some(mtm) = MainThreadMarker::new() {
+            let app = NSApplication::sharedApplication(mtm);
+            app.setActivationPolicy(NSApplicationActivationPolicy::Accessory);
+        }
+    }
+
+    let shared = Arc::new(Mutex::new(SharedUiState::default()));
+    let shutdown_flag = Arc::new(AtomicBool::new(false));
+    let host = HostChannel::new();
+
+    // 独立 stdin 读取线程：收到指令即刷新受信任 UI；stdin EOF 或 Shutdown 立即终止子进程防孤儿。
+    {
+        let shared = Arc::clone(&shared);
+        let shutdown_flag = Arc::clone(&shutdown_flag);
+        let host = host.clone();
+        std::thread::Builder::new()
+            .name("ewe-trusted-ui-stdin".into())
+            .spawn(move || {
+                let stdin = std::io::stdin();
+                for line in BufReader::new(stdin.lock()).lines() {
+                    let Ok(line) = line else {
+                        break;
+                    };
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let Ok(cmd) = serde_json::from_str::<TrustedUiCommand>(trimmed) else {
+                        continue;
+                    };
+                    match cmd {
+                        TrustedUiCommand::Snapshot { snapshot } => {
+                            shared.lock().unwrap().snapshot = snapshot;
+                            let _ = host.send(TRUSTED_REFRESH_EVENT, serde_json::Value::Null);
+                        }
+                        TrustedUiCommand::ReviewWindow { review } => {
+                            shared.lock().unwrap().review =
+                                review.filter(|r| is_valid_loopback_preview_url(&r.url));
+                            let _ = host.send(TRUSTED_REFRESH_EVENT, serde_json::Value::Null);
+                        }
+                        TrustedUiCommand::Shutdown => {
+                            break;
+                        }
+                    }
+                }
+                shutdown_flag.store(true, Ordering::SeqCst);
+                std::process::exit(0);
+            })?;
+    }
+
+    let root = build_trusted_ui_root(Arc::clone(&shared), Arc::clone(&stdout));
 
     let options = platform::AppOptions {
         app_id: "dev.ewe.trusted-ui".to_string(),
@@ -1181,5 +1258,81 @@ mod tests {
             },
             t0,
         ));
+    }
+
+    #[test]
+    fn trusted_ui_root_mounts_and_refreshes_in_nsh_engine() {
+        use nsh_core::{MountBatch, MountItem, Points, Size};
+        use nsh_engine::{App, Engine, EngineConfig, HostChannel, MountSink};
+
+        struct TestSink {
+            items: mpsc::Sender<MountItem>,
+            errors: mpsc::Sender<String>,
+        }
+        impl MountSink for TestSink {
+            fn submit(&self, batch: MountBatch) {
+                for item in batch.items {
+                    let _ = self.items.send(item);
+                }
+            }
+            fn report_error(&self, error: &str) {
+                let _ = self.errors.send(error.to_string());
+            }
+        }
+
+        let shared = Arc::new(Mutex::new(SharedUiState {
+            snapshot: TrustedApprovalSnapshot {
+                pending_pair: Some(TrustedPendingPair {
+                    code: "PAIR-TEST".into(),
+                    view_id: "view-1".into(),
+                    block_id: "chat".into(),
+                    scope: "read".into(),
+                }),
+                ..Default::default()
+            },
+            review: None,
+        }));
+        let stdout = Arc::new(Mutex::new(std::io::stdout()));
+        let host = HostChannel::new();
+        let root = build_trusted_ui_root(Arc::clone(&shared), stdout);
+
+        let (item_tx, item_rx) = mpsc::channel();
+        let (err_tx, err_rx) = mpsc::channel();
+        let mut config = EngineConfig::new(App::Rust(root));
+        config.host = host.clone();
+        config.viewport = Size::new(Points(640.0), Points(220.0));
+        let _engine = Engine::start(
+            config,
+            || nsh_core::ApproxTextEngine,
+            TestSink {
+                items: item_tx,
+                errors: err_tx,
+            },
+        )
+        .expect("trusted ui engine should start");
+
+        let _ = host.send(TRUSTED_REFRESH_EVENT, serde_json::Value::Null);
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_pair_prompt = false;
+        while Instant::now() < deadline {
+            match item_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(MountItem::Text { text, .. }) if text.text.contains("PAIR-TEST") => {
+                    saw_pair_prompt = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        assert!(
+            err_rx.try_recv().is_err(),
+            "trusted ui root should mount without engine errors"
+        );
+        assert!(
+            saw_pair_prompt,
+            "trusted ui root should render pending pair prompt"
+        );
     }
 }
