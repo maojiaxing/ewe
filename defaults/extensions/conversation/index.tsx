@@ -115,7 +115,11 @@ export default function Conversation() {
 
   void store.refresh();
 
-  const isStudio = () => workspace.mode() === "code";
+  const mode = () => workspace.mode();
+  const isEweStudio = () => mode() === "ewe";
+  const isStudio = () => mode() === "code" || mode() === "ewe";
+  const composerVariant = (): "chat" | "code" | "ewe-console" =>
+    mode() === "ewe" ? "ewe-console" : mode() === "code" ? "code" : "chat";
 
   const activeSegmentId = (): string | null => {
     if (!store.isRunning()) return null;
@@ -380,12 +384,14 @@ export default function Conversation() {
                   class="mb-6 text-3xl"
                   style={{ color: colors.foreground, fontFamily: "Georgia, serif", textAlign: "center" }}
                 >
-                  What’s up next?
+                  {isEweStudio() ? "@ewe Studio" : "What’s up next?"}
                 </Text>
-                <Composer store={store} docked={false} variant={workspace.mode()} />
-                <View class="w-full pt-7 px-1">
-                  <ProjectInstructions store={store} />
-                </View>
+                <Composer store={store} docked={false} variant={composerVariant()} />
+                <If when={!isEweStudio()}>
+                  <View class="w-full pt-7 px-1">
+                    <ProjectInstructions store={store} />
+                  </View>
+                </If>
               </View>
             </View>
           </Scroll>
@@ -506,8 +512,8 @@ export default function Conversation() {
 
           <View class="w-full px-6 pt-1 pb-2.5 items-center">
             <View class="w-full" style={{ maxWidth: 760 }}>
-              <Composer store={store} docked={true} variant={workspace.mode()} />
-              {renderInlineEnvBar()}
+              <Composer store={store} docked={true} variant={composerVariant()} />
+              <If when={mode() === "code"}>{renderInlineEnvBar()}</If>
             </View>
           </View>
         </View>

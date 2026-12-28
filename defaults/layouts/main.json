@@ -242,6 +242,9 @@
                     }
                   },
                   {
+                    "extension": "subagent-pane"
+                  },
+                  {
                     "extension": "toolbox"
                   }
                 ]

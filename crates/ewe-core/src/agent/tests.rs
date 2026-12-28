@@ -1318,6 +1318,22 @@ fn multi_scope_active_slots_isolate_ewe_from_main_workbench_and_scan_all_dev_gra
     assert_eq!(mgr.active_by_scope().ewe, ewe.id);
     assert_eq!(mgr.active_conversation_id(), chat.id);
 
+    // Entering Studio (Ewe) mode in the main workbench projects active_by_scope.ewe
+    mgr.sync_workbench_scope(SessionScope::Ewe);
+    assert_eq!(mgr.active_conversation_id(), ewe.id);
+    let coord = mgr.select_session_with_scope(
+        None,
+        None,
+        Some(SessionScope::Ewe),
+        Some("coordinator".into()),
+    );
+    assert_eq!(mgr.active_by_scope().ewe, coord.id);
+    assert_eq!(mgr.active_conversation_id(), coord.id);
+
+    // Returning to Chat restores Chat's active session cleanly
+    mgr.sync_workbench_scope(SessionScope::Chat);
+    assert_eq!(mgr.active_conversation_id(), chat.id);
+
     // Active DevTools grants across all scopes (including background Ewe session) are visible
     mgr.set_dev_session_context(
         &ewe.id,

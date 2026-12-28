@@ -1,8 +1,10 @@
-import { signal, Text } from "nsh";
+import { platform, signal, Text } from "nsh";
 import { agent, call, theme, workspace, type TopChromeViewModel } from "ewe";
 import { Button, Icon, Popover, TitleBarRegion, View } from "ewe/ui";
 
 const DEFAULT_SIDE_SLOT = "workspace-side";
+
+const isMacDesktop = () => platform.os === "macos";
 
 function runCmd(name: string, args: Record<string, unknown> = {}) {
   void call("v1.command.run", { name, args }).catch(() => {});
@@ -173,77 +175,79 @@ function NavigationButtons(props: ChromeProps) {
 
   return (
     <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
-      <Popover
-        open={appMenuOpen()}
-        onOpenChange={(next) => appMenuOpen.set(next)}
-        placement="bottom"
-        align="start"
-        offset={4}
-        popupStyle={{ width: 210 }}
-        trigger={
-          <View
-            testID="chrome-app-menu-trigger"
-            class="w-7 h-7 rounded-md items-center justify-center"
-            desktop={{ windowDrag: false }}
-            accessibilityLabel="应用菜单"
-          >
-            <Icon name="menu" size={16} color={colors.muted} />
+      <If when={!isMacDesktop()}>
+        <Popover
+          open={appMenuOpen()}
+          onOpenChange={(next) => appMenuOpen.set(next)}
+          placement="bottom"
+          align="start"
+          offset={4}
+          popupStyle={{ width: 210 }}
+          trigger={
+            <View
+              testID="chrome-app-menu-trigger"
+              class="w-7 h-7 rounded-md items-center justify-center"
+              desktop={{ windowDrag: false }}
+              accessibilityLabel="应用菜单"
+            >
+              <Icon name="menu" size={16} color={colors.muted} />
+            </View>
+          }
+        >
+          <View testID="chrome-app-menu" class="flex-col gap-0.5">
+            <Button
+              testID="app-menu-new-session"
+              variant="ghost"
+              label="新建会话"
+              onPress={() =>
+                menuAction(() => {
+                  runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
+                  void agent.setActive({
+                    conversationId: null,
+                    projectId: null,
+                    scope: props.chrome().mode,
+                    threadType: props.chrome().mode === "ewe" ? "ewe" : "chat",
+                  }).catch(() => {});
+                })
+              }
+            />
+            <Button
+              testID="app-menu-search"
+              variant="ghost"
+              label="搜索 (Cmd+K)"
+              onPress={() => menuAction(() => runCmd("frame.open", { screen: "search" }))}
+            />
+            <Button
+              testID="app-menu-palette"
+              variant="ghost"
+              label="命令面板"
+              onPress={() => menuAction(() => runCmd("frame.open", { screen: "palette" }))}
+            />
+            <Button
+              testID="app-menu-settings"
+              variant="ghost"
+              label="设置"
+              onPress={() => menuAction(() => runCmd("frame.open", { screen: "settings" }))}
+            />
+            <Button
+              testID="app-menu-theme"
+              variant="ghost"
+              label={props.chrome().isDark ? "切换到浅色主题" : "切换到深色主题"}
+              onPress={() => menuAction(() => runCmd("theme.toggle", {}))}
+            />
+            <Button
+              testID="app-menu-devtools"
+              variant="ghost"
+              label="System / DevTools"
+              onPress={() =>
+                menuAction(() =>
+                  runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }),
+                )
+              }
+            />
           </View>
-        }
-      >
-        <View testID="chrome-app-menu" class="flex-col gap-0.5">
-          <Button
-            testID="app-menu-new-session"
-            variant="ghost"
-            label="新建会话"
-            onPress={() =>
-              menuAction(() => {
-                runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-                void agent.setActive({
-                  conversationId: null,
-                  projectId: null,
-                  scope: props.chrome().mode,
-                  threadType: "chat",
-                }).catch(() => {});
-              })
-            }
-          />
-          <Button
-            testID="app-menu-search"
-            variant="ghost"
-            label="搜索 (Cmd+K)"
-            onPress={() => menuAction(() => runCmd("frame.open", { screen: "search" }))}
-          />
-          <Button
-            testID="app-menu-palette"
-            variant="ghost"
-            label="命令面板"
-            onPress={() => menuAction(() => runCmd("frame.open", { screen: "palette" }))}
-          />
-          <Button
-            testID="app-menu-settings"
-            variant="ghost"
-            label="设置"
-            onPress={() => menuAction(() => runCmd("frame.open", { screen: "settings" }))}
-          />
-          <Button
-            testID="app-menu-theme"
-            variant="ghost"
-            label={props.chrome().isDark ? "切换到浅色主题" : "切换到深色主题"}
-            onPress={() => menuAction(() => runCmd("theme.toggle", {}))}
-          />
-          <Button
-            testID="app-menu-devtools"
-            variant="ghost"
-            label="System / DevTools"
-            onPress={() =>
-              menuAction(() =>
-                runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }),
-              )
-            }
-          />
-        </View>
-      </Popover>
+        </Popover>
+      </If>
 
       <View class="relative">
         <Button
@@ -271,13 +275,18 @@ function NavigationButtons(props: ChromeProps) {
 }
 
 // Keep history and mode controls together when the sidebar is too narrow for both groups.
+// macOS omits the in-titlebar hamburger button (uses the native menu bar), freeing ~32px so
+// sidebar toggle + back/forward + mode switcher fit inside the default 264px sidebar after traffic lights.
 function fitsNavigator(chrome: TopChromeViewModel) {
-  return chrome.sidebarWidth - chrome.chromeInsetLeft >= 212;
+  return chrome.sidebarWidth - chrome.chromeInsetLeft >= (isMacDesktop() ? 176 : 212);
 }
 
 function HistoryAndMode(props: ChromeProps) {
   const colors = theme();
   const isCode = () => props.chrome().mode === "code";
+  const isStudio = () => props.chrome().mode === "ewe";
+  const returnMode = (): "chat" | "code" =>
+    props.chrome().previousMode === "code" ? "code" : "chat";
   return (
     <>
       <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
@@ -301,32 +310,80 @@ function HistoryAndMode(props: ChromeProps) {
           <Icon name="forward" size={15} color={colors.muted} />
         </Button>
       </View>
-      <View
-        class="flex-row items-center rounded-lg border"
-        desktop={{ windowDrag: false }}
-        style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+      <If
+        when={isStudio()}
+        else={
+          <View
+            class="flex-row items-center rounded-lg border"
+            desktop={{ windowDrag: false }}
+            style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+          >
+            <Button
+              variant="icon"
+              testID="chrome-mode-chat"
+              accessibilityLabel="聊天模式"
+              selected={!isCode()}
+              style={{ width: 32, height: 26, backgroundColor: !isCode() ? colors.background : "transparent" }}
+              onPress={() => void workspace.setMode("chat").catch(() => {})}
+            >
+              <Icon name="chatMode" size={16} color={!isCode() ? colors.foreground : colors.muted} />
+            </Button>
+            <Button
+              variant="icon"
+              testID="chrome-mode-code"
+              accessibilityLabel="代码模式"
+              selected={isCode()}
+              style={{ width: 32, height: 26, backgroundColor: isCode() ? colors.background : "transparent" }}
+              onPress={() => void workspace.setMode("code").catch(() => {})}
+            >
+              <Icon name="codeMode" size={16} color={isCode() ? colors.foreground : colors.muted} />
+            </Button>
+          </View>
+        }
       >
-        <Button
-          variant="icon"
-          testID="chrome-mode-chat"
-          accessibilityLabel="聊天模式"
-          selected={!isCode()}
-          style={{ width: 32, height: 26, backgroundColor: !isCode() ? colors.background : "transparent" }}
-          onPress={() => void workspace.setMode("chat").catch(() => {})}
+        <View
+          testID="chrome-mode-studio-switcher"
+          class="flex-row items-center rounded-lg border"
+          desktop={{ windowDrag: false }}
+          style={{ backgroundColor: colors.surface, borderColor: colors.accent }}
         >
-          <Icon name="chatMode" size={16} color={!isCode() ? colors.foreground : colors.muted} />
-        </Button>
-        <Button
-          variant="icon"
-          testID="chrome-mode-code"
-          accessibilityLabel="代码模式"
-          selected={isCode()}
-          style={{ width: 32, height: 26, backgroundColor: isCode() ? colors.background : "transparent" }}
-          onPress={() => void workspace.setMode("code").catch(() => {})}
-        >
-          <Icon name="codeMode" size={16} color={isCode() ? colors.foreground : colors.muted} />
-        </Button>
-      </View>
+          <Button
+            variant="icon"
+            testID="chrome-mode-studio-badge"
+            accessibilityLabel="当前处于 @ewe Studio 模式"
+            selected={true}
+            style={{ width: 32, height: 26, backgroundColor: colors.accent }}
+            onPress={() =>
+              runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" })
+            }
+          >
+            <Text
+              class="font-mono"
+              style={{ fontSize: 11, fontWeight: "700", color: colors.accent_foreground }}
+            >
+              E
+            </Text>
+          </Button>
+          <Button
+            variant="icon"
+            testID="chrome-mode-exit-studio"
+            accessibilityLabel={
+              returnMode() === "code" ? "切回代码视图 (Code)" : "切回聊天视图 (Chat)"
+            }
+            style={{ width: 32, height: 26, backgroundColor: "transparent" }}
+            onPress={() => {
+              void workspace.setMode(returnMode()).catch(() => {});
+              runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
+            }}
+          >
+            <Icon
+              name={returnMode() === "code" ? "codeMode" : "chatMode"}
+              size={16}
+              color={colors.foreground}
+            />
+          </Button>
+        </View>
+      </If>
     </>
   );
 }

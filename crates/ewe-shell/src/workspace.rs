@@ -29,13 +29,14 @@ fn default_mode() -> String {
     "chat".to_string()
 }
 
-/// 顶栏主工作台模式（二值，服务用户一阶工作）。
+/// 顶栏主工作台模式（单窗口三态：普通 Chat / Code 与 @ewe Studio）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceMode {
     #[default]
     Chat,
     Code,
+    Ewe,
 }
 
 impl WorkspaceMode {
@@ -43,6 +44,7 @@ impl WorkspaceMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "chat" => Some(Self::Chat),
             "code" => Some(Self::Code),
+            "ewe" | "studio" => Some(Self::Ewe),
             _ => None,
         }
     }
@@ -51,6 +53,7 @@ impl WorkspaceMode {
         match self {
             Self::Chat => "chat",
             Self::Code => "code",
+            Self::Ewe => "ewe",
         }
     }
 }
@@ -187,6 +190,8 @@ pub struct ConversationWorkspaceMemory {
 pub struct PersistedWorkspaceState {
     #[serde(default = "default_mode")]
     pub mode: String,
+    #[serde(default = "default_mode")]
+    pub last_regular_mode: String,
     #[serde(default)]
     pub conversations: HashMap<String, ConversationWorkspaceMemory>,
 }
@@ -195,6 +200,7 @@ impl Default for PersistedWorkspaceState {
     fn default() -> Self {
         Self {
             mode: default_mode(),
+            last_regular_mode: default_mode(),
             conversations: HashMap::new(),
         }
     }
@@ -266,8 +272,25 @@ impl WorkspaceState {
             .ok()
             .and_then(|raw| serde_json::from_str::<PersistedWorkspaceState>(&raw).ok())
             .map(|mut st| {
-                if WorkspaceMode::parse(&st.mode).is_none() {
-                    st.mode = default_mode();
+                st.mode = WorkspaceMode::parse(&st.mode)
+                    .map(|m| m.as_str().to_string())
+                    .unwrap_or_else(default_mode);
+                st.last_regular_mode = match st.last_regular_mode.as_str() {
+                    "code" => "code".to_string(),
+                    "chat" => "chat".to_string(),
+                    _ => {
+                        if st.mode == "code" {
+                            "code".to_string()
+                        } else {
+                            default_mode()
+                        }
+                    }
+                };
+                if st.mode == "chat" || st.mode == "code" {
+                    st.last_regular_mode = st.mode.clone();
+                } else {
+                    // 启动时默认进入普通模式（Chat / Code），不直接停留在 Studio（ewe）
+                    st.mode = st.last_regular_mode.clone();
                 }
                 st
             })
@@ -298,25 +321,43 @@ impl WorkspaceState {
         &self.persisted.mode
     }
 
+    pub fn previous_regular_mode(&self) -> &str {
+        if self.persisted.last_regular_mode == "code" {
+            "code"
+        } else {
+            "chat"
+        }
+    }
+
     pub fn set_mode(&mut self, mode: &str) -> Result<String> {
         let Some(parsed) = WorkspaceMode::parse(mode) else {
-            bail!("workspace mode 仅支持 \"chat\" 或 \"code\"，收到: {mode}");
+            bail!("workspace mode 仅支持 \"chat\"、\"code\" 或 \"ewe\"，收到: {mode}");
         };
         let normalized = parsed.as_str().to_string();
+        let mut changed = false;
         if self.persisted.mode != normalized {
             self.persisted.mode = normalized.clone();
+            changed = true;
+        }
+        if matches!(parsed, WorkspaceMode::Chat | WorkspaceMode::Code)
+            && self.persisted.last_regular_mode != normalized
+        {
+            self.persisted.last_regular_mode = normalized;
+            changed = true;
+        }
+        if changed {
             let _ = self.persist();
         }
         Ok(self.persisted.mode.clone())
     }
 
     pub fn toggle_mode(&mut self) -> Result<String> {
-        let next = if self.persisted.mode == "code" {
-            "chat"
-        } else {
-            "code"
+        let next = match self.persisted.mode.as_str() {
+            "ewe" => self.previous_regular_mode().to_string(),
+            "code" => "chat".to_string(),
+            _ => "code".to_string(),
         };
-        self.set_mode(next)
+        self.set_mode(&next)
     }
 
     fn conv_key(&self) -> String {
@@ -1035,6 +1076,45 @@ mod tests {
         let chat_ids: Vec<&str> = chat_snap.panels.iter().map(|p| p.id.as_str()).collect();
         assert!(!chat_ids.contains(&"toolbox"), "chat:project without artifacts should not include toolbox: {chat_ids:?}");
         assert!(chat_ids.contains(&"memory"), "chat:project must include memory: {chat_ids:?}");
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn studio_ewe_mode_remembers_previous_regular_mode_and_toggles_back() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "ewe-ws-studio-mode-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let mut ws = WorkspaceState::load(&state_dir, HashMap::new());
+        assert_eq!(ws.mode(), "chat");
+        assert_eq!(ws.previous_regular_mode(), "chat");
+
+        assert_eq!(ws.set_mode("code").unwrap(), "code");
+        assert_eq!(ws.previous_regular_mode(), "code");
+
+        assert_eq!(ws.set_mode("ewe").unwrap(), "ewe");
+        assert_eq!(ws.previous_regular_mode(), "code");
+
+        // Toggling out of Studio returns to the previous regular mode (code)
+        assert_eq!(ws.toggle_mode().unwrap(), "code");
+        assert_eq!(ws.mode(), "code");
+
+        // Alias "studio" maps to "ewe" and returns to "chat" when entered from "chat"
+        assert_eq!(ws.set_mode("chat").unwrap(), "chat");
+        assert_eq!(ws.set_mode("studio").unwrap(), "ewe");
+        assert_eq!(ws.previous_regular_mode(), "chat");
+
+        // Reloading from disk after exiting in Studio always starts in the normal mode
+        let reloaded = WorkspaceState::load(&state_dir, HashMap::new());
+        assert_eq!(reloaded.mode(), "chat");
+
+        assert_eq!(ws.toggle_mode().unwrap(), "chat");
 
         let _ = fs::remove_dir_all(&state_dir);
     }

@@ -78,7 +78,7 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
       const recentErrors = (props.bridge.getRecentErrors?.() ?? []).slice(0, 5);
       const extensionRevisions = props.bridge.getExtensionRevisions?.();
       return {
-        workspaceMode: (hostCtx?.workspaceMode || chrome?.mode || "chat") as "chat" | "code",
+        workspaceMode: (hostCtx?.workspaceMode || chrome?.mode || "chat") as "chat" | "code" | "ewe",
         activeSurface: hostCtx?.activeSurface || chrome?.activeSurface || "pane-chat",
         activePanelId: hostCtx?.activePanelId ?? chrome?.activePanelId ?? null,
         layoutSlots: Array.isArray(hostCtx?.layoutSlots) ? hostCtx.layoutSlots : undefined,
@@ -186,7 +186,7 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
             onPress={() => props.bridge.onOpenConsole?.(activeEweConv()?.id ?? null)}
           >
             <Text class="text-xs" style={{ color: colors.accent }}>
-              控制面
+              Studio
             </Text>
             <Icon name="externalLink" size={12} color={colors.accent} />
           </Button>
@@ -217,6 +217,7 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
             class="px-2 py-0.5 rounded"
             onPress={() => {
               props.bridge.onCloseBubble?.();
+              props.bridge.onFocusMain?.();
               void call("v1.command.run", {
                 name: "stack.select",
                 args: { stackId: "workspace-primary", blockId: "pane-review" },

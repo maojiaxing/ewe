@@ -339,7 +339,7 @@ export interface Conversation {
 }
 
 export interface UiContextSnapshot {
-  workspaceMode?: "chat" | "code";
+  workspaceMode?: "chat" | "code" | "ewe";
   activeSurface?: string;
   activePanelId?: string | null;
   layoutSlots?: string[];

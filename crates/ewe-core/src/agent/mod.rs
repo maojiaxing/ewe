@@ -3144,12 +3144,24 @@ impl AgentManager {
             })
     }
 
-    /// 主工作台在 `Chat <-> Code` 间切换时，将主窗活跃会话槽位投影到对应域的记忆会话。
+    fn is_workbench_in_ewe_scope(&self) -> bool {
+        self.active_conversation_id == self.active_by_scope.ewe
+            || self
+                .conversations
+                .get(&self.active_conversation_id)
+                .is_some_and(|c| c.scope == SessionScope::Ewe)
+    }
+
+    /// 主工作台在 `Chat <-> Code <-> Ewe (Studio)` 间切换时，将主窗活跃会话槽位投影到对应域的记忆会话。
     pub fn sync_workbench_scope(&mut self, scope: SessionScope) {
-        if scope == SessionScope::Ewe {
-            return;
-        }
         let target_id = self.active_by_scope.get(scope).to_string();
+        if scope == SessionScope::Ewe && !self.conversations.contains_key(&target_id) {
+            let mut conv = Conversation::new(&target_id);
+            conv.scope = SessionScope::Ewe;
+            conv.thread_type = "ewe".to_string();
+            conv.active_bot_tag = Some("ewe".to_string());
+            self.conversations.insert(target_id.clone(), conv);
+        }
         self.active_conversation_id = target_id;
     }
 
@@ -3232,8 +3244,9 @@ impl AgentManager {
         thread_type: Option<String>,
     ) -> Conversation {
         let id = next_session_id();
+        let in_ewe = self.is_workbench_in_ewe_scope();
         self.active_by_scope.set(scope, id.clone());
-        if scope != SessionScope::Ewe {
+        if scope != SessionScope::Ewe || in_ewe {
             self.active_conversation_id = id.clone();
         }
         let mut conv = Conversation::new(&id);
@@ -3291,9 +3304,10 @@ impl AgentManager {
                         conv.active_bot_tag = Some("ewe".to_string());
                     }
                 }
+                let in_ewe = self.is_workbench_in_ewe_scope();
                 let effective_scope = scope.unwrap_or(conv.scope);
                 self.active_by_scope.set(effective_scope, id.to_string());
-                if effective_scope != SessionScope::Ewe {
+                if effective_scope != SessionScope::Ewe || in_ewe {
                     self.active_conversation_id = id.to_string();
                 }
                 self.conversations.insert(id.to_string(), conv.clone());
@@ -3371,7 +3385,8 @@ impl AgentManager {
         if self.active_conversation_id == conversation_id {
             self.active_conversation_id = match removed_conv.scope {
                 SessionScope::Code => self.active_by_scope.code.clone(),
-                SessionScope::Chat | SessionScope::Ewe => self.active_by_scope.chat.clone(),
+                SessionScope::Ewe => self.active_by_scope.ewe.clone(),
+                SessionScope::Chat => self.active_by_scope.chat.clone(),
             };
         }
         self.save_to_disk();
@@ -3480,9 +3495,10 @@ impl AgentManager {
             conv.scope
         };
         if user_takeover {
+            let in_ewe = self.is_workbench_in_ewe_scope();
             self.active_by_scope
                 .set(conv_scope, conversation_id.to_string());
-            if conv_scope != SessionScope::Ewe {
+            if conv_scope != SessionScope::Ewe || in_ewe {
                 self.active_conversation_id = conversation_id.to_string();
             }
         }

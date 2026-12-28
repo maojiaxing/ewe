@@ -58,6 +58,12 @@
         "mode": "code"
       }
     ],
+    "mod+3": [
+      "workspace.mode.set",
+      {
+        "mode": "ewe"
+      }
+    ],
     "mod+shift+e": [
       "companion.toggle",
       {}

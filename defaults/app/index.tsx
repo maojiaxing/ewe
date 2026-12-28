@@ -12,6 +12,7 @@ import {
 import {
   __component,
   __PanelContext as PanelContext,
+  agent,
   call,
   theme,
   workspace,
@@ -263,6 +264,7 @@ export function currentChrome(): TopChromeViewModel {
       canExpand: false,
       navDot: "none",
       mode: "chat",
+      previousMode: "chat",
       activeSurface: "pane-chat",
       activeTitle: "ewe",
       activeConversationId: null,
@@ -1099,12 +1101,26 @@ function bindGlobalKeys() {
 }
 
 let companionToggleHandler: (() => void) | undefined;
-let companionConsoleHandler: (() => void) | undefined;
+let companionConsoleHandler: ((conversationId?: string | null) => void) | undefined;
+
+export async function enterStudioMode(conversationId?: string | null) {
+  try {
+    if (conversationId) {
+      await agent.setActive({ conversationId, scope: "ewe" });
+    }
+    await workspace.setMode("ewe");
+    await call("v1.command.run", {
+      name: "stack.select",
+      args: { stackId: "workspace-primary", blockId: "pane-chat" },
+    });
+  } catch {}
+}
 
 export interface StartOptions {
   nativeCompanion?: boolean;
   onCompanionToggle?: () => void;
-  onCompanionConsole?: () => void;
+  onCompanionConsole?: (conversationId?: string | null) => void;
+  wrapMainWindow?: (children: () => any) => any;
   extraRootChildren?: () => any;
 }
 
@@ -1113,6 +1129,9 @@ function WebCompanionLayer() {
   const bridge = {
     getRecentErrors,
     getExtensionRevisions,
+    onOpenConsole: (cid?: string | null) => {
+      void enterStudioMode(cid);
+    },
     __registerWebController: (ctrl: WebCompanionController) => {
       webCompanionCtrl = ctrl;
     },
@@ -1192,7 +1211,7 @@ export function start(
 
   bindGlobalKeys();
 
-  mount(() => {
+  const renderMainContent = () => {
     const colors = theme();
     const chrome = () => currentChrome();
     return (
@@ -1228,8 +1247,24 @@ export function start(
         <If when={!options.nativeCompanion}>
           <WebCompanionLayer />
         </If>
-        {options.extraRootChildren ? options.extraRootChildren() : null}
       </View>
+    );
+  };
+
+  mount(() => {
+    if (options.wrapMainWindow) {
+      return (
+        <>
+          {options.wrapMainWindow(renderMainContent)}
+          {options.extraRootChildren ? options.extraRootChildren() : null}
+        </>
+      );
+    }
+    return (
+      <>
+        {renderMainContent()}
+        {options.extraRootChildren ? options.extraRootChildren() : null}
+      </>
     );
   });
 }

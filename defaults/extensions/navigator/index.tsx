@@ -14,6 +14,7 @@ import {
 import { View } from "ewe/ui";
 import { ChatSidebar, type ProjectItem } from "./chat-sidebar";
 import { CodeSidebar } from "./code-sidebar";
+import { EweSidebar } from "./ewe-sidebar";
 
 interface ConnectionInfo {
   mode?: string;
@@ -124,8 +125,11 @@ export default function Navigator() {
   });
 
   const mode = () => workspace.mode();
+  const returnMode = (): "chat" | "code" =>
+    workspace.chrome()?.previousMode === "code" ? "code" : "chat";
   const chatSessions = () => filterSessionsByScope(sessions(), "chat");
   const codeSessions = () => filterSessionsByScope(sessions(), "code");
+  const eweSessions = () => filterSessionsByScope(sessions(), "ewe");
   const pendingInboxCount = () => countPendingApprovals(sessions());
   const totalRunningCount = () => codeSessions().filter(isThreadRunning).length;
 
@@ -201,8 +205,33 @@ export default function Navigator() {
     await refresh();
   };
 
-  const stopAllActive = async () => {
-    for (const s of codeSessions()) {
+  const openMainEweSession = async () => {
+    selectSurface("pane-chat");
+    const existing = eweSessions().find(
+      (s) => s.thread_type === "ewe" || s.active_bot_tag?.toLowerCase() === "ewe",
+    );
+    const st = await agent.setActive({
+      conversationId: existing?.id ?? null,
+      scope: "ewe",
+      threadType: "ewe",
+      botTag: "ewe",
+    });
+    applyAgentState(st);
+  };
+
+  const openMemoryPanel = async () => {
+    selectSurface("pane-chat");
+    await workspace.openPanel({ slot: sideSlotId(), panelId: "memory" });
+  };
+
+  const exitStudioToRegularMode = () => {
+    void workspace.setMode(returnMode()).catch(() => {});
+    selectSurface("pane-chat");
+  };
+
+  const stopAllActive = async (targetScope: "code" | "ewe" = "code") => {
+    const list = targetScope === "ewe" ? eweSessions() : codeSessions();
+    for (const s of list) {
       if (s.turn_state === "running" || s.turn_state === "waiting_permission") {
         await agent.cancel({ conversationId: s.id }).catch(() => {});
       }
@@ -214,50 +243,77 @@ export default function Navigator() {
   return (
     <View testID="navigator" class="flex-1 flex-col min-w-0 min-h-0">
       <If
-        when={mode() === "code"}
+        when={mode() === "ewe"}
         else={
-          <ChatSidebar
-            sessions={chatSessions}
-            activeConversationId={activeConversationId}
-            activeSurface={activeSurface}
-            projects={projects}
-            pinnedIds={pinnedIds}
-            onTogglePin={togglePin}
-            onNewChat={(pid) => void startNewSession("chat", pid)}
-            onOpenSession={(id) => void openSession(id)}
-            onOpenSearch={() => void run("frame.open", { screen: "search" })}
-            onOpenLibrary={() => selectSurface("pane-library")}
-            onRenameSession={(id, title) =>
-              void agent.update({ conversationId: id, title }).catch(() => {})
+          <If
+            when={mode() === "code"}
+            else={
+              <ChatSidebar
+                sessions={chatSessions}
+                activeConversationId={activeConversationId}
+                activeSurface={activeSurface}
+                projects={projects}
+                pinnedIds={pinnedIds}
+                onTogglePin={togglePin}
+                onNewChat={(pid) => void startNewSession("chat", pid)}
+                onOpenSession={(id) => void openSession(id)}
+                onOpenSearch={() => void run("frame.open", { screen: "search" })}
+                onOpenLibrary={() => selectSurface("pane-library")}
+                onRenameSession={(id, title) =>
+                  void agent.update({ conversationId: id, title }).catch(() => {})
+                }
+                onHandoffToCode={(conv) => void handoffToCode(conv)}
+                onDeleteSession={(id) => void agent.delete(id).catch(() => {})}
+                onCreateProject={createProject}
+              />
             }
-            onHandoffToCode={(conv) => void handoffToCode(conv)}
-            onDeleteSession={(id) => void agent.delete(id).catch(() => {})}
-            onCreateProject={createProject}
-          />
+          >
+            <CodeSidebar
+              sessions={codeSessions}
+              activeConversationId={activeConversationId}
+              activeSurface={activeSurface}
+              projects={projects}
+              pendingInboxCount={pendingInboxCount}
+              totalRunningCount={totalRunningCount}
+              connLabel={connLabel}
+              onNewSession={(pid) => void startNewSession("code", pid)}
+              onOpenSession={(id) => void openSession(id)}
+              onOpenSessionDiff={(id) => void openSessionDiff(id)}
+              onOpenSessionSubagents={(id) => void openSessionSubagents(id)}
+              onOpenSearch={() => void run("frame.open", { screen: "search" })}
+              onSelectSurface={selectSurface}
+              onToggleConcluded={(conv) =>
+                void agent
+                  .update({ conversationId: conv.id, concluded: !conv.concluded })
+                  .catch(() => {})
+              }
+              onRenameSession={(id, title) =>
+                void agent.update({ conversationId: id, title }).catch(() => {})
+              }
+              onDeleteSession={(id) => void agent.delete(id).catch(() => {})}
+              onStopAllActive={() => void stopAllActive("code")}
+            />
+          </If>
         }
       >
-        <CodeSidebar
-          sessions={codeSessions}
+        <EweSidebar
+          sessions={eweSessions}
           activeConversationId={activeConversationId}
           activeSurface={activeSurface}
-          projects={projects}
-          pendingInboxCount={pendingInboxCount}
-          totalRunningCount={totalRunningCount}
+          returnMode={returnMode}
           connLabel={connLabel}
-          onNewSession={(pid) => void startNewSession("code", pid)}
+          onExitStudio={exitStudioToRegularMode}
+          onOpenMainEwe={() => void openMainEweSession()}
           onOpenSession={(id) => void openSession(id)}
-          onOpenSessionDiff={(id) => void openSessionDiff(id)}
           onOpenSessionSubagents={(id) => void openSessionSubagents(id)}
-          onOpenSearch={() => void run("frame.open", { screen: "search" })}
-          onSelectSurface={selectSurface}
+          onOpenMemoryPanel={() => void openMemoryPanel()}
+          onOpenSystem={() => selectSurface("pane-system")}
           onToggleConcluded={(conv) =>
-            void agent.update({ conversationId: conv.id, concluded: !conv.concluded }).catch(() => {})
+            void agent
+              .update({ conversationId: conv.id, concluded: !conv.concluded })
+              .catch(() => {})
           }
-          onRenameSession={(id, title) =>
-            void agent.update({ conversationId: id, title }).catch(() => {})
-          }
-          onDeleteSession={(id) => void agent.delete(id).catch(() => {})}
-          onStopAllActive={() => void stopAllActive()}
+          onStopAllActive={() => void stopAllActive("ewe")}
         />
       </If>
     </View>

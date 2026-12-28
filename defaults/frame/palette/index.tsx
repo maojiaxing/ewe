@@ -8,6 +8,7 @@ const COMMANDS = [
   { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
   { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
   { label: "Toggle Chat / Code Mode", hint: "⌘⇧L", name: "workspace.mode.toggle", args: {} },
+  { label: "Switch to @ewe Studio", hint: "⌘3", name: "workspace.mode.set", args: { mode: "ewe" } },
   {
     label: "Switch to Chat Surface",
     hint: "Go",

@@ -1,6 +1,10 @@
 use super::*;
 use crate::workbench::watch;
+use ewe_core::agent::SessionScope;
 use ewe_core::copy_store::CopyStorage;
+use ewe_core::host::HostRegistry;
+use ewe_shell::module::ShellModule;
+use nsh_core::desktop::DesktopCommand;
 use nsh_core::file_dialog::{FileRequest, OpenDialogKind};
 use nsh_core::{Command, EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, Size};
 use nsh_engine::{Engine, EngineConfig, MountSink};
@@ -33,7 +37,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 #[tokio::test]
-async fn quickjs_workbench_loads_all_14_extensions_and_survives_failures() -> Result<()> {
+async fn quickjs_workbench_loads_all_extensions_opens_main_window_and_switches_modes() -> Result<()> {
     tokio::time::timeout(Duration::from_secs(60), exercise()).await?
 }
 
@@ -43,6 +47,36 @@ async fn exercise() -> Result<()> {
     let _cleanup = InstallRoot::temporary(root.clone());
     let mut ctx = PlatformContext::test_fixture(&root);
     ctx.dev_defaults = true;
+    {
+        let mut reg = HostRegistry::new();
+        let state_tx = ctx.state_tx.clone();
+        let shell_for_notify = Arc::clone(&ctx.shell);
+        let agents_for_notify = Arc::clone(&ctx.agents);
+        let bots_for_notify = Arc::clone(&ctx.bots);
+        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            crate::context::sync_workspace_context(
+                &shell_for_notify,
+                &agents_for_notify,
+                &bots_for_notify,
+            );
+            let _ = state_tx.send(());
+        });
+        let agents_for_mode = Arc::clone(&ctx.agents);
+        let snaps_for_mode = Arc::clone(&ctx.snapshots);
+        let shell_mod = ShellModule::new(Arc::clone(&ctx.shell), notify).with_mode_change_handler(
+            Arc::new(move |mode| {
+                if let Some(scope) = SessionScope::parse(mode) {
+                    let mut ag = agents_for_mode.lock().unwrap();
+                    ag.sync_workbench_scope(scope);
+                    ag.sync_snapshot(&mut snaps_for_mode.lock().unwrap());
+                }
+            }),
+        );
+        reg.register_module(&shell_mod);
+        ctx.registry = Arc::new(reg);
+    }
+    let shell_ref = Arc::clone(&ctx.shell);
+    let ctx_notify = ctx.clone();
     let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
     for folder in ["app", "extensions", "frame"] {
         copy_dir_recursive(&defaults.join(folder), &ctx.config_dir.join(folder))?;
@@ -58,7 +92,7 @@ async fn exercise() -> Result<()> {
     let (_watcher, changes) = watch(&config_dir)?;
     let (bundle, host, install) =
         prepare(ctx, config_dir, &nsh_engine::host_profile(&sets), changes).await?;
-    assert_eq!(bundle.extensions.len(), 14);
+    assert_eq!(bundle.extensions.len(), 16);
     let (errors, mut failed) = mpsc::unbounded_channel();
     host.handle("v1.tree.error", move |call| {
         let _ = errors.send(call.data()["detail"].as_str().unwrap().to_owned());
@@ -73,14 +107,40 @@ async fn exercise() -> Result<()> {
     config.environment.file_requests = true;
     config.viewport = Size::new(Points(1280.), Points(820.));
     let engine = Engine::start(config, || nsh_core::ApproxTextEngine, Sink(tx))?;
+    let mut opened_windows = BTreeSet::new();
     let mut nav = None;
+    let mut chat_sidebar = None;
     let mut trigger = None;
     let mut input = None;
-    let mut folder = None;
-    while nav.is_none() || input.is_none() || trigger.is_none() || folder.is_none() {
+    let mut mode_code = None;
+    let mut saw_composer_wrapper = false;
+    while !opened_windows.contains("main")
+        || nav.is_none()
+        || chat_sidebar.is_none()
+        || input.is_none()
+        || trigger.is_none()
+        || mode_code.is_none()
+    {
         match mounts.recv().await.unwrap() {
+            MountItem::Command {
+                command: Command::Desktop(cmd),
+                ..
+            } => {
+                if let DesktopCommand::OpenWindow(open) = *cmd {
+                    assert_ne!(
+                        open.options.id, "pixel-ewe-l2",
+                        "Studio must render inside the main window, not a separate L2 window"
+                    );
+                    opened_windows.insert(open.options.id.clone());
+                }
+            }
             MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("navigator") => {
                 nav = Some(id)
+            }
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("chat-sidebar") =>
+            {
+                chat_sidebar = Some(id)
             }
             MountItem::ViewProps { id, props }
                 if props.test_id.as_deref() == Some("chrome-app-menu-trigger") =>
@@ -88,17 +148,34 @@ async fn exercise() -> Result<()> {
                 trigger = Some(id)
             }
             MountItem::ViewProps { id, props }
-                if props.test_id.as_deref() == Some("conversation-folder-select") =>
+                if props.test_id.as_deref() == Some("chrome-mode-code") =>
             {
-                folder = Some(id)
+                mode_code = Some(id)
             }
-            MountItem::Input { id, config } if config.editable => input = Some(id),
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("conversation-composer-input") =>
+            {
+                saw_composer_wrapper = true;
+                let _ = id;
+            }
+            MountItem::Input { id, config } if config.editable => {
+                if saw_composer_wrapper && input.is_none() {
+                    input = Some(id);
+                }
+            }
             _ => {}
         }
     }
+    assert!(
+        opened_windows.contains("main"),
+        "desktop workbench must explicitly open <Window id=\"main\">"
+    );
     assert!(failed.try_recv().is_err());
     let control = engine.control();
-    control.dispatch_event(folder.unwrap(), EventKind::Press, EventPayload::None);
+    // Switch to Code mode to verify folder picker & native folder dialog
+    control.dispatch_event(mode_code.unwrap(), EventKind::Press, EventPayload::None);
+    let folder = mounted(&mut mounts, "conversation-folder-select").await;
+    control.dispatch_event(folder, EventKind::Press, EventPayload::None);
     let open = mounted(&mut mounts, "folder-open").await;
     control.dispatch_event(open, EventKind::Press, EventPayload::None);
     loop {
@@ -120,6 +197,46 @@ async fn exercise() -> Result<()> {
             break;
         }
     }
+    // Enter Studio ("ewe") mode in the SAME main window, verify Studio sidebar & exit icon, then return to Code
+    {
+        let mut sh = shell_ref.lock().unwrap();
+        sh.workspace.set_mode("ewe")?;
+        sh.sync_live_snapshot();
+    }
+    ctx_notify.notify_state_changed();
+    let mut exit_studio = None;
+    let mut ewe_sidebar = None;
+    while exit_studio.is_none() || ewe_sidebar.is_none() {
+        match mounts.recv().await.unwrap() {
+            MountItem::Command {
+                command: Command::Desktop(cmd),
+                ..
+            } => {
+                if let DesktopCommand::OpenWindow(open) = *cmd {
+                    assert_ne!(
+                        open.options.id, "pixel-ewe-l2",
+                        "entering Studio must stay inside the main window"
+                    );
+                }
+            }
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("chrome-mode-exit-studio") =>
+            {
+                exit_studio = Some(id)
+            }
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("ewe-sidebar") =>
+            {
+                ewe_sidebar = Some(id)
+            }
+            _ => {}
+        }
+    }
+    control.dispatch_event(exit_studio.unwrap(), EventKind::Press, EventPayload::None);
+    let mode_chat = mounted(&mut mounts, "chrome-mode-chat").await;
+    // Switch back to Chat mode (session-1) before draft persistence checks
+    control.dispatch_event(mode_chat, EventKind::Press, EventPayload::None);
+    mounted(&mut mounts, "chat-sidebar").await;
     engine
         .control()
         .dispatch_event(trigger.unwrap(), EventKind::Press, EventPayload::None);
@@ -194,4 +311,52 @@ async fn mounted(rx: &mut mpsc::UnboundedReceiver<MountItem>, name: &str) -> Nod
             return id;
         }
     }
+}
+
+#[tokio::test]
+async fn macos_titlebar_omits_hamburger_menu_and_keeps_controls_in_navigator() -> Result<()> {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let root = std::env::temp_dir().join(format!("ewe-macos-tb-{}", ulid::Ulid::new()));
+        fs::create_dir(&root)?;
+        let _cleanup = InstallRoot::temporary(root.clone());
+        let mut ctx = PlatformContext::test_fixture(&root);
+        ctx.dev_defaults = true;
+        let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
+        for folder in ["app", "extensions", "frame"] {
+            copy_dir_recursive(&defaults.join(folder), &ctx.config_dir.join(folder))?;
+        }
+        let sets = vec![nsh_base::registry()];
+        let config_dir = ctx.config_dir.canonicalize()?;
+        let (_watcher, changes) = watch(&config_dir)?;
+        let (bundle, host, install) =
+            prepare(ctx, config_dir, &nsh_engine::host_profile(&sets), changes).await?;
+        let (tx, mut mounts) = mpsc::unbounded_channel();
+        let mut config = EngineConfig::new(bundle);
+        config.host = host;
+        config.ui_sets = sets;
+        config.data_dir = Some(install.support_dir().join(APP_ID));
+        config.environment.os = nsh_engine::Os::MacOs;
+        config.viewport = Size::new(Points(1280.), Points(820.));
+        let _engine = Engine::start(config, || nsh_core::ApproxTextEngine, Sink(tx))?;
+
+        let mut saw_nav_collapse = false;
+        let mut saw_mode_code = false;
+        let mut saw_hamburger = false;
+        while !saw_nav_collapse || !saw_mode_code {
+            if let MountItem::ViewProps { props, .. } = mounts.recv().await.unwrap() {
+                match props.test_id.as_deref() {
+                    Some("chrome-app-menu-trigger") => saw_hamburger = true,
+                    Some("nav-collapse") => saw_nav_collapse = true,
+                    Some("chrome-mode-code") => saw_mode_code = true,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            !saw_hamburger,
+            "macOS titlebar must use native menu bar and omit the hamburger menu icon"
+        );
+        Ok(())
+    })
+    .await?
 }

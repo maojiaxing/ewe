@@ -32,8 +32,10 @@ pub struct TopChromeViewModel {
     pub can_expand: bool,
     /// `"none"` | `"working"` | `"waiting"`
     pub nav_dot: String,
-    /// `"chat"` | `"code"`
+    /// `"chat"` | `"code"` | `"ewe"`
     pub mode: String,
+    /// 进入 Studio (`"ewe"`) 前最后所在的普通模式（`"chat"` | `"code"`）
+    pub previous_mode: String,
     pub active_surface: String,
     pub active_title: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +176,7 @@ pub fn build_top_chrome(
     let active_title = match active_surface {
         "pane-review" => "Inbox".to_string(),
         "pane-tasks" => "Tasks".to_string(),
+        "pane-library" => "Library".to_string(),
         "pane-system" => "System".to_string(),
         _ => {
             if workspace.context.active_title.trim().is_empty() {
@@ -200,6 +203,7 @@ pub fn build_top_chrome(
         can_expand: panels_snap.can_expand,
         nav_dot: workspace.context.nav_dot.clone(),
         mode: workspace.mode().to_string(),
+        previous_mode: workspace.previous_regular_mode().to_string(),
         active_surface: active_surface.to_string(),
         active_title,
         active_conversation_id: workspace.context.active_conversation_id.clone(),

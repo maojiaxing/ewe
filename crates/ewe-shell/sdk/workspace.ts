@@ -1,6 +1,6 @@
 import { host, signal } from "nsh";
 
-export type WorkspaceMode = "chat" | "code";
+export type WorkspaceMode = "chat" | "code" | "ewe";
 
 export interface PanelMetadata {
   id: string;
@@ -38,6 +38,7 @@ export interface TopChromeViewModel {
   canExpand: boolean;
   navDot: "none" | "working" | "waiting" | string;
   mode: WorkspaceMode;
+  previousMode?: "chat" | "code";
   activeSurface: string;
   activeTitle: string;
   activeConversationId?: string | null;
@@ -117,7 +118,9 @@ let fetchedMode = false;
 let fetchedPanels = false;
 
 function applyMode(raw: any): WorkspaceMode {
-  const m: WorkspaceMode = raw?.mode === "code" || raw === "code" ? "code" : "chat";
+  const val = typeof raw === "string" ? raw : raw?.mode;
+  const m: WorkspaceMode =
+    val === "code" ? "code" : val === "ewe" || val === "studio" ? "ewe" : "chat";
   modeSignal.set(m);
   fetchedMode = true;
   for (const l of modeListeners) l(m);
@@ -156,7 +159,7 @@ function ensureSubscribed(): void {
     host.on("v1.window.chrome.changed", (payload: any) => {
       if (payload && typeof payload === "object") {
         chromeSignal.set(payload as TopChromeViewModel);
-        if (payload.mode === "chat" || payload.mode === "code") {
+        if (payload.mode === "chat" || payload.mode === "code" || payload.mode === "ewe") {
           modeSignal.set(payload.mode);
           fetchedMode = true;
         }

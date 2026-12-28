@@ -1,7 +1,6 @@
-import { ErrorBoundary, host, PanResponder, setColorScheme, signal, Text, windowSize } from "nsh";
+import { ErrorBoundary, host, PanResponder, platform, setColorScheme, signal, Text, windowSize } from "nsh";
 import {
   Application,
-  currentWindow,
   displays,
   FileDialog,
   GlobalShortcut,
@@ -9,6 +8,7 @@ import {
   titleBar,
   Tray,
   Window,
+  windowState,
   type WindowRef,
 } from "nsh/desktop";
 import { Extensions } from "nsh/extensions";
@@ -18,6 +18,7 @@ import {
   activeTitle,
   clearError,
   currentChrome,
+  enterStudioMode,
   failure,
   getExtensionRevisions,
   getRecentErrors,
@@ -37,14 +38,12 @@ const lifecyclePolicy = signal<CompanionLifecyclePolicy>("follow_main_window");
 const petOpen = signal<boolean>(true);
 const petMuted = signal<boolean>(false);
 const bubbleOpen = signal<boolean>(false);
-const consoleOpen = signal<boolean>(false);
-const consoleConvId = signal<string | null>(null);
 const petBounds = signal<{ x: number; y: number; displayId?: string }>({ x: 80, y: 80 });
 const companionRev = signal<number>(0);
 
+let mainRef: WindowRef | null = null;
 let l0Ref: WindowRef | null = null;
 let l1Ref: WindowRef | null = null;
-let l2Ref: WindowRef | null = null;
 
 function keyOf(id: string): string {
   if (id.startsWith("frame.ewe.")) return "frame/" + id.slice("frame.ewe.".length);
@@ -54,6 +53,14 @@ function keyOf(id: string): string {
 
 function runCmd(name: string, args: Record<string, unknown> = {}) {
   void call("v1.command.run", { name, args }).catch(() => {});
+}
+
+function getMainWindow(): WindowRef | null {
+  try {
+    return mainRef ?? Window.get("main") ?? null;
+  } catch {
+    return mainRef;
+  }
 }
 
 function clampToVisibleDisplays(x: number, y: number, w: number, h: number) {
@@ -145,15 +152,18 @@ function toggleCompanionBubble() {
   }
 }
 
-function openCompanionConsole(cid?: string | null) {
+function focusMainWindow() {
+  try {
+    const main = getMainWindow();
+    main?.show();
+    main?.focus();
+  } catch {}
+}
+
+function openStudioInMainWindow(cid?: string | null) {
   bubbleOpen.set(false);
-  if (cid) consoleConvId.set(cid);
-  consoleOpen.set(true);
-  queueMicrotask(() => {
-    try {
-      l2Ref?.focus();
-    } catch {}
-  });
+  focusMainWindow();
+  void enterStudioMode(cid);
 }
 
 function resetCompanionPosition() {
@@ -171,26 +181,17 @@ function resetCompanionPosition() {
   });
 }
 
-function focusMainWindow() {
-  try {
-    const main = currentWindow?.();
-    main?.show();
-    main?.focus();
-  } catch {}
-}
-
 function quitApplicationCleanly() {
   bubbleOpen.set(false);
-  consoleOpen.set(false);
   petOpen.set(false);
   try {
     l1Ref?.close();
   } catch {}
   try {
-    l2Ref?.close();
+    l0Ref?.close();
   } catch {}
   try {
-    l0Ref?.close();
+    getMainWindow()?.close();
   } catch {}
   try {
     GlobalShortcut?.unregisterAll?.();
@@ -200,20 +201,17 @@ function quitApplicationCleanly() {
   } catch {}
 }
 
-function setupLifecycleAndTray() {
-  try {
-    const main = currentWindow?.();
-    if (!main) return;
-    main.set({ closeOnPress: false });
-    main.on("closePress", () => {
-      if (lifecyclePolicy() === "resident_in_tray") {
-        main.hide();
-      } else {
-        quitApplicationCleanly();
-      }
-    });
-  } catch {}
+function handleMainClosePress() {
+  if (lifecyclePolicy() === "resident_in_tray") {
+    try {
+      getMainWindow()?.hide();
+    } catch {}
+  } else {
+    quitApplicationCleanly();
+  }
+}
 
+function setupLifecycleAndTray() {
   effect(() => {
     const policy = lifecyclePolicy();
     try {
@@ -225,7 +223,7 @@ function setupLifecycleAndTray() {
           menu: [
             { label: "聚焦主工作台", onSelect: () => focusMainWindow() },
             { label: "打开 @ewe 气泡", onSelect: () => toggleCompanionBubble() },
-            { label: "展开 @ewe 控制面", onSelect: () => openCompanionConsole() },
+            { label: "进入 @ewe Studio", onSelect: () => openStudioInMainWindow() },
             { type: "separator" },
             { label: "重置小羊位置", onSelect: () => resetCompanionPosition() },
             { type: "separator" },
@@ -240,14 +238,27 @@ function setupLifecycleAndTray() {
   });
 }
 
-function renderCompanionContent(mode: "l0-pet" | "l1-bubble" | "l2-console") {
+function MainWindowViewportBridge() {
+  effect(() => {
+    const { left, right } = titleBar();
+    const st = windowState();
+    const width =
+      st?.contentBounds?.size?.width ||
+      st?.bounds?.size?.width ||
+      windowSize().width ||
+      1280;
+    host.post("v1.desktop.viewport", { width, left, right });
+  });
+  return null;
+}
+
+function renderCompanionContent(mode: "l0-pet" | "l1-bubble") {
   const colors = theme();
   const bridge = {
     getRecentErrors,
     getExtensionRevisions,
-    onOpenConsole: (cid?: string | null) => openCompanionConsole(cid),
+    onOpenConsole: (cid?: string | null) => openStudioInMainWindow(cid),
     onCloseBubble: () => bubbleOpen.set(false),
-    onCloseConsole: () => consoleOpen.set(false),
     onFocusMain: () => focusMainWindow(),
     onHidePet: () => {
       petOpen.set(false);
@@ -276,8 +287,7 @@ function renderCompanionContent(mode: "l0-pet" | "l1-bubble" | "l2-console") {
             mode,
             bridge,
             muted: petMuted(),
-            active: bubbleOpen() || consoleOpen(),
-            initialConversationId: consoleConvId(),
+            active: bubbleOpen() || workspace.mode() === "ewe",
           },
           storage: {
             get: async () => null,
@@ -358,7 +368,7 @@ function DesktopCompanionWindows() {
       const now = Date.now();
       if (now - lastTapAt < 320) {
         lastTapAt = 0;
-        openCompanionConsole();
+        openStudioInMainWindow();
       } else {
         lastTapAt = now;
         toggleCompanionBubble();
@@ -369,7 +379,7 @@ function DesktopCompanionWindows() {
   const showPetContextMenu = () => {
     try {
       void Menu.popup([
-        { label: "展开 @ewe 控制面", onSelect: () => openCompanionConsole() },
+        { label: "进入 @ewe Studio", onSelect: () => openStudioInMainWindow() },
         { label: "聚焦主工作台（Chat / Code）", onSelect: () => focusMainWindow() },
         { type: "separator" },
         {
@@ -460,32 +470,31 @@ function DesktopCompanionWindows() {
       >
         {renderCompanionContent("l1-bubble")}
       </Window>
-
-      {/* L2: Standalone Ultimate @ewe Control Surface window */}
-      <Window
-        id="pixel-ewe-l2"
-        kind="normal"
-        title="ewe · @ewe Console"
-        defaultSize={{ width: 1120, height: 740 }}
-        open={consoleOpen()}
-        onOpenChange={(ev) => {
-          consoleOpen.set(ev.open);
-        }}
-        onBoundsChange={(ev) => {
-          persistCompanionState({ l2Bounds: ev.bounds });
-        }}
-        ref={(node) => {
-          l2Ref = node;
-        }}
-      >
-        {renderCompanionContent("l2-console")}
-      </Window>
     </>
   );
 }
 
+const IS_MACOS = platform.os === "macos";
+
 Menu.setApplicationMenu([
-  { label: "ewe", submenu: [{ label: "退出 ewe", shortcut: "mod+q", onSelect: () => quitApplicationCleanly() }] },
+  {
+    label: "ewe",
+    submenu: [
+      { role: "about" },
+      { type: "separator" },
+      IS_MACOS && {
+        label: "Settings…",
+        shortcut: "mod+,",
+        onSelect: () => runCmd("frame.open", { screen: "settings" }),
+      },
+      IS_MACOS && { type: "separator" },
+      { role: "hide" },
+      { role: "hideOthers" },
+      { role: "showAll" },
+      { type: "separator" },
+      { label: "Quit ewe", shortcut: "mod+q", onSelect: () => quitApplicationCleanly() },
+    ],
+  },
   {
     label: "File",
     submenu: [
@@ -494,21 +503,24 @@ Menu.setApplicationMenu([
         shortcut: "mod+n",
         onSelect: () => {
           runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-          void call("v1.agent.active.set", { scope: currentChrome().mode }).catch(() => {});
+          void call("v1.agent.active.set", {
+            scope: currentChrome().mode,
+            threadType: currentChrome().mode === "ewe" ? "ewe" : "chat",
+          }).catch(() => {});
         },
       },
       {
-        label: "New Project...",
+        label: "New Project…",
         onSelect: () => runCmd("frame.open", { screen: "settings", tab: "projects" }),
       },
-      { type: "separator" },
-      {
+      !IS_MACOS && { type: "separator" },
+      !IS_MACOS && {
         label: "Settings",
         shortcut: "mod+,",
         onSelect: () => runCmd("frame.open", { screen: "settings" }),
       },
-      { type: "separator" },
-      { label: "Quit", shortcut: "mod+q", onSelect: () => quitApplicationCleanly() },
+      !IS_MACOS && { type: "separator" },
+      !IS_MACOS && { label: "Quit", shortcut: "mod+q", onSelect: () => quitApplicationCleanly() },
     ],
   },
   {
@@ -563,6 +575,11 @@ Menu.setApplicationMenu([
         onSelect: () => runCmd("theme.toggle", {}),
       },
       {
+        label: "System / DevTools",
+        onSelect: () =>
+          runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }),
+      },
+      {
         label: "安全重载界面",
         onSelect: () => {
           void boot().catch((err) => failed("app", err));
@@ -599,6 +616,17 @@ Menu.setApplicationMenu([
         },
       },
       {
+        label: "Studio (@ewe)",
+        shortcut: "mod+3",
+        onSelect: () => openStudioInMainWindow(),
+      },
+      { type: "separator" },
+      {
+        label: "Library",
+        onSelect: () =>
+          runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-library" }),
+      },
+      {
         label: "Inbox",
         onSelect: () =>
           runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-review" }),
@@ -614,7 +642,7 @@ Menu.setApplicationMenu([
     label: "Window",
     submenu: [
       { label: "显示 / 重置 pixelEwe", onSelect: () => resetCompanionPosition() },
-      { label: "打开 @ewe 控制面", onSelect: () => openCompanionConsole() },
+      { label: "进入 @ewe Studio", onSelect: () => openStudioInMainWindow() },
       { type: "separator" },
       { role: "minimize" },
       { role: "zoom" },
@@ -649,26 +677,36 @@ try {
   })?.catch?.(() => {});
 } catch {}
 
+// In NSH Window Model v2, declaring companion <Window> elements disables the implicit
+// first window, so the main workbench MUST be explicitly wrapped in the first <Window id="main">.
 start(() => FileDialog.openFolder(), {
   nativeCompanion: true,
   onCompanionToggle: () => toggleCompanionBubble(),
-  onCompanionConsole: () => openCompanionConsole(),
+  onCompanionConsole: (cid) => openStudioInMainWindow(cid),
+  wrapMainWindow: (renderMain) => (
+    <Window
+      id="main"
+      kind="normal"
+      title={activeTitle()}
+      defaultSize={{ width: 1280, height: 820 }}
+      restoreBounds={true}
+      titleBar={{ style: "hidden", height: 40, controls: "system" }}
+      closeOnPress={false}
+      onClosePress={handleMainClosePress}
+      ref={(node) => {
+        mainRef = node;
+      }}
+    >
+      <MainWindowViewportBridge />
+      {renderMain()}
+    </Window>
+  ),
   extraRootChildren: () => <DesktopCompanionWindows />,
 });
 
 setupLifecycleAndTray();
 
 effect(() => setColorScheme(themeMeta().is_dark ? "dark" : "light"));
-effect(() => {
-  const title = activeTitle();
-  try {
-    currentWindow?.()?.set({ title });
-  } catch {}
-});
-effect(() => {
-  const { left, right } = titleBar();
-  host.post("v1.desktop.viewport", { width: windowSize().width, left, right });
-});
 
 // The host waits for each acknowledgement before replacing the next staged package.
 function applied(rev: number) {

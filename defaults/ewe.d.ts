@@ -405,7 +405,7 @@ declare module "ewe" {
   }
 
   export interface UiContextSnapshot {
-    workspaceMode?: "chat" | "code";
+    workspaceMode?: "chat" | "code" | "ewe";
     activeSurface?: string;
     activePanelId?: string | null;
     layoutSlots?: string[];
@@ -604,7 +604,7 @@ declare module "ewe" {
    */
   export const agent: AgentClient;
 
-  export type WorkspaceMode = "chat" | "code";
+  export type WorkspaceMode = "chat" | "code" | "ewe";
 
   export interface PanelMetadata {
     id: string;
@@ -642,6 +642,7 @@ declare module "ewe" {
     canExpand: boolean;
     navDot: "none" | "working" | "waiting" | string;
     mode: WorkspaceMode;
+    previousMode?: "chat" | "code";
     activeSurface: string;
     activeTitle: string;
     activeConversationId?: string | null;
@@ -1359,7 +1360,7 @@ declare module "ewe/agent" {
   }
 
   export interface UiContextSnapshot {
-    workspaceMode?: "chat" | "code";
+    workspaceMode?: "chat" | "code" | "ewe";
     activeSurface?: string;
     activePanelId?: string | null;
     layoutSlots?: string[];
@@ -1560,7 +1561,7 @@ declare module "ewe/agent" {
 }
 
 declare module "ewe/workspace" {
-  export type WorkspaceMode = "chat" | "code";
+  export type WorkspaceMode = "chat" | "code" | "ewe";
 
   export interface PanelMetadata {
     id: string;
@@ -1598,6 +1599,7 @@ declare module "ewe/workspace" {
     canExpand: boolean;
     navDot: "none" | "working" | "waiting" | string;
     mode: WorkspaceMode;
+    previousMode?: "chat" | "code";
     activeSurface: string;
     activeTitle: string;
     activeConversationId?: string | null;

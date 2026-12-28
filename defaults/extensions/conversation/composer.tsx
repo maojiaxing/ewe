@@ -789,7 +789,7 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
-      {isCode() && props.docked ? (
+      {props.docked && isCode() ? (
         <View class="flex-col w-full gap-1.5">
           <If when={envOpen()}>
             <View
@@ -1237,7 +1237,7 @@ export function Composer(props: ComposerProps) {
         </View>
       )}
 
-      {!isCode() || !props.docked ? (
+      {!props.docked || !isCode() ? (
         <View
           testID={isCode() ? "code-composer-footer" : "chat-composer-footer"}
           class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1"
@@ -1302,6 +1302,17 @@ export function Composer(props: ComposerProps) {
 
           <View class="flex-row items-center gap-2.5">
             <ModelFamilyPicker store={s} />
+            <If when={caps().showReadOnlyBadge}>
+              <View
+                testID="ewe-composer-readonly-badge"
+                class="h-6 px-2 rounded-md border flex-row items-center gap-1"
+                style={{ borderColor: colors.border, backgroundColor: colors.surface }}
+              >
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>
+                  read-only · @ewe
+                </Text>
+              </View>
+            </If>
             <If when={caps().showPermissions}>
               <Button
                 variant="ghost"

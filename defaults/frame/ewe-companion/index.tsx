@@ -1,8 +1,7 @@
-import { PanResponder, signal, Text, windowSize } from "nsh";
-import { call, theme, usePanelProps } from "ewe";
+import { PanResponder, signal, windowSize } from "nsh";
+import { call, theme, usePanelProps, workspace } from "ewe";
 import { Button, View } from "ewe/ui";
 import { EweBubble, type CompanionHostBridge } from "./bubble";
-import { EweConsole } from "./console";
 import { SheepAvatar } from "./sheep-avatar";
 
 const PET_SIZE = 52;
@@ -20,8 +19,6 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
   const hidden = signal(false);
   const muted = signal(false);
   const bubbleOpen = signal(false);
-  const consoleOpen = signal(false);
-  const consoleConvId = signal<string | null>(null);
   const contextMenuOpen = signal(false);
   const pos = signal<{ x: number; y: number } | null>(null);
   const dragging = signal(false);
@@ -115,12 +112,12 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
         persistPos(clampedPos());
         return;
       }
-      // Click / double-click disambiguation
+      // Click / double-click disambiguation: single click toggles L1 bubble, double click enters Studio in main window
       const now = Date.now();
       if (now - lastClickAt < 320) {
         lastClickAt = 0;
         bubbleOpen.set(false);
-        consoleOpen.set(true);
+        bridge.onOpenConsole?.();
       } else {
         lastClickAt = now;
         bubbleOpen.set(!bubbleOpen());
@@ -175,11 +172,9 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
     onOpenConsole: (cid) => {
       bubbleOpen.set(false);
       contextMenuOpen.set(false);
-      if (cid) consoleConvId.set(cid);
-      consoleOpen.set(true);
+      props.bridge.onOpenConsole?.(cid);
     },
     onCloseBubble: () => bubbleOpen.set(false),
-    onCloseConsole: () => consoleOpen.set(false),
     onHidePet: () => {
       hidden.set(true);
       bubbleOpen.set(false);
@@ -210,7 +205,7 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
       openConsole: () => {
         if (hidden()) hidden.set(false);
         bubbleOpen.set(false);
-        consoleOpen.set(true);
+        bridge.onOpenConsole?.();
       },
       resetPosition: () => {
         hidden.set(false);
@@ -223,10 +218,6 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
         }
         if (bubbleOpen()) {
           bubbleOpen.set(false);
-          return true;
-        }
-        if (consoleOpen()) {
-          consoleOpen.set(false);
           return true;
         }
         return false;
@@ -271,7 +262,7 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
           <SheepAvatar
             size={PET_SIZE}
             muted={muted()}
-            active={bubbleOpen() || consoleOpen() || dragging()}
+            active={bubbleOpen() || workspace.mode() === "ewe" || dragging()}
           />
         </View>
       </If>
@@ -285,7 +276,7 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
         >
           <Button
             variant="ghost"
-            label="展开 @ewe 控制面"
+            label="进入 @ewe Studio"
             onPress={() => bridge.onOpenConsole?.()}
           />
           <Button
@@ -312,36 +303,9 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
       </If>
 
       {/* L1 Smart Quadrant Bubble */}
-      <If when={bubbleOpen() && !consoleOpen()}>
+      <If when={bubbleOpen()}>
         <View style={bubbleStyle()}>
           <EweBubble bridge={bridge} />
-        </View>
-      </If>
-
-      {/* L2 Full-Viewport Overlay Console (Web / Linux) */}
-      <If when={consoleOpen()}>
-        <View
-          testID="pixel-ewe-l2-overlay"
-          class="absolute inset-0 flex-col p-4"
-          style={{
-            zIndex: 92,
-            backgroundColor: "rgba(0, 0, 0, 0.56)",
-          }}
-        >
-          <View
-            class="flex-1 flex-col rounded-2xl border overflow-hidden min-w-0 min-h-0"
-            style={{
-              backgroundColor: colors.background,
-              borderColor: colors.border,
-              boxShadow: "0 20px 56px rgba(0, 0, 0, 0.45)",
-            }}
-          >
-            <EweConsole
-              bridge={bridge}
-              initialConversationId={consoleConvId()}
-              standaloneWindow={false}
-            />
-          </View>
         </View>
       </If>
     </>
@@ -350,12 +314,11 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
 
 export default function EweCompanionEntry() {
   const props = usePanelProps() as {
-    mode?: "web-floating" | "l0-pet" | "l1-bubble" | "l2-console";
+    mode?: "web-floating" | "l0-pet" | "l1-bubble";
     bridge?: CompanionHostBridge;
     muted?: boolean;
     noticeText?: string | null;
     active?: boolean;
-    initialConversationId?: string | null;
   };
   const mode = props.mode ?? "web-floating";
   const bridge = props.bridge ?? {};
@@ -372,15 +335,6 @@ export default function EweCompanionEntry() {
   }
   if (mode === "l1-bubble") {
     return <EweBubble bridge={bridge} />;
-  }
-  if (mode === "l2-console") {
-    return (
-      <EweConsole
-        bridge={bridge}
-        initialConversationId={props.initialConversationId}
-        standaloneWindow={true}
-      />
-    );
   }
   return <WebFloatingCompanion bridge={bridge} />;
 }

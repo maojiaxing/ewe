@@ -1,4 +1,4 @@
-export type WorkspaceMode = "chat" | "code";
+export type WorkspaceMode = "chat" | "code" | "ewe";
 
 export interface PanelMetadata {
   id: string;
@@ -36,6 +36,7 @@ export interface TopChromeViewModel {
   canExpand: boolean;
   navDot: "none" | "working" | "waiting" | string;
   mode: WorkspaceMode;
+  previousMode?: "chat" | "code";
   activeSurface: string;
   activeTitle: string;
   activeConversationId?: string | null;
