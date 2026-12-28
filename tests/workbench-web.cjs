@@ -290,6 +290,21 @@ async function until(test, label = '', timeoutMs = 18000) {
     await byId('chat-sidebar').waitFor();
     await byId('nav-new-session-proj-ewe-workspace').waitFor();
 
+    // An image-only turn shows the thumbnail without a filename or model prompt.
+    await input.evaluate(async (el) => {
+      const canvas = document.createElement('canvas');
+      const png = await new Promise((resolve) => canvas.toBlob(resolve));
+      const files = new DataTransfer();
+      files.items.add(new File([png], 'only.png', { type: 'image/png' }));
+      el.dispatchEvent(new ClipboardEvent('paste', { clipboardData: files, bubbles: true, cancelable: true }));
+    });
+    await byId('conversation-composer-attachments').waitFor();
+    await byId('conversation-composer-send').click();
+    const images = app.locator('[data-testid^="message-attachments-"]');
+    await images.waitFor();
+    await until(() => images.evaluate((el) => el.querySelector('img')?.naturalWidth > 0), 'thumbnail loaded');
+    assert.equal(await images.evaluate((el) => el.parentElement.innerText.trim()), '');
+
     // 13. Remove & restore navigator extension
     const dir = join(defaults, 'extensions/navigator');
     fs.renameSync(dir, join(root, 'removed'));

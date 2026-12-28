@@ -1083,6 +1083,23 @@ impl HostModule for AgentModule {
             );
         }
 
+        {
+            let manager = Arc::clone(&self.manager);
+            let root = self.attachments_root.clone();
+            reg.register_method(
+                host_methods::AGENT_ATTACHMENT_THUMBNAIL,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let root = root.clone();
+                    Box::pin(async move {
+                        Ok(super::thumbnail::load(manager, root, payload)
+                            .await
+                            .unwrap_or(Value::Null))
+                    })
+                }),
+            );
+        }
+
         // 7. v1.agent.send / v1.agent.steer
         for (method_name, default_delivery) in [
             (host_methods::AGENT_SEND, None::<&'static str>),

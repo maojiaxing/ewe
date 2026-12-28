@@ -45,6 +45,7 @@ pub mod host_methods {
     pub const AGENT_STEER: &str = "v1.agent.steer";
     pub const AGENT_CANCEL: &str = "v1.agent.cancel";
     pub const AGENT_APPROVE: &str = "v1.agent.approve";
+    pub const AGENT_ATTACHMENT_THUMBNAIL: &str = "v1.agent.attachment.thumbnail";
     pub const AGENT_HISTORY: &str = "v1.agent.history";
     pub const AGENT_ACTIVE_GET: &str = "v1.agent.active.get";
     pub const AGENT_ACTIVE_SET: &str = "v1.agent.active.set";

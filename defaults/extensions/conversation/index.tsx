@@ -3,7 +3,7 @@ import { theme, usePanelProps, useStorage, workspace } from "ewe";
 import { Button, Icon, Input, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import { Composer } from "./composer";
-import { MessageRow } from "./message-row";
+import { MessageColumn, MessageRow } from "./message-row";
 import { createConversationStore, type ConversationStore } from "./store";
 import { formatElapsedDuration, groupMessagesIntoTurns } from "./types";
 
@@ -523,8 +523,8 @@ export default function Conversation() {
             onScroll={store.handleThreadScroll}
             class="flex-1 w-full"
           >
-            <View class="w-full flex-col items-center px-6 pt-4 pb-8">
-              <View selectable class="flex-col w-full gap-4" style={{ maxWidth: 760 }}>
+            <View class="w-full flex-col pt-4 pb-8">
+              <View selectable class="flex-col w-full gap-4">
                 <Each
                   of={groupMessagesIntoTurns(store.messages())}
                   key={(t) => `${store.conversationId()}:${t.id}`}
@@ -534,6 +534,7 @@ export default function Conversation() {
                       <If when={Boolean(turn().user)}>
                         <MessageRow
                           msg={() => turn().user!}
+                          conversationId={store.conversationId}
                           isRunning={store.isRunning}
                           activeTurnId={store.activeTurnId}
                           studio={isStudio()}
@@ -548,7 +549,7 @@ export default function Conversation() {
                         />
                       </If>
                       <If when={turn().responses.length > 0}>
-                        <View class="w-full flex-col gap-3">
+                        <MessageColumn class="flex-col gap-3">
                           <Each
                             of={turn().responses}
                             key={(m) => `${store.conversationId()}:${m.id}`}
@@ -579,14 +580,14 @@ export default function Conversation() {
                               />
                             )}
                           </Each>
-                        </View>
+                        </MessageColumn>
                       </If>
                     </View>
                   )}
                 </Each>
 
                 <If when={showFallbackSpinner()}>
-                  <View class="flex-row items-center gap-1.5 px-0 py-1">
+                  <MessageColumn class="flex-row items-center gap-1.5 py-1">
                     <Spinner size={14} color={colors.accent} />
                     <Text class="text-sm" style={{ color: colors.accent }}>
                       Thinking…
@@ -596,34 +597,36 @@ export default function Conversation() {
                         {`· ${liveElapsedText()}`}
                       </Text>
                     </If>
-                  </View>
+                  </MessageColumn>
                 </If>
 
                 <Each of={store.pendingPermissions()} key={(p) => p.request_id}>
                   {(perm) => (
-                    <View
-                      class="p-3.5 rounded-xl border gap-2.5"
-                      style={{
-                        backgroundColor: colors.popover,
-                        borderColor: colors.accent,
-                      }}
-                    >
-                      <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
-                        {`Permission required: ${perm().summary}`}
-                      </Text>
-                      <View class="flex-row gap-2">
-                        <Button
-                          variant="accent"
-                          label="Allow"
-                          onPress={() => void store.approve(perm().request_id, true)}
-                        />
-                        <Button
-                          variant="surface"
-                          label="Deny"
-                          onPress={() => void store.approve(perm().request_id, false)}
-                        />
+                    <MessageColumn>
+                      <View
+                        class="p-3.5 rounded-xl border gap-2.5"
+                        style={{
+                          backgroundColor: colors.popover,
+                          borderColor: colors.accent,
+                        }}
+                      >
+                        <Text class="text-xs font-semibold" style={{ color: colors.foreground }}>
+                          {`Permission required: ${perm().summary}`}
+                        </Text>
+                        <View class="flex-row gap-2">
+                          <Button
+                            variant="accent"
+                            label="Allow"
+                            onPress={() => void store.approve(perm().request_id, true)}
+                          />
+                          <Button
+                            variant="surface"
+                            label="Deny"
+                            onPress={() => void store.approve(perm().request_id, false)}
+                          />
+                        </View>
                       </View>
-                    </View>
+                    </MessageColumn>
                   )}
                 </Each>
               </View>

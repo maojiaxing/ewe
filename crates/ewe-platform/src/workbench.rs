@@ -458,6 +458,7 @@ pub const METHODS: &[&str] = &[
     host_methods::AGENT_CANCEL,
     host_methods::AGENT_APPROVE,
     host_methods::AGENT_HISTORY,
+    host_methods::AGENT_ATTACHMENT_THUMBNAIL,
     host_methods::AGENT_ACTIVE_GET,
     host_methods::AGENT_ACTIVE_SET,
     host_methods::AGENT_UPDATE,

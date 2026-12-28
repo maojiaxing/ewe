@@ -2,6 +2,7 @@ import { signal, Text } from "nsh";
 import { theme, themeMeta, workspace, type SubagentRunSummary } from "ewe";
 import { agent } from "ewe/agent";
 import { Button, Icon, TextView, View } from "ewe/ui";
+import { isImageAttachment, MessageAttachment } from "./message-attachment";
 import { Spinner } from "./activity";
 import {
   DecisionCard,
@@ -22,7 +23,7 @@ import {
 
 export interface MessageRowProps {
   msg: () => ChatMessage;
-  conversationId?: () => string;
+  conversationId: () => string;
   isRunning: () => boolean;
   activeTurnId: () => string | null;
   isLatestActiveSegment?: () => boolean;
@@ -36,31 +37,58 @@ export interface MessageRowProps {
   onFillDecisionDraft?: (text: string) => void;
 }
 
+// Keep the turn and its sticky backdrop full-width; only constrain the foreground.
+export function MessageColumn(props: { class?: string; children?: any }) {
+  return (
+    <View class="w-full items-center px-6">
+      <View class={`w-full ${props.class ?? ""}`} style={{ maxWidth: 760 }}>
+        {props.children}
+      </View>
+    </View>
+  );
+}
+
+function StickyUserMessage(props: { children?: any }) {
+  return (
+    <View
+      class="w-full py-2"
+      style={{
+        position: "sticky",
+        top: 0,
+        zIndex: 20,
+      }}
+    >
+      <View
+        class="absolute inset-0"
+        style={{
+          pointerEvents: "none",
+          backdropFilter: "blur(16px)",
+          maskImage:
+            "linear-gradient(to top, transparent 1px, rgba(0, 0, 0, 0.15) 4px, rgba(0, 0, 0, 0.9) 13px, black 20px)",
+        }}
+      />
+      <MessageColumn class="flex-row justify-end">{props.children}</MessageColumn>
+    </View>
+  );
+}
+
 export function MessageRow(props: MessageRowProps) {
   const colors = theme();
 
   if (props.msg().role === "user") {
-    const isDark = () => themeMeta().is_dark;
+    // describe_attachments supplies this model prompt when the user sends no text.
+    const isImagePlaceholder = () =>
+      props.msg().content === "（随消息附带了文件附件，见下方附件列表）" &&
+      props.msg().attachments?.some(isImageAttachment);
     return (
-      <View
-        class="w-full flex-row justify-end py-2"
-        style={{
-          position: "sticky",
-          top: 0,
-          zIndex: 20,
-          backgroundColor: withAlpha(colors.background, isDark() ? 0.72 : 0.78),
-          backdropFilter: "blur(16px) saturate(1.4)",
-        }}
-      >
+      <StickyUserMessage>
         <View
-          class="px-4 py-2.5 rounded-2xl border flex-col gap-1"
+          class="rounded-2xl flex-col gap-1"
           style={{
             maxWidth: 560,
-            backgroundColor: withAlpha(colors.raised, isDark() ? 0.85 : 0.9),
-            borderColor: withAlpha(colors.border, isDark() ? 0.85 : 0.95),
-            boxShadow: isDark()
-              ? "0 4px 16px rgba(0, 0, 0, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.06)"
-              : "0 4px 16px rgba(0, 0, 0, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.75)",
+            flexShrink: 1,
+            paddingHorizontal: 17,
+            paddingVertical: 11,
           }}
         >
           <If when={Boolean(props.msg().session_message)}>
@@ -137,28 +165,22 @@ export function MessageRow(props: MessageRowProps) {
           </If>
           <If when={(props.msg().attachments ?? []).length > 0}>
             <View
-              testID="message-attachments"
-              class="flex-row flex-wrap gap-1.5"
+              testID={`message-attachments-${props.msg().id}`}
+              class="flex-row flex-wrap justify-end items-end gap-1.5"
             >
-              <Each of={props.msg().attachments ?? []} key={(a) => a.path}>
-                {(att) => (
-                  <View
-                    class="flex-row items-center gap-1.5 rounded-lg border px-2 py-1"
-                    style={{
-                      backgroundColor: colors.surface,
-                      borderColor: colors.border,
-                    }}
-                  >
-                    <Icon name="fileText" size={12} color={colors.accent} />
-                    <Text class="text-xs" style={{ color: colors.muted }}>
-                      {att().name || att().path.split("/").pop() || "attachment"}
-                    </Text>
-                  </View>
+              <Each of={props.msg().attachments ?? []} key={(a, i) => `${i}:${a.path}`}>
+                {(att, idx) => (
+                  <MessageAttachment
+                    conversationId={props.conversationId()}
+                    messageId={props.msg().id}
+                    index={idx()}
+                    attachment={att()}
+                  />
                 )}
               </Each>
             </View>
           </If>
-          <If when={props.msg().content.length > 0}>
+          <If when={props.msg().content.length > 0 && !isImagePlaceholder()}>
             <Text
               class="text-sm"
               style={{ color: colors.foreground, lineHeight: 22, userSelect: "text" }}
@@ -167,7 +189,7 @@ export function MessageRow(props: MessageRowProps) {
             </Text>
           </If>
         </View>
-      </View>
+      </StickyUserMessage>
     );
   }
 
@@ -190,7 +212,7 @@ export function MessageRow(props: MessageRowProps) {
         try {
           const rec = hrec();
           const res = await agent.handoffRead({
-            conversationId: props.conversationId?.() || agent.activeConversationId(),
+            conversationId: props.conversationId() || agent.activeConversationId(),
             epoch: rec?.epoch,
           });
           docContent.set(res.content);

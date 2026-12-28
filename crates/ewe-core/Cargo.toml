@@ -16,4 +16,6 @@ log.workspace = true
 blake3.workspace = true
 regex.workspace = true
 base64 = "0.22"
+cap-primitives = "4"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }

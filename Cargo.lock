@@ -1442,7 +1442,9 @@ dependencies = [
  "anyhow",
  "base64 0.22.1",
  "blake3",
+ "cap-primitives",
  "getrandom 0.3.4",
+ "image",
  "log",
  "regex",
  "serde",
@@ -2486,6 +2488,8 @@ dependencies = [
  "moxcms",
  "num-traits",
  "png",
+ "zune-core",
+ "zune-jpeg",
 ]
 
 [[package]]

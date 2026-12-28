@@ -9,6 +9,7 @@ mod module;
 mod streams;
 #[cfg(test)]
 mod tests;
+mod thumbnail;
 
 pub use lonewolf::{
     AgentExecutionMode, DEFAULT_LONEWOLF_CONCLUDED_RETENTION_DAYS,
