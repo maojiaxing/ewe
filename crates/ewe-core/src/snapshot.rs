@@ -31,6 +31,8 @@ pub mod topics {
     pub const TASKS: &str = "domain.tasks";
     pub const MEMORY: &str = "domain.memory";
     pub const MODEL_FAMILIES: &str = "domain.model_families";
+    pub const COMMANDS: &str = "domain.commands";
+    pub const SKILLS: &str = "domain.skills";
 }
 
 #[derive(Debug, Default)]

@@ -1,5 +1,6 @@
 export type {
   AgentAttachmentInput,
+  AgentCommandOption,
   AgentEffortOption,
   AgentModelOption,
   AgentProfile as AgentProfileItem,
@@ -7,16 +8,21 @@ export type {
   ChatMessage,
   Conversation,
   ConversationFamilyOption,
+  InvokedCommand,
+  InvokedSkill,
   ModelFamilySpec,
   PendingPermission,
   ResolvedModelProvenance,
   SessionMessageMeta,
+  SlashCommandItem,
+  SlashCommandKind,
+  SlashCommandSource,
   StepLink,
   SubagentRunSummary,
   SystemNoticeLevel,
   ToolStep,
 } from "ewe/agent";
-import type { ChatMessage, ToolStep } from "ewe/agent";
+import type { ChatMessage, InvokedCommand, InvokedSkill, ToolStep } from "ewe/agent";
 
 export interface MessageTurn {
   id: string;
@@ -77,6 +83,9 @@ export type QueuedMessage = {
   text: string;
   /** 排队时随文本一起入队的附件快照（queuedByConv 仅内存 signal，不落盘），派发时只跟这条文本一起发出。 */
   attachments: PendingAttachment[];
+  /** 排队时随文本一起入队的激活态 Skill / Command 快照。 */
+  skills?: InvokedSkill[];
+  command?: InvokedCommand | null;
 };
 
 export type MachineItem = {

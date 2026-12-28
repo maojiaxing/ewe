@@ -90,6 +90,50 @@ export function MessageRow(props: MessageRowProps) {
               </Text>
             </View>
           </If>
+          <If
+            when={
+              (props.msg().invoked_skills ?? []).length > 0 ||
+              Boolean(props.msg().invoked_command)
+            }
+          >
+            <View
+              testID="message-invoked-commands"
+              class="flex-row flex-wrap items-center gap-1.5"
+            >
+              <If when={Boolean(props.msg().invoked_command)}>
+                <View
+                  testID="message-invoked-command"
+                  class="flex-row items-center gap-1 rounded-md border px-1.5 py-0.5"
+                  style={{
+                    backgroundColor: withAlpha(colors.accent, 0.1),
+                    borderColor: withAlpha(colors.accent, 0.35),
+                  }}
+                >
+                  <Icon name="terminal" size={11} color={colors.accent} />
+                  <Text class="font-mono" style={{ fontSize: 11, color: colors.accent }}>
+                    {`/${props.msg().invoked_command?.name || ""}`}
+                  </Text>
+                </View>
+              </If>
+              <Each of={props.msg().invoked_skills ?? []} key={(sk) => sk.name}>
+                {(sk) => (
+                  <View
+                    testID={`message-invoked-skill-${sk().name}`}
+                    class="flex-row items-center gap-1 rounded-md border px-1.5 py-0.5"
+                    style={{
+                      backgroundColor: withAlpha(colors.accent, 0.12),
+                      borderColor: withAlpha(colors.accent, 0.35),
+                    }}
+                  >
+                    <Icon name="spark" size={11} color={colors.accent} />
+                    <Text class="font-mono" style={{ fontSize: 11, color: colors.accent }}>
+                      {`/${sk().name}`}
+                    </Text>
+                  </View>
+                )}
+              </Each>
+            </View>
+          </If>
           <If when={(props.msg().attachments ?? []).length > 0}>
             <View
               testID="message-attachments"

@@ -15,6 +15,10 @@ use super::{
 use crate::{
     bot::BotStore,
     bridge::{AgentTurnState, Bridge, BridgeStreamOutgoing, TurnControlDecision},
+    commands::{
+        InvokedCommand, InvokedSkill, SlashCommandKind, check_workspace_skills_trust,
+        expand_prompt_command_template, format_skill_injection_block, read_local_command_body,
+    },
     host::{HostModule, HostRegistry, host_methods},
     orchestrator::{OrchestratorEndpoint, SubagentWaitEvent, TurnTokenSpec},
     project::ProjectStore,
@@ -35,12 +39,15 @@ pub struct AgentModule {
     active_streams: ActiveStreamMap,
     session_streams: SessionStreamMap,
     memory: Option<Arc<crate::memory::MemoryStore>>,
+    skills: Option<Arc<Mutex<crate::skills::SkillStore>>>,
     model_families: Option<Arc<Mutex<crate::model_families::ModelFamilyStore>>>,
     model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
     trust: Option<Arc<Mutex<crate::trust::ProjectTrustStore>>>,
     orchestrator: Option<Arc<OrchestratorEndpoint>>,
     on_changed: Arc<dyn Fn() + Send + Sync>,
     attachments_root: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    dev_defaults: bool,
 }
 
 impl AgentModule {
@@ -81,12 +88,15 @@ impl AgentModule {
             active_streams,
             session_streams: SessionStreamMap::new(),
             memory: None,
+            skills: None,
             model_families: None,
             model_catalog: None,
             trust: None,
             orchestrator: None,
             on_changed,
             attachments_root: None,
+            config_dir: None,
+            dev_defaults: false,
         }
     }
 
@@ -97,6 +107,11 @@ impl AgentModule {
 
     pub fn with_memory(mut self, memory: Arc<crate::memory::MemoryStore>) -> Self {
         self.memory = Some(memory);
+        self
+    }
+
+    pub fn with_skills(mut self, skills: Arc<Mutex<crate::skills::SkillStore>>) -> Self {
+        self.skills = Some(skills);
         self
     }
 
@@ -119,6 +134,12 @@ impl AgentModule {
 
     pub fn with_attachments_root(mut self, root: PathBuf) -> Self {
         self.attachments_root = Some(root);
+        self
+    }
+
+    pub fn with_command_context(mut self, config_dir: PathBuf, dev_defaults: bool) -> Self {
+        self.config_dir = Some(config_dir);
+        self.dev_defaults = dev_defaults;
         self
     }
 }
@@ -635,12 +656,15 @@ impl HostModule for AgentModule {
                 active_streams: Arc::clone(&self.active_streams),
                 session_streams: self.session_streams.clone(),
                 memory: self.memory.clone(),
+                skills: self.skills.clone(),
                 model_families: self.model_families.clone(),
                 model_catalog: self.model_catalog.clone(),
                 trust: self.trust.clone(),
                 orchestrator: self.orchestrator.clone(),
                 on_changed: Arc::clone(&self.on_changed),
                 attachments_root: self.attachments_root.clone(),
+                config_dir: self.config_dir.clone(),
+                dev_defaults: self.dev_defaults,
             };
             reg.register_method(
                 method_name,
@@ -1307,17 +1331,22 @@ struct AgentSendContext {
     active_streams: ActiveStreamMap,
     session_streams: SessionStreamMap,
     memory: Option<Arc<crate::memory::MemoryStore>>,
+    skills: Option<Arc<Mutex<crate::skills::SkillStore>>>,
     model_families: Option<Arc<Mutex<crate::model_families::ModelFamilyStore>>>,
     model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
     trust: Option<Arc<Mutex<crate::trust::ProjectTrustStore>>>,
     orchestrator: Option<Arc<OrchestratorEndpoint>>,
     on_changed: Arc<dyn Fn() + Send + Sync>,
     attachments_root: Option<PathBuf>,
+    config_dir: Option<PathBuf>,
+    dev_defaults: bool,
 }
 
 struct ParsedSendRequest {
     text: String,
     pending_attachments: Vec<IncomingAttachment>,
+    invoked_skills: Vec<InvokedSkill>,
+    invoked_command: Option<InvokedCommand>,
     delivery: Option<String>,
     conversation_id: String,
     project_id: Option<String>,
@@ -1445,6 +1474,79 @@ fn parse_incoming_attachments(payload: &Value) -> anyhow::Result<Vec<IncomingAtt
     Ok(pending)
 }
 
+fn parse_invoked_skills(payload: &Value) -> Vec<InvokedSkill> {
+    let Some(arr) = payload.get("skills").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for item in arr {
+        let skill = if let Some(raw_name) = item.as_str() {
+            let name = raw_name.trim().trim_start_matches('/').to_string();
+            if name.is_empty() {
+                continue;
+            }
+            InvokedSkill {
+                name,
+                source: None,
+                path: None,
+            }
+        } else if let Some(obj) = item.as_object() {
+            let Some(name) = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().trim_start_matches('/'))
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            InvokedSkill {
+                name: name.to_string(),
+                source: obj
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                path: obj
+                    .get("path")
+                    .or_else(|| obj.get("skillPath"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            }
+        } else {
+            continue;
+        };
+        if !out
+            .iter()
+            .any(|s: &InvokedSkill| s.name.eq_ignore_ascii_case(&skill.name))
+        {
+            out.push(skill);
+        }
+    }
+    out
+}
+
+fn parse_invoked_command(payload: &Value) -> Option<InvokedCommand> {
+    let obj = payload.get("command")?.as_object()?;
+    let name = obj
+        .get("name")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().trim_start_matches('/'))
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let kind = SlashCommandKind::parse_lossy(obj.get("kind").and_then(Value::as_str))
+        .unwrap_or(SlashCommandKind::AgentNative);
+    let args = obj
+        .get("args")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    Some(InvokedCommand { name, kind, args })
+}
+
 fn parse_send_request(
     payload: &Value,
     default_delivery: Option<&str>,
@@ -1456,10 +1558,16 @@ fn parse_send_request(
         .unwrap_or("")
         .to_string();
     let pending_attachments = parse_incoming_attachments(payload)?;
-    if text.is_empty() && pending_attachments.is_empty() {
+    let invoked_skills = parse_invoked_skills(payload);
+    let invoked_command = parse_invoked_command(payload);
+    if text.is_empty()
+        && pending_attachments.is_empty()
+        && invoked_skills.is_empty()
+        && invoked_command.is_none()
+    {
         bail!("消息内容不能为空");
     }
-    if text.is_empty() {
+    if text.is_empty() && !pending_attachments.is_empty() {
         text.push_str(describe_attachments(&pending_attachments));
     }
     let delivery = payload["delivery"]
@@ -1494,6 +1602,8 @@ fn parse_send_request(
     Ok(ParsedSendRequest {
         text,
         pending_attachments,
+        invoked_skills,
+        invoked_command,
         delivery,
         conversation_id,
         project_id: opt_trimmed_str(payload, "projectId"),
@@ -1562,13 +1672,15 @@ fn record_send_user_turn(
             .unwrap_or_else(|| THREAD_TYPE_CHAT.to_string());
         c.thread_type = resolved_tt;
     }
-    let out = guard.record_user_turn_full(
+    let out = guard.record_user_turn_with_commands(
         &req.conversation_id,
         req.project_id.clone(),
         req.bot_tag.clone(),
         req.model.clone(),
         req.text.clone(),
         attachments,
+        req.invoked_skills.clone(),
+        req.invoked_command.clone(),
     );
     guard.sync_snapshot(&mut snapshots.lock().unwrap());
     out
@@ -1985,6 +2097,250 @@ async fn ensure_backend_session(
     }
 }
 
+struct ResolvedSlashDispatch {
+    /// 若命中 `AgentNative` 斜杠命令，该字段为干净的 `/{name} {args}`（禁止在其前拼接上下文头）。
+    native_command_line: Option<String>,
+    /// 若命中 `PromptCommand`，该字段为展开 `$ARGUMENTS` 后的实际提示词正文。
+    expanded_prompt_text: Option<String>,
+    /// 需要随本轮注入的结构化 Skill 正文块（跨 Claude / Codex / Gemini 通用）。
+    skill_blocks: Vec<String>,
+    /// L1 渐进披露 `<available_skills>` 摘要索引块（按后端去重）。
+    l1_skills_catalog: Option<String>,
+}
+
+async fn resolve_command_and_skills_for_turn(
+    br: &Arc<dyn Bridge>,
+    ctx: &AgentSendContext,
+    conv: &Conversation,
+    req: &ParsedSendRequest,
+    target_machine: Option<&str>,
+    target_cwd: Option<&str>,
+    target_profile: Option<&str>,
+) -> ResolvedSlashDispatch {
+    let is_remote = target_machine.is_some();
+    let ws_cwd = target_cwd.map(Path::new);
+    let (ws_trusted, _) = if !is_remote {
+        check_workspace_skills_trust(ws_cwd, ctx.dev_defaults, ctx.trust.as_ref())
+    } else {
+        (true, false)
+    };
+    let local_cfg = if ctx.dev_defaults {
+        None
+    } else {
+        ctx.config_dir.as_deref()
+    };
+    let effective_project_id = req
+        .project_id
+        .as_deref()
+        .or(conv.project_id.as_deref())
+        .map(str::to_string);
+
+    let read_body = |name: String, kind: Option<SlashCommandKind>| {
+        let br = Arc::clone(br);
+        let skills_store = ctx.skills.clone();
+        let target_machine = target_machine.map(str::to_string);
+        let target_cwd = target_cwd.map(str::to_string);
+        let local_cfg = local_cfg.map(Path::to_path_buf);
+        let effective_project_id = effective_project_id.clone();
+        async move {
+            if kind == Some(SlashCommandKind::Skill)
+                && let Some(ref store) = skills_store
+            {
+                let guard = store.lock().unwrap();
+                let resolved = if !is_remote {
+                    guard.resolve_active_skill_by_name(
+                        target_cwd.as_deref().map(Path::new),
+                        ws_trusted,
+                        effective_project_id.as_deref(),
+                        &name,
+                    )
+                } else {
+                    guard
+                        .resolve_active_skill_by_name(
+                            None,
+                            false,
+                            effective_project_id.as_deref(),
+                            &name,
+                        )
+                        .filter(|(r, _)| {
+                            matches!(
+                                r.origin,
+                                crate::skills::SkillOrigin::Hub
+                                    | crate::skills::SkillOrigin::EweUser
+                            )
+                        })
+                };
+                if let Some((rec, body)) = resolved {
+                    return Some((rec.skill_md_path, body));
+                }
+            }
+            if !is_remote {
+                if let Some((item, body)) = read_local_command_body(
+                    local_cfg.as_deref(),
+                    target_cwd.as_deref().map(Path::new),
+                    ws_trusted,
+                    &name,
+                    kind,
+                ) {
+                    return Some((item.skill_path, body));
+                }
+            }
+            let mut params = json!({ "name": name });
+            if let Some(m) = target_machine {
+                params["machine"] = json!(m);
+            }
+            if let Some(c) = target_cwd {
+                params["cwd"] = json!(c);
+            }
+            if let Some(k) = kind {
+                params["kind"] = json!(match k {
+                    SlashCommandKind::Skill => "skill",
+                    SlashCommandKind::PromptCommand => "command",
+                    SlashCommandKind::AgentNative => "agent_native",
+                    SlashCommandKind::Builtin => "builtin",
+                });
+            }
+            let res = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                br.rpc("agent.command_read", params),
+            )
+            .await
+            .ok()?
+            .ok()?;
+            let content = res.get("content").and_then(Value::as_str)?.to_string();
+            let path = res
+                .get("path")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            Some((path, content))
+        }
+    };
+
+    let mut out = ResolvedSlashDispatch {
+        native_command_line: None,
+        expanded_prompt_text: None,
+        skill_blocks: Vec::new(),
+        l1_skills_catalog: None,
+    };
+
+    for skill in &req.invoked_skills {
+        if let Some((path, body)) =
+            read_body(skill.name.clone(), Some(SlashCommandKind::Skill)).await
+        {
+            out.skill_blocks.push(format_skill_injection_block(
+                &skill.name,
+                path.as_deref().or(skill.path.as_deref()),
+                &body,
+            ));
+        } else {
+            out.skill_blocks.push(format!(
+                "[Activated Skill: /{} — read its SKILL.md instructions before proceeding]",
+                skill.name
+            ));
+        }
+    }
+
+    if let Some(ref cmd) = req.invoked_command {
+        match cmd.kind {
+            SlashCommandKind::AgentNative => {
+                let effective_args = cmd
+                    .args
+                    .as_deref()
+                    .or_else(|| {
+                        let t = req.text.trim();
+                        if t.is_empty() || t.starts_with('/') {
+                            None
+                        } else {
+                            Some(t)
+                        }
+                    })
+                    .unwrap_or("");
+                let line = if effective_args.is_empty() {
+                    format!("/{}", cmd.name)
+                } else {
+                    format!("/{} {}", cmd.name, effective_args)
+                };
+                out.native_command_line = Some(line);
+            }
+            SlashCommandKind::PromptCommand => {
+                let effective_args = cmd
+                    .args
+                    .as_deref()
+                    .or_else(|| {
+                        let t = req.text.trim();
+                        (!t.is_empty()).then_some(t)
+                    });
+                if let Some((_, body)) =
+                    read_body(cmd.name.clone(), Some(SlashCommandKind::PromptCommand)).await
+                {
+                    out.expanded_prompt_text =
+                        Some(expand_prompt_command_template(&body, effective_args));
+                } else {
+                    let fallback = match effective_args {
+                        Some(a) if !a.is_empty() => format!("/{} {a}", cmd.name),
+                        _ => format!("/{}", cmd.name),
+                    };
+                    out.native_command_line = Some(fallback);
+                }
+            }
+            SlashCommandKind::Skill => {
+                if !req
+                    .invoked_skills
+                    .iter()
+                    .any(|s| s.name.eq_ignore_ascii_case(&cmd.name))
+                    && let Some((path, body)) =
+                        read_body(cmd.name.clone(), Some(SlashCommandKind::Skill)).await
+                {
+                    out.skill_blocks.push(format_skill_injection_block(
+                        &cmd.name,
+                        path.as_deref(),
+                        &body,
+                    ));
+                }
+            }
+            SlashCommandKind::Builtin => {}
+        }
+    } else if req.text.trim_start().starts_with('/') && req.invoked_skills.is_empty() {
+        let trimmed = req.text.trim();
+        let cmd_token = trimmed
+            .trim_start_matches('/')
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if !cmd_token.is_empty()
+            && conv
+                .available_commands
+                .iter()
+                .any(|c| c.name.eq_ignore_ascii_case(cmd_token))
+        {
+            out.native_command_line = Some(trimmed.to_string());
+        }
+    }
+
+    // 补充 L1 渐进披露索引（跳过本轮已显式激活的 Skill 及底层原生已发现项）
+    if out.native_command_line.is_none()
+        && let Some(ref store) = ctx.skills
+    {
+        let mut invoked_names: Vec<String> =
+            req.invoked_skills.iter().map(|s| s.name.clone()).collect();
+        if let Some(ref cmd) = req.invoked_command
+            && cmd.kind == SlashCommandKind::Skill
+        {
+            invoked_names.push(cmd.name.clone());
+        }
+        out.l1_skills_catalog = store.lock().unwrap().format_l1_catalog_block(
+            if is_remote { None } else { ws_cwd },
+            !is_remote && ws_trusted,
+            effective_project_id.as_deref(),
+            target_profile,
+            &invoked_names,
+        );
+    }
+
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_turn_prompt_blocks(
     project: Option<&crate::project::Project>,
     bot: Option<&crate::bot::Bot>,
@@ -1993,7 +2349,28 @@ fn build_turn_prompt_blocks(
     conversation_id: &str,
     text: &str,
     attachments: &[super::MessageAttachment],
+    slash: &ResolvedSlashDispatch,
 ) -> Vec<Value> {
+    if let Some(ref native_line) = slash.native_command_line {
+        let mut prompt_blocks: Vec<Value> = Vec::with_capacity(attachments.len() + 2);
+        prompt_blocks.push(json!({ "type": "text", "text": native_line }));
+        if !slash.skill_blocks.is_empty() {
+            prompt_blocks.push(json!({
+                "type": "text",
+                "text": slash.skill_blocks.join("\n\n"),
+            }));
+        }
+        for att in attachments {
+            prompt_blocks.push(json!({
+                "type": "local_file",
+                "path": att.path,
+                "mime_type": att.mime_type,
+                "name": att.name,
+            }));
+        }
+        return prompt_blocks;
+    }
+
     let mut prompt_sections = Vec::new();
     if let Some(p) = project
         && !p.instructions.trim().is_empty()
@@ -2022,7 +2399,19 @@ fn build_turn_prompt_blocks(
     {
         prompt_sections.push(dev_ctx.format_prompt_section());
     }
-    prompt_sections.push(text.to_string());
+    if let Some(ref catalog_block) = slash.l1_skills_catalog {
+        prompt_sections.push(catalog_block.clone());
+    }
+    for skill_block in &slash.skill_blocks {
+        prompt_sections.push(skill_block.clone());
+    }
+    let final_user_text = slash
+        .expanded_prompt_text
+        .as_deref()
+        .unwrap_or(text);
+    if !final_user_text.trim().is_empty() {
+        prompt_sections.push(final_user_text.to_string());
+    }
     let prompt_text = prompt_sections.join("\n\n");
 
     let mut prompt_blocks: Vec<Value> = Vec::with_capacity(attachments.len() + 1);
@@ -2266,6 +2655,16 @@ async fn handle_agent_send(
         }));
     };
 
+    let slash_dispatch = resolve_command_and_skills_for_turn(
+        &br,
+        &ctx,
+        &conv,
+        &req,
+        conv.machine_id.as_deref().filter(|m| !m.is_empty() && *m != "local"),
+        conv.cwd.as_deref(),
+        Some(&profile_id),
+    )
+    .await;
     let prompt_blocks = build_turn_prompt_blocks(
         project.as_ref(),
         bot.as_ref(),
@@ -2274,6 +2673,7 @@ async fn handle_agent_send(
         &req.conversation_id,
         &req.text,
         &attachments,
+        &slash_dispatch,
     );
     let approval_mode = if conv.permission_mode == "auto" {
         "policy"
@@ -2949,5 +3349,99 @@ mod tests {
             None,
         );
         assert!(regex_sel.model_for_rpc.is_none());
+    }
+
+    #[test]
+    fn slash_prompt_blocks_preserve_native_prefix_and_inject_skills_cleanly() {
+        let manager = Mutex::new(AgentManager::new());
+        let project = crate::project::Project {
+            id: "proj-1".into(),
+            name: "Demo".into(),
+            description: String::new(),
+            instructions: "Always write Rust".into(),
+            workspace_path: None,
+            machine_id: None,
+            default_bot_id: None,
+            knowledge_refs: Vec::new(),
+            metadata: Value::Null,
+        };
+        let bot = crate::bot::Bot {
+            id: "bot-ewe".into(),
+            tag: "ewe".into(),
+            name: "ewe".into(),
+            description: String::new(),
+            system_prompt: "You are @ewe".into(),
+            model: None,
+            model_family: None,
+            thread_type: None,
+            workspace_side: None,
+            tools: Vec::new(),
+            metadata: Value::Null,
+        };
+
+        // 1. AgentNative command must NEVER have [Project]/[Bot] prepended before `/compact`
+        let native_blocks = build_turn_prompt_blocks(
+            Some(&project),
+            Some(&bot),
+            None,
+            &manager,
+            "conv-slash",
+            "",
+            &[],
+            &ResolvedSlashDispatch {
+                native_command_line: Some("/compact".into()),
+                expanded_prompt_text: None,
+                skill_blocks: Vec::new(),
+                l1_skills_catalog: None,
+            },
+        );
+        assert_eq!(native_blocks.len(), 1);
+        assert_eq!(native_blocks[0]["text"], "/compact");
+
+        // 2. Activated Skill chips inject <activated_skill> alongside user message
+        let skill_blocks = build_turn_prompt_blocks(
+            Some(&project),
+            None,
+            None,
+            &manager,
+            "conv-slash",
+            "Build the menu",
+            &[],
+            &ResolvedSlashDispatch {
+                native_command_line: None,
+                expanded_prompt_text: None,
+                skill_blocks: vec![format_skill_injection_block(
+                    "ui-spec",
+                    Some("/repo/.agents/skills/ui-spec/SKILL.md"),
+                    "Use theme() tokens. Script: ${CLAUDE_SKILL_DIR}/scripts/check.py",
+                )],
+                l1_skills_catalog: Some(
+                    "<available_skills>\n- other (/tmp/other/SKILL.md): Other\n</available_skills>"
+                        .into(),
+                ),
+            },
+        );
+        let text = skill_blocks[0]["text"].as_str().unwrap();
+        assert!(text.contains("<available_skills>"));
+        assert!(text.contains("<activated_skill name=\"ui-spec\""));
+        assert!(text.contains("/repo/.agents/skills/ui-spec/scripts/check.py"));
+        assert!(text.contains("Use theme() tokens."));
+        assert!(text.ends_with("Build the menu"));
+
+        // 3. parse_send_request accepts empty text when skills or command are provided
+        let req = parse_send_request(
+            &json!({
+                "conversationId": "conv-slash",
+                "text": "",
+                "command": { "name": "compact", "kind": "agent_native" },
+                "skills": [{ "name": "ui-spec", "source": "workspace" }]
+            }),
+            None,
+            &manager,
+        )
+        .unwrap();
+        assert_eq!(req.invoked_command.as_ref().unwrap().name, "compact");
+        assert_eq!(req.invoked_skills.len(), 1);
+        assert_eq!(req.invoked_skills[0].name, "ui-spec");
     }
 }

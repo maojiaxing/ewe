@@ -26,6 +26,12 @@ pub struct WorkspaceProjectScan {
     /// 单树新格式工作区项目扩展目录（`.ewe/extensions/<name>/extension.json`），独立于旧 `.ewe/mods/`。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension_dirs: Vec<String>,
+    /// 工作区技能定义文件（`.agents/skills/*/SKILL.md`、`.claude/skills/*/SKILL.md`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skill_files: Vec<String>,
+    /// 工作区自定义斜杠命令文件（`.agents/commands/**/*.md`、`.claude/commands/**/*.md`）。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command_files: Vec<String>,
 }
 
 impl WorkspaceProjectScan {
@@ -34,12 +40,17 @@ impl WorkspaceProjectScan {
             && self.settings_file.is_none()
             && self.mod_dirs.is_empty()
             && self.extension_dirs.is_empty()
+            && self.skill_files.is_empty()
+            && self.command_files.is_empty()
     }
 
     pub fn requested_capabilities(&self) -> Vec<String> {
         let mut caps = Vec::new();
         if !self.bot_files.is_empty() {
             caps.push("bots".to_string());
+        }
+        if !self.skill_files.is_empty() || !self.command_files.is_empty() {
+            caps.push("skills".to_string());
         }
         if self.settings_file.is_some() {
             caps.push("settings".to_string());
@@ -100,6 +111,8 @@ impl ProjectTrustStore {
         let mut mod_dirs = Vec::new();
         let mut mod_capabilities: BTreeMap<String, Vec<String>> = BTreeMap::new();
         let mut extension_dirs = Vec::new();
+        let mut skill_files = Vec::new();
+        let mut command_files = Vec::new();
         let mut fingerprint_entries: Vec<(String, Vec<u8>)> = Vec::new();
 
         // 0. 扫描 `.agents/settings.json`（跳过符号链接，单文件上限 256 KiB）
@@ -265,6 +278,74 @@ impl ProjectTrustStore {
             }
         }
 
+        // 4. 扫描工作区 Skills（`.agents/skills/*/SKILL.md`、`.claude/skills/*/SKILL.md`）
+        const MAX_SKILL_BYTES: usize = 256 * 1024;
+        for rel_root in [".agents/skills", ".claude/skills"] {
+            let skills_dir = canonical_root.join(rel_root);
+            if let Ok(meta) = fs::symlink_metadata(&skills_dir)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+                && let Ok(rd) = fs::read_dir(&skills_dir)
+            {
+                let mut entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+                entries.sort();
+                for dir in entries {
+                    let Ok(m) = fs::symlink_metadata(&dir) else {
+                        continue;
+                    };
+                    if m.file_type().is_symlink() || !m.is_dir() {
+                        continue;
+                    }
+                    let skill_md = dir.join("SKILL.md");
+                    if let Ok(sm) = fs::symlink_metadata(&skill_md)
+                        && !sm.file_type().is_symlink()
+                        && sm.is_file()
+                        && (sm.len() as usize) <= MAX_SKILL_BYTES
+                        && let Ok(bytes) = fs::read(&skill_md)
+                        && bytes.len() <= MAX_SKILL_BYTES
+                    {
+                        let name = dir
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or_default();
+                        if !name.is_empty() {
+                            let rel = format!("{rel_root}/{name}/SKILL.md");
+                            skill_files.push(rel.clone());
+                            fingerprint_entries.push((rel, bytes));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5. 扫描工作区自定义 Commands（`.agents/commands/**/*.md`、`.claude/commands/**/*.md`）
+        for rel_root in [".agents/commands", ".claude/commands"] {
+            let cmds_dir = canonical_root.join(rel_root);
+            if let Ok(meta) = fs::symlink_metadata(&cmds_dir)
+                && !meta.file_type().is_symlink()
+                && meta.is_dir()
+            {
+                let mut collected: Vec<(String, Vec<u8>)> = Vec::new();
+                let mut total_bytes = 0usize;
+                if collect_mod_files_bounded(
+                    &cmds_dir,
+                    rel_root,
+                    128,
+                    MAX_BYTES_PER_MOD,
+                    &mut total_bytes,
+                    &mut collected,
+                ) {
+                    for (rel, bytes) in collected {
+                        if rel.to_ascii_lowercase().ends_with(".md") && bytes.len() <= MAX_SKILL_BYTES
+                        {
+                            command_files.push(rel.clone());
+                            fingerprint_entries.push((rel, bytes));
+                        }
+                    }
+                }
+            }
+        }
+
         let digest = compute_digest(&fingerprint_entries);
         Ok(WorkspaceProjectScan {
             root: canonical_root,
@@ -274,6 +355,8 @@ impl ProjectTrustStore {
             mod_dirs,
             mod_capabilities,
             extension_dirs,
+            skill_files,
+            command_files,
         })
     }
 

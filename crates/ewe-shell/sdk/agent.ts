@@ -138,6 +138,60 @@ export interface SessionMessageMeta {
   peer_title?: string | null;
 }
 
+export type SlashCommandKind = "builtin" | "skill" | "prompt_command" | "agent_native";
+
+export type SlashCommandSource = "builtin" | "user" | "workspace" | "agent" | "mcp";
+
+export interface AgentCommandOption {
+  name: string;
+  description?: string;
+  input_hint?: string | null;
+  kind?: string | null;
+  source?: string | null;
+  path?: string | null;
+}
+
+export interface InvokedSkill {
+  name: string;
+  source?: string | null;
+  path?: string | null;
+}
+
+export interface InvokedCommand {
+  name: string;
+  kind: SlashCommandKind;
+  args?: string | null;
+}
+
+export interface SlashCommandItem {
+  id: string;
+  name: string;
+  description: string;
+  kind: SlashCommandKind;
+  source: SlashCommandSource;
+  argumentHint?: string | null;
+  acceptsArgs?: boolean;
+  recommended?: boolean;
+  skillPath?: string | null;
+  profileId?: string | null;
+  nativeSupported?: boolean;
+}
+
+export interface SlashCommandsListParams {
+  conversationId?: string;
+  machineId?: string;
+  profileId?: string;
+  projectId?: string;
+  cwd?: string;
+  botTag?: string;
+  refresh?: boolean;
+}
+
+export interface SlashCommandsListResponse {
+  items: SlashCommandItem[];
+  untrustedWorkspaceSkills?: boolean;
+}
+
 export interface ChatMessage {
   id: string;
   role: AgentMessageRole;
@@ -149,6 +203,8 @@ export interface ChatMessage {
   turn_id?: string | null;
   steps?: ToolStep[];
   attachments?: ChatAttachment[];
+  invoked_skills?: InvokedSkill[];
+  invoked_command?: InvokedCommand | null;
   session_message?: SessionMessageMeta | null;
 }
 
@@ -250,6 +306,7 @@ export interface Conversation {
   available_models?: AgentModelOption[];
   effort?: string | null;
   available_efforts?: AgentEffortOption[];
+  available_commands?: AgentCommandOption[];
   permission_mode?: string;
   branch?: string | null;
   context_tokens?: number;
@@ -324,6 +381,8 @@ export interface AgentSendParams {
   scope?: SessionScope;
   threadType?: string;
   attachments?: AgentAttachmentInput[];
+  skills?: InvokedSkill[];
+  command?: InvokedCommand;
 }
 
 export interface AgentSendResult {
@@ -450,6 +509,7 @@ export interface AgentClient {
   approveSubagent(params: AgentSubagentApproveParams): Promise<AgentApproveResult>;
   promoteSubagent(params: AgentSubagentPromoteParams): Promise<AgentState>;
   listProfiles(params?: AgentProfilesListParams): Promise<AgentProfilesResponse>;
+  listCommands(params?: SlashCommandsListParams): Promise<SlashCommandsListResponse>;
 }
 
 const stateSignal = signal<AgentState>({
@@ -692,5 +752,11 @@ export const agent: AgentClient = {
       applyProfiles(res, false);
     }
     return res;
+  },
+
+  listCommands(
+    params: SlashCommandsListParams = {},
+  ): Promise<SlashCommandsListResponse> {
+    return host.call<SlashCommandsListResponse>("v1.commands.list", params);
   },
 };

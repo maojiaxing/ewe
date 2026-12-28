@@ -99,6 +99,20 @@ pub mod host_methods {
     pub const MODEL_FAMILIES_RESET: &str = "v1.model_families.reset";
     pub const MODEL_FAMILIES_DELETE: &str = "v1.model_families.delete";
 
+    // Slash Commands & Skills 聚合查询
+    pub const COMMANDS_LIST: &str = "v1.commands.list";
+
+    // Skills 领域管理（发现、启停、安全导入/删除、Sheepcote Hub 同步）
+    pub const SKILLS_LIST: &str = "v1.skills.list";
+    pub const SKILLS_INSPECT: &str = "v1.skills.inspect";
+    pub const SKILLS_SET_ENABLED: &str = "v1.skills.set_enabled";
+    pub const SKILLS_SET_SETTINGS: &str = "v1.skills.set_settings";
+    pub const SKILLS_IMPORT: &str = "v1.skills.import";
+    pub const SKILLS_DELETE: &str = "v1.skills.delete";
+    pub const SKILLS_HUB_SYNC: &str = "v1.skills.hub_sync";
+    pub const SKILLS_HUB_PUBLISH: &str = "v1.skills.hub_publish";
+    pub const SKILLS_HUB_REMOVE: &str = "v1.skills.hub_remove";
+
     // 外部桥接通用原语（由具体 Bridge 实现按需注册；保留 v1.hub.* 兼容别名）
     pub const CLOUD_RPC: &str = "v1.cloud.rpc";
     pub const CLOUD_STREAM_SEND: &str = "v1.cloud.stream.send";
@@ -127,6 +141,8 @@ pub mod host_events {
     pub const TASKS_CHANGED: &str = "v1.tasks.changed";
     pub const MEMORY_CHANGED: &str = "v1.memory.changed";
     pub const MODEL_FAMILIES_CHANGED: &str = "v1.model_families.changed";
+    pub const COMMANDS_CHANGED: &str = "v1.commands.changed";
+    pub const SKILLS_CHANGED: &str = "v1.skills.changed";
     pub const ACTIVITY_CHANGED: &str = "v1.activity.changed";
     /// 仅在副本读过的主题发生变更时精准推送脏主题列表
     pub const TOPICS_CHANGED: &str = "v1.topics.changed";
@@ -290,6 +306,8 @@ pub fn authorize_snapshot_topic(
         topics::TASKS => Some(host_methods::TASK_CHECKPOINT_LIST),
         topics::MEMORY => Some(host_methods::MEMORY_INDEX),
         topics::MODEL_FAMILIES => Some(host_methods::MODEL_FAMILIES_LIST),
+        topics::COMMANDS => Some(host_methods::COMMANDS_LIST),
+        topics::SKILLS => Some(host_methods::SKILLS_LIST),
         _ => Some(host_methods::STATE_GET),
     };
     if let Some(method) = required

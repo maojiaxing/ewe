@@ -2,10 +2,12 @@ import { Scroll, signal, Text } from "nsh";
 import { call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
 import { Button, Icon, View } from "ewe/ui";
 import { ModelFamiliesPanel } from "./model-families-panel";
+import { SkillsPanel } from "./skills-panel";
 
 type NavId =
   | "general"
   | "model-families"
+  | "skills"
   | "account"
   | "privacy"
   | "billing"
@@ -19,6 +21,7 @@ type NavId =
 const PRIMARY_NAV: { id: NavId; label: string }[] = [
   { id: "general", label: "General" },
   { id: "model-families", label: "Model Families" },
+  { id: "skills", label: "Skills" },
   { id: "account", label: "Account" },
   { id: "privacy", label: "Privacy" },
   { id: "billing", label: "Billing" },
@@ -423,6 +426,7 @@ export default function SettingsFrame() {
     const nav = activeNav();
     if (nav === "general") return renderGeneralSection();
     if (nav === "model-families") return <ModelFamiliesPanel />;
+    if (nav === "skills") return <SkillsPanel />;
     if (nav === "desktop-general") return renderDesktopGeneral();
     const info = PLACEHOLDER_SECTIONS[nav] ?? {
       title: "Settings",

@@ -499,6 +499,17 @@ pub const METHODS: &[&str] = &[
     host_methods::MODEL_FAMILIES_UPSERT,
     host_methods::MODEL_FAMILIES_RESET,
     host_methods::MODEL_FAMILIES_DELETE,
+    // Slash commands & skills
+    host_methods::COMMANDS_LIST,
+    host_methods::SKILLS_LIST,
+    host_methods::SKILLS_INSPECT,
+    host_methods::SKILLS_SET_ENABLED,
+    host_methods::SKILLS_SET_SETTINGS,
+    host_methods::SKILLS_IMPORT,
+    host_methods::SKILLS_DELETE,
+    host_methods::SKILLS_HUB_SYNC,
+    host_methods::SKILLS_HUB_PUBLISH,
+    host_methods::SKILLS_HUB_REMOVE,
     // Cloud/hub bridge primitives
     host_methods::CLOUD_RPC,
     host_methods::CLOUD_STREAM_SEND,

@@ -19,6 +19,7 @@ pub use streams::{
 use crate::{
     bot::BotStore,
     bridge::AgentTurnState,
+    commands::{AgentCommandOption, CommandCatalogStore, InvokedCommand, InvokedSkill},
     copy_store::{backup_corrupt_file, write_atomic},
     model_families::ResolvedModelProvenance,
     project::ProjectStore,
@@ -703,6 +704,10 @@ pub struct ChatMessage {
     pub steps: Vec<ToolStep>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MessageAttachment>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub invoked_skills: Vec<InvokedSkill>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invoked_command: Option<InvokedCommand>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_provenance: Option<ResolvedModelProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -809,6 +814,8 @@ pub struct Conversation {
     pub effort: Option<String>,
     #[serde(default)]
     pub available_efforts: Vec<AgentEffortOption>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_commands: Vec<AgentCommandOption>,
     #[serde(default = "default_permission_mode")]
     pub permission_mode: String,
     #[serde(default)]
@@ -899,6 +906,8 @@ struct ConversationBroadcast<'a> {
     available_models: &'a [AgentModelOption],
     effort: &'a Option<String>,
     available_efforts: &'a [AgentEffortOption],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    available_commands: &'a Vec<AgentCommandOption>,
     permission_mode: &'a str,
     branch: &'a Option<String>,
     context_tokens: u64,
@@ -954,6 +963,7 @@ impl Conversation {
             available_models: Vec::new(),
             effort: None,
             available_efforts: Vec::new(),
+            available_commands: Vec::new(),
             permission_mode: default_permission_mode(),
             branch: Some("main".to_string()),
             context_tokens: 0,
@@ -1009,6 +1019,7 @@ impl Conversation {
             available_models: &self.available_models,
             effort: &self.effort,
             available_efforts: &self.available_efforts,
+            available_commands: &self.available_commands,
             permission_mode: &self.permission_mode,
             branch: &self.branch,
             context_tokens: self.context_tokens,
@@ -1257,6 +1268,7 @@ pub struct AgentManager {
     session_mcp_handle: HashMap<String, Option<PathBuf>>,
     session_orchestrator_mcp: HashMap<String, Option<PathBuf>>,
     model_catalog: Option<Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+    command_catalog: Option<Arc<Mutex<CommandCatalogStore>>>,
     disallowed_tools: HashMap<String, Vec<String>>,
     bot_policies: HashMap<String, (Vec<String>, bool)>,
     explicitly_cancelled_turns: HashSet<(String, String)>,
@@ -1276,6 +1288,7 @@ impl Default for AgentManager {
             session_mcp_handle: HashMap::new(),
             session_orchestrator_mcp: HashMap::new(),
             model_catalog: None,
+            command_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
             explicitly_cancelled_turns: HashSet::new(),
@@ -1293,6 +1306,10 @@ impl AgentManager {
         catalog: Arc<Mutex<crate::model_families::ModelCatalogStore>>,
     ) {
         self.model_catalog = Some(catalog);
+    }
+
+    pub fn set_command_catalog(&mut self, catalog: Arc<Mutex<CommandCatalogStore>>) {
+        self.command_catalog = Some(catalog);
     }
 
     /// 绑定离线本地历史持久化文件（`data_dir/conversations.json`，Schema v2）。
@@ -1833,7 +1850,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: None,
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             });
         }
         let run = SubagentRun {
@@ -2082,7 +2101,9 @@ impl AgentManager {
                             steps: Vec::new(),
                             attachments: Vec::new(),
                             model_provenance: None,
-                            session_message: None,
+                            invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
                         },
                     );
                 }
@@ -2113,7 +2134,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: None,
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             });
         }
         let run = SubagentRun {
@@ -2223,7 +2246,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: run.model_provenance.clone(),
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             });
         }
     }
@@ -3222,6 +3247,33 @@ impl AgentManager {
             model,
             text,
             attachments,
+            Vec::new(),
+            None,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_user_turn_with_commands(
+        &mut self,
+        conversation_id: &str,
+        project_id: Option<String>,
+        bot_tag: Option<String>,
+        model: Option<String>,
+        text: String,
+        attachments: Vec<MessageAttachment>,
+        invoked_skills: Vec<InvokedSkill>,
+        invoked_command: Option<InvokedCommand>,
+    ) -> (String, Conversation) {
+        self.record_turn_inner(
+            conversation_id,
+            project_id,
+            bot_tag,
+            model,
+            text,
+            attachments,
+            invoked_skills,
+            invoked_command,
             true,
         )
     }
@@ -3241,6 +3293,8 @@ impl AgentManager {
             None,
             text,
             Vec::new(),
+            Vec::new(),
+            None,
             false,
         )
     }
@@ -3254,6 +3308,8 @@ impl AgentManager {
         model: Option<String>,
         text: String,
         attachments: Vec<MessageAttachment>,
+        invoked_skills: Vec<InvokedSkill>,
+        invoked_command: Option<InvokedCommand>,
         user_takeover: bool,
     ) -> (String, Conversation) {
         let turn_id = next_turn_id();
@@ -3294,6 +3350,8 @@ impl AgentManager {
             steps: Vec::new(),
             attachments,
             model_provenance: None,
+            invoked_skills,
+            invoked_command,
             session_message: None,
         });
         conv.last_delta_msg_chars = None;
@@ -3324,6 +3382,8 @@ impl AgentManager {
             steps: Vec::new(),
             attachments: Vec::new(),
             model_provenance: None,
+            invoked_skills: Vec::new(),
+            invoked_command: None,
             session_message: None,
         });
         conv.last_delta_msg_chars = None;
@@ -3405,7 +3465,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: conv.last_model_provenance.clone(),
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             });
         }
         conv.last_delta_msg_chars = None;
@@ -3455,7 +3517,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: conv.last_model_provenance.clone(),
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             });
         }
     }
@@ -3525,6 +3589,34 @@ impl AgentManager {
                 machine_id.as_deref(),
                 prof,
                 &available_efforts,
+            );
+        }
+        self.save_to_disk();
+    }
+
+    pub fn set_session_commands(
+        &mut self,
+        conversation_id: &str,
+        available_commands: Vec<AgentCommandOption>,
+    ) {
+        if available_commands.is_empty() {
+            return;
+        }
+        let (machine_id, profile_id, cwd) = {
+            let conv = self.get_or_create(conversation_id);
+            conv.available_commands = available_commands.clone();
+            (
+                conv.machine_id.clone(),
+                conv.profile_id.clone(),
+                conv.cwd.clone(),
+            )
+        };
+        if let (Some(catalog), Some(prof)) = (self.command_catalog.as_ref(), profile_id.as_deref()) {
+            catalog.lock().unwrap().learn_session_commands(
+                machine_id.as_deref(),
+                prof,
+                cwd.as_deref(),
+                &available_commands,
             );
         }
         self.save_to_disk();
@@ -3637,6 +3729,7 @@ impl AgentManager {
             if changed {
                 conv.available_models.clear();
                 conv.available_efforts.clear();
+                conv.available_commands.clear();
             }
         }
         if let Some(prof) = profile_id {
@@ -3649,6 +3742,7 @@ impl AgentManager {
                 conv.effort = None;
                 conv.effort_override = None;
                 conv.available_efforts.clear();
+                conv.available_commands.clear();
             }
         }
         if let Some(dir) = cwd {
@@ -3929,7 +4023,9 @@ impl AgentManager {
                 steps: Vec::new(),
                 attachments: Vec::new(),
                 model_provenance: None,
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             },
             ChatMessage {
                 id: "msg-a-1".into(),
@@ -3967,7 +4063,9 @@ impl AgentManager {
                 ],
                 attachments: Vec::new(),
                 model_provenance: None,
-                session_message: None,
+                invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
             },
         ];
         conv.subagent_runs = vec![
@@ -4014,7 +4112,9 @@ impl AgentManager {
                     steps: Vec::new(),
                     attachments: Vec::new(),
                     model_provenance: None,
-                    session_message: None,
+                    invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
                 }],
             },
             SubagentRun {
@@ -4062,7 +4162,9 @@ impl AgentManager {
                     steps: Vec::new(),
                     attachments: Vec::new(),
                     model_provenance: None,
-                    session_message: None,
+                    invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
                 }],
             },
         ];
@@ -4087,6 +4189,8 @@ impl AgentManager {
             steps: Vec::new(),
             attachments: Vec::new(),
             model_provenance: None,
+            invoked_skills: Vec::new(),
+            invoked_command: None,
             session_message: None,
         }];
 
@@ -4161,6 +4265,8 @@ pub(crate) fn upsert_tool_step_in_messages(
         steps: vec![step],
         attachments: Vec::new(),
         model_provenance,
+        invoked_skills: Vec::new(),
+        invoked_command: None,
         session_message: None,
     });
 }
@@ -4191,6 +4297,8 @@ pub(crate) fn append_assistant_delta_in_messages(
         steps: Vec::new(),
         attachments: Vec::new(),
         model_provenance,
+        invoked_skills: Vec::new(),
+        invoked_command: None,
         session_message: None,
     });
 }
@@ -4226,6 +4334,8 @@ pub(crate) fn append_assistant_thinking_in_messages(
         steps: Vec::new(),
         attachments: Vec::new(),
         model_provenance,
+        invoked_skills: Vec::new(),
+        invoked_command: None,
         session_message: None,
     });
 }

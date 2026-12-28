@@ -1440,6 +1440,7 @@ name = "ewe-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "blake3",
  "getrandom 0.3.4",
  "log",
@@ -1448,6 +1449,7 @@ dependencies = [
  "serde-saphyr",
  "serde_json",
  "tokio",
+ "zip",
 ]
 
 [[package]]

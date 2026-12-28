@@ -188,7 +188,7 @@ impl ModSessionGateway {
         let terminals = json!(self.ctx.terminals.lock().unwrap().list());
         let connection = json!(self.ctx.connection.lock().unwrap().clone());
         let agent_profiles = self.ctx.agent_profiles.lock().unwrap().clone();
-        let (tasks, memory, model_families) = {
+        let (tasks, memory, model_families, skills) = {
             let snaps = self.ctx.snapshots.lock().unwrap();
             (
                 snaps
@@ -200,10 +200,13 @@ impl ModSessionGateway {
                 snaps
                     .get(topics::MODEL_FAMILIES)
                     .unwrap_or_else(|| json!({ "items": [] })),
+                snaps
+                    .get(topics::SKILLS)
+                    .unwrap_or_else(|| json!({ "items": [] })),
             )
         };
 
-        let mut events = Vec::with_capacity(18);
+        let mut events = Vec::with_capacity(19);
         if let Some(authored) = authored_layout {
             events.push((
                 host_events::LAYOUT_CHANGED,
@@ -229,6 +232,7 @@ impl ModSessionGateway {
         events.push((host_events::TASKS_CHANGED, tasks));
         events.push((host_events::MEMORY_CHANGED, memory));
         events.push((host_events::MODEL_FAMILIES_CHANGED, model_families));
+        events.push((host_events::SKILLS_CHANGED, skills));
         events
     }
 
@@ -294,6 +298,7 @@ impl ModSessionGateway {
             tasks_snap,
             memory_snap,
             model_families_snap,
+            skills_snap,
             connection_snap,
             profiles_snap,
         ) = {
@@ -331,6 +336,7 @@ impl ModSessionGateway {
                 read_topic(topics::TASKS),
                 read_topic(topics::MEMORY),
                 read_topic(topics::MODEL_FAMILIES),
+                read_topic(topics::SKILLS),
                 read_topic(topics::CONNECTION),
                 read_topic(topics::AGENT_PROFILES),
             )
@@ -547,6 +553,22 @@ impl ModSessionGateway {
                     &mut events,
                     &mut cursor.last_sent,
                     host_events::MODEL_FAMILIES_CHANGED,
+                    json!({ "items": [] }),
+                );
+            }
+            _ => {}
+        }
+
+        match skills_snap {
+            (rev, Some(val)) if rev > 0 => {
+                cursor.last_sent.remove(host_events::SKILLS_CHANGED);
+                events.push((host_events::SKILLS_CHANGED, val));
+            }
+            (0, _) if !cursor.initialized => {
+                push_if_changed(
+                    &mut events,
+                    &mut cursor.last_sent,
+                    host_events::SKILLS_CHANGED,
                     json!({ "items": [] }),
                 );
             }
@@ -825,9 +847,9 @@ mod tests {
     fn dirty_web_events_sends_all_initially_then_only_dirty_topics() {
         let h = make_gateway(None);
         let mut cursor = WebEventCursor::default();
-        // 1. 首次握手下发全部 17 个事件
+        // 1. 首次握手下发全部 18 个事件
         let initial = h.gw.dirty_web_events(&mut cursor, Some(1440.0));
-        assert_eq!(initial.len(), 17);
+        assert_eq!(initial.len(), 18);
 
         // 2. 无变更时返回 0 帧
         let idle = h.gw.dirty_web_events(&mut cursor, Some(1440.0));
@@ -867,9 +889,9 @@ mod tests {
     fn dirty_desktop_events_excludes_layout_and_projects_redacted_mods() {
         let h = make_gateway(None);
         let mut cursor = WebEventCursor::default();
-        // 首次桌面基线共 16 项（不含顶层 LAYOUT_CHANGED）
+        // 首次桌面基线共 17 项（不含顶层 LAYOUT_CHANGED）
         let initial = h.gw.dirty_desktop_events(&mut cursor);
-        assert_eq!(initial.len(), 16);
+        assert_eq!(initial.len(), 17);
         assert!(
             initial
                 .iter()

@@ -8,6 +8,7 @@ use ewe_core::{
     agent::{ActiveStreamMap, AgentManager, AgentModule, SessionStreamMap},
     bot::{BotModule, BotStore},
     bridge::{Bridge, BridgeMode, ConnectionSnapshot, DomainEvent},
+    commands::{CommandCatalogStore, CommandModule},
     copy_store::CopyCommandRouter,
     host::{HostRegistry, host_methods},
     memory::{MemoryModule, MemoryStore, build_memory_snapshot},
@@ -16,6 +17,7 @@ use ewe_core::{
     },
     orchestrator::OrchestratorEndpoint,
     project::{ProjectModule, ProjectStore},
+    skills::{HUB_SKILLS_NAMESPACE, SkillModule, SkillStore, sync_skills_from_hub},
     snapshot::{LiveSnapshotStore, topics},
     task::{TaskCheckpointStore, TaskModule, build_tasks_snapshot},
     terminal::{TerminalManager, TerminalModule},
@@ -90,6 +92,7 @@ pub struct AppContext {
     pub memory: Arc<MemoryStore>,
     pub model_families: Arc<Mutex<ModelFamilyStore>>,
     pub model_catalog: Arc<Mutex<ModelCatalogStore>>,
+    pub skills: Arc<Mutex<SkillStore>>,
     pub terminals: Arc<Mutex<TerminalManager>>,
     pub agents: Arc<Mutex<AgentManager>>,
     pub orchestrator: Arc<OrchestratorEndpoint>,
@@ -406,6 +409,23 @@ impl AppContext {
         let model_catalog = Arc::new(Mutex::new(ModelCatalogStore::load_or_new(
             cache_dir.join("model_catalog.json"),
         )));
+        let command_catalog = Arc::new(Mutex::new(CommandCatalogStore::load_or_new(
+            cache_dir.join("command_catalog.json"),
+        )));
+        let skill_config_dir = if dev_defaults {
+            state_dir.join("dev-skills")
+        } else {
+            config_dir.clone()
+        };
+        let skills = Arc::new(Mutex::new(SkillStore::load_or_new(
+            skill_config_dir,
+            &data_dir,
+            dev_defaults,
+        )));
+        agents
+            .lock()
+            .unwrap()
+            .set_command_catalog(Arc::clone(&command_catalog));
         agents
             .lock()
             .unwrap()
@@ -555,6 +575,7 @@ impl AppContext {
                 .unwrap()
                 .publish(topics::MODEL_FAMILIES, payload);
         }
+        SkillModule::publish_snapshot(&skills, Some(&trust), &snapshots);
 
         // 5. 将 UI 壳层、连接状态与业务领域模块统一注册到 HostRegistry
         {
@@ -832,8 +853,32 @@ impl AppContext {
                 Arc::clone(&trust),
             )
             .with_orchestrator(Arc::clone(&orchestrator))
-            .with_attachments_root(state_dir.join("attachments")),
+            .with_attachments_root(state_dir.join("attachments"))
+            .with_skills(Arc::clone(&skills))
+            .with_command_context(config_dir.clone(), dev_defaults),
         );
+        registry.register_module(
+            &CommandModule::new(
+                Arc::clone(&agents),
+                Arc::clone(&projects),
+                Arc::clone(&bots),
+                Arc::clone(&agent_profiles),
+                Arc::clone(&command_catalog),
+                Some(Arc::clone(&trust)),
+                bridge.clone(),
+                config_dir.clone(),
+                dev_defaults,
+            )
+            .with_skills(Arc::clone(&skills)),
+        );
+        registry.register_module(&SkillModule::new(
+            Arc::clone(&skills),
+            Arc::clone(&projects),
+            Some(Arc::clone(&trust)),
+            bridge.clone(),
+            Arc::clone(&snapshots),
+            Arc::clone(&notify),
+        ));
         {
             let notify_cb = Arc::clone(&notify);
             registry.register_module(&ModelFamilyModule::new(
@@ -915,6 +960,7 @@ impl AppContext {
             memory,
             model_families,
             model_catalog,
+            skills,
             terminals,
             agents,
             orchestrator,
@@ -1518,6 +1564,7 @@ impl AppContext {
         let profiles = Arc::clone(&self.agent_profiles);
         let model_families_ev = Arc::clone(&self.model_families);
         let model_catalog_ev = Arc::clone(&self.model_catalog);
+        let skills_ev = Arc::clone(&self.skills);
         let bots_ev = Arc::clone(&self.bots);
         let trust_ev = Arc::clone(&self.trust);
         let snapshots = Arc::clone(&self.snapshots);
@@ -1626,6 +1673,32 @@ impl AppContext {
                     }
                     DomainEvent::StoreUpdated { key, .. } => {
                         log::debug!("[bridge-projector] 收到远端 Store 更新: {key}");
+                        if (key.starts_with(HUB_SKILLS_NAMESPACE) || key.contains(":skills/"))
+                            && let Some(br) = bridge_ref.upgrade()
+                        {
+                            let skills_bg = Arc::clone(&skills_ev);
+                            let trust_bg = Arc::clone(&trust_ev);
+                            let snaps_bg = Arc::clone(&snapshots);
+                            let tx_bg = state_tx.clone();
+                            tokio::spawn(async move {
+                                match sync_skills_from_hub(&br, &skills_bg).await {
+                                    Ok(count) => {
+                                        log::info!(
+                                            "[bridge-projector] Hub Skills 增量同步完成（{count} 项）"
+                                        );
+                                        SkillModule::publish_snapshot(
+                                            &skills_bg,
+                                            Some(&trust_bg),
+                                            &snaps_bg,
+                                        );
+                                        let _ = tx_bg.send(());
+                                    }
+                                    Err(err) => {
+                                        log::warn!("[bridge-projector] Hub Skills 同步失败: {err}");
+                                    }
+                                }
+                            });
+                        }
                         let _ = state_tx.send(());
                     }
                     DomainEvent::Raw { source, .. } => {

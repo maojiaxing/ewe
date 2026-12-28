@@ -9,6 +9,7 @@ import {
 } from "ewe";
 import type {
   AgentAttachmentInput,
+  AgentCommandOption,
   AgentEffortOption,
   AgentModelOption,
   AgentProfileItem,
@@ -17,12 +18,15 @@ import type {
   Conversation,
   ConversationFamilyOption,
   DirEntry,
+  InvokedCommand,
+  InvokedSkill,
   MachineItem,
   PendingPermission,
   PendingAttachment,
   ProjectItem,
   QueuedMessage,
   ResolvedModelProvenance,
+  SlashCommandItem,
   SubagentRunSummary,
   TaskCheckpointEntry,
 } from "./types";
@@ -51,7 +55,9 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
       (a.thinking_duration_ms ?? null) !== (b.thinking_duration_ms ?? null) ||
       (a.bot_tag ?? null) !== (b.bot_tag ?? null) ||
       (a.turn_id ?? null) !== (b.turn_id ?? null) ||
-      JSON.stringify(a.attachments ?? []) !== JSON.stringify(b.attachments ?? [])
+      JSON.stringify(a.attachments ?? []) !== JSON.stringify(b.attachments ?? []) ||
+      JSON.stringify(a.invoked_skills ?? []) !== JSON.stringify(b.invoked_skills ?? []) ||
+      JSON.stringify(a.invoked_command ?? null) !== JSON.stringify(b.invoked_command ?? null)
     ) {
       return false;
     }
@@ -141,6 +147,9 @@ export function createConversationStore(options: {
   const diffRemoved = signal<number>(0);
   const sessionAvailableModels = signal<AgentModelOption[]>([]);
   const sessionAvailableEfforts = signal<AgentEffortOption[]>([]);
+  const sessionAvailableCommands = signal<AgentCommandOption[]>([]);
+  const slashCommands = signal<SlashCommandItem[]>([]);
+  const untrustedWorkspaceSkills = signal<boolean>(false);
   const catalogEffortsByProfile = signal<Record<string, AgentEffortOption[]>>({});
   const modelFamilies = signal<ConversationFamilyOption[]>([]);
   const messages = signal<ChatMessage[]>([]);
@@ -196,6 +205,10 @@ export function createConversationStore(options: {
 
   const pendingAttachments = signal<PendingAttachment[]>([]);
   const attachmentsByConv: Record<string, PendingAttachment[]> = {};
+  const activeSkills = signal<InvokedSkill[]>([]);
+  const skillsByConv: Record<string, InvokedSkill[]> = {};
+  const activeCommand = signal<InvokedCommand | null>(null);
+  const commandByConv: Record<string, InvokedCommand | null> = {};
 
   const pasteNotice = signal<string | null>(null);
   let pasteNoticeTimer: ReturnType<typeof setTimeout> | null = null;
@@ -440,6 +453,18 @@ export function createConversationStore(options: {
       } else {
         delete attachmentsByConv[prevId];
       }
+      const curSkills = activeSkills();
+      if (curSkills.length > 0) {
+        skillsByConv[prevId] = curSkills;
+      } else {
+        delete skillsByConv[prevId];
+      }
+      const curCmd = activeCommand();
+      if (curCmd) {
+        commandByConv[prevId] = curCmd;
+      } else {
+        delete commandByConv[prevId];
+      }
       flushStoredDrafts();
       cancelNotice.set(null);
     }
@@ -449,6 +474,12 @@ export function createConversationStore(options: {
       const restoredAtts = attachmentsByConv[nextId] ?? [];
       delete attachmentsByConv[nextId];
       pendingAttachments.set(restoredAtts);
+      const restoredSkills = skillsByConv[nextId] ?? [];
+      delete skillsByConv[nextId];
+      activeSkills.set(restoredSkills);
+      const restoredCmd = commandByConv[nextId] ?? null;
+      delete commandByConv[nextId];
+      activeCommand.set(restoredCmd);
       clearPasteNotice();
     }
     setIfChanged(title, conv.title || "");
@@ -485,6 +516,14 @@ export function createConversationStore(options: {
       conv.available_efforts !== undefined ? conv.available_efforts : switched ? [] : undefined;
     if (nextAvailEfforts !== undefined && !sameJson(sessionAvailableEfforts(), nextAvailEfforts)) {
       sessionAvailableEfforts.set(nextAvailEfforts);
+    }
+    const nextAvailCommands =
+      conv.available_commands !== undefined ? conv.available_commands : switched ? [] : undefined;
+    if (
+      nextAvailCommands !== undefined &&
+      !sameJson(sessionAvailableCommands(), nextAvailCommands)
+    ) {
+      sessionAvailableCommands.set(nextAvailCommands);
     }
 
     if (switched || conv.project_id !== undefined) {
@@ -615,6 +654,29 @@ export function createConversationStore(options: {
     } catch {}
   };
 
+  const loadSlashCommands = async (refreshFlag = false) => {
+    try {
+      const targetMachine =
+        selectedMachineId() && selectedMachineId() !== localMachineId()
+          ? selectedMachineId()
+          : undefined;
+      const res = await agent.listCommands({
+        conversationId: conversationId(),
+        machineId: targetMachine,
+        profileId: selectedProfileId() || undefined,
+        projectId: selectedProjectId() || undefined,
+        cwd: selectedCwd() || undefined,
+        botTag: selectedBotTag() || undefined,
+        refresh: refreshFlag,
+      });
+      if (disposed) return;
+      if (Array.isArray(res?.items) && !sameJson(slashCommands(), res.items)) {
+        slashCommands.set(res.items);
+      }
+      setIfChanged(untrustedWorkspaceSkills, Boolean(res?.untrustedWorkspaceSkills));
+    } catch {}
+  };
+
   const refresh = async () => {
     await hydrateDrafts();
     if (disposed) return;
@@ -657,25 +719,31 @@ export function createConversationStore(options: {
       loadProfiles(selectedMachineId()),
       loadLocalDirs(),
       loadModelFamilies(),
+      loadSlashCommands(),
     ]);
   };
 
   const offAgent = agent.onChange((st) => {
     if (disposed) return;
-    const prevKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}`;
+    const prevKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}|${selectedBotTag() || ""}|${sessionAvailableCommands().length}`;
     applyAgentState(st);
-    const nextKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}`;
+    const nextKey = `${selectedMachineId() || ""}|${selectedProfileId() || ""}|${selectedProjectId() || ""}|${selectedCwd() || ""}|${selectedBotTag() || ""}|${sessionAvailableCommands().length}`;
     if (prevKey !== nextKey) {
       void loadModelFamilies();
+      void loadSlashCommands();
     }
   });
   const offProfiles = agent.onProfilesChange((items) => {
     if (disposed) return;
     agentProfiles.set(items);
     void loadModelFamilies();
+    void loadSlashCommands();
   });
   onHostEvent("v1.model_families.changed", () => {
     if (!disposed) void loadModelFamilies();
+  });
+  onHostEvent("v1.commands.changed", () => {
+    if (!disposed) void loadSlashCommands();
   });
   onHostEvent("v1.connection.changed", (conn: any) => {
     if (disposed) return;
@@ -748,6 +816,7 @@ export function createConversationStore(options: {
       .catch(() => {});
     await loadProfiles(next);
     await loadModelFamilies();
+    await loadSlashCommands();
   };
 
   const selectProfile = async (val: string | null) => {
@@ -755,6 +824,7 @@ export function createConversationStore(options: {
     setIfChanged(selectedProfileId, next);
     sessionAvailableModels.set([]);
     sessionAvailableEfforts.set([]);
+    sessionAvailableCommands.set([]);
     const catalog = resolveProfileModels(agentProfiles(), next);
     const curPin = pinnedModel();
     const shouldClearPin =
@@ -769,6 +839,7 @@ export function createConversationStore(options: {
       .catch(() => null);
     if (res?.conversation) applyAgentState(res);
     await loadModelFamilies();
+    await loadSlashCommands();
   };
 
   const selectBot = async (val: string | null) => {
@@ -780,6 +851,7 @@ export function createConversationStore(options: {
         botTag: next,
       })
       .catch(() => {});
+    await loadSlashCommands();
   };
 
   const selectFolder = async (val: string | null) => {
@@ -794,6 +866,7 @@ export function createConversationStore(options: {
         })
         .catch(() => {});
       await loadModelFamilies();
+      await loadSlashCommands();
       return;
     }
     if (val.startsWith("project:")) {
@@ -809,6 +882,7 @@ export function createConversationStore(options: {
         })
         .catch(() => {});
       await loadModelFamilies();
+      await loadSlashCommands();
     } else if (val.startsWith("dir:")) {
       const dirPath = val.slice("dir:".length);
       setIfChanged(selectedProjectId, null);
@@ -821,6 +895,7 @@ export function createConversationStore(options: {
         })
         .catch(() => {});
       await loadModelFamilies();
+      await loadSlashCommands();
     }
   };
 
@@ -890,40 +965,205 @@ export function createConversationStore(options: {
     }
   };
 
+  const activateSkill = (skill: InvokedSkill) => {
+    const cleanName = skill.name.trim().replace(/^\//, "");
+    if (!cleanName) return;
+    activeSkills.update((prev) => {
+      if (prev.some((s) => s.name.toLowerCase() === cleanName.toLowerCase())) {
+        return prev;
+      }
+      return [...prev, { ...skill, name: cleanName }];
+    });
+  };
+
+  const removeSkill = (name: string) => {
+    const target = name.trim().toLowerCase();
+    activeSkills.update((prev) => prev.filter((s) => s.name.toLowerCase() !== target));
+  };
+
+  const clearActiveCommand = () => {
+    activeCommand.set(null);
+  };
+
+  const executeBuiltinCommand = async (name: string, rawArg?: string): Promise<boolean> => {
+    const cmd = name.trim().toLowerCase();
+    const arg = (rawArg ?? "").trim();
+    switch (cmd) {
+      case "clear":
+        await agent.setActive({ conversationId: null, scope: currentScope() });
+        return true;
+      case "mode":
+        await togglePermissionMode();
+        return true;
+      case "settings":
+        await call("v1.command.run", { name: "frame.open", args: { screen: "settings" } }).catch(
+          () => {},
+        );
+        return true;
+      case "model": {
+        if (!arg) return false;
+        const lower = arg.toLowerCase();
+        if (lower.startsWith("family:")) {
+          await selectModelFamily(arg.slice("family:".length));
+          return true;
+        }
+        if (lower.startsWith("model:")) {
+          await selectPinnedModel(arg.slice("model:".length) || null);
+          return true;
+        }
+        const fam = visibleModelFamilies().find(
+          (f) => f.familyId.toLowerCase() === lower || f.name.toLowerCase() === lower,
+        );
+        if (fam) {
+          await selectModelFamily(fam.familyId);
+          return true;
+        }
+        const mod = availableModels().find(
+          (m) => m.model_id.toLowerCase() === lower || m.name.toLowerCase() === lower,
+        );
+        await selectPinnedModel(mod ? mod.model_id : arg);
+        return true;
+      }
+      case "effort": {
+        if (!arg) return false;
+        const lower = arg.toLowerCase();
+        if (lower === "default" || lower === "auto" || lower === "none" || lower === "clear") {
+          await selectEffortOverride(null);
+          return true;
+        }
+        const eff = availableEfforts().find(
+          (e) => e.value.toLowerCase() === lower || e.name.toLowerCase() === lower,
+        );
+        await selectEffortOverride(eff ? eff.value : arg);
+        return true;
+      }
+      case "bot": {
+        if (!arg) return false;
+        const clean = arg.replace(/^@/, "").toLowerCase();
+        if (clean === "none" || clean === "clear" || clean === "off") {
+          await selectBot(null);
+          return true;
+        }
+        const matched = bots().find(
+          (b) => b.tag.toLowerCase() === clean || b.name.toLowerCase() === clean,
+        );
+        await selectBot(matched ? matched.tag : clean);
+        return true;
+      }
+      default:
+        return false;
+    }
+  };
+
+  const applySlashCommandSelection = async (item: SlashCommandItem, prefixBeforeSlash: string) => {
+    if (item.kind === "skill") {
+      activateSkill({
+        name: item.name,
+        source: item.source,
+        path: item.skillPath ?? null,
+      });
+      setDraftText(prefixBeforeSlash, true);
+      return;
+    }
+    if (item.kind === "builtin") {
+      if (!item.acceptsArgs) {
+        setDraftText("", true);
+        await executeBuiltinCommand(item.name);
+      } else {
+        setDraftText(`${prefixBeforeSlash}/${item.name} `, true);
+      }
+      return;
+    }
+    // prompt_command 或 agent_native
+    if (!item.acceptsArgs) {
+      setDraftText("", true);
+      const cmdObj: InvokedCommand = { name: item.name, kind: item.kind };
+      if (isRunning()) {
+        await steerWithText("", [], undefined, [], cmdObj);
+      } else {
+        await dispatchText("", "send", [], undefined, [], cmdObj);
+      }
+      return;
+    }
+    activeCommand.set({ name: item.name, kind: item.kind });
+    setDraftText(prefixBeforeSlash, true);
+  };
+
   const dispatchText = async (
     rawText: string,
     mode: "send" | "steer" = "send",
     explicitAttachments?: PendingAttachment[],
     onFailureRestore?: () => void,
+    explicitSkills?: InvokedSkill[],
+    explicitCommand?: InvokedCommand | null,
   ) => {
     const raw = rawText.trim();
-    const fromDraft = !explicitAttachments;
+    const fromDraft = !explicitAttachments && !explicitSkills && explicitCommand === undefined;
     const atts = explicitAttachments ?? pendingAttachments();
-    if (!raw && atts.length === 0) return;
-    if (raw === "/clear") {
-      await agent.setActive({ conversationId: null, scope: currentScope() });
-      return;
-    }
-    if (raw === "/mode") {
-      await togglePermissionMode();
-      return;
-    }
+    let skills: InvokedSkill[] = [...(explicitSkills ?? activeSkills())];
+    let invokedCmd: InvokedCommand | null =
+      explicitCommand !== undefined ? explicitCommand : activeCommand();
+
+    if (!raw && atts.length === 0 && skills.length === 0 && !invokedCmd) return;
+
     const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
     const botTag = tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
-    const text = tagMatch ? raw.slice(tagMatch[0].length) : raw;
-    if (!text.trim() && atts.length === 0) return;
+    let text = tagMatch ? raw.slice(tagMatch[0].length).trim() : raw;
+
+    // 兼容用户手打 `/cmd args`（未点击菜单）：自动按命令目录分流 Builtin / Skill / Prompt / Native
+    if (!invokedCmd && text.startsWith("/")) {
+      const m = text.match(/^\/([a-zA-Z0-9_.:-]+)(?:\s+([\s\S]*))?$/);
+      if (m) {
+        const cmdName = m[1];
+        const cmdArgs = (m[2] ?? "").trim();
+        const lower = cmdName.toLowerCase();
+        const catalogHit = slashCommands().find((c) => c.name.toLowerCase() === lower);
+        if (
+          catalogHit?.kind === "builtin" ||
+          ["clear", "mode", "settings", "model", "effort", "bot"].includes(lower)
+        ) {
+          const handled = await executeBuiltinCommand(lower, cmdArgs);
+          if (handled) return;
+        }
+        if (catalogHit?.kind === "skill") {
+          if (!skills.some((s) => s.name.toLowerCase() === lower)) {
+            skills.push({
+              name: catalogHit.name,
+              source: catalogHit.source,
+              path: catalogHit.skillPath ?? null,
+            });
+          }
+          text = cmdArgs;
+        } else if (catalogHit) {
+          invokedCmd = {
+            name: catalogHit.name,
+            kind: catalogHit.kind,
+            ...(cmdArgs ? { args: cmdArgs } : {}),
+          };
+          text = cmdArgs;
+        }
+      }
+    } else if (invokedCmd && text && !invokedCmd.args) {
+      invokedCmd = { ...invokedCmd, args: text };
+    }
+
+    if (!text.trim() && atts.length === 0 && skills.length === 0 && !invokedCmd) return;
 
     const targetConvId = conversationId();
     beginSending(targetConvId);
     syncWaitingFlag(messages(), turnState(), activeTurnId(), true);
     stickToBottom = true;
+    const prevDraftSkills = fromDraft ? [...activeSkills()] : [];
+    const prevDraftCmd = fromDraft ? activeCommand() : null;
     try {
       const attachments: AgentAttachmentInput[] | undefined =
         atts.length > 0
           ? atts.map((a) => ({ name: a.name, mimeType: a.mimeType, data: a.data }))
           : undefined;
-      if (fromDraft && atts.length > 0) {
-        pendingAttachments.set([]);
+      if (fromDraft) {
+        if (atts.length > 0) pendingAttachments.set([]);
+        if (prevDraftSkills.length > 0) activeSkills.set([]);
+        if (prevDraftCmd) activeCommand.set(null);
       }
       const payload = {
         scope: currentScope(),
@@ -938,6 +1178,8 @@ export function createConversationStore(options: {
         effort: effortOverride() || undefined,
         text,
         attachments,
+        ...(skills.length > 0 ? { skills } : {}),
+        ...(invokedCmd ? { command: invokedCmd } : {}),
       };
       const res = mode === "steer" ? await agent.steer(payload) : await agent.send(payload);
       if (disposed) return;
@@ -967,10 +1209,22 @@ export function createConversationStore(options: {
               ...(attachmentsByConv[targetConvId] ?? []),
             ];
           }
+          if (prevDraftSkills.length > 0) {
+            skillsByConv[targetConvId] = prevDraftSkills;
+          }
+          if (prevDraftCmd) {
+            commandByConv[targetConvId] = prevDraftCmd;
+          }
           return;
         }
         if (raw && !draft()) {
           setDraftText(raw, true);
+        }
+        if (prevDraftSkills.length > 0 && activeSkills().length === 0) {
+          activeSkills.set(prevDraftSkills);
+        }
+        if (prevDraftCmd && !activeCommand()) {
+          activeCommand.set(prevDraftCmd);
         }
         if (atts.length > 0) {
           pendingAttachments.update((prev) => [...atts, ...prev]);
@@ -998,13 +1252,24 @@ export function createConversationStore(options: {
     rawText: string,
     explicitAttachments?: PendingAttachment[],
     onFailureRestore?: () => void,
+    explicitSkills?: InvokedSkill[],
+    explicitCommand?: InvokedCommand | null,
   ) => {
     const text = rawText.trim();
     const atts = explicitAttachments ?? pendingAttachments();
-    if (!text && atts.length === 0) return;
+    const skills = explicitSkills ?? activeSkills();
+    const cmd = explicitCommand !== undefined ? explicitCommand : activeCommand();
+    if (!text && atts.length === 0 && skills.length === 0 && !cmd) return;
     steering = true;
     try {
-      await dispatchText(text, "steer", explicitAttachments, onFailureRestore);
+      await dispatchText(
+        text,
+        "steer",
+        explicitAttachments,
+        onFailureRestore,
+        explicitSkills,
+        explicitCommand,
+      );
     } finally {
       steering = false;
     }
@@ -1015,18 +1280,27 @@ export function createConversationStore(options: {
     if (list.length === 0) return;
     const [head, ...rest] = list;
     queuedByConv.update((prev) => ({ ...prev, [convId]: rest }));
-    void dispatchText(head.text, "send", head.attachments, () => {
-      queuedByConv.update((prev) => ({
-        ...prev,
-        [convId]: [head, ...(prev[convId] ?? [])],
-      }));
-    });
+    void dispatchText(
+      head.text,
+      "send",
+      head.attachments,
+      () => {
+        queuedByConv.update((prev) => ({
+          ...prev,
+          [convId]: [head, ...(prev[convId] ?? [])],
+        }));
+      },
+      head.skills ?? [],
+      head.command ?? null,
+    );
   };
 
   const submitMessage = async () => {
     const raw = draft().trim();
     const atts = pendingAttachments();
-    if (!raw && atts.length === 0) return;
+    const skills = activeSkills();
+    const cmd = activeCommand();
+    if (!raw && atts.length === 0 && skills.length === 0 && !cmd) return;
     setDraftText("", true);
     if (isRunning()) {
       await steerWithText(raw);
@@ -1105,7 +1379,9 @@ export function createConversationStore(options: {
 
   const queueMessage = async () => {
     const raw = draft().trim();
-    if (!raw && pendingAttachments().length === 0) return;
+    const hasSkills = activeSkills().length > 0;
+    const hasCmd = Boolean(activeCommand());
+    if (!raw && pendingAttachments().length === 0 && !hasSkills && !hasCmd) return;
     setDraftText("", true);
     if (!isRunning()) {
       await dispatchText(raw);
@@ -1113,11 +1389,17 @@ export function createConversationStore(options: {
     }
     const cid = conversationId();
     const queuedAtts = pendingAttachments();
+    const queuedSkills = activeSkills();
+    const queuedCmd = activeCommand();
     pendingAttachments.set([]);
+    activeSkills.set([]);
+    activeCommand.set(null);
     const item: QueuedMessage = {
       id: `q-${Date.now()}-${nextQueueSeq++}`,
       text: raw,
       attachments: queuedAtts,
+      skills: queuedSkills,
+      command: queuedCmd,
     };
     queuedByConv.update((prev) => ({
       ...prev,
@@ -1142,12 +1424,18 @@ export function createConversationStore(options: {
       ...prev,
       [cid]: (prev[cid] ?? []).filter((item) => item.id !== id),
     }));
-    await steerWithText(target.text, target.attachments, () => {
-      queuedByConv.update((prev) => ({
-        ...prev,
-        [cid]: [target, ...(prev[cid] ?? [])],
-      }));
-    });
+    await steerWithText(
+      target.text,
+      target.attachments,
+      () => {
+        queuedByConv.update((prev) => ({
+          ...prev,
+          [cid]: [target, ...(prev[cid] ?? [])],
+        }));
+      },
+      target.skills ?? [],
+      target.command ?? null,
+    );
   };
 
   const approve = async (requestId: string, allow: boolean) => {
@@ -1280,6 +1568,17 @@ export function createConversationStore(options: {
     diffRemoved,
     availableModels,
     availableEfforts,
+    sessionAvailableCommands,
+    slashCommands,
+    untrustedWorkspaceSkills,
+    activeSkills,
+    activeCommand,
+    activateSkill,
+    removeSkill,
+    clearActiveCommand,
+    executeBuiltinCommand,
+    applySlashCommandSelection,
+    loadSlashCommands,
     modelFamilies,
     visibleModelFamilies,
     effectiveFamilyId,

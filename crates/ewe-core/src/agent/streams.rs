@@ -15,6 +15,7 @@ use crate::{
         AgentTurnState, Bridge, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing, DomainEvent,
         TurnControlDecision,
     },
+    commands::AgentCommandOption,
     orchestrator::{OrchestratorEndpoint, SubagentWaitEvent},
     snapshot::LiveSnapshotStore,
 };
@@ -506,6 +507,75 @@ fn extract_efforts_from_event(event: &Value) -> (Option<String>, Vec<AgentEffort
     (current, efforts)
 }
 
+fn extract_commands_from_event(event: &Value) -> Vec<AgentCommandOption> {
+    let Some(arr) = event
+        .get("available_commands")
+        .or_else(|| event.get("commands"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for item in arr {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().trim_start_matches('/'))
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        if commands
+            .iter()
+            .any(|c: &AgentCommandOption| c.name.eq_ignore_ascii_case(name))
+        {
+            continue;
+        }
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let input_hint = item
+            .get("input_hint")
+            .or_else(|| item.get("inputHint"))
+            .or_else(|| item.get("input").and_then(|i| i.get("hint")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let kind = item
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let source = item
+            .get("source")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some("agent".to_string()));
+        let path = item
+            .get("path")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        commands.push(AgentCommandOption {
+            name: name.to_string(),
+            description,
+            input_hint,
+            kind,
+            source,
+            path,
+        });
+    }
+    commands
+}
+
 #[allow(clippy::too_many_arguments)]
 fn project_stream_envelope(
     guard: &mut AgentManager,
@@ -708,6 +778,18 @@ fn project_stream_envelope(
                 guard.set_session_efforts(root_conv_id, current_effort, available_efforts);
                 outcome.changed = true;
             }
+            let available_commands = extract_commands_from_event(event);
+            if !available_commands.is_empty() {
+                guard.set_session_commands(root_conv_id, available_commands);
+                outcome.changed = true;
+            }
+        }
+        "available_commands_updated" if scoped_run_id.is_none() => {
+            let available_commands = extract_commands_from_event(event);
+            if !available_commands.is_empty() {
+                guard.set_session_commands(root_conv_id, available_commands);
+                outcome.changed = true;
+            }
         }
         "user_message" if scoped_run_id.is_some() => {
             if let (Some(rid), Some(text)) = (
@@ -734,6 +816,8 @@ fn project_stream_envelope(
                         turn_id: Some(turn_id.to_string()),
                         steps: Vec::new(),
                         attachments: Vec::new(),
+                        invoked_skills: Vec::new(),
+                        invoked_command: None,
                         model_provenance: None,
                         session_message: None,
                     });

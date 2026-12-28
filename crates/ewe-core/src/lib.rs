@@ -9,12 +9,14 @@
 pub mod agent;
 pub mod bot;
 pub mod bridge;
+pub mod commands;
 pub mod copy_store;
 pub mod host;
 pub mod memory;
 pub mod model_families;
 pub mod orchestrator;
 pub mod project;
+pub mod skills;
 pub mod snapshot;
 pub mod task;
 pub mod terminal;

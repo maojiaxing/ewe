@@ -15,3 +15,5 @@ tokio.workspace = true
 log.workspace = true
 blake3.workspace = true
 regex.workspace = true
+base64 = "0.22"
+zip = { version = "9", default-features = false, features = ["deflate"] }

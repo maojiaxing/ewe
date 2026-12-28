@@ -1,7 +1,15 @@
 import { keymap, signal, Text } from "nsh";
-import { theme } from "ewe";
-import { Button, Icon, Input, Select, View } from "ewe/ui";
+import { onCleanup, theme } from "ewe";
+import { Button, effect, Icon, Input, Select, View } from "ewe/ui";
 import { ModelFamilyPicker } from "./model-picker";
+import {
+  filterSlashCommands,
+  groupLabelForCommand,
+  parseSlashTrigger,
+  SlashMenu,
+  type SlashArgCandidate,
+  type SlashMenuEntry,
+} from "./slash-menu";
 import {
   toBase64,
   MAX_PENDING_ATTACHMENTS,
@@ -10,6 +18,7 @@ import {
   type ConversationStore,
   type PastedJsFile,
 } from "./store";
+import { withAlpha } from "./types";
 
 export interface ComposerProps {
   store: ConversationStore;
@@ -21,6 +30,126 @@ export function Composer(props: ComposerProps) {
   const colors = theme();
   const s = props.store;
   const envOpen = signal(false);
+  const slashActiveIdx = signal(0);
+  const slashDismissedFor = signal<string | null>(null);
+
+  const slashTrigger = () => {
+    const text = s.draft();
+    if (slashDismissedFor() !== null && slashDismissedFor() === text) return null;
+    return parseSlashTrigger(text);
+  };
+
+  const slashMenuEntries = (): SlashMenuEntry[] => {
+    const trig = slashTrigger();
+    if (!trig) return [];
+    if (trig.mode === "command") {
+      const filtered = filterSlashCommands(s.slashCommands(), trig.query);
+      return filtered.map((item) => ({
+        kind: "command" as const,
+        id: item.id,
+        group: groupLabelForCommand(item),
+        item,
+      }));
+    }
+
+    const q = trig.query.trim().toLowerCase();
+    const entries: SlashMenuEntry[] = [];
+    if (trig.command === "model") {
+      for (const fam of s.visibleModelFamilies()) {
+        const hay = `${fam.familyId} ${fam.name} ${fam.resolvedModelName || ""}`.toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        const arg: SlashArgCandidate = {
+          id: `family-${fam.familyId}`,
+          value: `family:${fam.familyId}`,
+          label: fam.name || fam.familyId,
+          description: fam.resolvedModelName || fam.description || undefined,
+          badge: "Family",
+        };
+        entries.push({ kind: "arg", id: arg.id, group: "Model Families", command: "model", arg });
+      }
+      for (const mod of s.availableModels()) {
+        const hay = `${mod.model_id} ${mod.name} ${mod.description || ""}`.toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        const arg: SlashArgCandidate = {
+          id: `model-${mod.model_id}`,
+          value: `model:${mod.model_id}`,
+          label: mod.name || mod.model_id,
+          description: mod.model_id !== mod.name ? mod.model_id : mod.description || undefined,
+          badge: "Model",
+        };
+        entries.push({ kind: "arg", id: arg.id, group: "Models", command: "model", arg });
+      }
+    } else if (trig.command === "effort") {
+      const items: SlashArgCandidate[] = [
+        { id: "effort-default", value: "default", label: "default", description: "Use profile default" },
+        ...s.availableEfforts().map((e) => ({
+          id: `effort-${e.value}`,
+          value: e.value,
+          label: e.name || e.value,
+          description: e.description || undefined,
+        })),
+      ];
+      for (const arg of items) {
+        if (q && !`${arg.value} ${arg.label}`.toLowerCase().includes(q)) continue;
+        entries.push({ kind: "arg", id: arg.id, group: "Reasoning Effort", command: "effort", arg });
+      }
+    } else if (trig.command === "bot") {
+      const items: SlashArgCandidate[] = [
+        { id: "bot-none", value: "none", label: "No bot", description: "Clear active @bot" },
+        ...s.bots().map((b) => ({
+          id: `bot-${b.tag}`,
+          value: b.tag,
+          label: `@${b.tag}`,
+          description: b.description || (b.name !== b.tag ? b.name : undefined),
+        })),
+      ];
+      for (const arg of items) {
+        if (q && !`${arg.value} ${arg.label} ${arg.description || ""}`.toLowerCase().includes(q)) {
+          continue;
+        }
+        entries.push({ kind: "arg", id: arg.id, group: "Bots", command: "bot", arg });
+      }
+    }
+    return entries;
+  };
+
+  const clampedSlashIdx = () => {
+    const len = slashMenuEntries().length;
+    if (len === 0) return 0;
+    const raw = slashActiveIdx();
+    return raw < 0 ? 0 : raw >= len ? len - 1 : raw;
+  };
+
+  const handleDraftChange = (next: string) => {
+    slashDismissedFor.set(null);
+    slashActiveIdx.set(0);
+    s.setDraftText(next);
+  };
+
+  const handleSelectSlashEntry = async (entry: SlashMenuEntry) => {
+    const trig = slashTrigger();
+    const prefix = trig?.prefix ?? "";
+    slashDismissedFor.set(null);
+    slashActiveIdx.set(0);
+    if (entry.kind === "arg") {
+      s.setDraftText(prefix, true);
+      await s.executeBuiltinCommand(entry.command, entry.arg.value);
+      return;
+    }
+    await s.applySlashCommandSelection(entry.item, prefix);
+  };
+
+  const handleInputSubmit = async () => {
+    const entries = slashMenuEntries();
+    if (entries.length > 0) {
+      const selected = entries[clampedSlashIdx()];
+      if (selected) {
+        await handleSelectSlashEntry(selected);
+        return;
+      }
+    }
+    await s.submitMessage();
+  };
 
   const machineOptions = () =>
     s.machines().map((m) => ({
@@ -92,8 +221,72 @@ export function Composer(props: ComposerProps) {
 
   const prependSlash = () => {
     const cur = s.draft();
-    if (!cur.startsWith("/")) s.setDraftText(`/${cur}`);
+    slashDismissedFor.set(null);
+    slashActiveIdx.set(0);
+    if (cur.trim() === "/") {
+      s.setDraftText("");
+    } else if (!cur.startsWith("/")) {
+      s.setDraftText(`/${cur}`);
+    }
+    void s.loadSlashCommands();
   };
+
+  /** Claude Desktop 风格激活态 Skill & Command 徽章芯片区（三个变体共用）。 */
+  const renderActiveCommandChips = () => (
+    <If when={s.activeSkills().length > 0 || Boolean(s.activeCommand())}>
+      <View
+        testID="conversation-composer-active-chips"
+        class="flex-row flex-wrap items-center gap-1.5"
+      >
+        <If when={Boolean(s.activeCommand())}>
+          <View
+            testID="conversation-composer-command-chip"
+            class="flex-row items-center gap-1.5 rounded-lg border px-2 py-0.5"
+            style={{
+              backgroundColor: withAlpha(colors.accent, 0.1),
+              borderColor: withAlpha(colors.accent, 0.38),
+            }}
+          >
+            <Icon name="terminal" size={12} color={colors.accent} />
+            <Text class="font-mono" style={{ color: colors.accent, fontSize: 11.5 }}>
+              {`/${s.activeCommand()?.name || ""}`}
+            </Text>
+            <Button
+              variant="icon"
+              testID="conversation-composer-command-chip-remove"
+              onPress={s.clearActiveCommand}
+            >
+              <Icon name="close" size={11} color={colors.muted} />
+            </Button>
+          </View>
+        </If>
+        <Each of={s.activeSkills()} key={(sk) => sk.name}>
+          {(sk) => (
+            <View
+              testID={`conversation-composer-skill-chip-${sk().name}`}
+              class="flex-row items-center gap-1.5 rounded-lg border px-2 py-0.5"
+              style={{
+                backgroundColor: withAlpha(colors.accent, 0.12),
+                borderColor: withAlpha(colors.accent, 0.4),
+              }}
+            >
+              <Icon name="spark" size={12} color={colors.accent} />
+              <Text class="font-mono" style={{ color: colors.accent, fontSize: 11.5 }}>
+                {`/${sk().name}`}
+              </Text>
+              <Button
+                variant="icon"
+                testID={`conversation-composer-skill-remove-${sk().name}`}
+                onPress={() => s.removeSkill(sk().name)}
+              >
+                <Icon name="close" size={11} color={colors.muted} />
+              </Button>
+            </View>
+          )}
+        </Each>
+      </View>
+    </If>
+  );
 
   const attachmentChipLabel = (name: string, size: number) => {
     const kb = Math.max(1, Math.round(size / 1024));
@@ -167,7 +360,11 @@ export function Composer(props: ComposerProps) {
 
   const isAuto = () => s.permissionMode() === "auto";
   const hasDraft = () => s.draft().trim().length > 0;
-  const canSubmit = () => hasDraft() || s.pendingAttachments().length > 0;
+  const canSubmit = () =>
+    hasDraft() ||
+    s.pendingAttachments().length > 0 ||
+    s.activeSkills().length > 0 ||
+    Boolean(s.activeCommand());
 
   /** 把 `onPaste` 事件里的 File 转为 base64 附件并交给 store；被拒文件合并为一条提示。 */
   const handlePaste = (e?: {
@@ -300,13 +497,90 @@ export function Composer(props: ComposerProps) {
     return parts.length > 0 ? parts.join(" · ") : "env";
   };
 
-  keymap.bind(
+  const bindKeySafe = (
+    chord: string,
+    handler: () => void,
+    opts: { when: string; overFocused?: boolean; passThrough?: boolean },
+  ): (() => void) | null => {
+    try {
+      const off = keymap.bind(chord, handler, opts as any);
+      return typeof off === "function" ? off : null;
+    } catch {
+      return null;
+    }
+  };
+
+  const offCtrlEnter = bindKeySafe(
     "ctrl+enter",
     () => {
       if (canSubmit()) void s.queueMessage();
     },
     { when: "always", overFocused: true },
   );
+
+  // 仅在斜杠补全浮层打开时动态绑定方向键 / Tab / Esc，避免影响多行输入和全局 Esc 关闭搜索/弹层。
+  let activeMenuUnbinds: Array<() => void> = [];
+  const clearMenuKeybinds = () => {
+    for (const off of activeMenuUnbinds) {
+      try {
+        off();
+      } catch {}
+    }
+    activeMenuUnbinds = [];
+  };
+  effect(() => {
+    const isOpen = slashMenuEntries().length > 0;
+    clearMenuKeybinds();
+    if (!isOpen) return;
+    const binds = [
+      bindKeySafe(
+        "down",
+        () => {
+          const len = slashMenuEntries().length;
+          if (len === 0) return;
+          slashActiveIdx.set((clampedSlashIdx() + 1) % len);
+        },
+        { when: "always", overFocused: true, passThrough: true },
+      ),
+      bindKeySafe(
+        "up",
+        () => {
+          const len = slashMenuEntries().length;
+          if (len === 0) return;
+          slashActiveIdx.set((clampedSlashIdx() - 1 + len) % len);
+        },
+        { when: "always", overFocused: true, passThrough: true },
+      ),
+      bindKeySafe(
+        "tab",
+        () => {
+          const entries = slashMenuEntries();
+          if (entries.length === 0) return;
+          const selected = entries[clampedSlashIdx()];
+          if (selected) void handleSelectSlashEntry(selected);
+        },
+        { when: "always", overFocused: true, passThrough: true },
+      ),
+      bindKeySafe(
+        "escape",
+        () => {
+          if (slashMenuEntries().length > 0) {
+            slashDismissedFor.set(s.draft());
+          }
+        },
+        { when: "always", overFocused: true, passThrough: true },
+      ),
+    ];
+    activeMenuUnbinds = binds.filter((fn): fn is () => void => Boolean(fn));
+  });
+  onCleanup(() => {
+    clearMenuKeybinds();
+    if (offCtrlEnter) {
+      try {
+        offCtrlEnter();
+      } catch {}
+    }
+  });
 
   return (
     <View class="flex-col w-full gap-1.5">
@@ -352,7 +626,15 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
-      <If when={mentionCandidates().length > 0}>
+      <SlashMenu
+        entries={slashMenuEntries}
+        activeIndex={clampedSlashIdx}
+        untrustedWorkspaceSkills={s.untrustedWorkspaceSkills}
+        onSelect={(entry) => void handleSelectSlashEntry(entry)}
+        onDismiss={() => slashDismissedFor.set(s.draft())}
+      />
+
+      <If when={mentionCandidates().length > 0 && slashMenuEntries().length === 0}>
         <View
           testID="conversation-bot-mention-list"
           class="flex-col w-full rounded-xl border p-1.5 gap-1"
@@ -460,6 +742,7 @@ export function Composer(props: ComposerProps) {
             }}
           >
             {renderPasteNotice()}
+            {renderActiveCommandChips()}
             {renderAttachments()}
             <Input
               testID="conversation-composer-input"
@@ -470,10 +753,12 @@ export function Composer(props: ComposerProps) {
               placeholder={
                 s.isRunning()
                   ? "Enter to steer · Ctrl+Enter to queue"
-                  : "Ask ewe to change something..."
+                  : s.activeSkills().length > 0 || s.activeCommand()
+                    ? "Describe your task or arguments..."
+                    : "Ask ewe to change something... (/ for skills & commands)"
               }
-              onChangeText={(t: string) => s.setDraftText(t)}
-              onSubmit={s.submitMessage}
+              onChangeText={handleDraftChange}
+              onSubmit={handleInputSubmit}
               onPaste={handlePaste}
               pasteMaxSize={MAX_ATTACHMENT_BYTES}
               class="w-full text-sm py-0.5"
@@ -487,6 +772,39 @@ export function Composer(props: ComposerProps) {
 
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
+                <Button
+                  variant="ghost"
+                  testID="studio-composer-slash-toggle"
+                  class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
+                  style={{
+                    backgroundColor:
+                      slashMenuEntries().length > 0 ? colors.raised : "transparent",
+                  }}
+                  onPress={prependSlash}
+                >
+                  <Icon
+                    name="spark"
+                    size={11}
+                    color={
+                      s.activeSkills().length > 0 || slashMenuEntries().length > 0
+                        ? colors.accent
+                        : colors.dim
+                    }
+                  />
+                  <Text
+                    class="font-mono"
+                    style={{
+                      fontSize: 11,
+                      color:
+                        s.activeSkills().length > 0 || slashMenuEntries().length > 0
+                          ? colors.accent
+                          : colors.dim,
+                    }}
+                  >
+                    /
+                  </Text>
+                </Button>
+
                 <ModelFamilyPicker store={s} compact />
 
                 <Button
@@ -611,10 +929,15 @@ export function Composer(props: ComposerProps) {
           }}
         >
           {renderPasteNotice()}
+          {renderActiveCommandChips()}
           {renderAttachments()}
           <View class="flex-row items-center gap-2">
-          <Button variant="icon" onPress={prependSlash}>
-            <Icon name="plus" size={16} color={colors.muted} />
+          <Button variant="icon" testID="docked-composer-slash-toggle" onPress={prependSlash}>
+            <Icon
+              name="plus"
+              size={16}
+              color={slashMenuEntries().length > 0 ? colors.accent : colors.muted}
+            />
           </Button>
           <Input
             testID="conversation-composer-input"
@@ -625,10 +948,12 @@ export function Composer(props: ComposerProps) {
             placeholder={
               s.isRunning()
                 ? "Enter to steer · Ctrl+Enter to queue"
-                : "Type @ for bots · / for commands"
+                : s.activeSkills().length > 0 || s.activeCommand()
+                  ? "Describe your task or arguments..."
+                  : "Type @ for bots · / for skills & commands"
             }
-            onChangeText={(t: string) => s.setDraftText(t)}
-            onSubmit={s.submitMessage}
+            onChangeText={handleDraftChange}
+            onSubmit={handleInputSubmit}
             onPaste={handlePaste}
             pasteMaxSize={MAX_ATTACHMENT_BYTES}
             class="flex-1 text-sm py-0.5"
@@ -696,6 +1021,7 @@ export function Composer(props: ComposerProps) {
           }}
         >
           {renderPasteNotice()}
+          {renderActiveCommandChips()}
           {renderAttachments()}
           <Input
             testID="conversation-composer-input"
@@ -703,9 +1029,13 @@ export function Composer(props: ComposerProps) {
             autoFocus
             submitBehavior="submit"
             value={s.draft()}
-            placeholder="How can I help you today? (@bot to mention)"
-            onChangeText={(t: string) => s.setDraftText(t)}
-            onSubmit={s.submitMessage}
+            placeholder={
+              s.activeSkills().length > 0 || s.activeCommand()
+                ? "Describe your task or arguments..."
+                : "How can I help you today? (@bot · / for skills & commands)"
+            }
+            onChangeText={handleDraftChange}
+            onSubmit={handleInputSubmit}
             onPaste={handlePaste}
             pasteMaxSize={MAX_ATTACHMENT_BYTES}
             class="w-full text-sm min-h-11"
@@ -717,8 +1047,12 @@ export function Composer(props: ComposerProps) {
             }}
           />
           <View class="flex-row items-center justify-between">
-            <Button variant="icon" onPress={prependSlash}>
-              <Icon name="plus" size={16} color={colors.muted} />
+            <Button variant="icon" testID="empty-composer-slash-toggle" onPress={prependSlash}>
+              <Icon
+                name="plus"
+                size={16}
+                color={slashMenuEntries().length > 0 ? colors.accent : colors.muted}
+              />
             </Button>
             <If
               when={s.isRunning()}
