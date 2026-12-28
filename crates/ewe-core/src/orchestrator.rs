@@ -787,7 +787,7 @@ impl OrchestratorEndpoint {
             .to_string();
 
         // 在 ewe 本地登记独立 Thread 并建立 BackendSessionRoute
-        {
+        let initial_turn_id = {
             let mut guard = self.manager.lock().unwrap();
             let parent_conv = guard.get(&spec.parent_conversation_id);
             let parent_is_ewe = parent_conv.as_ref().is_some_and(|c| {
@@ -855,7 +855,7 @@ impl OrchestratorEndpoint {
             if let Some(dctx) = parent_dev_ctx {
                 guard.set_dev_session_context(&new_thread_id, dctx);
             }
-            let _ = guard.record_spawned_initial_turn(
+            let (turn_id, _) = guard.record_spawned_initial_turn(
                 &new_thread_id,
                 resolved_bot.as_ref().map(|b| b.tag.clone()),
                 prompt.clone(),
@@ -871,7 +871,8 @@ impl OrchestratorEndpoint {
                 );
             }
             guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
-        }
+            turn_id
+        };
         (self.on_changed)();
 
         // 装配子 Thread 提示词并发起 turn_start
@@ -887,7 +888,7 @@ impl OrchestratorEndpoint {
         sections.push(prompt);
         let mut start_params = json!({
             "session_id": backend_sid,
-            "text": sections.join("\n\n"),
+            "prompt": [{ "type": "text", "text": sections.join("\n\n") }],
             "access": turn_access,
             "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
         });
@@ -898,10 +899,25 @@ impl OrchestratorEndpoint {
             start_params["effort"] = json!(e);
         }
 
-        let start_val = br
-            .rpc("agent.turn_start", start_params)
-            .await
-            .map_err(|e| ("turn_start_failed", e.to_string()))?;
+        let start_val = match br.rpc("agent.turn_start", start_params).await {
+            Ok(v) => v,
+            Err(e) => {
+                self.revoke_turn_token(&new_thread_id, Some("pending"));
+                // RPC 等待期间用户可能已删除或接管该 Thread，只结束仍在等待的首轮。
+                let mut guard = self.manager.lock().unwrap();
+                if guard.conversations.get(&new_thread_id).is_some_and(|conv| {
+                    conv.turn_state == Some(AgentTurnState::Running)
+                        && conv.messages.last().and_then(|m| m.turn_id.as_ref())
+                            == Some(&initial_turn_id)
+                }) {
+                    guard.set_turn_state(&new_thread_id, AgentTurnState::Failed);
+                    guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+                    drop(guard);
+                    (self.on_changed)();
+                }
+                return Err(("turn_start_failed", e.to_string()));
+            }
+        };
         let turn_id = start_val["turn_id"]
             .as_str()
             .unwrap_or("turn-spawned")
@@ -984,7 +1000,7 @@ impl OrchestratorEndpoint {
             .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
         let mut rpc_params = json!({
             "session_id": backend_sid,
-            "text": prompt,
+            "prompt": [{ "type": "text", "text": prompt }],
         });
         if let Some(acc) = turn_access {
             rpc_params["access"] = json!(acc);
@@ -1288,7 +1304,7 @@ impl OrchestratorEndpoint {
         };
         let mut start_params = json!({
             "session_id": sub_backend_sid,
-            "text": full_prompt,
+            "prompt": [{ "type": "text", "text": full_prompt }],
             "access": effective_access,
             "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
         });
@@ -1302,9 +1318,27 @@ impl OrchestratorEndpoint {
         let start_val = match br.rpc("agent.turn_start", start_params).await {
             Ok(v) => v,
             Err(e) => {
-                drop(wait_rx);
-                self.cleanup_waiter_if_unused(&run_id);
-                return Err(("turn_start_failed", e.to_string()));
+                let error = e.to_string();
+                {
+                    let mut guard = self.manager.lock().unwrap();
+                    guard.set_subagent_state(
+                        &spec.parent_conversation_id,
+                        &run_id,
+                        AgentTurnState::Failed,
+                        Some(error.clone()),
+                    );
+                    guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+                }
+                self.notify_subagent_waiter(
+                    &run_id,
+                    SubagentWaitEvent::Terminal {
+                        state: AgentTurnState::Failed,
+                        summary: None,
+                        error: Some(error.clone()),
+                    },
+                );
+                (self.on_changed)();
+                return Err(("turn_start_failed", error));
             }
         };
         let sub_turn_id = start_val["turn_id"]
@@ -1535,9 +1569,9 @@ impl OrchestratorEndpoint {
 
         // 护栏：显式拒绝 Embedded 与已 Promote 的 Subagent；强制保留原 access
         let (backend_sid, orig_access) = {
-            let mut guard = self.manager.lock().unwrap();
+            let guard = self.manager.lock().unwrap();
             let run = guard
-                .get_subagent_run_mut(&spec.parent_conversation_id, &run_id)
+                .get_subagent_run(&spec.parent_conversation_id, &run_id)
                 .ok_or(("not_found", format!("SubagentRun `{run_id}` 不存在")))?;
             if run.promoted_thread_id.is_some() {
                 return Err((
@@ -1560,9 +1594,6 @@ impl OrchestratorEndpoint {
             let acc = access
                 .clone()
                 .unwrap_or_else(|| "read_only".to_string());
-            run.finished_at = None;
-            run.state = AgentTurnState::Running;
-            run.error_message = None;
             (sid, acc)
         };
 
@@ -1571,7 +1602,7 @@ impl OrchestratorEndpoint {
             .ok_or(("bridge_unavailable", "Sheepcote Bridge 未连接".into()))?;
         let mut rpc_params = json!({
             "session_id": backend_sid,
-            "text": prompt,
+            "prompt": [{ "type": "text", "text": prompt }],
             "access": orig_access,
             "permission_timeout_ms": SUBAGENT_PERMISSION_TIMEOUT_MS,
         });
@@ -1587,6 +1618,17 @@ impl OrchestratorEndpoint {
             .map_err(|e| ("rpc_failed", e.to_string()))?;
         let sub_turn_id = res["turn_id"].as_str().unwrap_or("turn-sub-2").to_string();
 
+        // 后端接受消息后才清除上轮终态，避免投递失败时丢失历史错误。
+        {
+            let mut guard = self.manager.lock().unwrap();
+            guard.set_subagent_state(
+                &spec.parent_conversation_id,
+                &run_id,
+                AgentTurnState::Running,
+                None,
+            );
+            guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+        }
         // 重置等待器并重挂流消费器
         self.notify_subagent_waiter(&run_id, SubagentWaitEvent::Running);
         if !steer
@@ -2227,6 +2269,30 @@ async fn write_chunk_json(w: &mut tokio::net::tcp::OwnedWriteHalf, value: &Value
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn assert_turn_rpc(
+        (method, params): &(String, Value),
+        session_id: &str,
+        text: &str,
+        access: Option<&str>,
+        steer: bool,
+    ) {
+        if steer {
+            assert_eq!(method, "agent.turn_steer");
+            assert_eq!(params["delivery"], "steer");
+        } else {
+            assert_eq!(method, "agent.turn_start");
+            assert!(params.get("delivery").is_none());
+        }
+        assert_eq!(params["session_id"], session_id);
+        assert_eq!(params.get("access").and_then(Value::as_str), access);
+        assert!(
+            params.get("prompt").is_some(),
+            "{method}: missing field 'prompt'"
+        );
+        assert!(params["prompt"] == json!([{ "type": "text", "text": text }]));
+        assert!(params.get("text").is_none());
+    }
 
     #[test]
     fn validate_child_cwd_allows_sibling_git_worktree_and_rejects_escape() {
@@ -3414,6 +3480,18 @@ mod tests {
             "turn_start failure must clean up unused waiter"
         );
 
+        assert_eq!(err_start.1, "simulated turn_start error");
+        {
+            let mgr = manager.lock().unwrap();
+            let conv = mgr.get("conv-parent").unwrap();
+            let run = conv.subagent_runs.last().unwrap();
+            assert_eq!(run.state, AgentTurnState::Failed);
+            assert!(run.finished_at.is_some());
+            assert_eq!(run.error_message.as_deref(), Some(err_start.1.as_str()));
+            assert_eq!(run.transcript[0].content, "inspect");
+            assert!(mgr.active_hosted_subagent_runs("conv-parent").is_empty());
+        }
+
         // 5. 并发活跃数达到 6 上限时返回 concurrency_limit
         {
             let mut mgr = manager.lock().unwrap();
@@ -3576,7 +3654,7 @@ mod tests {
             default_cwd: None,
             default_machine_id: Some("local".into()),
             dev_mcp_spec: None,
-            dev_prompt_section: None,
+            dev_prompt_section: Some("dev context".into()),
         };
         let (hb_tx, _hb_rx) = mpsc::unbounded_channel();
 
@@ -3654,6 +3732,14 @@ mod tests {
         );
         assert!(ep.waiters.lock().unwrap().is_empty());
 
+        let calls = bridge.rpc_calls.lock().unwrap();
+        for (idx, sid, text) in [
+            (1, "bs-run-1", "dev context\n\nbg task"),
+            (3, "bs-run-3", "dev context\n\nfg task"),
+        ] {
+            assert_turn_rpc(&calls[idx], sid, text, Some("read_only"), false);
+            assert_eq!(calls[idx].1["permission_timeout_ms"], 600_000);
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -3683,6 +3769,9 @@ mod tests {
                 let m = method.to_string();
                 let calls = Arc::clone(&self.rpc_calls);
                 Box::pin(async move {
+                    if params["prompt"][0]["text"] == "fail" {
+                        anyhow::bail!("simulated message error");
+                    }
                     calls.lock().unwrap().push((m, params));
                     Ok(json!({ "turn_id": "bt-msg-2" }))
                 })
@@ -3819,6 +3908,40 @@ mod tests {
             dev_prompt_section: None,
         };
 
+        // 未投递的续跑不能清除先前的终态和错误。
+        let finished_at = {
+            let mut mgr = manager.lock().unwrap();
+            mgr.set_subagent_state(
+                "conv-msg",
+                &hosted_id,
+                AgentTurnState::Failed,
+                Some("original error".into()),
+            );
+            mgr.get_subagent_run("conv-msg", &hosted_id)
+                .unwrap()
+                .finished_at
+        };
+        for (steer, expected) in [(false, "rpc_failed"), (true, "bridge_unavailable")] {
+            if expected == "bridge_unavailable" {
+                *ep.bridge.lock().unwrap() = None;
+            }
+            let err = ep
+                .clone()
+                .handle_subagent_message(
+                    &spec,
+                    json!({ "run_id": hosted_id, "prompt": "fail", "steer": steer }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, expected);
+            let mgr = manager.lock().unwrap();
+            let run = mgr.get_subagent_run("conv-msg", &hosted_id).unwrap();
+            assert_eq!(run.state, AgentTurnState::Failed);
+            assert_eq!(run.finished_at, finished_at);
+            assert_eq!(run.error_message.as_deref(), Some("original error"));
+        }
+        *ep.bridge.lock().unwrap() = Some(bridge.clone());
+
         // 1. Hosted 续跑强制沿用原 read_only access
         let ok = ep
             .clone()
@@ -3829,10 +3952,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ok["state"], "running");
-        let calls = bridge.rpc_calls.lock().unwrap().clone();
-        assert!(calls.iter().any(|(m, p)| {
-            m == "agent.turn_start" && p["session_id"] == "bs-hosted" && p["access"] == "read_only"
-        }));
+        ep.clone()
+            .handle_subagent_message(
+                &spec,
+                json!({ "run_id": hosted_id, "prompt": "adjust course", "steer": true }),
+            )
+            .await
+            .unwrap();
+        {
+            let calls = bridge.rpc_calls.lock().unwrap();
+            for (idx, text, steer) in [(0, "follow up", false), (1, "adjust course", true)] {
+                assert_turn_rpc(&calls[idx], "bs-hosted", text, Some("read_only"), steer);
+                assert_eq!(calls[idx].1["permission_timeout_ms"], 600_000);
+            }
+        }
 
         // 2. 已 Promote 的 Subagent 拒绝续跑
         let err_promoted = ep
@@ -4088,14 +4221,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    #[tokio::test]
-    async fn lonewolf_thread_spawn_exposes_only_handoff_commit_blocks_subagents_and_cleans_up() {
+    type TurnCalls = Arc<Mutex<Vec<(String, Value)>>>;
+
+    async fn thread_spawn_fixture(
+        fail_start: bool,
+    ) -> (Arc<OrchestratorEndpoint>, TurnTokenSpec, TurnCalls) {
         let base = std::env::temp_dir().join(format!(
-            "ewe-orch-lonewolf-{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
+            "ewe-orch-spawn-{}-{}",
+            std::process::id(),
+            next_update_seq()
         ));
         std::fs::create_dir_all(&base).unwrap();
 
@@ -4108,7 +4242,10 @@ mod tests {
         let snaps = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
 
-        struct SpawnMockBridge;
+        struct SpawnMockBridge {
+            turns: TurnCalls,
+            fail_start: bool,
+        }
         impl Bridge for SpawnMockBridge {
             fn name(&self) -> &'static str {
                 "spawn-mock"
@@ -4119,12 +4256,18 @@ mod tests {
             fn rpc(
                 &self,
                 method: &str,
-                _params: Value,
+                params: Value,
             ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                if matches!(method, "agent.turn_start" | "agent.turn_steer") {
+                    self.turns.lock().unwrap().push((method.into(), params));
+                }
+                let fail = self.fail_start;
                 let m = method.to_string();
                 Box::pin(async move {
                     match m.as_str() {
                         "agent.session_open" => Ok(json!({ "session_id": "bs-lw-child" })),
+                        "agent.turn_start" if fail => bail!("simulated turn_start error"),
+                        "agent.turn_steer" => Ok(json!({ "mode": "queued" })),
                         "agent.turn_start" => Ok(json!({ "turn_id": "bt-lw-child-1" })),
                         _ => Ok(json!({ "ok": true })),
                     }
@@ -4158,13 +4301,17 @@ mod tests {
             }
         }
 
+        let turns = Arc::new(Mutex::new(Vec::new()));
         let ep = OrchestratorEndpoint::start(
             base.clone(),
             Arc::clone(&mgr),
             Arc::clone(&bots),
             Arc::clone(&snaps),
             Arc::clone(&active_streams),
-            Some(Arc::new(SpawnMockBridge)),
+            Some(Arc::new(SpawnMockBridge {
+                turns: Arc::clone(&turns),
+                fail_start,
+            })),
             None,
             None,
             None,
@@ -4191,6 +4338,107 @@ mod tests {
             dev_mcp_spec: None,
             dev_prompt_section: None,
         };
+        (ep, ewe_spec, turns)
+    }
+
+    #[tokio::test]
+    async fn thread_spawn_and_message_send_full_prompt_blocks_to_bridge() {
+        for (tag, access) in [("coordinator", "read_only"), ("lonewolf", "workspace")] {
+            let (ep, mut spec, turns) = thread_spawn_fixture(false).await;
+            spec.dev_prompt_section = Some("dev context".into());
+            let bot = ep.bots.lock().unwrap().resolve_tag(tag).unwrap();
+            let spawned = ep
+                .clone()
+                .handle_thread_spawn(
+                    &spec,
+                    json!({ "bot_tag": tag, "title": "Task", "prompt": "first task" }),
+                )
+                .await
+                .unwrap();
+            let messages = [("follow up", false), ("adjust course", true)];
+            for (prompt, steer) in messages {
+                ep.clone()
+                    .handle_thread_message(
+                        &spec,
+                        json!({
+                            "thread_id": spawned["thread_id"], "prompt": prompt, "steer": steer
+                        }),
+                    )
+                    .await
+                    .unwrap();
+            }
+            let _ = std::fs::remove_dir_all(ep.state_dir());
+            let calls = turns.lock().unwrap();
+            let full = format!(
+                "[Bot: @{tag}]\n{}\n\ndev context\n\nfirst task",
+                bot.system_prompt.trim()
+            );
+            assert_eq!(calls.len(), 3);
+            assert_turn_rpc(&calls[0], "bs-lw-child", &full, Some(access), false);
+            assert_eq!(calls[0].1["permission_timeout_ms"], 600_000);
+            let message_access = (tag == "coordinator").then_some("read_only");
+            for (call, (text, steer)) in calls[1..].iter().zip(messages) {
+                assert_turn_rpc(call, "bs-lw-child", text, message_access, steer);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn thread_spawn_failed_first_turn_ends_only_new_thread_and_revokes_pending_token() {
+        for tag in ["coordinator", "lonewolf"] {
+            let (ep, spec, _) = thread_spawn_fixture(true).await;
+            let parent = &spec.parent_conversation_id;
+            ep.manager
+                .lock()
+                .unwrap()
+                .record_user_turn(parent, None, None, "existing history".into());
+            ep.issue_turn_token(spec.clone()).unwrap();
+            let err = ep
+                .clone()
+                .handle_thread_spawn(
+                    &spec,
+                    json!({ "bot_tag": tag, "title": "Task", "prompt": "first task" }),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, "turn_start_failed");
+            assert_eq!(err.1, "simulated turn_start error");
+            let manager = ep.manager.lock().unwrap();
+            let child = manager
+                .sessions()
+                .into_iter()
+                .find(|c| c.title == "Task")
+                .unwrap();
+            let handle = orchestrator_handle_path(ep.state_dir(), &child.id);
+            assert_eq!(manager.active_conversation_id(), parent);
+            let original = manager.get(parent).unwrap();
+            assert_eq!(original.messages[0].content, "existing history");
+            assert_eq!(original.turn_state, Some(AgentTurnState::Running));
+            assert!(ep.has_active_token_for_turn(parent, &spec.turn_id));
+            assert_eq!(child.messages[0].content, "first task");
+            assert_eq!(
+                (child.turn_state, ep.has_active_token(&child.id), handle.exists()),
+                (Some(AgentTurnState::Failed), false, false),
+                "child state, active token, handle file"
+            );
+            let snap = ep
+                .snapshots
+                .lock()
+                .unwrap()
+                .get(crate::snapshot::topics::AGENTS)
+                .unwrap();
+            assert!(snap["sessions"].as_array().unwrap().iter().any(|c| {
+                c["id"] == child.id && c["turn_state"] == "failed"
+            }));
+            let _ = std::fs::remove_dir_all(ep.state_dir());
+        }
+    }
+
+    #[tokio::test]
+    async fn lonewolf_thread_spawn_exposes_only_handoff_commit_blocks_subagents_and_cleans_up() {
+        let (ep, ewe_spec, _) = thread_spawn_fixture(false).await;
+        let base = ep.state_dir().to_owned();
+        let mgr = &ep.manager;
         let spawned = ep
             .clone()
             .handle_thread_spawn(

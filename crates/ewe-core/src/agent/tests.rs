@@ -418,13 +418,23 @@ async fn auto_resume_reissues_and_syncs_orchestrator_token_after_prior_turn_revo
             "mock://resume".into()
         }
 
-        fn rpc(&self, method: &str, _params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+        fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
             let m = method.to_string();
             let handle_path = self.handle_path.clone();
             let seen = Arc::clone(&self.seen_pre_start_token);
             let fail = self.fail_turn_start;
             Box::pin(async move {
                 if m == "agent.turn_start" {
+                    assert_eq!(params["session_id"], "bs-parent");
+                    assert_eq!(params["access"], "read_only");
+                    assert!(params.get("text").is_none());
+                    let blocks = params["prompt"].as_array().unwrap();
+                    assert_eq!(blocks.len(), 1);
+                    assert_eq!(blocks[0]["type"], "text");
+                    let text = blocks[0]["text"].as_str().unwrap();
+                    assert!(text.starts_with("[系统自动唤醒]"));
+                    assert!(text.contains("[worker] Worker（run=run-1，state=completed）"));
+                    assert!(text.contains("摘要：Done"));
                     let raw = std::fs::read_to_string(&handle_path)
                         .expect("handle file must exist before agent.turn_start");
                     let h: OrchestratorHandleFile = serde_json::from_str(&raw).unwrap();

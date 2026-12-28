@@ -2689,7 +2689,7 @@ pub async fn execute_idle_parent_auto_resume(
 
     let mut start_params = json!({
         "session_id": plan.backend_session_id,
-        "text": prompt,
+        "prompt": [{ "type": "text", "text": prompt }],
     });
     if let Some(access) = plan.turn_access.as_deref() {
         start_params["access"] = json!(access);
