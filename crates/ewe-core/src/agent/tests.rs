@@ -1295,3 +1295,88 @@ async fn attachment_size_limits_enforce_pre_decode_single_total_and_count_caps()
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn multi_scope_active_slots_isolate_ewe_from_main_workbench_and_scan_all_dev_grants() {
+    let mut mgr = AgentManager::new();
+    let chat = mgr.create_new_session_with_scope(None, SessionScope::Chat, None);
+    let code = mgr.create_new_session_with_scope(None, SessionScope::Code, None);
+    assert_eq!(mgr.active_conversation_id(), code.id);
+    assert_eq!(mgr.active_by_scope().chat, chat.id);
+    assert_eq!(mgr.active_by_scope().code, code.id);
+
+    // Switching back to Chat restores Chat's active session
+    mgr.sync_workbench_scope(SessionScope::Chat);
+    assert_eq!(mgr.active_conversation_id(), chat.id);
+
+    // Selecting / sending in Ewe scope MUST NOT hijack main workbench active_conversation_id
+    let ewe = mgr.select_session_with_scope(None, None, Some(SessionScope::Ewe), Some("ewe".into()));
+    assert_eq!(mgr.active_by_scope().ewe, ewe.id);
+    assert_eq!(mgr.active_conversation_id(), chat.id);
+
+    let _ = mgr.record_user_turn(&ewe.id, None, Some("ewe".into()), "inspect header".into());
+    assert_eq!(mgr.active_by_scope().ewe, ewe.id);
+    assert_eq!(mgr.active_conversation_id(), chat.id);
+
+    // Active DevTools grants across all scopes (including background Ewe session) are visible
+    mgr.set_dev_session_context(
+        &ewe.id,
+        DevSessionPromptContext {
+            instance_id: "inst-1".into(),
+            view_id: "v1".into(),
+            block_id: "pane-chat".into(),
+            scope: "inspect,draft".into(),
+            sdk_path: PathBuf::from("/tmp/ewe.d.ts"),
+            skill_path: PathBuf::from("/tmp/skills"),
+            handle_path: Some(PathBuf::from("/tmp/handle-ewe.json")),
+        },
+    );
+    mgr.set_dev_session_context(
+        &code.id,
+        DevSessionPromptContext {
+            instance_id: "inst-1".into(),
+            view_id: "v1".into(),
+            block_id: "workspace-side".into(),
+            scope: "inspect".into(),
+            sdk_path: PathBuf::from("/tmp/ewe.d.ts"),
+            skill_path: PathBuf::from("/tmp/skills"),
+            handle_path: Some(PathBuf::from("/tmp/handle-code.json")),
+        },
+    );
+    let all_grants = mgr.all_dev_session_contexts();
+    assert_eq!(all_grants.len(), 2);
+    assert!(all_grants.iter().any(|(sid, _)| sid == &ewe.id));
+    assert!(all_grants.iter().any(|(sid, _)| sid == &code.id));
+}
+
+#[test]
+fn legacy_v2_conversations_file_is_backed_up_to_v2_bak_and_cleanly_initialized() {
+    let dir = std::env::temp_dir().join(format!(
+        "ewe-v2-backup-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("conversations.json");
+    std::fs::write(
+        &path,
+        serde_json::to_string_pretty(&json!({
+            "schema_version": 2,
+            "conversations": [
+                { "id": "legacy-studio-1", "scope": "studio", "title": "Old Studio" }
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let mgr = AgentManager::load_or_new(&path);
+    assert!(mgr.sessions().is_empty());
+    assert!(dir.join("conversations.v2.bak.json").is_file());
+    let persisted: Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(persisted["schema_version"], CONVERSATIONS_SCHEMA_VERSION);
+    let _ = std::fs::remove_dir_all(&dir);
+}

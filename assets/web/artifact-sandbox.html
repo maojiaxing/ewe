@@ -1,0 +1,25 @@
+<!doctype html>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'">
+<title>ewe Artifact Sandbox</title>
+<style>
+  html, body { margin: 0; padding: 12px; background: #141413; color: #f0efec; font: 13px/1.5 system-ui, sans-serif; }
+</style>
+<div id="root">等待 Artifact 内容…</div>
+<script>
+// 隔离 Artifact 沙箱：无宿主桥接、无 allow-same-origin、CSP 阻断一切网络访问。
+window.addEventListener('message', (ev) => {
+  const msg = ev.data;
+  if (!msg || msg.type !== 'ewe:artifact:render') return;
+  const root = document.getElementById('root');
+  if (!root) return;
+  if (msg.kind === 'html' || msg.kind === 'svg') {
+    root.innerHTML = String(msg.content || '');
+  } else {
+    const pre = document.createElement('pre');
+    pre.textContent = String(msg.content || '');
+    root.textContent = '';
+    root.appendChild(pre);
+  }
+});
+</script>

@@ -1313,19 +1313,20 @@ mod tests {
         assert!(!engine.snapshot().side_open);
         assert!(!engine.snapshot().details_open);
 
-        // Chat <-> Studio 模式切换不重建布局，且持久化至 workspace.json
+        // Chat <-> Code 模式切换不重建布局，且持久化至 workspace.json
         engine
             .dispatch_command(CommandInvocation {
                 name: "workspace.mode.toggle".into(),
                 args: json!({}),
             })
             .unwrap();
-        assert_eq!(engine.snapshot().workspace_mode, "studio");
+        assert_eq!(engine.snapshot().workspace_mode, "code");
         assert!(state_dir.join("workspace.json").is_file());
 
         // 切入 @ewe 对话类型时，应自动按 profiles["ewe"] 打开 activity
         engine.update_workspace_context(WorkspaceContextSnapshot {
             active_conversation_id: Some("conv-ewe".into()),
+            session_scope: "ewe".into(),
             thread_type: "ewe".into(),
             active_title: "@ewe".into(),
             known_conversation_ids: vec!["conv-ewe".into(), "conv-chat".into()],

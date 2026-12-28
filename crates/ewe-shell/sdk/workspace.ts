@@ -1,6 +1,6 @@
 import { host, signal } from "nsh";
 
-export type WorkspaceMode = "chat" | "studio";
+export type WorkspaceMode = "chat" | "code";
 
 export interface PanelMetadata {
   id: string;
@@ -117,7 +117,7 @@ let fetchedMode = false;
 let fetchedPanels = false;
 
 function applyMode(raw: any): WorkspaceMode {
-  const m: WorkspaceMode = raw?.mode === "studio" || raw === "studio" ? "studio" : "chat";
+  const m: WorkspaceMode = raw?.mode === "code" || raw === "code" ? "code" : "chat";
   modeSignal.set(m);
   fetchedMode = true;
   for (const l of modeListeners) l(m);
@@ -156,7 +156,7 @@ function ensureSubscribed(): void {
     host.on("v1.window.chrome.changed", (payload: any) => {
       if (payload && typeof payload === "object") {
         chromeSignal.set(payload as TopChromeViewModel);
-        if (payload.mode === "chat" || payload.mode === "studio") {
+        if (payload.mode === "chat" || payload.mode === "code") {
           modeSignal.set(payload.mode);
           fetchedMode = true;
         }

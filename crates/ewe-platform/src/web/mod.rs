@@ -414,23 +414,33 @@ async fn serve_dev_shell_approvals(State(state): State<WebState>, headers: Heade
     }
     let mut payload = dev.shared.pending_approvals_for_host_shell();
     let untrusted = state.ctx.trust.lock().unwrap().pending_untrusted();
-    let (active_conv_id, active_dev_grant) = {
+    let (active_conv_id, active_dev_grants) = {
         let agents = state.ctx.agents.lock().unwrap();
         let active_id = agents.active_conversation_id().to_string();
-        let grant = agents.dev_session_context(&active_id).map(|ctx| {
-            json!({
-                "sessionId": active_id,
-                "viewId": ctx.view_id,
-                "blockId": ctx.block_id,
-                "scope": ctx.scope,
+        let grants: Vec<Value> = agents
+            .all_dev_session_contexts()
+            .into_iter()
+            .map(|(sid, ctx)| {
+                json!({
+                    "sessionId": sid,
+                    "viewId": ctx.view_id,
+                    "blockId": ctx.block_id,
+                    "scope": ctx.scope,
+                })
             })
-        });
-        (active_id, grant)
+            .collect();
+        (active_id, grants)
     };
+    let active_dev_grant = active_dev_grants
+        .iter()
+        .find(|g| g["sessionId"].as_str() == Some(active_conv_id.as_str()))
+        .or_else(|| active_dev_grants.first())
+        .cloned();
     if let Some(obj) = payload.as_object_mut() {
         obj.insert("untrustedProjects".into(), json!(untrusted));
         obj.insert("activeConversationId".into(), json!(active_conv_id));
         obj.insert("activeAgentGrant".into(), json!(active_dev_grant));
+        obj.insert("activeAgentGrants".into(), json!(active_dev_grants));
     }
     (StatusCode::OK, Json(payload)).into_response()
 }
@@ -930,7 +940,7 @@ mod tests {
                 count += 1;
             }
         }
-        assert_eq!(count, 14, "expected 9 extensions + 5 frames under defaults/");
+        assert_eq!(count, 16, "expected 10 extensions + 6 frames under defaults/");
     }
 
     #[test]

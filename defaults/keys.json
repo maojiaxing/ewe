@@ -46,6 +46,22 @@
         "slot": "workspace-side"
       }
     ],
+    "mod+1": [
+      "workspace.mode.set",
+      {
+        "mode": "chat"
+      }
+    ],
+    "mod+2": [
+      "workspace.mode.set",
+      {
+        "mode": "code"
+      }
+    ],
+    "mod+shift+e": [
+      "companion.toggle",
+      {}
+    ],
     "mod+shift+l": [
       "workspace.mode.toggle",
       {}

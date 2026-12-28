@@ -212,6 +212,180 @@ impl HostModule for TerminalModule {
                 }),
             );
         }
+
+        // v1.terminal.attach / input / resize / detach（优先走 Bridge PTY 流，离线时提供受控本机命令执行降级）
+        {
+            let manager = Arc::clone(&self.manager);
+            let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TERMINAL_ATTACH,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let cwd = payload["cwd"].as_str().unwrap_or("").to_string();
+                        let tid = payload["terminalId"]
+                            .as_str()
+                            .or_else(|| payload["terminal_id"].as_str())
+                            .map(str::to_string)
+                            .unwrap_or_else(|| {
+                                format!(
+                                    "term-{}",
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis())
+                                        .unwrap_or(1)
+                                )
+                            });
+                        if let Some(br) = bridge
+                            && let Ok(res) = br
+                                .rpc(
+                                    "terminal.attach",
+                                    json!({ "terminal_id": tid, "cwd": cwd }),
+                                )
+                                .await
+                        {
+                            let mut guard = manager.lock().unwrap();
+                            guard.upsert_status("bridge", &tid, TerminalStatus::Idle, 0);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                            drop(guard);
+                            on_changed();
+                            return Ok(res);
+                        }
+                        {
+                            let mut guard = manager.lock().unwrap();
+                            guard.upsert_status("local", &tid, TerminalStatus::Idle, 0);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                        on_changed();
+                        Ok(json!({
+                            "ok": true,
+                            "terminalId": tid,
+                            "cwd": cwd,
+                            "mode": "local_shell"
+                        }))
+                    })
+                }),
+            );
+        }
+
+        {
+            let bridge = self.bridge.clone();
+            reg.register_method(
+                host_methods::TERMINAL_INPUT,
+                Arc::new(move |payload| {
+                    let bridge = bridge.clone();
+                    Box::pin(async move {
+                        let tid = payload["terminalId"]
+                            .as_str()
+                            .or_else(|| payload["terminal_id"].as_str())
+                            .unwrap_or("term-local");
+                        let data = payload["data"]
+                            .as_str()
+                            .or_else(|| payload["command"].as_str())
+                            .context("缺少终端输入 data")?;
+                        let cwd = payload["cwd"].as_str().unwrap_or("");
+                        if let Some(br) = bridge
+                            && let Ok(res) = br
+                                .rpc(
+                                    "terminal.input",
+                                    json!({ "terminal_id": tid, "data": data }),
+                                )
+                                .await
+                        {
+                            return Ok(res);
+                        }
+                        // Local shell fallback for standalone / dev-defaults mode
+                        let cmd_text = data.trim().to_string();
+                        let cwd_owned = cwd.to_string();
+                        let output = tokio::time::timeout(
+                            std::time::Duration::from_secs(30),
+                            tokio::task::spawn_blocking(move || {
+                                let mut cmd = std::process::Command::new("sh");
+                                cmd.arg("-c").arg(cmd_text);
+                                if !cwd_owned.trim().is_empty()
+                                    && std::path::Path::new(&cwd_owned).is_dir()
+                                {
+                                    cmd.current_dir(&cwd_owned);
+                                }
+                                cmd.output()
+                            }),
+                        )
+                        .await
+                        .context("命令执行超时 (30s)")?
+                        .context("终端子任务执行异常")??;
+                        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                        let exit_code = output.status.code().unwrap_or(-1);
+                        Ok(json!({
+                            "ok": output.status.success(),
+                            "terminalId": tid,
+                            "stdout": stdout,
+                            "stderr": stderr,
+                            "exitCode": exit_code,
+                        }))
+                    })
+                }),
+            );
+        }
+
+        {
+            let bridge = self.bridge.clone();
+            reg.register_method(
+                host_methods::TERMINAL_RESIZE,
+                Arc::new(move |payload| {
+                    let bridge = bridge.clone();
+                    Box::pin(async move {
+                        let tid = payload["terminalId"]
+                            .as_str()
+                            .or_else(|| payload["terminal_id"].as_str())
+                            .unwrap_or("term-local");
+                        let cols = payload["cols"].as_u64().unwrap_or(80);
+                        let rows = payload["rows"].as_u64().unwrap_or(24);
+                        if let Some(br) = bridge {
+                            let _ = br
+                                .rpc(
+                                    "terminal.resize",
+                                    json!({ "terminal_id": tid, "cols": cols, "rows": rows }),
+                                )
+                                .await;
+                        }
+                        Ok(json!({ "ok": true, "terminalId": tid, "cols": cols, "rows": rows }))
+                    })
+                }),
+            );
+        }
+
+        {
+            let manager = Arc::clone(&self.manager);
+            let snapshots = Arc::clone(&self.snapshots);
+            let on_changed = Arc::clone(&self.on_changed);
+            reg.register_method(
+                host_methods::TERMINAL_DETACH,
+                Arc::new(move |payload| {
+                    let manager = Arc::clone(&manager);
+                    let snapshots = Arc::clone(&snapshots);
+                    let on_changed = Arc::clone(&on_changed);
+                    Box::pin(async move {
+                        let tid = payload["terminalId"]
+                            .as_str()
+                            .or_else(|| payload["terminal_id"].as_str())
+                            .unwrap_or("term-local");
+                        {
+                            let mut guard = manager.lock().unwrap();
+                            guard.remove(tid);
+                            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                        }
+                        on_changed();
+                        Ok(json!({ "ok": true, "terminalId": tid }))
+                    })
+                }),
+            );
+        }
     }
 }
 

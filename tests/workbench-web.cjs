@@ -157,7 +157,7 @@ async function until(test, label = '', timeoutMs = 18000) {
     await byId('chrome-app-menu-trigger').click();
     await byId('chrome-app-menu').waitFor();
     const left = await nav.boundingBox();
-    const mode = await byId('chrome-mode-studio').boundingBox();
+    const mode = await byId('chrome-mode-code').boundingBox();
     const title = await byId('workspace-title').boundingBox();
     assert.equal(left.y, 0);
     assert(mode.x + mode.width <= left.x + left.width && title.x >= left.x + left.width);
@@ -268,13 +268,14 @@ async function until(test, label = '', timeoutMs = 18000) {
     await ready();
     await until(async () => (await input.inputValue()) === draft, 'draft restored after app shell reload');
 
-    // 12. Start a new session from the merged menu and send its first message.
-    await byId('chrome-mode-studio').click();
-    await byId('nav-ewe').waitFor();
+    // 12. Start a new session in Code mode and verify pixelEwe L0/L1/L2 companion.
+    await byId('pixel-ewe-l0').waitFor();
+    await byId('chrome-mode-code').click();
+    await byId('code-sidebar').waitFor();
     await byId('chrome-app-menu-trigger').click();
     await byId('app-menu-new-session').click();
     await byId('conversation-empty-state').waitFor();
-    await page.screenshot({ path: 'target/workbench-empty-studio.png' });
+    await page.screenshot({ path: 'target/workbench-empty-code.png' });
     await input.fill('Hello from the new session');
     await byId('conversation-composer-send').click();
     await byId('chrome-more-trigger').waitFor();
@@ -284,8 +285,9 @@ async function until(test, label = '', timeoutMs = 18000) {
       'offline reply received',
     );
     await until(async () => (await input.inputValue()) === '', 'composer cleared');
-    await byId('studio-composer-box').waitFor();
+    await byId('code-composer-box').waitFor();
     await byId('chrome-mode-chat').click();
+    await byId('chat-sidebar').waitFor();
     await byId('nav-new-session-proj-ewe-workspace').waitFor();
 
     // 13. Remove & restore navigator extension

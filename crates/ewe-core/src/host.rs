@@ -50,6 +50,7 @@ pub mod host_methods {
     pub const AGENT_ACTIVE_SET: &str = "v1.agent.active.set";
     pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
+    pub const AGENT_HANDOFF: &str = "v1.agent.handoff";
     pub const AGENT_PROFILES_LIST: &str = "v1.agent.profiles.list";
     pub const AGENT_SUBAGENT_GET: &str = "v1.agent.subagent.get";
     pub const AGENT_SUBAGENT_CANCEL: &str = "v1.agent.subagent.cancel";
@@ -68,9 +69,33 @@ pub mod host_methods {
     pub const WORKSPACE_PANEL_CLOSE: &str = "v1.workspace.panel.close";
     pub const WORKSPACE_HISTORY_GO: &str = "v1.workspace.history.go";
 
+    // pixelEwe 桌面悬浮伴随体持久化与脱敏 UI 现场快照
+    pub const COMPANION_STATE_GET: &str = "v1.companion.state.get";
+    pub const COMPANION_STATE_SET: &str = "v1.companion.state.set";
+    pub const COMPANION_UI_CONTEXT_GET: &str = "v1.companion.ui_context.get";
+
     pub const TERMINAL_LIST: &str = "v1.terminal.list";
     pub const TERMINAL_RUN: &str = "v1.terminal.run";
     pub const TERMINAL_KILL: &str = "v1.terminal.kill";
+    pub const TERMINAL_ATTACH: &str = "v1.terminal.attach";
+    pub const TERMINAL_INPUT: &str = "v1.terminal.input";
+    pub const TERMINAL_RESIZE: &str = "v1.terminal.resize";
+    pub const TERMINAL_DETACH: &str = "v1.terminal.detach";
+
+    // Code 模式 Git Diff、单文件撤回、外置目录 Worktree 与 AGENTS.md 读写
+    pub const GIT_STATUS: &str = "v1.git.status";
+    pub const GIT_DIFF: &str = "v1.git.diff";
+    pub const GIT_REVERT_FILE: &str = "v1.git.revert_file";
+    pub const GIT_WORKTREE_CREATE: &str = "v1.git.worktree.create";
+    pub const GIT_WORKTREE_REMOVE: &str = "v1.git.worktree.remove";
+    pub const FS_AGENTS_MD_GET: &str = "v1.fs.agents_md.get";
+    pub const FS_AGENTS_MD_SET: &str = "v1.fs.agents_md.set";
+
+    // Chat 模式独立 Artifact 存储与 Library 聚合查询
+    pub const ARTIFACTS_LIST: &str = "v1.artifacts.list";
+    pub const ARTIFACTS_GET: &str = "v1.artifacts.get";
+    pub const ARTIFACTS_UPSERT: &str = "v1.artifacts.upsert";
+    pub const ARTIFACTS_DELETE: &str = "v1.artifacts.delete";
 
     pub const CONNECTION_GET: &str = "v1.connection.get";
     pub const CONNECTION_WORKER_UPDATE: &str = "v1.connection.worker.update";
@@ -106,6 +131,7 @@ pub mod host_methods {
     pub const SKILLS_LIST: &str = "v1.skills.list";
     pub const SKILLS_INSPECT: &str = "v1.skills.inspect";
     pub const SKILLS_SET_ENABLED: &str = "v1.skills.set_enabled";
+    pub const SKILLS_SET_SCOPES: &str = "v1.skills.set_scopes";
     pub const SKILLS_SET_SETTINGS: &str = "v1.skills.set_settings";
     pub const SKILLS_IMPORT: &str = "v1.skills.import";
     pub const SKILLS_DELETE: &str = "v1.skills.delete";

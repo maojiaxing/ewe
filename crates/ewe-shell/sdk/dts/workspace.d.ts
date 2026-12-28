@@ -1,4 +1,4 @@
-export type WorkspaceMode = "chat" | "studio";
+export type WorkspaceMode = "chat" | "code";
 
 export interface PanelMetadata {
   id: string;

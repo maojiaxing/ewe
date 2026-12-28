@@ -396,10 +396,26 @@ impl ProjectTrustStore {
     }
 
     /// 检查给定扫描结果是否已获信任（要求路径、能力与当前内容摘要均匹配）。
+    /// 若工作区为外部 Git Worktree，自动解析 `common-dir` 关联主仓库：
+    /// 仅当主仓库已获对应能力信任且 Worktree 的 `.agents/` 与 `.ewe/` BLAKE3 摘要与主仓库完全一致时继承信任；
+    /// 一旦发生摘要漂移，立即返回 `false` 重新触发受信任审批。
     pub fn is_trusted(&self, scan: &WorkspaceProjectScan, capability: &str) -> bool {
-        self.trusted
+        if self
+            .trusted
             .get(&scan.root)
             .is_some_and(|rec| rec.digest == scan.digest && rec.capabilities.contains(capability))
+        {
+            return true;
+        }
+        if let Some(main_root) = resolve_git_main_repo_root(&scan.root)
+            && main_root != scan.root
+            && let Some(main_rec) = self.trusted.get(&main_root)
+            && main_rec.capabilities.contains(capability)
+            && main_rec.digest == scan.digest
+        {
+            return true;
+        }
+        false
     }
 
     /// 登记未信任（或摘要已变更）的工作区项，供宿主可信界面展示确认。
@@ -460,6 +476,34 @@ impl ProjectTrustStore {
             .with_context(|| format!("原子写入信任文件失败: {}", path.display()))?;
         Ok(())
     }
+}
+
+/// 若 `dir` 是 Git Worktree（`.git` 文件指向 `<main>/.git/worktrees/<name>`），解析其主仓库根目录。
+fn resolve_git_main_repo_root(dir: &Path) -> Option<PathBuf> {
+    let dot_git = dir.join(".git");
+    let meta = fs::symlink_metadata(&dot_git).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let raw = fs::read_to_string(&dot_git).ok()?;
+    let gitdir_str = raw.trim().strip_prefix("gitdir:")?.trim();
+    let gitdir_path = if Path::new(gitdir_str).is_absolute() {
+        PathBuf::from(gitdir_str)
+    } else {
+        dir.join(gitdir_str)
+    };
+    let canonical_gitdir = gitdir_path.canonicalize().ok()?;
+    // `<main>/.git/worktrees/<name>` -> commondir file or parent of `worktrees`
+    let commondir_file = canonical_gitdir.join("commondir");
+    let common_git_dir = if let Ok(rel_common) = fs::read_to_string(&commondir_file) {
+        canonical_gitdir
+            .join(rel_common.trim())
+            .canonicalize()
+            .ok()?
+    } else {
+        canonical_gitdir.parent()?.parent()?.canonicalize().ok()?
+    };
+    common_git_dir.parent()?.canonicalize().ok()
 }
 
 /// 递归收集项目 Mod 目录下的所有普通文件（跳过符号链接与隐藏/依赖目录，带文件数与总字节上限）。
@@ -698,6 +742,52 @@ mod tests {
         )
         .unwrap();
         assert!(store.trusted_extension_roots().is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worktree_inherits_main_repo_trust_when_digest_matches_and_invalidates_on_drift() {
+        let dir = std::env::temp_dir().join(format!(
+            "ewe-trust-wt-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let main_repo = dir.join("main-repo");
+        let wt_dir = dir.join("external-worktrees/wt-1");
+        let git_wt_meta = main_repo.join(".git/worktrees/wt-1");
+        fs::create_dir_all(&git_wt_meta).unwrap();
+        fs::create_dir_all(main_repo.join(".agents/bots")).unwrap();
+        fs::write(main_repo.join(".agents/bots/dev.md"), "# dev bot\n").unwrap();
+        fs::write(git_wt_meta.join("commondir"), "../..\n").unwrap();
+
+        fs::create_dir_all(wt_dir.join(".agents/bots")).unwrap();
+        fs::write(
+            wt_dir.join(".git"),
+            format!("gitdir: {}\n", git_wt_meta.display()),
+        )
+        .unwrap();
+        fs::write(wt_dir.join(".agents/bots/dev.md"), "# dev bot\n").unwrap();
+
+        let mut store = ProjectTrustStore::load_or_new(dir.join("trusted.json"));
+        let main_scan = ProjectTrustStore::scan_workspace(&main_repo).unwrap();
+        store
+            .approve(&main_scan.root, &main_scan.digest, vec!["bots".into()])
+            .unwrap();
+
+        // Clean worktree with matching digest inherits trust automatically
+        let wt_scan = ProjectTrustStore::scan_workspace(&wt_dir).unwrap();
+        assert_eq!(wt_scan.digest, main_scan.digest);
+        assert!(store.is_trusted(&wt_scan, "bots"));
+
+        // Tampering with .agents inside worktree causes digest drift -> immediately untrusted
+        fs::write(wt_dir.join(".agents/bots/dev.md"), "# tampered bot\n").unwrap();
+        let drifted_scan = ProjectTrustStore::scan_workspace(&wt_dir).unwrap();
+        assert_ne!(drifted_scan.digest, main_scan.digest);
+        assert!(!store.is_trusted(&drifted_scan, "bots"));
 
         let _ = fs::remove_dir_all(&dir);
     }

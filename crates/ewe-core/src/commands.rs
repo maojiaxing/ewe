@@ -6,7 +6,7 @@
 //! - 提供 `v1.commands.list` 宿主 RPC 与 Prompt 展开/Skill 注入工具函数。
 
 use crate::{
-    agent::AgentManager,
+    agent::{AgentManager, SessionScope},
     bot::BotStore,
     bridge::Bridge,
     host::{HostModule, HostRegistry, host_methods},
@@ -127,6 +127,8 @@ pub struct SlashCommandItem {
     pub profile_id: Option<String>,
     #[serde(default)]
     pub native_supported: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scopes: Vec<SessionScope>,
 }
 
 /// 跨会话持久化缓存：记录每个 `(machine, profile, cwd)` 上次从 ACP 会话学到的命令列表，
@@ -226,8 +228,12 @@ impl CommandCatalogStore {
     }
 }
 
-/// 内置工作台斜杠命令（客户端/宿主侧直接执行）。
+/// 内置工作台斜杠命令（客户端/宿主侧直接执行，静态标注适用作用域）。
 pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
+    let all_scopes = vec![SessionScope::Chat, SessionScope::Code, SessionScope::Ewe];
+    let chat_code = vec![SessionScope::Chat, SessionScope::Code];
+    let code_only = vec![SessionScope::Code];
+    let ewe_only = vec![SessionScope::Ewe];
     vec![
         SlashCommandItem {
             id: "builtin:clear".into(),
@@ -241,11 +247,26 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: all_scopes.clone(),
         },
         SlashCommandItem {
             id: "builtin:mode".into(),
             name: "mode".into(),
-            description: "Toggle auto / manual tool approval mode".into(),
+            description: "Cycle Plan / Ask / Accept Edits / Auto permission tier".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: Some("<plan|ask|accept_edits|auto>".into()),
+            accepts_args: true,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: code_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:plan".into(),
+            name: "plan".into(),
+            description: "Switch current Code session to read-only Plan tier".into(),
             kind: SlashCommandKind::Builtin,
             source: SlashCommandSource::Builtin,
             argument_hint: None,
@@ -254,6 +275,35 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: code_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:diff".into(),
+            name: "diff".into(),
+            description: "Open the Changes / Diff panel for current workspace".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: code_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:context".into(),
+            name: "context".into(),
+            description: "Open Context & AGENTS.md drawer".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: code_only,
         },
         SlashCommandItem {
             id: "builtin:model".into(),
@@ -267,6 +317,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: all_scopes.clone(),
         },
         SlashCommandItem {
             id: "builtin:effort".into(),
@@ -280,6 +331,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: all_scopes.clone(),
         },
         SlashCommandItem {
             id: "builtin:bot".into(),
@@ -293,6 +345,7 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: chat_code,
         },
         SlashCommandItem {
             id: "builtin:settings".into(),
@@ -306,6 +359,63 @@ pub fn builtin_slash_commands() -> Vec<SlashCommandItem> {
             skill_path: None,
             profile_id: None,
             native_supported: false,
+            scopes: all_scopes,
+        },
+        SlashCommandItem {
+            id: "builtin:inspect".into(),
+            name: "inspect".into(),
+            description: "Inspect live UI slots and diagnostics".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: ewe_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:memory".into(),
+            name: "memory".into(),
+            description: "Inspect @ewe memory and Dreaming candidates".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: ewe_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:telemetry".into(),
+            name: "telemetry".into(),
+            description: "Show self-evolution telemetry metrics".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: ewe_only.clone(),
+        },
+        SlashCommandItem {
+            id: "builtin:rollback".into(),
+            name: "rollback".into(),
+            description: "Review rollback options for recent changes".into(),
+            kind: SlashCommandKind::Builtin,
+            source: SlashCommandSource::Builtin,
+            argument_hint: None,
+            accepts_args: false,
+            recommended: false,
+            skill_path: None,
+            profile_id: None,
+            native_supported: false,
+            scopes: ewe_only,
         },
     ]
 }
@@ -497,6 +607,7 @@ fn scan_skills_dir(dir: &Path, source: SlashCommandSource, out: &mut Vec<(SlashC
                 skill_path: Some(path_str),
                 profile_id: None,
                 native_supported: false,
+                scopes: Vec::new(),
             },
             body,
         ));
@@ -585,6 +696,7 @@ fn scan_commands_dir_recursive(
                 skill_path: Some(entry.display().to_string()),
                 profile_id: None,
                 native_supported: false,
+                scopes: Vec::new(),
             },
             body,
         ));
@@ -899,6 +1011,7 @@ pub fn merge_slash_commands(
                 skill_path: raw.path,
                 profile_id: profile_id.map(str::to_string),
                 native_supported: is_agent_origin,
+                scopes: Vec::new(),
             },
         );
     }
@@ -1031,6 +1144,10 @@ impl HostModule for CommandModule {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string);
+                    let req_scope = payload
+                        .get("scope")
+                        .and_then(Value::as_str)
+                        .and_then(SessionScope::parse);
                     let refresh = payload["refresh"].as_bool().unwrap_or(false);
 
                     let conv = {
@@ -1040,6 +1157,7 @@ impl HostModule for CommandModule {
                             .and_then(|id| guard.get(id))
                             .unwrap_or_else(|| guard.active_conversation())
                     };
+                    let effective_scope = req_scope.unwrap_or(conv.scope);
 
                     let project = req_project
                         .as_deref()
@@ -1221,6 +1339,7 @@ impl HostModule for CommandModule {
                                         skill_path: rec.skill_md_path,
                                         profile_id: None,
                                         native_supported: false,
+                                        scopes: rec.scopes,
                                     }
                                 })
                                 .collect();
@@ -1275,6 +1394,7 @@ impl HostModule for CommandModule {
                                 skill_path: rec.skill_md_path,
                                 profile_id: None,
                                 native_supported: false,
+                                scopes: rec.scopes,
                             })
                             .collect();
                         (items, false)
@@ -1282,12 +1402,13 @@ impl HostModule for CommandModule {
                         (Vec::new(), false)
                     };
 
-                    let items = merge_slash_commands(
+                    let mut items = merge_slash_commands(
                         local_items,
                         agent_cmds,
                         target_profile.as_deref(),
                         &recommended_skills,
                     );
+                    items.retain(|it| it.scopes.is_empty() || it.scopes.contains(&effective_scope));
                     Ok(json!({
                         "items": items,
                         "untrustedWorkspaceSkills": untrusted_ws,
@@ -1360,6 +1481,7 @@ mod tests {
                 skill_path: Some("/repo/.agents/skills/ui-spec/SKILL.md".into()),
                 profile_id: None,
                 native_supported: false,
+                scopes: Vec::new(),
             },
             SlashCommandItem {
                 id: "skill:other".into(),
@@ -1373,6 +1495,7 @@ mod tests {
                 skill_path: None,
                 profile_id: None,
                 native_supported: false,
+                scopes: Vec::new(),
             },
         ];
         let agent = vec![

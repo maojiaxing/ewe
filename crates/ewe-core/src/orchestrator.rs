@@ -752,13 +752,22 @@ impl OrchestratorEndpoint {
         // 在 ewe 本地登记独立 Thread 并建立 BackendSessionRoute
         {
             let mut guard = self.manager.lock().unwrap();
-            let parent_scope = guard
-                .get(&spec.parent_conversation_id)
-                .map(|c| c.scope)
-                .unwrap_or(SessionScope::Studio);
-            let parent_project_id = guard
-                .get(&spec.parent_conversation_id)
-                .and_then(|c| c.project_id);
+            let parent_conv = guard.get(&spec.parent_conversation_id);
+            let parent_is_ewe = parent_conv.as_ref().is_some_and(|c| {
+                c.scope == SessionScope::Ewe
+                    || c.active_bot_tag
+                        .as_deref()
+                        .is_some_and(|t| t.trim_start_matches('@').eq_ignore_ascii_case("ewe"))
+            });
+            let resolved_scope = if parent_is_ewe {
+                SessionScope::Ewe
+            } else {
+                parent_conv
+                    .as_ref()
+                    .map(|c| c.scope)
+                    .unwrap_or(SessionScope::Code)
+            };
+            let parent_project_id = parent_conv.and_then(|c| c.project_id);
             let parent_dev_ctx = guard
                 .dev_session_context(&spec.parent_conversation_id)
                 .cloned();
@@ -777,7 +786,7 @@ impl OrchestratorEndpoint {
                     }
                 });
             let mut conv = Conversation::new(&new_thread_id);
-            conv.scope = parent_scope;
+            conv.scope = resolved_scope;
             conv.thread_type = thread_type;
             conv.origin = ThreadOrigin::Spawned {
                 parent_thread_id: spec.parent_conversation_id.clone(),

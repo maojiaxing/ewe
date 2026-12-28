@@ -54,7 +54,7 @@ type ProjectItem = {
 
 const BUILTIN_SCOPES = [
   { value: "global", title: "Global (通用)" },
-  { value: "ewe", title: "ewe (Studio)" },
+  { value: "ewe", title: "ewe (@ewe)" },
 ] as const;
 
 const KIND_FILTERS: Array<{ value: "all" | MemoryKind; label: string }> = [
@@ -97,7 +97,7 @@ function buildDreamPrompt(scope: string, count: number): string {
     `2. 结合近期对话与当前仓库事实，合并重复条目、修正或清理过时/矛盾内容，保留有效 \`source\` 溯源并归档重要长文为 \`archive\`；`,
     `3. 保持每条 \`slug\` 为合法 kebab-case（≤48 字符）、\`line\` 为单行（≤120 字符）、总条数 ≤150；`,
     `4. 通过 \`ewe memory candidate save --scope ${scope} --summary "<简述本次整理要点>" --entries-file <tmp.json>\` 写入独立候选存储，并运行 \`ewe memory candidate diff --scope ${scope}\` 汇报变更摘要；`,
-    `5. **切勿直接修改主存储或执行 \`candidate apply\`**，等我在 Studio Memory 面板审阅 Diff 后确认生效。`,
+    `5. **切勿直接修改主存储或执行 \`candidate apply\`**，等我在 @ewe Memory 面板审阅 Diff 后确认生效。`,
   ].join("\n");
 }
 

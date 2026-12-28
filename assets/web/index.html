@@ -118,6 +118,26 @@ function load() {
   revisions.clear();
   frame.src = '/app-frame.html?generation=' + ++generation;
 }
+function setStatusBanner(text, showSafeReload = false) {
+  status.textContent = '';
+  if (!text) return;
+  const span = document.createElement('span');
+  span.textContent = text;
+  status.appendChild(span);
+  if (showSafeReload) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = '安全重载';
+    btn.style.marginLeft = '8px';
+    btn.style.cursor = 'pointer';
+    btn.onclick = () => {
+      appRevision = null;
+      load();
+      sync();
+    };
+    status.appendChild(btn);
+  }
+}
 async function sync() {
   const serial = ++request;
   try {
@@ -130,12 +150,17 @@ async function sync() {
       return;
     }
     if (!started) return;
-    status.textContent = manifest.error || '';
+    if (manifest.appFallback || manifest.companionFallback) {
+      const target = manifest.appFallback ? 'app' : 'frame/ewe-companion';
+      setStatusBanner(`已自动回退至 Last Known Good (${target})：${manifest.error || '编译失败'}`, true);
+    } else {
+      setStatusBanner(manifest.error || '', Boolean(manifest.error));
+    }
     const activeKeys = new Set();
     for (const item of manifest.extensions) {
       activeKeys.add(item.key);
       idsByKey.set(item.key, item.id);
-      if (item.error) status.textContent = `${item.key}: ${item.error}`;
+      if (item.error) setStatusBanner(`${item.key}: ${item.error}`, item.key === 'frame/ewe-companion');
       if (revisions.get(item.key) === item.rev) continue;
       const code = item.rev ? await (await get(`/api/extensions?key=${encodeURIComponent(item.key)}&rev=${encodeURIComponent(item.rev)}`)).text() : null;
       if (serial !== request) return;
@@ -151,7 +176,7 @@ async function sync() {
       }
     }
   } catch (error) {
-    if (serial === request) status.textContent = String(error);
+    if (serial === request) setStatusBanner(String(error), true);
   }
 }
 
@@ -315,11 +340,14 @@ ws.onclose = () => { status.textContent = '工作台连接已断开，请重新�
     try {
       const data = await shellFetch("/__dev/shell/approvals");
       if (!data) return;
+      const grants = Array.isArray(data.activeAgentGrants)
+        ? data.activeAgentGrants
+        : (data.activeAgentGrant ? [data.activeAgentGrant] : []);
       const sig = JSON.stringify([
         data.pendingPair || null,
         data.pendingActivation || null,
         data.untrustedProjects || [],
-        data.activeAgentGrant || null,
+        grants,
       ]);
       if (sig === lastSig) return;
       lastSig = sig;
@@ -369,11 +397,10 @@ ws.onclose = () => { status.textContent = '工作台连接已断开，请重新�
         ));
       }
 
-      if (data.activeAgentGrant) {
-        const g = data.activeAgentGrant;
+      for (const g of grants) {
         count++;
         bar.appendChild(makeRow(
-          `当前会话 ${g.sessionId} 已授权 DevTools MCP（槽位 ${g.blockId} · 范围 ${g.scope}）`,
+          `会话 ${g.sessionId} 已授权 DevTools MCP（槽位 ${g.blockId} · 范围 ${g.scope}）`,
           [
             {
               label: "撤销会话授权",

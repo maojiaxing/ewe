@@ -92,6 +92,18 @@
               },
               {
                 "type": "block",
+                "id": "pane-library",
+                "flex": 1,
+                "background": "background",
+                "content": {
+                  "extension": "library",
+                  "props": {
+                    "primaryStackId": "workspace-primary"
+                  }
+                }
+              },
+              {
+                "type": "block",
                 "id": "pane-system",
                 "flex": 1,
                 "background": "background",
@@ -140,7 +152,79 @@
                     "when": "hasSubagents"
                   },
                   {
+                    "extension": "memory",
+                    "when": "hasProject",
+                    "props": {
+                      "scope": "project"
+                    }
+                  },
+                  {
                     "extension": "toolbox"
+                  }
+                ]
+              },
+              "chat": {
+                "defaultOpen": false,
+                "panels": [
+                  {
+                    "extension": "toolbox",
+                    "props": {
+                      "mode": "artifacts"
+                    }
+                  },
+                  {
+                    "extension": "memory",
+                    "when": "hasProject",
+                    "props": {
+                      "scope": "project"
+                    }
+                  },
+                  {
+                    "extension": "subagent-pane",
+                    "when": "hasSubagents"
+                  }
+                ]
+              },
+              "chat:project": {
+                "defaultOpen": false,
+                "defaultPanel": "memory",
+                "panels": [
+                  {
+                    "extension": "toolbox",
+                    "when": "cap:has:artifacts",
+                    "props": {
+                      "mode": "artifacts"
+                    }
+                  },
+                  {
+                    "extension": "memory",
+                    "props": {
+                      "scope": "project"
+                    }
+                  },
+                  {
+                    "extension": "subagent-pane",
+                    "when": "hasSubagents"
+                  }
+                ]
+              },
+              "code": {
+                "defaultOpen": false,
+                "defaultPanel": "toolbox",
+                "panels": [
+                  {
+                    "extension": "toolbox"
+                  },
+                  {
+                    "extension": "subagent-pane",
+                    "when": "hasSubagents"
+                  },
+                  {
+                    "extension": "memory",
+                    "when": "hasProject",
+                    "props": {
+                      "scope": "project"
+                    }
                   }
                 ]
               },

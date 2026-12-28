@@ -277,7 +277,7 @@ function fitsNavigator(chrome: TopChromeViewModel) {
 
 function HistoryAndMode(props: ChromeProps) {
   const colors = theme();
-  const studio = () => props.chrome().mode === "studio";
+  const isCode = () => props.chrome().mode === "code";
   return (
     <>
       <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
@@ -310,21 +310,21 @@ function HistoryAndMode(props: ChromeProps) {
           variant="icon"
           testID="chrome-mode-chat"
           accessibilityLabel="聊天模式"
-          selected={!studio()}
-          style={{ width: 32, height: 26, backgroundColor: !studio() ? colors.background : "transparent" }}
+          selected={!isCode()}
+          style={{ width: 32, height: 26, backgroundColor: !isCode() ? colors.background : "transparent" }}
           onPress={() => void workspace.setMode("chat").catch(() => {})}
         >
-          <Icon name="chatMode" size={16} color={!studio() ? colors.foreground : colors.muted} />
+          <Icon name="chatMode" size={16} color={!isCode() ? colors.foreground : colors.muted} />
         </Button>
         <Button
           variant="icon"
-          testID="chrome-mode-studio"
+          testID="chrome-mode-code"
           accessibilityLabel="代码模式"
-          selected={studio()}
-          style={{ width: 32, height: 26, backgroundColor: studio() ? colors.background : "transparent" }}
-          onPress={() => void workspace.setMode("studio").catch(() => {})}
+          selected={isCode()}
+          style={{ width: 32, height: 26, backgroundColor: isCode() ? colors.background : "transparent" }}
+          onPress={() => void workspace.setMode("code").catch(() => {})}
         >
-          <Icon name="codeMode" size={16} color={studio() ? colors.foreground : colors.muted} />
+          <Icon name="codeMode" size={16} color={isCode() ? colors.foreground : colors.muted} />
         </Button>
       </View>
     </>
@@ -402,6 +402,22 @@ export function WorkspaceTitleBar(props: ChromeProps & {
             }
           >
             <View testID="chrome-more-menu" class="flex-col gap-0.5">
+              <If when={props.chrome().mode === "chat"}>
+                <Button
+                  testID="chrome-more-handoff"
+                  variant="ghost"
+                  label="在 Code 中落地"
+                  onPress={() => {
+                    moreMenuOpen.set(false);
+                    const cid = props.chrome().activeConversationId;
+                    if (cid) {
+                      void call("v1.agent.handoff", { sourceConversationId: cid })
+                        .then(() => workspace.setMode("code"))
+                        .catch(() => {});
+                    }
+                  }}
+                />
+              </If>
               <Button
                 testID="chrome-more-details"
                 variant="ghost"

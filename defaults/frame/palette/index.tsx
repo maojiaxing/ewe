@@ -7,7 +7,7 @@ const COMMANDS = [
   { label: "Search Conversations", hint: "⌘K", name: "frame.open", args: { screen: "search" } },
   { label: "Toggle Light / Dark Theme", hint: "Theme", name: "theme.toggle", args: {} },
   { label: "Open Settings", hint: "⌘,", name: "frame.open", args: { screen: "settings" } },
-  { label: "Toggle Chat / Studio Mode", hint: "⌘⇧L", name: "workspace.mode.toggle", args: {} },
+  { label: "Toggle Chat / Code Mode", hint: "⌘⇧L", name: "workspace.mode.toggle", args: {} },
   {
     label: "Switch to Chat Surface",
     hint: "Go",

@@ -66,11 +66,21 @@ declare module "ewe" {
 
   export type AgentMessageRole = "user" | "assistant" | "system";
 
-  /** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
-  export type SessionScope = "chat" | "studio";
+  /** 会话所属作用域（三值正交：`chat`、`code`、`ewe`）。 */
+  export type SessionScope = "chat" | "code" | "ewe";
 
-  /** 判断会话是否归属 Studio 工作台。 */
-  export function isStudioSession(conv: Conversation | null | undefined): boolean;
+  /** 按作用域分槽的活跃会话 ID。 */
+  export interface ActiveConversationsByScope {
+    chat: string;
+    code: string;
+    ewe: string;
+  }
+
+  /** 判断会话是否归属 `@ewe` 正交元层。 */
+  export function isEweSession(conv: Conversation | null | undefined): boolean;
+
+  /** 判断会话是否归属 Code 工程工作台。 */
+  export function isCodeSession(conv: Conversation | null | undefined): boolean;
 
   /** 返回会话的有效工作台归属。 */
   export function sessionScopeOf(conv: Conversation | null | undefined): SessionScope;
@@ -131,6 +141,11 @@ declare module "ewe" {
         kind: "promoted";
         parent_thread_id: string;
         subagent_run_id: string;
+      }
+    | {
+        kind: "handed_off";
+        source_thread_id: string;
+        source_message_ids?: string[];
       };
 
   export type SubagentCarrier =
@@ -231,6 +246,7 @@ declare module "ewe" {
     skillPath?: string | null;
     profileId?: string | null;
     nativeSupported?: boolean;
+    scopes?: SessionScope[];
   }
 
   export interface SlashCommandsListParams {
@@ -240,6 +256,7 @@ declare module "ewe" {
     projectId?: string;
     cwd?: string;
     botTag?: string;
+    scope?: SessionScope;
     refresh?: boolean;
   }
 
@@ -387,8 +404,18 @@ declare module "ewe" {
     subagent_runs?: SubagentRunSummary[];
   }
 
+  export interface UiContextSnapshot {
+    workspaceMode?: "chat" | "code";
+    activeSurface?: string;
+    activePanelId?: string | null;
+    layoutSlots?: string[];
+    recentErrors?: string[];
+    extensionRevisions?: Record<string, string>;
+  }
+
   export interface AgentState {
     activeConversationId: string;
+    activeByScope: ActiveConversationsByScope;
     conversation: Conversation | null;
     sessions: Conversation[];
   }
@@ -439,6 +466,7 @@ declare module "ewe" {
     attachments?: AgentAttachmentInput[];
     skills?: InvokedSkill[];
     command?: InvokedCommand;
+    uiContext?: UiContextSnapshot;
   }
 
   export interface AgentSendResult {
@@ -542,7 +570,10 @@ declare module "ewe" {
   export interface AgentClient {
     state(): AgentState;
     activeConversationId(): string;
+    activeByScope(): ActiveConversationsByScope;
+    activeConversationIdForScope(scope: SessionScope): string;
     conversation(): Conversation | null;
+    conversationForScope(scope: SessionScope): Conversation | null;
     sessions(): Conversation[];
     profiles(): AgentProfile[];
 
@@ -573,7 +604,7 @@ declare module "ewe" {
    */
   export const agent: AgentClient;
 
-  export type WorkspaceMode = "chat" | "studio";
+  export type WorkspaceMode = "chat" | "code";
 
   export interface PanelMetadata {
     id: string;
@@ -989,11 +1020,21 @@ declare module "ewe/theme" {
 declare module "ewe/agent" {
   export type AgentMessageRole = "user" | "assistant" | "system";
 
-  /** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
-  export type SessionScope = "chat" | "studio";
+  /** 会话所属作用域（三值正交：`chat`、`code`、`ewe`）。 */
+  export type SessionScope = "chat" | "code" | "ewe";
 
-  /** 判断会话是否归属 Studio 工作台。 */
-  export function isStudioSession(conv: Conversation | null | undefined): boolean;
+  /** 按作用域分槽的活跃会话 ID。 */
+  export interface ActiveConversationsByScope {
+    chat: string;
+    code: string;
+    ewe: string;
+  }
+
+  /** 判断会话是否归属 `@ewe` 正交元层。 */
+  export function isEweSession(conv: Conversation | null | undefined): boolean;
+
+  /** 判断会话是否归属 Code 工程工作台。 */
+  export function isCodeSession(conv: Conversation | null | undefined): boolean;
 
   /** 返回会话的有效工作台归属。 */
   export function sessionScopeOf(conv: Conversation | null | undefined): SessionScope;
@@ -1054,6 +1095,11 @@ declare module "ewe/agent" {
         kind: "promoted";
         parent_thread_id: string;
         subagent_run_id: string;
+      }
+    | {
+        kind: "handed_off";
+        source_thread_id: string;
+        source_message_ids?: string[];
       };
 
   export type SubagentCarrier =
@@ -1154,6 +1200,7 @@ declare module "ewe/agent" {
     skillPath?: string | null;
     profileId?: string | null;
     nativeSupported?: boolean;
+    scopes?: SessionScope[];
   }
 
   export interface SlashCommandsListParams {
@@ -1163,6 +1210,7 @@ declare module "ewe/agent" {
     projectId?: string;
     cwd?: string;
     botTag?: string;
+    scope?: SessionScope;
     refresh?: boolean;
   }
 
@@ -1310,8 +1358,18 @@ declare module "ewe/agent" {
     subagent_runs?: SubagentRunSummary[];
   }
 
+  export interface UiContextSnapshot {
+    workspaceMode?: "chat" | "code";
+    activeSurface?: string;
+    activePanelId?: string | null;
+    layoutSlots?: string[];
+    recentErrors?: string[];
+    extensionRevisions?: Record<string, string>;
+  }
+
   export interface AgentState {
     activeConversationId: string;
+    activeByScope: ActiveConversationsByScope;
     conversation: Conversation | null;
     sessions: Conversation[];
   }
@@ -1362,6 +1420,7 @@ declare module "ewe/agent" {
     attachments?: AgentAttachmentInput[];
     skills?: InvokedSkill[];
     command?: InvokedCommand;
+    uiContext?: UiContextSnapshot;
   }
 
   export interface AgentSendResult {
@@ -1465,7 +1524,10 @@ declare module "ewe/agent" {
   export interface AgentClient {
     state(): AgentState;
     activeConversationId(): string;
+    activeByScope(): ActiveConversationsByScope;
+    activeConversationIdForScope(scope: SessionScope): string;
     conversation(): Conversation | null;
+    conversationForScope(scope: SessionScope): Conversation | null;
     sessions(): Conversation[];
     profiles(): AgentProfile[];
 
@@ -1498,7 +1560,7 @@ declare module "ewe/agent" {
 }
 
 declare module "ewe/workspace" {
-  export type WorkspaceMode = "chat" | "studio";
+  export type WorkspaceMode = "chat" | "code";
 
   export interface PanelMetadata {
     id: string;

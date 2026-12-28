@@ -2,18 +2,31 @@ import { host, signal } from "nsh";
 
 export type AgentMessageRole = "user" | "assistant" | "system";
 
-/** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
-export type SessionScope = "chat" | "studio";
+/** 会话所属作用域（三值正交：`chat`、`code`、`ewe`）。 */
+export type SessionScope = "chat" | "code" | "ewe";
 
-/** 判断会话是否归属 Studio 工作台。 */
-export function isStudioSession(conv: Conversation | null | undefined): boolean {
-  return sessionScopeOf(conv) === "studio";
+/** 按作用域分槽的活跃会话 ID。 */
+export interface ActiveConversationsByScope {
+  chat: string;
+  code: string;
+  ewe: string;
+}
+
+/** 判断会话是否归属 `@ewe` 正交元层。 */
+export function isEweSession(conv: Conversation | null | undefined): boolean {
+  return sessionScopeOf(conv) === "ewe";
+}
+
+/** 判断会话是否归属 Code 工程工作台。 */
+export function isCodeSession(conv: Conversation | null | undefined): boolean {
+  return sessionScopeOf(conv) === "code";
 }
 
 /** 返回会话的有效工作台归属。 */
 export function sessionScopeOf(conv: Conversation | null | undefined): SessionScope {
   if (!conv) return "chat";
-  if (conv.scope === "studio") return "studio";
+  if (conv.scope === "code") return "code";
+  if (conv.scope === "ewe") return "ewe";
   return "chat";
 }
 
@@ -75,6 +88,11 @@ export type ThreadOrigin =
       kind: "promoted";
       parent_thread_id: string;
       subagent_run_id: string;
+    }
+  | {
+      kind: "handed_off";
+      source_thread_id: string;
+      source_message_ids?: string[];
     };
 
 export type SubagentCarrier =
@@ -175,6 +193,7 @@ export interface SlashCommandItem {
   skillPath?: string | null;
   profileId?: string | null;
   nativeSupported?: boolean;
+  scopes?: SessionScope[];
 }
 
 export interface SlashCommandsListParams {
@@ -184,6 +203,7 @@ export interface SlashCommandsListParams {
   projectId?: string;
   cwd?: string;
   botTag?: string;
+  scope?: SessionScope;
   refresh?: boolean;
 }
 
@@ -331,8 +351,18 @@ export interface Conversation {
   subagent_runs?: SubagentRunSummary[];
 }
 
+export interface UiContextSnapshot {
+  workspaceMode?: "chat" | "code";
+  activeSurface?: string;
+  activePanelId?: string | null;
+  layoutSlots?: string[];
+  recentErrors?: string[];
+  extensionRevisions?: Record<string, string>;
+}
+
 export interface AgentState {
   activeConversationId: string;
+  activeByScope: ActiveConversationsByScope;
   conversation: Conversation | null;
   sessions: Conversation[];
 }
@@ -383,6 +413,7 @@ export interface AgentSendParams {
   attachments?: AgentAttachmentInput[];
   skills?: InvokedSkill[];
   command?: InvokedCommand;
+  uiContext?: UiContextSnapshot;
 }
 
 export interface AgentSendResult {
@@ -486,7 +517,10 @@ export interface AgentProfilesListParams {
 export interface AgentClient {
   state(): AgentState;
   activeConversationId(): string;
+  activeByScope(): ActiveConversationsByScope;
+  activeConversationIdForScope(scope: SessionScope): string;
   conversation(): Conversation | null;
+  conversationForScope(scope: SessionScope): Conversation | null;
   sessions(): Conversation[];
   profiles(): AgentProfile[];
 
@@ -514,6 +548,7 @@ export interface AgentClient {
 
 const stateSignal = signal<AgentState>({
   activeConversationId: "",
+  activeByScope: { chat: "session-1", code: "session-code-1", ewe: "session-ewe-1" },
   conversation: null,
   sessions: [],
 });
@@ -537,10 +572,19 @@ function normalizeAgentState(raw: any): AgentState | null {
       : typeof raw.conversation?.id === "string"
         ? raw.conversation.id
         : prev.activeConversationId;
+  const rawByScope = raw.activeByScope;
+  const activeByScope: ActiveConversationsByScope =
+    rawByScope && typeof rawByScope === "object"
+      ? {
+          chat: typeof rawByScope.chat === "string" ? rawByScope.chat : prev.activeByScope.chat,
+          code: typeof rawByScope.code === "string" ? rawByScope.code : prev.activeByScope.code,
+          ewe: typeof rawByScope.ewe === "string" ? rawByScope.ewe : prev.activeByScope.ewe,
+        }
+      : prev.activeByScope;
   const conversation =
     raw.conversation !== undefined ? (raw.conversation ?? null) : prev.conversation;
   const sessions = Array.isArray(raw.sessions) ? raw.sessions : prev.sessions;
-  return { activeConversationId, conversation, sessions };
+  return { activeConversationId, activeByScope, conversation, sessions };
 }
 
 function applyState(raw: any, notifyListeners: boolean): AgentState | null {
@@ -633,9 +677,27 @@ export const agent: AgentClient = {
     return stateSignal().activeConversationId;
   },
 
+  activeByScope(): ActiveConversationsByScope {
+    ensureStateSubscribed(true);
+    return stateSignal().activeByScope;
+  },
+
+  activeConversationIdForScope(scope: SessionScope): string {
+    ensureStateSubscribed(true);
+    return stateSignal().activeByScope[scope] || stateSignal().activeConversationId;
+  },
+
   conversation(): Conversation | null {
     ensureStateSubscribed(true);
     return stateSignal().conversation;
+  },
+
+  conversationForScope(scope: SessionScope): Conversation | null {
+    ensureStateSubscribed(true);
+    const st = stateSignal();
+    const id = st.activeByScope[scope];
+    if (st.conversation && st.conversation.id === id) return st.conversation;
+    return st.sessions.find((s) => s.id === id) ?? null;
   },
 
   sessions(): Conversation[] {

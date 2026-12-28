@@ -73,6 +73,8 @@ pub fn sync_workspace_context(
             conv.thread_type.clone()
         };
         let active_conversation_id = Some(conv.id.clone());
+        let session_scope = conv.scope.as_str().to_string();
+        let has_project = conv.project_id.is_some();
         let active_bot_tag = conv.active_bot_tag.clone();
         let has_subagents = !conv.subagent_runs.is_empty();
         let capability_tags = conv.capability_tags.clone();
@@ -94,6 +96,8 @@ pub fn sync_workspace_context(
 
         WorkspaceContextSnapshot {
             active_conversation_id,
+            session_scope,
+            has_project,
             thread_type,
             active_bot_tag,
             has_subagents,

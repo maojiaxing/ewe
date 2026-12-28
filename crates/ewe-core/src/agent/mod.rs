@@ -2,7 +2,7 @@
 //! - 主表 `AgentManager.conversations` 只存储面向用户的一等 `Thread`（永不混入只读伪会话）；
 //! - 所有一次性执行器（Hosted 与 Embedded）统一收口在所属 Thread 的 `subagent_runs` 中；
 //! - `BackendSessionRoute` 按 `backend_session_id` 将 Sheepcote 通用事件精准路由至 Thread 或 SubagentRun；
-//! - 持久化 Schema 版本为 `2`，检测到旧版 `conversations.json` 时自动备份为 `conversations.v1.bak.json` 并干净初始化。
+//! - 持久化 Schema 版本为 `3`，检测到旧版 `conversations.json` 时自动备份为 `conversations.v<old>.bak.json` 并干净初始化。
 
 mod module;
 mod streams;
@@ -38,7 +38,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const THREAD_TYPE_CHAT: &str = "chat";
 pub const THREAD_TYPE_PROJECT: &str = "project";
-pub const CONVERSATIONS_SCHEMA_VERSION: u32 = 2;
+pub const CONVERSATIONS_SCHEMA_VERSION: u32 = 3;
 pub const MAX_RETAINED_SUBAGENT_TRANSCRIPTS: usize = 20;
 /// 受控编排最大嵌套深度：0 = 用户根 Thread / Promoted Thread，1 = 自动派生子级，2 = 叶子（零注入编排工具）。
 pub const MAX_ORCHESTRATION_DEPTH: u8 = 2;
@@ -77,26 +77,73 @@ pub(crate) fn next_turn_id() -> String {
     format!("turn-{}", TURN_SEQ.fetch_add(1, Ordering::Relaxed))
 }
 
-/// 工作台归属：`chat` 或 `studio`（显式持久化，零历史启发式推导）。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// 会话所属作用域（三值正交：`chat`、`code`、`ewe`，显式持久化，零历史启发式推导）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionScope {
     #[default]
     Chat,
-    Studio,
+    Code,
+    Ewe,
 }
 
 impl SessionScope {
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().trim_start_matches('@').to_ascii_lowercase().as_str() {
             "chat" => Some(SessionScope::Chat),
-            "studio" => Some(SessionScope::Studio),
+            "code" => Some(SessionScope::Code),
+            "ewe" => Some(SessionScope::Ewe),
             _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            SessionScope::Chat => "chat",
+            SessionScope::Code => "code",
+            SessionScope::Ewe => "ewe",
         }
     }
 }
 
-pub(crate) fn is_studio_bot_tag(tag: Option<&str>) -> bool {
+/// 按作用域分槽的活跃会话状态机，确保 Chat / Code / Ewe 三域并行交互互不抢占焦点。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ActiveConversationsByScope {
+    pub chat: String,
+    pub code: String,
+    pub ewe: String,
+}
+
+impl Default for ActiveConversationsByScope {
+    fn default() -> Self {
+        Self {
+            chat: "session-1".to_string(),
+            code: "session-code-1".to_string(),
+            ewe: "session-ewe-1".to_string(),
+        }
+    }
+}
+
+impl ActiveConversationsByScope {
+    pub fn get(&self, scope: SessionScope) -> &str {
+        match scope {
+            SessionScope::Chat => &self.chat,
+            SessionScope::Code => &self.code,
+            SessionScope::Ewe => &self.ewe,
+        }
+    }
+
+    pub fn set(&mut self, scope: SessionScope, id: String) {
+        match scope {
+            SessionScope::Chat => self.chat = id,
+            SessionScope::Code => self.code = id,
+            SessionScope::Ewe => self.ewe = id,
+        }
+    }
+}
+
+pub(crate) fn is_ewe_bot_tag(tag: Option<&str>) -> bool {
     tag.map(str::trim)
         .map(|t| t.trim_start_matches('@'))
         .is_some_and(|t| t.eq_ignore_ascii_case("ewe") || t.eq_ignore_ascii_case("coordinator"))
@@ -137,6 +184,11 @@ pub enum ThreadOrigin {
     Promoted {
         parent_thread_id: String,
         subagent_run_id: String,
+    },
+    HandedOff {
+        source_thread_id: String,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        source_message_ids: Vec<String>,
     },
 }
 
@@ -1259,6 +1311,7 @@ impl ConversationDiskSnapshot {
 pub struct AgentManager {
     pub(crate) conversations: BTreeMap<String, Conversation>,
     active_conversation_id: String,
+    active_by_scope: ActiveConversationsByScope,
     persist_path: Option<PathBuf>,
     persist_seq: AtomicU64,
     persist_queue: Arc<ConversationPersistQueue>,
@@ -1276,9 +1329,11 @@ pub struct AgentManager {
 
 impl Default for AgentManager {
     fn default() -> Self {
+        let active_by_scope = ActiveConversationsByScope::default();
         Self {
             conversations: BTreeMap::new(),
-            active_conversation_id: "session-1".to_string(),
+            active_conversation_id: active_by_scope.chat.clone(),
+            active_by_scope,
             persist_path: None,
             persist_seq: AtomicU64::new(0),
             persist_queue: Arc::new(ConversationPersistQueue::default()),
@@ -1359,12 +1414,24 @@ impl AgentManager {
                         mgr.conversations.insert(conv.id.clone(), conv);
                     }
                     mgr.rebuild_backend_routes();
-                    if let Some(latest) = mgr.sessions().first() {
+                    let sorted = mgr.sessions();
+                    if let Some(c) = sorted.iter().find(|c| c.scope == SessionScope::Chat) {
+                        mgr.active_by_scope.chat = c.id.clone();
+                    }
+                    if let Some(c) = sorted.iter().find(|c| c.scope == SessionScope::Code) {
+                        mgr.active_by_scope.code = c.id.clone();
+                    }
+                    if let Some(c) = sorted.iter().find(|c| c.scope == SessionScope::Ewe) {
+                        mgr.active_by_scope.ewe = c.id.clone();
+                    }
+                    if let Some(latest) = sorted.iter().find(|c| c.scope != SessionScope::Ewe) {
+                        mgr.active_conversation_id = latest.id.clone();
+                    } else if let Some(latest) = sorted.first() {
                         mgr.active_conversation_id = latest.id.clone();
                     }
                 }
                 Ok(old_ver) => {
-                    let backup = backup_v1_conversations(&path);
+                    let backup = backup_legacy_conversations(&path, Some(old_ver.schema_version));
                     log::warn!(
                         "[agent] 检测到旧版 schema_version={}（当前={}），已备份至 {:?} 并干净初始化",
                         old_ver.schema_version,
@@ -1379,13 +1446,22 @@ impl AgentManager {
                 }
                 Err(err) => {
                     let backup = if raw.trim_start().starts_with('[') {
-                        backup_v1_conversations(&path)
+                        backup_legacy_conversations(&path, Some(1))
                     } else {
-                        backup_corrupt_file(&path)
+                        let parsed_ver = serde_json::from_str::<Value>(&raw)
+                            .ok()
+                            .and_then(|v| v.get("schema_version").and_then(Value::as_u64))
+                            .and_then(|n| u32::try_from(n).ok());
+                        if let Some(ver) = parsed_ver {
+                            backup_legacy_conversations(&path, Some(ver))
+                        } else {
+                            backup_corrupt_file(&path)
+                        }
                     };
                     log::warn!(
-                        "[agent] 历史会话文件 {} 与 v2 Schema 不兼容 ({err})，已备份至 {:?} 并干净初始化",
+                        "[agent] 历史会话文件 {} 与 v{} Schema 不兼容 ({err})，已备份至 {:?} 并干净初始化",
                         path.display(),
+                        CONVERSATIONS_SCHEMA_VERSION,
                         backup
                     );
                     if backup.is_some() {
@@ -1469,6 +1545,17 @@ impl AgentManager {
 
     pub fn dev_session_context(&self, conversation_id: &str) -> Option<&DevSessionPromptContext> {
         self.dev_sessions.get(conversation_id)
+    }
+
+    /// 返回全部持有活跃 DevTools 授权的会话（按 `session_id` 字典序排列，确保受信任审批视图全量扫描）。
+    pub fn all_dev_session_contexts(&self) -> Vec<(String, &DevSessionPromptContext)> {
+        let mut items: Vec<(String, &DevSessionPromptContext)> = self
+            .dev_sessions
+            .iter()
+            .map(|(k, v)| (k.clone(), v))
+            .collect();
+        items.sort_by(|a, b| a.0.cmp(&b.0));
+        items
     }
 
     pub fn set_dev_session_context(
@@ -2629,7 +2716,11 @@ impl AgentManager {
                 conversation_id: new_thread_id.clone(),
             },
         );
-        self.active_conversation_id = new_thread_id;
+        self.active_by_scope
+            .set(promoted.scope, new_thread_id.clone());
+        if promoted.scope != SessionScope::Ewe {
+            self.active_conversation_id = new_thread_id;
+        }
 
         // 3. 若其为父 Thread 等待中的最后一个活跃 Hosted Subagent，重算 awaiting_subagents_resume
         let (resume_plan, _) = self.claim_idle_parent_auto_resume_for_parent(conversation_id);
@@ -3029,6 +3120,39 @@ impl AgentManager {
         &self.active_conversation_id
     }
 
+    pub fn active_by_scope(&self) -> &ActiveConversationsByScope {
+        &self.active_by_scope
+    }
+
+    pub fn active_conversation_id_for_scope(&self, scope: SessionScope) -> &str {
+        self.active_by_scope.get(scope)
+    }
+
+    pub fn active_conversation_for_scope(&self, scope: SessionScope) -> Conversation {
+        let id = self.active_by_scope.get(scope);
+        self.conversations
+            .get(id)
+            .cloned()
+            .unwrap_or_else(|| {
+                let mut conv = Conversation::new(id);
+                conv.scope = scope;
+                if scope == SessionScope::Ewe {
+                    conv.thread_type = "ewe".to_string();
+                    conv.active_bot_tag = Some("ewe".to_string());
+                }
+                conv
+            })
+    }
+
+    /// 主工作台在 `Chat <-> Code` 间切换时，将主窗活跃会话槽位投影到对应域的记忆会话。
+    pub fn sync_workbench_scope(&mut self, scope: SessionScope) {
+        if scope == SessionScope::Ewe {
+            return;
+        }
+        let target_id = self.active_by_scope.get(scope).to_string();
+        self.active_conversation_id = target_id;
+    }
+
     pub fn active_conversation(&self) -> Conversation {
         self.conversations
             .get(&self.active_conversation_id)
@@ -3059,7 +3183,7 @@ impl AgentManager {
                 | ThreadOrigin::Promoted {
                     parent_thread_id, ..
                 } => parent_thread_id.as_str(),
-                ThreadOrigin::User => break,
+                ThreadOrigin::User | ThreadOrigin::HandedOff { .. } => break,
             };
             if parent_id == current || parent_id == conversation_id {
                 break;
@@ -3108,16 +3232,24 @@ impl AgentManager {
         thread_type: Option<String>,
     ) -> Conversation {
         let id = next_session_id();
-        self.active_conversation_id = id.clone();
+        self.active_by_scope.set(scope, id.clone());
+        if scope != SessionScope::Ewe {
+            self.active_conversation_id = id.clone();
+        }
         let mut conv = Conversation::new(&id);
         conv.scope = scope;
         conv.thread_type = thread_type.unwrap_or_else(|| {
-            if project_id.is_some() {
+            if scope == SessionScope::Ewe {
+                "ewe".to_string()
+            } else if project_id.is_some() {
                 THREAD_TYPE_PROJECT.to_string()
             } else {
                 THREAD_TYPE_CHAT.to_string()
             }
         });
+        if scope == SessionScope::Ewe && conv.active_bot_tag.is_none() {
+            conv.active_bot_tag = Some("ewe".to_string());
+        }
         conv.project_id = project_id;
         self.conversations.insert(id, conv.clone());
         conv
@@ -3135,7 +3267,6 @@ impl AgentManager {
             .filter(|s| !s.is_empty() && *s != "new")
         {
             Some(id) => {
-                self.active_conversation_id = id.to_string();
                 let exists = self.conversations.contains_key(id);
                 let mut conv = self
                     .conversations
@@ -3151,9 +3282,19 @@ impl AgentManager {
                     }
                     if let Some(tt) = thread_type {
                         conv.thread_type = tt;
+                    } else if conv.scope == SessionScope::Ewe {
+                        conv.thread_type = "ewe".to_string();
                     } else if conv.project_id.is_some() {
                         conv.thread_type = THREAD_TYPE_PROJECT.to_string();
                     }
+                    if conv.scope == SessionScope::Ewe && conv.active_bot_tag.is_none() {
+                        conv.active_bot_tag = Some("ewe".to_string());
+                    }
+                }
+                let effective_scope = scope.unwrap_or(conv.scope);
+                self.active_by_scope.set(effective_scope, id.to_string());
+                if effective_scope != SessionScope::Ewe {
+                    self.active_conversation_id = id.to_string();
                 }
                 self.conversations.insert(id.to_string(), conv.clone());
                 conv
@@ -3210,8 +3351,28 @@ impl AgentManager {
         self.session_mcp_handle.remove(conversation_id);
         self.session_orchestrator_mcp.remove(conversation_id);
         self.clear_explicit_cancel(conversation_id);
+        let fallback_for_scope = |sessions: &[Conversation], scope: SessionScope| -> String {
+            sessions
+                .iter()
+                .find(|c| c.scope == scope)
+                .map(|c| c.id.clone())
+                .unwrap_or_else(next_session_id)
+        };
+        let remaining = self.sessions();
+        if self.active_by_scope.chat == conversation_id {
+            self.active_by_scope.chat = fallback_for_scope(&remaining, SessionScope::Chat);
+        }
+        if self.active_by_scope.code == conversation_id {
+            self.active_by_scope.code = fallback_for_scope(&remaining, SessionScope::Code);
+        }
+        if self.active_by_scope.ewe == conversation_id {
+            self.active_by_scope.ewe = fallback_for_scope(&remaining, SessionScope::Ewe);
+        }
         if self.active_conversation_id == conversation_id {
-            self.active_conversation_id = next_session_id();
+            self.active_conversation_id = match removed_conv.scope {
+                SessionScope::Code => self.active_by_scope.code.clone(),
+                SessionScope::Chat | SessionScope::Ewe => self.active_by_scope.chat.clone(),
+            };
         }
         self.save_to_disk();
         DeleteSessionOutcome {
@@ -3313,10 +3474,18 @@ impl AgentManager {
         user_takeover: bool,
     ) -> (String, Conversation) {
         let turn_id = next_turn_id();
-        if user_takeover {
-            self.active_conversation_id = conversation_id.to_string();
-        }
         self.clear_explicit_cancel(conversation_id);
+        let conv_scope = {
+            let conv = self.get_or_create(conversation_id);
+            conv.scope
+        };
+        if user_takeover {
+            self.active_by_scope
+                .set(conv_scope, conversation_id.to_string());
+            if conv_scope != SessionScope::Ewe {
+                self.active_conversation_id = conversation_id.to_string();
+            }
+        }
         let conv = self.get_or_create(conversation_id);
         if conv.title.is_empty() {
             conv.title = derive_title(&text);
@@ -3885,6 +4054,9 @@ impl AgentManager {
                     ThreadOrigin::Promoted {
                         parent_thread_id, ..
                     } => format!(" promoted from #{parent_thread_id}"),
+                    ThreadOrigin::HandedOff {
+                        source_thread_id, ..
+                    } => format!(" handed off from #{source_thread_id}"),
                     ThreadOrigin::User => String::new(),
                 };
                 ("branches", format!("#{}{suffix} {}", conv.id, title_display))
@@ -3958,6 +4130,7 @@ impl AgentManager {
             .collect();
         json!({
             "activeConversationId": self.active_conversation_id,
+            "activeByScope": self.active_by_scope,
             "conversation": active,
             "sessions": sessions,
         })
@@ -3994,9 +4167,54 @@ impl AgentManager {
         }
 
         let now = next_update_seq();
+        // 1. Chat 示例会话
+        let chat_id = "session-chat-showcase".to_string();
+        let mut chat_conv = Conversation::new(&chat_id);
+        chat_conv.scope = SessionScope::Chat;
+        chat_conv.thread_type = THREAD_TYPE_CHAT.to_string();
+        chat_conv.title = "产品方案头脑风暴".to_string();
+        chat_conv.updated_at = now.saturating_sub(30_000);
+        chat_conv.model = Some("claude-sonnet".to_string());
+        chat_conv.turn_state = Some(AgentTurnState::Completed);
+        chat_conv.messages = vec![
+            ChatMessage {
+                id: "msg-chat-u-1".into(),
+                role: MessageRole::User,
+                level: None,
+                content: "帮我整理一下 Chat 与 Code 双模式分离的核心价值。".into(),
+                thinking: None,
+                thinking_duration_ms: None,
+                bot_tag: None,
+                turn_id: Some("turn-mock-chat-1".into()),
+                steps: Vec::new(),
+                attachments: Vec::new(),
+                model_provenance: None,
+                invoked_skills: Vec::new(),
+                invoked_command: None,
+                session_message: None,
+            },
+            ChatMessage {
+                id: "msg-chat-a-1".into(),
+                role: MessageRole::Assistant,
+                level: None,
+                content: "核心价值在于让思考调研与软件工程各归其位：\n\n- **Chat 模式**：极简对话流 + Project / Memory / Artifact；\n- **Code 模式**：仓库锚定 + Diff / Terminal / Worktree 并发隔离；\n- **`pixelEwe` 伴随体**：随时唤起 `@ewe` 改进 ewe 自身而不打断主工作流。".into(),
+                thinking: None,
+                thinking_duration_ms: None,
+                bot_tag: None,
+                turn_id: Some("turn-mock-chat-1".into()),
+                steps: Vec::new(),
+                attachments: Vec::new(),
+                model_provenance: None,
+                invoked_skills: Vec::new(),
+                invoked_command: None,
+                session_message: None,
+            },
+        ];
+
+        // 2. Code 示例会话（带 Project、Subagent 与 Diff）
         let conv_id = "session-showcase".to_string();
         let mut conv = Conversation::new(&conv_id);
-        conv.scope = SessionScope::Chat;
+        conv.scope = SessionScope::Code;
         conv.thread_type = THREAD_TYPE_PROJECT.to_string();
         conv.title = "搜索筛选栏改造".to_string();
         conv.updated_at = now;
@@ -4104,7 +4322,7 @@ impl AgentManager {
                     id: "sub-msg-1".into(),
                     role: MessageRole::Assistant,
                     level: None,
-                    content: "检查了 `defaults/frame/search/index.tsx`，发现筛选条件可以直接按 `v1.workspace.mode` 区分 Chat / Studio。".into(),
+                    content: "检查了 `defaults/frame/search/index.tsx`，发现筛选条件可以直接按 `v1.workspace.mode` 区分 Chat / Code。".into(),
                     thinking: None,
                     thinking_duration_ms: None,
                     bot_tag: None,
@@ -4169,9 +4387,9 @@ impl AgentManager {
             },
         ];
 
-        // 再插入一条 Studio @ewe 示例 Thread，方便在 --mock 中验收 Chat | Studio 无缝切换
+        // 3. @ewe 正交元层示例 Thread（供 pixelEwe L1 / L2 验收）
         let mut ewe_conv = Conversation::new("session-ewe-showcase");
-        ewe_conv.scope = SessionScope::Studio;
+        ewe_conv.scope = SessionScope::Ewe;
         ewe_conv.thread_type = "ewe".to_string();
         ewe_conv.active_bot_tag = Some("ewe".to_string());
         ewe_conv.title = "@ewe 工作台规划".to_string();
@@ -4194,10 +4412,16 @@ impl AgentManager {
             session_message: None,
         }];
 
+        self.conversations.insert(chat_id.clone(), chat_conv);
         self.conversations.insert(conv_id.clone(), conv);
         self.conversations
-            .insert(ewe_conv.id.clone(), ewe_conv);
-        self.active_conversation_id = conv_id;
+            .insert(ewe_conv.id.clone(), ewe_conv.clone());
+        self.active_by_scope = ActiveConversationsByScope {
+            chat: chat_id.clone(),
+            code: conv_id.clone(),
+            ewe: ewe_conv.id,
+        };
+        self.active_conversation_id = chat_id;
         self.rebuild_backend_routes();
     }
 }
@@ -4387,8 +4611,12 @@ pub(crate) fn write_conversations_snapshot(path: &Path, items: &[Conversation]) 
     }
 }
 
-fn backup_v1_conversations(path: &Path) -> Option<PathBuf> {
-    let backup = path.with_file_name("conversations.v1.bak.json");
+fn backup_legacy_conversations(path: &Path, old_version: Option<u32>) -> Option<PathBuf> {
+    let filename = match old_version {
+        Some(v) => format!("conversations.v{v}.bak.json"),
+        None => "conversations.v1.bak.json".to_string(),
+    };
+    let backup = path.with_file_name(filename);
     if std::fs::rename(path, &backup).is_ok() {
         return Some(backup);
     }

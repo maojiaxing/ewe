@@ -795,12 +795,21 @@ impl AppContext {
         {
             let agents_for_history = Arc::clone(&agents);
             let snaps_for_history = Arc::clone(&snapshots);
+            let agents_for_mode = Arc::clone(&agents);
+            let snaps_for_mode = Arc::clone(&snapshots);
             let shell_mod = ShellModule::new(Arc::clone(&shell), Arc::clone(&notify))
                 .with_conversation_selector(Arc::new(move |cid| {
                     let mut ag = agents_for_history.lock().unwrap();
                     if ag.get(cid).is_some() {
                         ag.select_session_with_scope(Some(cid), None, None, None);
                         ag.sync_snapshot(&mut snaps_for_history.lock().unwrap());
+                    }
+                }))
+                .with_mode_change_handler(Arc::new(move |mode| {
+                    if let Some(scope) = ewe_core::agent::SessionScope::parse(mode) {
+                        let mut ag = agents_for_mode.lock().unwrap();
+                        ag.sync_workbench_scope(scope);
+                        ag.sync_snapshot(&mut snaps_for_mode.lock().unwrap());
                     }
                 }));
             registry.register_module(&shell_mod);
@@ -819,6 +828,16 @@ impl AppContext {
             Arc::clone(&terminals),
             Arc::clone(&snapshots),
             bridge.clone(),
+            Arc::clone(&notify),
+        ));
+        registry.register_module(&ewe_core::git::GitModule::new(
+            data_dir.clone(),
+            bridge.clone(),
+        ));
+        registry.register_module(&ewe_core::artifacts::ArtifactModule::new(
+            data_dir.clone(),
+            Arc::clone(&agents),
+            Arc::clone(&snapshots),
             Arc::clone(&notify),
         ));
         let (orchestrator, orchestrator_listener) = OrchestratorEndpoint::bind_sync(

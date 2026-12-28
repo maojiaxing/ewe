@@ -1,0 +1,10 @@
+{
+  "id": "mod.local.library",
+  "name": "Library / Artifacts",
+  "version": "1.0.0",
+  "panel": {
+    "title": "Library",
+    "icon": "artifacts",
+    "expandable": true
+  }
+}

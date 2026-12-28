@@ -1,10 +1,20 @@
 export type AgentMessageRole = "user" | "assistant" | "system";
 
-/** 会话工作台归属：普通对话（`chat`）与 Studio 编排（`studio`）。 */
-export type SessionScope = "chat" | "studio";
+/** 会话所属作用域（三值正交：`chat`、`code`、`ewe`）。 */
+export type SessionScope = "chat" | "code" | "ewe";
 
-/** 判断会话是否归属 Studio 工作台。 */
-export function isStudioSession(conv: Conversation | null | undefined): boolean;
+/** 按作用域分槽的活跃会话 ID。 */
+export interface ActiveConversationsByScope {
+  chat: string;
+  code: string;
+  ewe: string;
+}
+
+/** 判断会话是否归属 `@ewe` 正交元层。 */
+export function isEweSession(conv: Conversation | null | undefined): boolean;
+
+/** 判断会话是否归属 Code 工程工作台。 */
+export function isCodeSession(conv: Conversation | null | undefined): boolean;
 
 /** 返回会话的有效工作台归属。 */
 export function sessionScopeOf(conv: Conversation | null | undefined): SessionScope;
@@ -65,6 +75,11 @@ export type ThreadOrigin =
       kind: "promoted";
       parent_thread_id: string;
       subagent_run_id: string;
+    }
+  | {
+      kind: "handed_off";
+      source_thread_id: string;
+      source_message_ids?: string[];
     };
 
 export type SubagentCarrier =
@@ -165,6 +180,7 @@ export interface SlashCommandItem {
   skillPath?: string | null;
   profileId?: string | null;
   nativeSupported?: boolean;
+  scopes?: SessionScope[];
 }
 
 export interface SlashCommandsListParams {
@@ -174,6 +190,7 @@ export interface SlashCommandsListParams {
   projectId?: string;
   cwd?: string;
   botTag?: string;
+  scope?: SessionScope;
   refresh?: boolean;
 }
 
@@ -321,8 +338,18 @@ export interface Conversation {
   subagent_runs?: SubagentRunSummary[];
 }
 
+export interface UiContextSnapshot {
+  workspaceMode?: "chat" | "code";
+  activeSurface?: string;
+  activePanelId?: string | null;
+  layoutSlots?: string[];
+  recentErrors?: string[];
+  extensionRevisions?: Record<string, string>;
+}
+
 export interface AgentState {
   activeConversationId: string;
+  activeByScope: ActiveConversationsByScope;
   conversation: Conversation | null;
   sessions: Conversation[];
 }
@@ -373,6 +400,7 @@ export interface AgentSendParams {
   attachments?: AgentAttachmentInput[];
   skills?: InvokedSkill[];
   command?: InvokedCommand;
+  uiContext?: UiContextSnapshot;
 }
 
 export interface AgentSendResult {
@@ -476,7 +504,10 @@ export interface AgentProfilesListParams {
 export interface AgentClient {
   state(): AgentState;
   activeConversationId(): string;
+  activeByScope(): ActiveConversationsByScope;
+  activeConversationIdForScope(scope: SessionScope): string;
   conversation(): Conversation | null;
+  conversationForScope(scope: SessionScope): Conversation | null;
   sessions(): Conversation[];
   profiles(): AgentProfile[];
 

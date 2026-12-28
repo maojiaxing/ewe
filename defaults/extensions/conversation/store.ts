@@ -118,19 +118,26 @@ export function createConversationStore(options: {
   sideSlotId?: string;
   conversationId?: string;
   projectId?: string;
+  boundScope?: "chat" | "code" | "ewe";
   storage: PanelStorage;
 }) {
   const sideSlotId = options.sideSlotId || "workspace-side";
   const storage = options.storage;
-  const currentScope = (): "chat" | "studio" => workspace.mode();
+  const currentScope = (): "chat" | "code" | "ewe" =>
+    options.boundScope ?? workspace.mode();
   const navigatorHidden = signal(false);
 
   const conversationId = signal<string>(
-    options.conversationId || agent.activeConversationId() || "session-1",
+    options.conversationId ||
+      (options.boundScope
+        ? agent.activeConversationIdForScope(options.boundScope)
+        : agent.activeConversationId()) ||
+      "session-1",
   );
   const title = signal<string>("");
   const branch = signal<string>("main");
-  const permissionMode = signal<string>("manual");
+  const permissionMode = signal<string>("ask");
+  const useWorktree = signal<boolean>(false);
   const turnState = signal<string | null>(null);
   const activeTurnId = signal<string | null>(null);
   const turnElapsedMs = signal<number>(0);
@@ -667,6 +674,7 @@ export function createConversationStore(options: {
         projectId: selectedProjectId() || undefined,
         cwd: selectedCwd() || undefined,
         botTag: selectedBotTag() || undefined,
+        scope: currentScope(),
         refresh: refreshFlag,
       });
       if (disposed) return;
@@ -745,6 +753,12 @@ export function createConversationStore(options: {
   onHostEvent("v1.commands.changed", () => {
     if (!disposed) void loadSlashCommands();
   });
+  onHostEvent("v1.skills.changed", () => {
+    if (!disposed) void loadSlashCommands();
+  });
+  const offMode = workspace.onModeChange(() => {
+    if (!disposed) void loadSlashCommands();
+  });
   onHostEvent("v1.connection.changed", (conn: any) => {
     if (disposed) return;
     if (conn && typeof conn.worker_update_available === "boolean") {
@@ -775,6 +789,7 @@ export function createConversationStore(options: {
 
   onCleanup(() => {
     disposed = true;
+    offMode();
     threadScroll = null;
     offAgent();
     offProfiles();
@@ -792,15 +807,31 @@ export function createConversationStore(options: {
     flushStoredDrafts();
   });
 
-  const togglePermissionMode = async () => {
-    const nextMode = permissionMode() === "auto" ? "manual" : "auto";
-    permissionMode.set(nextMode);
+  const PERMISSION_TIERS = ["plan", "ask", "accept_edits", "auto"] as const;
+
+  const normalizePermissionTier = (raw: string | null | undefined): string => {
+    const v = (raw || "").trim().toLowerCase();
+    if (v === "plan" || v === "ask" || v === "accept_edits" || v === "auto") return v;
+    if (v === "manual") return "ask";
+    return "ask";
+  };
+
+  const setPermissionMode = async (nextMode: string) => {
+    const normalized = normalizePermissionTier(nextMode);
+    permissionMode.set(normalized);
     await agent
       .update({
         conversationId: conversationId(),
-        permissionMode: nextMode,
+        permissionMode: normalized,
       })
       .catch(() => {});
+  };
+
+  const togglePermissionMode = async () => {
+    const cur = normalizePermissionTier(permissionMode());
+    const idx = PERMISSION_TIERS.indexOf(cur as (typeof PERMISSION_TIERS)[number]);
+    const nextMode = PERMISSION_TIERS[(idx + 1) % PERMISSION_TIERS.length];
+    await setPermissionMode(nextMode);
   };
 
   const selectMachine = async (val: string | null) => {
@@ -993,7 +1024,22 @@ export function createConversationStore(options: {
         await agent.setActive({ conversationId: null, scope: currentScope() });
         return true;
       case "mode":
-        await togglePermissionMode();
+        if (arg) {
+          await setPermissionMode(arg);
+        } else {
+          await togglePermissionMode();
+        }
+        return true;
+      case "plan":
+        await setPermissionMode("plan");
+        return true;
+      case "diff":
+        await workspace
+          .openPanel({ slot: sideSlotId, panelId: "toolbox", payload: { tab: "changes" } })
+          .catch(() => {});
+        return true;
+      case "context":
+        await workspace.setDetails(true).catch(() => {});
         return true;
       case "settings":
         await call("v1.command.run", { name: "frame.open", args: { screen: "settings" } }).catch(
@@ -1542,6 +1588,8 @@ export function createConversationStore(options: {
     title,
     branch,
     permissionMode,
+    useWorktree,
+    setPermissionMode,
     turnState,
     activeTurnId,
     turnElapsedMs,

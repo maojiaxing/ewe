@@ -7,10 +7,12 @@
 //! - `project` / `bot` / `terminal` / `agent`：项目、角色 Bot、终端会话与 Agent 对话领域模型
 
 pub mod agent;
+pub mod artifacts;
 pub mod bot;
 pub mod bridge;
 pub mod commands;
 pub mod copy_store;
+pub mod git;
 pub mod host;
 pub mod memory;
 pub mod model_families;

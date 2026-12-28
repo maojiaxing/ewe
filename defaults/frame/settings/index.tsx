@@ -89,6 +89,7 @@ export default function SettingsFrame() {
   const params = usePanelProps<{ tab?: string }>();
   const settings = signal<any>({});
   const state = signal<any>({});
+  const companionResident = signal<boolean>(false);
   const initialTab =
     typeof params.tab === "string" &&
     (PRIMARY_NAV.some((n) => n.id === params.tab) || DESKTOP_NAV.some((n) => n.id === params.tab))
@@ -124,6 +125,13 @@ export default function SettingsFrame() {
     .catch(() => {});
   void call("v1.state.get", {})
     .then(applyStateWithParams)
+    .catch(() => {});
+  void call<any>("v1.companion.state.get", {})
+    .then((cs) => {
+      if (!disposed && cs) {
+        companionResident.set(cs.lifecyclePolicy === "resident_in_tray");
+      }
+    })
     .catch(() => {});
 
   const setGlobal = (key: string, value: unknown) => call("v1.settings.set", { key, value });
@@ -357,6 +365,19 @@ export default function SettingsFrame() {
           "Automatically copy selected text in terminal and chat panes to the clipboard.",
           Boolean(settings().copy_on_select),
           () => void setGlobal("copy_on_select", !settings().copy_on_select),
+        )}
+
+        {renderToggleRow(
+          "pixelEwe 后台托盘常驻 (ResidentInTray)",
+          "关闭主工作台窗口后保留 pixelEwe 悬浮小羊与 L1/L2 独立运行，点击托盘图标或小羊右键可随时重新唤起主窗。",
+          companionResident(),
+          () => {
+            const next = !companionResident();
+            companionResident.set(next);
+            void call("v1.companion.state.set", {
+              lifecyclePolicy: next ? "resident_in_tray" : "follow_main_window",
+            }).catch(() => {});
+          },
         )}
 
         <View class="flex-row items-center justify-between gap-4">

@@ -7,6 +7,7 @@
 //! - 支持离线优先的 Sheepcote Hub `store.*` 同步（`user:default:skills/*`，带 `expected_version` CAS 与本地镜像）。
 
 use crate::{
+    agent::SessionScope,
     bridge::Bridge,
     copy_store::write_atomic,
     host::{HostModule, HostRegistry, host_methods},
@@ -75,6 +76,23 @@ impl SkillOrigin {
     }
 }
 
+/// 按来源与内置自进化名称计算 Skill 默认适用作用域（零侵入外部 `SKILL.md`）。
+pub fn default_skill_scopes(name: &str, origin: SkillOrigin) -> Vec<SessionScope> {
+    let lower = name.trim().to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "mod-authoring" | "ui-spec" | "ui-inspect" | "mod-evolution"
+    ) {
+        return vec![SessionScope::Ewe];
+    }
+    match origin {
+        SkillOrigin::Workspace => vec![SessionScope::Code],
+        SkillOrigin::Hub | SkillOrigin::EweUser | SkillOrigin::AgentsUser | SkillOrigin::ClaudeUser => {
+            vec![SessionScope::Chat, SessionScope::Code]
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillCapabilities {
@@ -131,6 +149,9 @@ pub struct SkillRecord {
     pub hub_synced: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hub_version: Option<u64>,
+    /// 该 Skill 适用的对话模式作用域（来源于 `skills-policy.json` 覆盖或来源默认规则，绝不改动 `SKILL.md`）
+    #[serde(default)]
+    pub scopes: Vec<SessionScope>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -152,6 +173,9 @@ pub struct SkillPolicy {
     pub disabled_ids: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub project_overrides: BTreeMap<String, ProjectSkillOverride>,
+    /// 按 Skill ID 或名称覆盖适用作用域（`chat` / `code` / `ewe`），绝不写入 `SKILL.md` frontmatter
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub scope_overrides: BTreeMap<String, BTreeSet<SessionScope>>,
     /// 是否只读发现本机 `~/.claude/skills` 与受信任工作区 `.claude/skills`
     #[serde(default = "default_true")]
     pub claude_compat_enabled: bool,
@@ -169,6 +193,7 @@ impl Default for SkillPolicy {
             version: default_policy_version(),
             disabled_ids: BTreeSet::new(),
             project_overrides: BTreeMap::new(),
+            scope_overrides: BTreeMap::new(),
             claude_compat_enabled: true,
             auto_catalog_enabled: true,
             hub_policy_version: None,
@@ -636,6 +661,7 @@ pub fn scan_skills_directory(
             has_assets: dir_has_nonempty_subdir(&entry, "assets"),
             allowed_tools: fm.allowed_tools,
         };
+        let scopes = default_skill_scopes(&name, origin);
         out.push((
             SkillRecord {
                 id,
@@ -658,6 +684,7 @@ pub fn scan_skills_directory(
                 deletable: origin == SkillOrigin::EweUser,
                 hub_synced: false,
                 hub_version: None,
+                scopes,
             },
             body,
         ));
@@ -1013,6 +1040,42 @@ impl SkillStore {
         self.save_policy()
     }
 
+    pub fn scopes_for_skill(
+        &self,
+        skill_id: &str,
+        name: &str,
+        origin: SkillOrigin,
+    ) -> Vec<SessionScope> {
+        let lower_name = name.to_ascii_lowercase();
+        if let Some(ov) = self
+            .policy
+            .scope_overrides
+            .get(skill_id)
+            .or_else(|| self.policy.scope_overrides.get(&lower_name))
+        {
+            return ov.iter().copied().collect();
+        }
+        default_skill_scopes(name, origin)
+    }
+
+    pub fn set_scopes(
+        &mut self,
+        skill_id: &str,
+        scopes: BTreeSet<SessionScope>,
+    ) -> Result<Vec<SessionScope>> {
+        let id = skill_id.trim();
+        anyhow::ensure!(!id.is_empty(), "skillId 不能为空");
+        if scopes.is_empty() {
+            self.policy.scope_overrides.remove(id);
+        } else {
+            self.policy
+                .scope_overrides
+                .insert(id.to_string(), scopes.clone());
+        }
+        self.save_policy()?;
+        Ok(scopes.into_iter().collect())
+    }
+
     /// 合并所有可用来源（Hub 镜像、Claude 兼容、`~/.agents/skills`、`~/.config/ewe/skills`、受信任工作区），
     /// 计算启停状态与同名覆盖关系（`shadowed_by`）。
     pub fn discover_all(
@@ -1049,6 +1112,7 @@ impl SkillStore {
                     deletable: false,
                     hub_synced: true,
                     hub_version: doc.store_version,
+                    scopes: default_skill_scopes(&doc.name, SkillOrigin::Hub),
                 },
                 body,
             ));
@@ -1096,6 +1160,7 @@ impl SkillStore {
 
         for (rec, _) in &mut all {
             rec.enabled = self.is_enabled(&rec.id, project_id);
+            rec.scopes = self.scopes_for_skill(&rec.id, &rec.name, rec.origin);
             let name_key = rec.name.to_ascii_lowercase();
             if let Some(ver) = hub_versions.get(&name_key) {
                 rec.hub_synced = true;
@@ -1803,11 +1868,18 @@ impl HostModule for SkillModule {
                                 dev_defaults,
                                 trust.as_ref(),
                             );
+                        let filter_scope = payload
+                            .get("scope")
+                            .and_then(Value::as_str)
+                            .and_then(SessionScope::parse);
                         let guard = skills.lock().unwrap();
                         let items: Vec<SkillRecord> = guard
                             .discover_all(cwd.as_deref(), ws_trusted, project_id.as_deref())
                             .into_iter()
                             .map(|(rec, _)| rec)
+                            .filter(|rec| {
+                                filter_scope.is_none_or(|s| rec.scopes.contains(&s))
+                            })
                             .collect();
                         let hub_connected = bridge
                             .as_ref()
@@ -1895,6 +1967,40 @@ impl HostModule for SkillModule {
                         Self::publish_snapshot(&skills, trust.as_ref(), &snapshots);
                         on_change();
                         Ok(json!({ "ok": true, "id": skill_id, "enabled": enabled }))
+                    })
+                }),
+            );
+        }
+
+        // 3b. v1.skills.set_scopes（仅写入 skills-policy.json，绝不修改 SKILL.md）
+        {
+            let skills = Arc::clone(&self.skills);
+            let trust = self.trust.clone();
+            let snapshots = Arc::clone(&self.snapshots);
+            let on_change = Arc::clone(&self.on_change);
+            reg.register_method(
+                host_methods::SKILLS_SET_SCOPES,
+                Arc::new(move |payload| {
+                    let skills = Arc::clone(&skills);
+                    let trust = trust.clone();
+                    let snapshots = Arc::clone(&snapshots);
+                    let on_change = Arc::clone(&on_change);
+                    Box::pin(async move {
+                        let skill_id = payload["id"]
+                            .as_str()
+                            .or_else(|| payload["skillId"].as_str())
+                            .context("缺少参数 id")?;
+                        let scopes: BTreeSet<SessionScope> = payload["scopes"]
+                            .as_array()
+                            .context("缺少数组参数 scopes")?
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .filter_map(SessionScope::parse)
+                            .collect();
+                        let saved = skills.lock().unwrap().set_scopes(skill_id, scopes)?;
+                        Self::publish_snapshot(&skills, trust.as_ref(), &snapshots);
+                        on_change();
+                        Ok(json!({ "ok": true, "id": skill_id, "scopes": saved }))
                     })
                 }),
             );
@@ -2321,5 +2427,38 @@ mod tests {
 
         let _ = fs::remove_dir_all(&cfg);
         let _ = fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn scope_overrides_persist_in_policy_without_modifying_skill_md() {
+        let cfg = temp_dir("scope-cfg");
+        let data = temp_dir("scope-data");
+        let ws = temp_dir("scope-ws");
+        let skill_dir = ws.join(".agents/skills/ui-spec");
+        fs::create_dir_all(&skill_dir).unwrap();
+        let raw_md = "---\nname: ui-spec\ndescription: Single-tree UI spec\n---\nUse theme().\n";
+        fs::write(skill_dir.join("SKILL.md"), raw_md).unwrap();
+
+        let mut store = SkillStore::load_or_new(&cfg, &data, false);
+        let initial = store.discover_all(Some(&ws), true, None);
+        let ui_rec = initial.iter().find(|(r, _)| r.name == "ui-spec").unwrap();
+        assert_eq!(ui_rec.0.scopes, vec![SessionScope::Ewe]);
+
+        // Override scopes via skills-policy.json (Chat + Code + Ewe)
+        let mut custom = BTreeSet::new();
+        custom.insert(SessionScope::Chat);
+        custom.insert(SessionScope::Code);
+        store.set_scopes(&ui_rec.0.id, custom).unwrap();
+
+        // Reload and verify SKILL.md was untouched while scopes persisted
+        let reloaded = SkillStore::load_or_new(&cfg, &data, false);
+        let after = reloaded.discover_all(Some(&ws), true, None);
+        let ui_after = after.iter().find(|(r, _)| r.name == "ui-spec").unwrap();
+        assert_eq!(ui_after.0.scopes, vec![SessionScope::Chat, SessionScope::Code]);
+        assert_eq!(fs::read_to_string(skill_dir.join("SKILL.md")).unwrap(), raw_md);
+
+        let _ = fs::remove_dir_all(&cfg);
+        let _ = fs::remove_dir_all(&data);
+        let _ = fs::remove_dir_all(&ws);
     }
 }

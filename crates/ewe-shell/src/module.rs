@@ -9,11 +9,13 @@ use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 
 pub type SelectConversationCallback = Arc<dyn Fn(&str) + Send + Sync>;
+pub type ModeChangedCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct ShellModule {
     shell: Arc<Mutex<ShellEngine>>,
     on_state_changed: Arc<dyn Fn() + Send + Sync>,
     on_select_conversation: Option<SelectConversationCallback>,
+    on_mode_changed: Option<ModeChangedCallback>,
 }
 
 impl ShellModule {
@@ -25,6 +27,7 @@ impl ShellModule {
             shell,
             on_state_changed,
             on_select_conversation: None,
+            on_mode_changed: None,
         }
     }
 
@@ -33,6 +36,11 @@ impl ShellModule {
         callback: SelectConversationCallback,
     ) -> Self {
         self.on_select_conversation = Some(callback);
+        self
+    }
+
+    pub fn with_mode_change_handler(mut self, callback: ModeChangedCallback) -> Self {
+        self.on_mode_changed = Some(callback);
         self
     }
 }
@@ -121,17 +129,27 @@ impl HostModule for ShellModule {
             let shell = Arc::clone(&self.shell);
             let notify = Arc::clone(&self.on_state_changed);
             let select_conv = self.on_select_conversation.clone();
+            let mode_changed = self.on_mode_changed.clone();
             reg.register_method(
                 host_methods::COMMAND_RUN,
                 Arc::new(move |payload| {
                     let shell = Arc::clone(&shell);
                     let notify = Arc::clone(&notify);
                     let select_conv = select_conv.clone();
+                    let mode_changed = mode_changed.clone();
                     Box::pin(async move {
                         let cmd: CommandInvocation =
                             serde_json::from_value(payload).context("invalid command payload")?;
                         let is_history_go = cmd.name == "workspace.history.go";
+                        let is_mode_cmd = cmd.name == "workspace.mode.set"
+                            || cmd.name == "workspace.mode.toggle";
                         let val = shell.lock().unwrap().dispatch_command(cmd)?;
+                        if is_mode_cmd
+                            && let Some(cb) = &mode_changed
+                            && let Some(mode) = val["mode"].as_str()
+                        {
+                            cb(mode);
+                        }
                         if is_history_go
                             && let Some(cb) = &select_conv
                             && val["entry"]["surface"].as_str() == Some("pane-chat")
@@ -164,11 +182,13 @@ impl HostModule for ShellModule {
         {
             let shell = Arc::clone(&self.shell);
             let notify = Arc::clone(&self.on_state_changed);
+            let mode_changed = self.on_mode_changed.clone();
             reg.register_method(
                 host_methods::WORKSPACE_MODE_SET,
                 Arc::new(move |payload| {
                     let shell = Arc::clone(&shell);
                     let notify = Arc::clone(&notify);
+                    let mode_changed = mode_changed.clone();
                     Box::pin(async move {
                         let mode = payload["mode"].as_str().context("missing mode")?;
                         let updated = {
@@ -177,6 +197,9 @@ impl HostModule for ShellModule {
                             guard.sync_live_snapshot();
                             m
                         };
+                        if let Some(cb) = &mode_changed {
+                            cb(&updated);
+                        }
                         notify();
                         Ok(json!({ "mode": updated }))
                     })
@@ -369,6 +392,110 @@ impl HostModule for ShellModule {
                         }
                         notify();
                         Ok(json!({ "entry": entry, "chrome": chrome }))
+                    })
+                }),
+            );
+        }
+
+        // pixelEwe 伴随体坐标与策略持久化（$XDG_STATE_HOME/ewe/companion.json）
+        {
+            let shell = Arc::clone(&self.shell);
+            reg.register_method(
+                host_methods::COMPANION_STATE_GET,
+                Arc::new(move |_| {
+                    let shell = Arc::clone(&shell);
+                    Box::pin(async move {
+                        let path = shell.lock().unwrap().state_dir.join("companion.json");
+                        let state = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .filter(|v| v.is_object())
+                            .unwrap_or_else(|| {
+                                json!({
+                                    "hidden": false,
+                                    "muted": false,
+                                    "lifecyclePolicy": "follow_main_window"
+                                })
+                            });
+                        Ok(state)
+                    })
+                }),
+            );
+        }
+
+        {
+            let shell = Arc::clone(&self.shell);
+            reg.register_method(
+                host_methods::COMPANION_STATE_SET,
+                Arc::new(move |payload| {
+                    let shell = Arc::clone(&shell);
+                    Box::pin(async move {
+                        let path = shell.lock().unwrap().state_dir.join("companion.json");
+                        let mut current = std::fs::read_to_string(&path)
+                            .ok()
+                            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                            .and_then(|v| v.as_object().cloned())
+                            .unwrap_or_default();
+                        if let Some(patch) = payload.as_object() {
+                            const ALLOWED_KEYS: &[&str] = &[
+                                "displayId",
+                                "x",
+                                "y",
+                                "screenW",
+                                "screenH",
+                                "hidden",
+                                "muted",
+                                "lifecyclePolicy",
+                                "l2Bounds",
+                            ];
+                            for (k, v) in patch {
+                                if ALLOWED_KEYS.contains(&k.as_str()) {
+                                    current.insert(k.clone(), v.clone());
+                                }
+                            }
+                        }
+                        if let Some(parent) = path.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        let merged = Value::Object(current);
+                        ewe_core::copy_store::write_atomic(
+                            &path,
+                            &serde_json::to_vec_pretty(&merged)?,
+                        )?;
+                        Ok(merged)
+                    })
+                }),
+            );
+        }
+
+        // 常驻 ShellEngine 直出脱敏 UI 现场快照（非 DevTools 模式同样可用）
+        {
+            let shell = Arc::clone(&self.shell);
+            reg.register_method(
+                host_methods::COMPANION_UI_CONTEXT_GET,
+                Arc::new(move |_| {
+                    let shell = Arc::clone(&shell);
+                    Box::pin(async move {
+                        let guard = shell.lock().unwrap();
+                        let chrome = guard.chrome_view_model();
+                        let mut slots = Vec::new();
+                        if !chrome.sidebar_hidden {
+                            slots.push("navigator".to_string());
+                        }
+                        slots.push(chrome.active_surface.clone());
+                        if chrome.details_open {
+                            slots.push("pane-details".to_string());
+                        }
+                        if chrome.side_open {
+                            slots.push("workspace-side".to_string());
+                        }
+                        Ok(json!({
+                            "workspaceMode": chrome.mode,
+                            "activeSurface": chrome.active_surface,
+                            "activePanelId": chrome.active_panel_id,
+                            "layoutSlots": slots,
+                            "devDefaults": guard.read_only_config,
+                        }))
                     })
                 }),
             );

@@ -1,6 +1,6 @@
 //! Workspace 状态机：
-//! - 持久化 `[Chat | Studio]` 模式与每个 Thread 独立的侧栏/抽屉记忆（`state_dir/workspace.json`）
-//! - 三级解析 `PanelSlot` 配方（Bot frontmatter `workspace_side` > `panel_slot.profiles[thread_type]` > `profiles["default"]`）
+//! - 持久化 `[Chat | Code]` 模式与每个 Thread 独立的侧栏/抽屉记忆（`state_dir/workspace.json`）
+//! - 组合键解析 `PanelSlot` 配方（Bot frontmatter `workspace_side` > `profiles["{scope}:{thread_type}"]` > `profiles["{scope}"]` > `profiles["{thread_type}"]` > `profiles["default"]`）
 //! - 维护 50 步 `<` / `>` 会话与主视图浏览历史栈
 //! - 管理纯瞬态 `expanded` 与动态 Panel `payload`（绝不写回 `block.content.props`，确保 Mod 实例保活）
 
@@ -27,6 +27,32 @@ fn default_true() -> bool {
 
 fn default_mode() -> String {
     "chat".to_string()
+}
+
+/// 顶栏主工作台模式（二值，服务用户一阶工作）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMode {
+    #[default]
+    Chat,
+    Code,
+}
+
+impl WorkspaceMode {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "chat" => Some(Self::Chat),
+            "code" => Some(Self::Code),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Chat => "chat",
+            Self::Code => "code",
+        }
+    }
 }
 
 /// 从 Panel Mod 的 `mod.json` 中提取的自身元信息（单向声明，不反写所属对话类型）。
@@ -77,6 +103,10 @@ impl PanelMetadata {
 pub struct WorkspaceContextSnapshot {
     #[serde(default)]
     pub active_conversation_id: Option<String>,
+    #[serde(default = "default_session_scope")]
+    pub session_scope: String,
+    #[serde(default)]
+    pub has_project: bool,
     #[serde(default = "default_thread_type")]
     pub thread_type: String,
     #[serde(default)]
@@ -102,6 +132,10 @@ pub struct WorkspaceContextSnapshot {
     pub chrome_inset_right: f32,
 }
 
+fn default_session_scope() -> String {
+    "chat".to_string()
+}
+
 fn default_thread_type() -> String {
     "chat".to_string()
 }
@@ -118,6 +152,8 @@ impl Default for WorkspaceContextSnapshot {
     fn default() -> Self {
         Self {
             active_conversation_id: None,
+            session_scope: default_session_scope(),
+            has_project: false,
             thread_type: default_thread_type(),
             active_bot_tag: None,
             has_subagents: false,
@@ -230,7 +266,7 @@ impl WorkspaceState {
             .ok()
             .and_then(|raw| serde_json::from_str::<PersistedWorkspaceState>(&raw).ok())
             .map(|mut st| {
-                if st.mode != "chat" && st.mode != "studio" {
+                if WorkspaceMode::parse(&st.mode).is_none() {
                     st.mode = default_mode();
                 }
                 st
@@ -263,10 +299,10 @@ impl WorkspaceState {
     }
 
     pub fn set_mode(&mut self, mode: &str) -> Result<String> {
-        let normalized = mode.trim().to_ascii_lowercase();
-        if normalized != "chat" && normalized != "studio" {
-            bail!("workspace mode 仅支持 \"chat\" 或 \"studio\"，收到: {mode}");
-        }
+        let Some(parsed) = WorkspaceMode::parse(mode) else {
+            bail!("workspace mode 仅支持 \"chat\" 或 \"code\"，收到: {mode}");
+        };
+        let normalized = parsed.as_str().to_string();
         if self.persisted.mode != normalized {
             self.persisted.mode = normalized.clone();
             let _ = self.persist();
@@ -275,10 +311,10 @@ impl WorkspaceState {
     }
 
     pub fn toggle_mode(&mut self) -> Result<String> {
-        let next = if self.persisted.mode == "studio" {
+        let next = if self.persisted.mode == "code" {
             "chat"
         } else {
-            "studio"
+            "code"
         };
         self.set_mode(next)
     }
@@ -447,8 +483,8 @@ impl WorkspaceState {
         self.navigating_history = false;
     }
 
-    /// 按三级优先级解析 `PanelSlot` 当前生效配方：
-    /// Bot frontmatter `workspace_side` > `panel_slot.profiles[thread_type]` > `profiles["default"]`
+    /// 按组合键优先级解析 `PanelSlot` 当前生效配方：
+    /// Bot frontmatter `workspace_side` > `profiles["{scope}:{thread_type}"]` > `profiles["{scope}"]` > `profiles["{thread_type}"]` > `profiles["default"]`
     pub fn resolve_profile(&self, authored: &LayoutDocument, slot_id: &str) -> PanelSlotProfile {
         if let Some(bot_spec) = &self.context.bot_workspace_side {
             return PanelSlotProfile {
@@ -468,8 +504,16 @@ impl WorkspaceState {
         let Some(LayoutNode::PanelSlot { profiles, .. }) = authored.find_panel_slot(slot_id) else {
             return PanelSlotProfile::default();
         };
+        let scope = if self.context.session_scope.trim().is_empty() {
+            self.persisted.mode.as_str()
+        } else {
+            self.context.session_scope.as_str()
+        };
+        let composite_key = format!("{}:{}", scope, self.context.thread_type);
         profiles
-            .get(&self.context.thread_type)
+            .get(&composite_key)
+            .or_else(|| profiles.get(scope))
+            .or_else(|| profiles.get(&self.context.thread_type))
             .or_else(|| profiles.get("default"))
             .cloned()
             .unwrap_or_default()
@@ -481,6 +525,9 @@ impl WorkspaceState {
         };
         if expr == "hasSubagents" {
             return self.context.has_subagents;
+        }
+        if expr == "hasProject" {
+            return self.context.has_project;
         }
         if let Some(tag) = expr.strip_prefix("cap:") {
             return self.context.capability_tags.iter().any(|t| t == tag);
@@ -894,6 +941,7 @@ mod tests {
         ws.update_context(
             WorkspaceContextSnapshot {
                 active_conversation_id: Some("conv-ewe-1".into()),
+                session_scope: "ewe".into(),
                 thread_type: "ewe".into(),
                 active_bot_tag: Some("ewe".into()),
                 ..Default::default()
@@ -932,6 +980,61 @@ mod tests {
         assert!(after_close_tab.open);
         assert!(after_close_tab.active_panel_id.is_none());
         assert!(after_close_tab.open_tabs.is_empty());
+
+        let _ = fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn composite_scope_profile_resolves_code_with_project_without_conflicting_with_chat_project() {
+        let state_dir = std::env::temp_dir().join(format!(
+            "ewe-ws-composite-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&state_dir).unwrap();
+        let authored: LayoutDocument =
+            serde_json::from_str(include_str!("../../../defaults/layouts/main.json")).unwrap();
+        let defaults_exts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../defaults/extensions");
+        let catalog = scan_panel_catalog(&[defaults_exts.as_path()]);
+
+        let mut ws = WorkspaceState::load(&state_dir, catalog);
+        // 1. Code session bound to a Project -> resolves `code` profile (toolbox + memory via hasProject)
+        ws.set_mode("code").unwrap();
+        ws.update_context(
+            WorkspaceContextSnapshot {
+                active_conversation_id: Some("conv-code-proj".into()),
+                session_scope: "code".into(),
+                has_project: true,
+                thread_type: "project".into(),
+                ..Default::default()
+            },
+            "pane-chat",
+        );
+        let code_snap = ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        let code_ids: Vec<&str> = code_snap.panels.iter().map(|p| p.id.as_str()).collect();
+        assert!(code_ids.contains(&"toolbox"), "code profile must include toolbox: {code_ids:?}");
+        assert!(code_ids.contains(&"memory"), "code+project must include memory: {code_ids:?}");
+
+        // 2. Chat session bound to a Project -> resolves `chat:project` profile (memory, NO toolbox unless artifacts)
+        ws.set_mode("chat").unwrap();
+        ws.update_context(
+            WorkspaceContextSnapshot {
+                active_conversation_id: Some("conv-chat-proj".into()),
+                session_scope: "chat".into(),
+                has_project: true,
+                thread_type: "project".into(),
+                ..Default::default()
+            },
+            "pane-chat",
+        );
+        let chat_snap = ws.panels_snapshot(&authored, "workspace-side", "pane-chat", None);
+        let chat_ids: Vec<&str> = chat_snap.panels.iter().map(|p| p.id.as_str()).collect();
+        assert!(!chat_ids.contains(&"toolbox"), "chat:project without artifacts should not include toolbox: {chat_ids:?}");
+        assert!(chat_ids.contains(&"memory"), "chat:project must include memory: {chat_ids:?}");
 
         let _ = fs::remove_dir_all(&state_dir);
     }

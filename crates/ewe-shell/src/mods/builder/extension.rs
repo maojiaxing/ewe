@@ -295,6 +295,10 @@ fn check_module(path: &str, bytes: &[u8], entry: bool) -> Result<()> {
     );
     for spec in record.requested_modules.keys() {
         let spec = spec.as_str();
+        ensure!(
+            spec != "nsh/desktop" && !spec.starts_with("nsh/desktop/"),
+            "{path}: 普通扩展禁止导入 {spec}（原生窗口/托盘/全局热键仅限受控主壳层使用）"
+        );
         let native = spec == "nsh" || (spec.starts_with("nsh/") && !spec.contains(".."));
         let sdk = matches!(
             spec,

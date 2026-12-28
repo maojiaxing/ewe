@@ -69,6 +69,8 @@ fn legacy_mount_and_external_imports_are_not_component_entries() {
         "export const x = 1",
         "import '@ewe-ext/tasks'; export default () => null",
         "import '../other'; export default () => null",
+        "import { Window } from 'nsh/desktop'; export default () => null",
+        "import * as desktop from 'nsh/desktop'; export default () => null",
     ] {
         assert!(check_module("entry.ts", source.as_bytes(), true).is_err());
     }

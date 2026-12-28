@@ -21,22 +21,102 @@ import {
 } from "./store";
 import { withAlpha } from "./types";
 
-const pixelEwe = `data:image/svg+xml,${encodeURIComponent(
-  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 12" width="36" height="24"><path fill="white" fill-rule="evenodd" d="M4 0h9v2h2v1h3v2h-3v4h-2v3h-2V9H7v3H5V9H3V5H0V3h3V2h1zM5 3v2h1V3zm7 0v2h1V3zM8 6v1h2V6z"/></svg>',
-)}`;
+export type ComposerVariant = "chat" | "code" | "ewe-bubble" | "ewe-console";
+
+export interface ComposerCapabilities {
+  placeholder: string;
+  showEnvControls: boolean;
+  showWorktreeToggle: boolean;
+  showPermissions: boolean;
+  showReadOnlyBadge: boolean;
+  showProjectSelector: boolean;
+  showStatusStrip: boolean;
+  filterEweBots: boolean;
+}
+
+const CAPABILITIES_BY_VARIANT: Record<ComposerVariant, ComposerCapabilities> = {
+  chat: {
+    placeholder: "有什么想法、文档或任务？",
+    showEnvControls: false,
+    showWorktreeToggle: false,
+    showPermissions: false,
+    showReadOnlyBadge: false,
+    showProjectSelector: true,
+    showStatusStrip: false,
+    filterEweBots: true,
+  },
+  code: {
+    placeholder: "描述代码改动…（@ 引用文件 · / 命令）",
+    showEnvControls: true,
+    showWorktreeToggle: true,
+    showPermissions: true,
+    showReadOnlyBadge: false,
+    showProjectSelector: false,
+    showStatusStrip: true,
+    filterEweBots: true,
+  },
+  "ewe-bubble": {
+    placeholder: "让 ewe 帮你改点什么？",
+    showEnvControls: false,
+    showWorktreeToggle: false,
+    showPermissions: false,
+    showReadOnlyBadge: true,
+    showProjectSelector: false,
+    showStatusStrip: false,
+    filterEweBots: false,
+  },
+  "ewe-console": {
+    placeholder: "向 @ewe 提需求、查状态或整理记忆…",
+    showEnvControls: false,
+    showWorktreeToggle: false,
+    showPermissions: false,
+    showReadOnlyBadge: true,
+    showProjectSelector: false,
+    showStatusStrip: false,
+    filterEweBots: false,
+  },
+};
+
+const PERMISSION_META: Record<string, { label: string; tone: "muted" | "accent" | "working" | "done" }> = {
+  plan: { label: "Plan", tone: "muted" },
+  ask: { label: "Ask", tone: "accent" },
+  manual: { label: "Ask", tone: "accent" },
+  accept_edits: { label: "Accept Edits", tone: "working" },
+  auto: { label: "Auto", tone: "done" },
+};
 
 export interface ComposerProps {
   store: ConversationStore;
   docked: boolean;
+  variant?: ComposerVariant;
   studio?: boolean;
 }
 
 export function Composer(props: ComposerProps) {
   const colors = theme();
   const s = props.store;
+  const variant = (): ComposerVariant =>
+    props.variant ?? (props.studio ? "code" : "chat");
+  const caps = () => CAPABILITIES_BY_VARIANT[variant()];
+  const isCode = () => variant() === "code";
   const envOpen = signal(false);
   const slashActiveIdx = signal(0);
   const slashDismissedFor = signal<string | null>(null);
+
+  // Shift+Tab cycles 4-tier engineering permission in Code mode
+  effect(() => {
+    if (!isCode()) return;
+    try {
+      const off = keymap.bind(
+        "shift+tab",
+        () => {
+          void s.togglePermissionMode();
+        },
+        { when: "always" },
+      );
+      if (typeof off === "function") onCleanup(off);
+    } catch {}
+  });
 
   const slashTrigger = () => {
     const text = s.draft();
@@ -159,7 +239,7 @@ export function Composer(props: ComposerProps) {
   const machineOptions = () =>
     s.machines().map((m) => ({
       value: m.is_local ? "" : m.machine_id,
-      title: m.is_local && !(props.docked && props.studio) ? "Local" : m.name || m.machine_id,
+      title: m.is_local && !(props.docked && isCode()) ? "Local" : m.name || m.machine_id,
     }));
 
   const agentOptions = () => [
@@ -178,9 +258,17 @@ export function Composer(props: ComposerProps) {
     }),
   ];
 
+  const filteredBots = () =>
+    caps().filterEweBots
+      ? s.bots().filter((b) => {
+          const t = b.tag.toLowerCase();
+          return t !== "ewe" && t !== "coordinator";
+        })
+      : s.bots();
+
   const botOptions = () => [
     { value: "", title: "No bot" },
-    ...s.bots().map((b) => ({
+    ...filteredBots().map((b) => ({
       value: b.tag,
       title:
         b.name && b.name.toLowerCase() !== b.tag.toLowerCase()
@@ -189,11 +277,19 @@ export function Composer(props: ComposerProps) {
     })),
   ];
 
+  const projectOnlyOptions = () => [
+    { value: "", title: "No project" },
+    ...s.projects().map((p) => ({
+      value: `project:${p.id}`,
+      title: p.name,
+    })),
+  ];
+
   const mentionCandidates = () => {
     const match = s.draft().match(/^@([a-zA-Z0-9_-]*)$/);
     if (!match) return [];
     const query = match[1].toLowerCase();
-    return s.bots().filter(
+    return filteredBots().filter(
       (b) =>
         b.tag.toLowerCase().includes(query) ||
         b.name.toLowerCase().includes(query),
@@ -587,6 +683,19 @@ export function Composer(props: ComposerProps) {
     }
   });
 
+  const permMeta = () => PERMISSION_META[s.permissionMode()] ?? PERMISSION_META.ask;
+  const permColor = () => {
+    const t = permMeta().tone;
+    if (t === "done") return colors.done;
+    if (t === "working") return colors.working;
+    if (t === "accent") return colors.accent;
+    return colors.muted;
+  };
+  const contextPercent = () => {
+    const win = s.contextWindow() || 200_000;
+    return Math.min(100, Math.round(((s.contextTokens() || 0) / win) * 100));
+  };
+
   return (
     <View class="flex-col w-full gap-1.5">
       <If when={s.queuedMessages().length > 0}>
@@ -680,11 +789,11 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
-      {props.studio && props.docked ? (
+      {isCode() && props.docked ? (
         <View class="flex-col w-full gap-1.5">
           <If when={envOpen()}>
             <View
-              testID="studio-composer-env-bar"
+              testID="code-composer-env-bar"
               class="w-full rounded-lg border px-2.5 py-1.5 flex-row flex-wrap items-center gap-x-2.5 gap-y-1"
               style={{
                 backgroundColor: colors.surface,
@@ -709,7 +818,7 @@ export function Composer(props: ComposerProps) {
                   onChange={s.selectProfile}
                 />
               </View>
-              <If when={s.bots().length > 0}>
+              <If when={filteredBots().length > 0}>
                 <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
                   <Icon
                     name="plugins"
@@ -735,11 +844,30 @@ export function Composer(props: ComposerProps) {
                   onChange={s.selectFolder}
                 />
               </View>
+              <Button
+                testID="code-worktree-toggle"
+                variant="ghost"
+                class="h-6 px-2 rounded border flex-row items-center gap-1"
+                style={{
+                  borderColor: s.useWorktree() ? colors.accent : colors.border,
+                  backgroundColor: s.useWorktree() ? colors.selected : "transparent",
+                }}
+                onPress={() => s.useWorktree.set(!s.useWorktree())}
+              >
+                <Icon
+                  name="gitFork"
+                  size={11}
+                  color={s.useWorktree() ? colors.accent : colors.dim}
+                />
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.foreground }}>
+                  {s.useWorktree() ? "Worktree" : "Current"}
+                </Text>
+              </Button>
             </View>
           </If>
 
           <View
-            testID="studio-composer-box"
+            testID="code-composer-box"
             class="flex-col rounded-xl border px-3 pt-2.5 pb-2 gap-2"
             style={{
               backgroundColor: colors.surface,
@@ -760,7 +888,7 @@ export function Composer(props: ComposerProps) {
                   ? "Enter to steer · Ctrl+Enter to queue"
                   : s.activeSkills().length > 0 || s.activeCommand()
                     ? "Describe your task or arguments..."
-                    : "Ask ewe to change something... (/ for skills & commands)"
+                    : caps().placeholder
               }
               onChangeText={handleDraftChange}
               onSubmit={handleInputSubmit}
@@ -779,7 +907,7 @@ export function Composer(props: ComposerProps) {
               <View class="flex-row flex-wrap items-center gap-2">
                 <Button
                   variant="ghost"
-                  testID="studio-composer-slash-toggle"
+                  testID="code-composer-slash-toggle"
                   class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
                   style={{
                     backgroundColor:
@@ -814,7 +942,7 @@ export function Composer(props: ComposerProps) {
 
                 <Button
                   variant="ghost"
-                  testID="studio-composer-env-toggle"
+                  testID="code-composer-env-toggle"
                   class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
                   style={{
                     backgroundColor: envOpen() ? colors.raised : "transparent",
@@ -842,8 +970,9 @@ export function Composer(props: ComposerProps) {
 
                 <Button
                   variant="ghost"
-                  testID="studio-composer-permission-toggle"
-                  class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
+                  testID="code-composer-permission-toggle"
+                  class="h-6 px-2 rounded-md border flex-row items-center gap-1.5"
+                  style={{ borderColor: colors.border, backgroundColor: colors.background }}
                   onPress={s.togglePermissionMode}
                 >
                   <View
@@ -851,17 +980,17 @@ export function Composer(props: ComposerProps) {
                     style={{
                       width: 6,
                       height: 6,
-                      backgroundColor: isAuto() ? colors.done : colors.accent,
+                      backgroundColor: permColor(),
                     }}
                   />
                   <Text
                     class="font-mono"
                     style={{
-                      fontSize: 11,
-                      color: isAuto() ? colors.done : colors.dim,
+                      fontSize: 10.5,
+                      color: permColor(),
                     }}
                   >
-                    {isAuto() ? "auto" : "manual"}
+                    {permMeta().label}
                   </Text>
                 </Button>
               </View>
@@ -871,7 +1000,7 @@ export function Composer(props: ComposerProps) {
                 else={
                   <Button
                     variant="accent"
-                    testID="studio-composer-send"
+                    testID="code-composer-send"
                     class="w-7 h-7 rounded-full flex-row items-center justify-center"
                     style={{
                       backgroundColor: canSubmit() ? colors.solid : colors.raised,
@@ -922,6 +1051,36 @@ export function Composer(props: ComposerProps) {
                   </Button>
                 </View>
               </If>
+            </View>
+          </View>
+
+          {/* Compact Code Status Strip: #id, +add -del, Context bar (>80% suggests /compact) */}
+          <View
+            testID="code-composer-status-strip"
+            class="flex-row items-center justify-between px-2"
+          >
+            <View class="flex-row items-center gap-2">
+              <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
+                {`#${s.conversationId()}`}
+              </Text>
+              <If when={s.diffAdded() > 0 || s.diffRemoved() > 0}>
+                <Text class="font-mono" style={{ fontSize: 10, color: colors.done }}>
+                  {`+${s.diffAdded()} -${s.diffRemoved()}`}
+                </Text>
+              </If>
+            </View>
+            <View class="flex-row items-center gap-1.5">
+              <Text
+                class="font-mono"
+                style={{
+                  fontSize: 10,
+                  color: contextPercent() >= 80 ? colors.working : colors.dim,
+                }}
+              >
+                {contextPercent() >= 80
+                  ? `ctx ${contextPercent()}% · 建议 /compact`
+                  : `ctx ${contextPercent()}%`}
+              </Text>
             </View>
           </View>
         </View>
@@ -1026,17 +1185,6 @@ export function Composer(props: ComposerProps) {
             boxShadow: "0 4px 20px rgba(0, 0, 0, 0.07)",
           }}
         >
-          <Image
-            src={pixelEwe}
-            style={{
-              position: "absolute",
-              top: -25,
-              right: 24,
-              width: 36,
-              height: 24,
-              tintColor: colors.accent,
-            }}
-          />
           {renderPasteNotice()}
           {renderActiveCommandChips()}
           {renderAttachments()}
@@ -1049,7 +1197,7 @@ export function Composer(props: ComposerProps) {
             placeholder={
               s.activeSkills().length > 0 || s.activeCommand()
                 ? "Describe your task or arguments..."
-                : "Describe a task or ask a question"
+                : caps().placeholder
             }
             onChangeText={handleDraftChange}
             onSubmit={handleInputSubmit}
@@ -1089,30 +1237,57 @@ export function Composer(props: ComposerProps) {
         </View>
       )}
 
-      {!props.studio || !props.docked ? (
-        <View class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1">
+      {!isCode() || !props.docked ? (
+        <View
+          testID={isCode() ? "code-composer-footer" : "chat-composer-footer"}
+          class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1"
+        >
           <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
-            <FolderPicker store={s} />
-            <View class="flex-row items-center gap-1">
-              <Icon name="monitor" size={14} color={colors.muted} />
-              <Select
-                items={machineOptions()}
-                value={s.selectedMachineId() ?? ""}
-                placeholder="Local"
-                onChange={s.selectMachine}
-              />
-            </View>
-            <If when={!props.docked}>
-              <Button
-                variant="icon"
-                testID="empty-composer-env-toggle"
-                accessibilityLabel="Agent, bot and permissions"
-                onPress={() => envOpen.update((open) => !open)}
-              >
-                <Icon name="sliders" size={14} color={isAuto() || envOpen() ? colors.accent : colors.muted} />
-              </Button>
+            {/* Chat mode: clean Project selector only (NO Machine / Folder / Permission noise) */}
+            <If when={caps().showProjectSelector && s.projects().length > 0}>
+              <View class="flex-row items-center gap-1">
+                <Icon name="projects" size={13} color={colors.muted} />
+                <Select
+                  testID="chat-composer-project-select"
+                  items={projectOnlyOptions()}
+                  value={s.selectedProjectId() ? `project:${s.selectedProjectId()}` : ""}
+                  placeholder="Project"
+                  onChange={s.selectFolder}
+                />
+              </View>
             </If>
-            <If when={props.docked || envOpen() || Boolean(s.selectedProfileId())}>
+
+            {/* Code mode (empty state): explicit Repo/Folder, Machine, Worktree, Agent Profile */}
+            <If when={caps().showEnvControls}>
+              <FolderPicker store={s} />
+              <View class="flex-row items-center gap-1">
+                <Icon name="monitor" size={14} color={colors.muted} />
+                <Select
+                  items={machineOptions()}
+                  value={s.selectedMachineId() ?? ""}
+                  placeholder="Local"
+                  onChange={s.selectMachine}
+                />
+              </View>
+              <Button
+                testID="code-worktree-toggle"
+                variant="ghost"
+                class="h-6 px-2 rounded border flex-row items-center gap-1"
+                style={{
+                  borderColor: s.useWorktree() ? colors.accent : colors.border,
+                  backgroundColor: s.useWorktree() ? colors.selected : "transparent",
+                }}
+                onPress={() => s.useWorktree.set(!s.useWorktree())}
+              >
+                <Icon
+                  name="gitFork"
+                  size={11}
+                  color={s.useWorktree() ? colors.accent : colors.muted}
+                />
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.foreground }}>
+                  {s.useWorktree() ? "Worktree" : "Current"}
+                </Text>
+              </Button>
               <View class="flex-row items-center gap-1">
                 <Icon name="spark" size={14} color={colors.muted} />
                 <Select
@@ -1123,51 +1298,27 @@ export function Composer(props: ComposerProps) {
                 />
               </View>
             </If>
-            <If when={s.bots().length > 0 && (props.docked || envOpen() || Boolean(s.selectedBotTag()))}>
-              <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
-                <Icon
-                  name="plugins"
-                  size={14}
-                  color={s.selectedBotTag() ? colors.accent : colors.muted}
-                />
-                <Select
-                  testID="conversation-bot-select"
-                  items={botOptions()}
-                  value={s.selectedBotTag() ?? ""}
-                  placeholder="@bot"
-                  onChange={s.selectBot}
-                />
-              </View>
-            </If>
           </View>
+
           <View class="flex-row items-center gap-2.5">
             <ModelFamilyPicker store={s} />
-            {props.docked || envOpen() || isAuto() ? (
+            <If when={caps().showPermissions}>
               <Button
                 variant="ghost"
-                class="px-1.5 py-0.5 rounded-md flex-row items-center gap-1.5"
+                testID="code-composer-permission-toggle"
+                class="h-6 px-2 rounded-md border flex-row items-center gap-1.5"
+                style={{ borderColor: colors.border, backgroundColor: colors.surface }}
                 onPress={s.togglePermissionMode}
               >
                 <View
-                  class="w-7 h-4 rounded-full flex-row items-center px-0.5"
-                  style={{
-                    backgroundColor: isAuto() ? colors.done : colors.input,
-                    justifyContent: isAuto() ? "flex-end" : "flex-start",
-                  }}
-                >
-                  <View
-                    class="w-3 h-3 rounded-full"
-                    style={{ backgroundColor: isAuto() ? colors.accent_foreground : colors.muted }}
-                  />
-                </View>
-                <Text
-                  class="text-xs font-medium"
-                  style={{ color: isAuto() ? colors.done : colors.accent }}
-                >
-                  {isAuto() ? "Auto" : "Manual"}
+                  class="rounded-full"
+                  style={{ width: 6, height: 6, backgroundColor: permColor() }}
+                />
+                <Text class="font-mono" style={{ fontSize: 10.5, color: permColor() }}>
+                  {permMeta().label}
                 </Text>
               </Button>
-            ) : null}
+            </If>
           </View>
         </View>
       ) : null}

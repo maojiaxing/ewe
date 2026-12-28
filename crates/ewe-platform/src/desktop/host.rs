@@ -630,7 +630,9 @@ async fn prepare_with_devtools(
             r#"{"title":"ewe","titleBar":{"style":"hidden","height":40,"controls":"system"}}"#,
         ))
         .with_application(Some(r#"{"quitMode":"lastWindowClosed"}"#))
-        .with_capabilities_json(Some(r#"{"host":true,"picker":true}"#))
+        .with_capabilities_json(Some(
+            r#"{"host":true,"picker":true,"application":true,"webview":["localhost","127.0.0.1","[::1]"],"windows":{"kinds":["normal","panel","popup"],"levels":["normal","floating"],"max":4}}"#,
+        ))
         .map_err(anyhow::Error::msg)?;
     ensure!(
         bundle.main_window.is_some() && bundle.application.is_some(),

@@ -32,7 +32,7 @@ pub struct TopChromeViewModel {
     pub can_expand: bool,
     /// `"none"` | `"working"` | `"waiting"`
     pub nav_dot: String,
-    /// `"chat"` | `"studio"`
+    /// `"chat"` | `"code"`
     pub mode: String,
     pub active_surface: String,
     pub active_title: String,

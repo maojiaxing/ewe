@@ -38,6 +38,7 @@ interface SkillRecord {
   deletable: boolean;
   hubSynced: boolean;
   hubVersion?: number | null;
+  scopes?: Array<"chat" | "code" | "ewe">;
 }
 
 interface SkillPolicy {
@@ -376,6 +377,34 @@ export function SkillsPanel() {
       errorNotice.set(String(err?.message || err || "Delete failed"));
     } finally {
       busy.set(false);
+    }
+  };
+
+  const handleToggleScope = async (
+    item: SkillRecord,
+    targetScope: "chat" | "code" | "ewe",
+  ) => {
+    const current = new Set<"chat" | "code" | "ewe">(
+      Array.isArray(item.scopes) && item.scopes.length > 0
+        ? item.scopes
+        : ["chat", "code"],
+    );
+    if (current.has(targetScope)) {
+      if (current.size <= 1) return; // keep at least one scope active
+      current.delete(targetScope);
+    } else {
+      current.add(targetScope);
+    }
+    const nextScopes = Array.from(current);
+    try {
+      await host.call("v1.skills.set_scopes", {
+        id: item.id,
+        scopes: nextScopes,
+      });
+      statusNotice.set(`已更新 ${item.name} 适用范围：${nextScopes.join(", ")}`);
+      await loadAll(true);
+    } catch (err: any) {
+      errorNotice.set(String(err?.message || err || "Failed to update skill scopes"));
     }
   };
 
@@ -895,6 +924,42 @@ export function SkillsPanel() {
                       {item().description || "No description"}
                     </Text>
                   </Button>
+
+                  {/* Mode scope multi-select chips (persisted in skills-policy.json) */}
+                  <View class="flex-row items-center gap-1">
+                    {(
+                      [
+                        { id: "chat", label: "Chat" },
+                        { id: "code", label: "Code" },
+                        { id: "ewe", label: "@ewe" },
+                      ] as const
+                    ).map((sc) => {
+                      const active = () =>
+                        (item().scopes ?? ["chat", "code"]).includes(sc.id);
+                      return (
+                        <Button
+                          testID={`settings-skill-scope-${item().name}-${sc.id}`}
+                          variant="ghost"
+                          class="px-1.5 py-0.5 rounded border"
+                          style={{
+                            backgroundColor: active() ? colors.selected : "transparent",
+                            borderColor: active() ? colors.accent : colors.border,
+                          }}
+                          onPress={() => void handleToggleScope(item(), sc.id)}
+                        >
+                          <Text
+                            class="font-mono"
+                            style={{
+                              fontSize: 9.5,
+                              color: active() ? colors.foreground : colors.dim,
+                            }}
+                          >
+                            {sc.label}
+                          </Text>
+                        </Button>
+                      );
+                    })}
+                  </View>
 
                   {renderToggle(
                     item().enabled,

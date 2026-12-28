@@ -1,6 +1,6 @@
 import { Scroll, signal, Text } from "nsh";
 import { agent, call, onCleanup, theme, workspace, type SubagentRunSummary } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Button, effect, Icon, Input, View } from "ewe/ui";
 
 interface MachineEntry {
   machine_id?: string;
@@ -16,9 +16,21 @@ function formatTokens(n?: number | null): string {
   return String(n);
 }
 
+const PERM_LABELS: Record<string, string> = {
+  plan: "Plan (read-only)",
+  ask: "Ask",
+  manual: "Ask",
+  accept_edits: "Accept Edits",
+  auto: "Auto",
+};
+
 export default function Details() {
   const machines = signal<MachineEntry[]>([]);
   const agentsMdExpanded = signal(false);
+  const agentsMdContent = signal("");
+  const agentsMdLoadedFor = signal<string | null>(null);
+  const agentsMdSaving = signal(false);
+  const agentsMdStatus = signal<string | null>(null);
   let disposed = false;
   onCleanup(() => {
     disposed = true;
@@ -33,6 +45,48 @@ export default function Details() {
     .catch(() => {});
 
   const conv = () => agent.conversation();
+  const isCode = () => workspace.mode() === "code";
+
+  effect(() => {
+    const expanded = agentsMdExpanded();
+    const dir = conv()?.cwd;
+    if (!expanded || !dir || agentsMdLoadedFor() === dir) return;
+    agentsMdLoadedFor.set(dir);
+    void call<any>("v1.fs.agents_md.get", { cwd: dir })
+      .then((res) => {
+        if (!disposed && typeof res?.content === "string") {
+          agentsMdContent.set(res.content);
+        }
+      })
+      .catch(() => {});
+  });
+
+  const saveAgentsMd = async () => {
+    const dir = conv()?.cwd;
+    if (!dir || agentsMdSaving()) return;
+    agentsMdSaving.set(true);
+    agentsMdStatus.set(null);
+    try {
+      await call("v1.fs.agents_md.set", { cwd: dir, content: agentsMdContent() });
+      agentsMdStatus.set("已保存 AGENTS.md");
+    } catch (err: any) {
+      agentsMdStatus.set(String(err?.message || err));
+    } finally {
+      agentsMdSaving.set(false);
+    }
+  };
+
+  const runCompact = async () => {
+    const cid = conv()?.id;
+    if (!cid) return;
+    await agent
+      .send({
+        conversationId: cid,
+        text: "/compact",
+        command: { name: "compact", kind: "agent_native" },
+      })
+      .catch(() => {});
+  };
 
   const hostLabel = () => {
     const mid = conv()?.machine_id;
@@ -81,7 +135,7 @@ export default function Details() {
         style={{ borderColor: theme().border }}
       >
         <Text class="text-xs font-semibold" style={{ color: theme().foreground }}>
-          Details
+          {isCode() ? "Context & Details" : "Details"}
         </Text>
         <Button
           variant="icon"
@@ -94,106 +148,172 @@ export default function Details() {
 
       <Scroll class="flex-1">
         <View class="flex-col gap-4 p-3">
-          <View class="flex-col gap-2">
-            <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
-              ENVIRONMENT
-            </Text>
-            <View
-              class="flex-col gap-1.5 p-2.5 rounded-lg border"
-              style={{
-                backgroundColor: theme().surface,
-                borderColor: theme().border,
-              }}
-            >
-              <View class="flex-row items-center justify-between gap-2">
-                <View class="flex-row items-center gap-1.5">
-                  <Icon name="monitor" size={12} color={theme().muted} />
-                  <Text class="text-xs" style={{ color: theme().muted }}>
-                    Host
-                  </Text>
-                </View>
-                <Text class="text-xs font-medium" style={{ color: theme().foreground }}>
-                  {hostLabel()}
-                </Text>
-              </View>
-
-              <If when={Boolean(conv()?.cwd)}>
-                <View class="flex-row items-center justify-between gap-2">
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="folder" size={12} color={theme().muted} />
-                    <Text class="text-xs" style={{ color: theme().muted }}>
-                      Directory
-                    </Text>
-                  </View>
-                  <Text
-                    class="text-xs font-mono"
-                    style={{ color: theme().foreground }}
-                    numberOfLines={1}
-                  >
-                    {conv()?.cwd ?? ""}
-                  </Text>
-                </View>
-              </If>
-
-              <If when={Boolean(conv()?.branch)}>
-                <View class="flex-row items-center justify-between gap-2">
-                  <View class="flex-row items-center gap-1.5">
-                    <Icon name="gitBranch" size={12} color={theme().muted} />
-                    <Text class="text-xs" style={{ color: theme().muted }}>
-                      Branch
-                    </Text>
-                  </View>
-                  <Text class="text-xs font-mono" style={{ color: theme().foreground }}>
-                    {conv()?.branch ?? ""}
-                  </Text>
-                </View>
-              </If>
-
+          {/* Code-only Environment + Editable AGENTS.md (hidden in Chat mode per §4.2) */}
+          <If when={isCode()}>
+            <View class="flex-col gap-2">
+              <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
+                ENVIRONMENT
+              </Text>
               <View
-                class="flex-row items-center justify-between pt-1 border-t"
-                style={{ borderColor: theme().border }}
+                class="flex-col gap-1.5 p-2.5 rounded-lg border"
+                style={{
+                  backgroundColor: theme().surface,
+                  borderColor: theme().border,
+                }}
               >
-                <Button
-                  variant="ghost"
-                  class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
-                  onPress={() => agentsMdExpanded.set(!agentsMdExpanded())}
-                >
-                  <Icon
-                    name={agentsMdExpanded() ? "chevronDown" : "chevronRight"}
-                    size={11}
-                    color={theme().muted}
-                  />
-                  <Text class="text-xs" style={{ color: theme().muted }}>
-                    AGENTS.md
+                <View class="flex-row items-center justify-between gap-2">
+                  <View class="flex-row items-center gap-1.5">
+                    <Icon name="monitor" size={12} color={theme().muted} />
+                    <Text class="text-xs" style={{ color: theme().muted }}>
+                      Host
+                    </Text>
+                  </View>
+                  <Text class="text-xs font-medium" style={{ color: theme().foreground }}>
+                    {hostLabel()}
                   </Text>
-                </Button>
+                </View>
+
+                <If when={Boolean(conv()?.cwd)}>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-1.5">
+                      <Icon name="folder" size={12} color={theme().muted} />
+                      <Text class="text-xs" style={{ color: theme().muted }}>
+                        Directory
+                      </Text>
+                    </View>
+                    <Text
+                      class="text-xs font-mono"
+                      style={{ color: theme().foreground }}
+                      numberOfLines={1}
+                    >
+                      {conv()?.cwd ?? ""}
+                    </Text>
+                  </View>
+                </If>
+
+                <If when={Boolean(conv()?.branch)}>
+                  <View class="flex-row items-center justify-between gap-2">
+                    <View class="flex-row items-center gap-1.5">
+                      <Icon name="gitBranch" size={12} color={theme().muted} />
+                      <Text class="text-xs" style={{ color: theme().muted }}>
+                        Branch
+                      </Text>
+                    </View>
+                    <Text class="text-xs font-mono" style={{ color: theme().foreground }}>
+                      {conv()?.branch ?? ""}
+                    </Text>
+                  </View>
+                </If>
+
+                <View
+                  class="flex-row items-center justify-between pt-1 border-t"
+                  style={{ borderColor: theme().border }}
+                >
+                  <Button
+                    testID="details-agents-md-toggle"
+                    variant="ghost"
+                    class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                    onPress={() => agentsMdExpanded.set(!agentsMdExpanded())}
+                  >
+                    <Icon
+                      name={agentsMdExpanded() ? "chevronDown" : "chevronRight"}
+                      size={11}
+                      color={theme().muted}
+                    />
+                    <Text class="text-xs" style={{ color: theme().muted }}>
+                      AGENTS.md
+                    </Text>
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                    onPress={openMemory}
+                  >
+                    <Icon name="brain" size={11} color={theme().accent} />
+                    <Text class="text-xs" style={{ color: theme().accent }}>
+                      Memory
+                    </Text>
+                  </Button>
+                </View>
+
+                <If when={agentsMdExpanded()}>
+                  <View class="flex-col gap-1.5 pt-1">
+                    <If
+                      when={Boolean(conv()?.cwd)}
+                      else={
+                        <Text class="text-xs font-mono" style={{ color: theme().dim }}>
+                          当前会话未绑定工作目录
+                        </Text>
+                      }
+                    >
+                      <Input
+                        testID="details-agents-md-editor"
+                        multiline
+                        value={agentsMdContent()}
+                        placeholder="# AGENTS.md..."
+                        class="w-full font-mono text-xs p-2 rounded border"
+                        style={{
+                          minHeight: 110,
+                          backgroundColor: theme().background,
+                          borderColor: theme().border,
+                          color: theme().foreground,
+                        }}
+                        onChangeText={(t: string) => agentsMdContent.set(t)}
+                      />
+                      <View class="flex-row items-center justify-between">
+                        <Text class="text-xs" style={{ color: theme().done }}>
+                          {agentsMdStatus() || ""}
+                        </Text>
+                        <Button
+                          testID="details-agents-md-save"
+                          variant="accent"
+                          disabled={agentsMdSaving()}
+                          class="px-2.5 py-1 rounded"
+                          onPress={() => void saveAgentsMd()}
+                        >
+                          <Text class="text-xs" style={{ color: theme().accent_foreground }}>
+                            {agentsMdSaving() ? "保存中…" : "保存"}
+                          </Text>
+                        </Button>
+                      </View>
+                    </If>
+                  </View>
+                </If>
+              </View>
+            </View>
+          </If>
+
+          {/* Chat-mode lightweight Project & Memory card */}
+          <If when={!isCode()}>
+            <View class="flex-col gap-2">
+              <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
+                PROJECT & MEMORY
+              </Text>
+              <View
+                class="flex-col gap-1.5 p-2.5 rounded-lg border"
+                style={{ backgroundColor: theme().surface, borderColor: theme().border }}
+              >
+                <View class="flex-row items-center justify-between">
+                  <Text class="text-xs" style={{ color: theme().muted }}>
+                    Project
+                  </Text>
+                  <Text class="text-xs font-medium" style={{ color: theme().foreground }}>
+                    {conv()?.project_id || "General Chat"}
+                  </Text>
+                </View>
                 <Button
                   variant="ghost"
-                  class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                  class="px-1.5 py-1 rounded flex-row items-center gap-1.5"
                   onPress={openMemory}
                 >
-                  <Icon name="brain" size={11} color={theme().accent} />
+                  <Icon name="brain" size={12} color={theme().accent} />
                   <Text class="text-xs" style={{ color: theme().accent }}>
-                    Memory
+                    打开 Project Memory
                   </Text>
                 </Button>
               </View>
-
-              <If when={agentsMdExpanded()}>
-                <View
-                  class="p-2 rounded border"
-                  style={{
-                    backgroundColor: theme().background,
-                    borderColor: theme().border,
-                  }}
-                >
-                  <Text class="text-xs font-mono" style={{ color: theme().dim }}>
-                    {conv()?.cwd ? `${conv()?.cwd}/AGENTS.md` : "当前会话未绑定工作目录"}
-                  </Text>
-                </View>
-              </If>
             </View>
-          </View>
+          </If>
 
           <View class="flex-col gap-2">
             <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
@@ -221,6 +341,16 @@ export default function Details() {
                     "Default"}
                 </Text>
               </View>
+              <If when={isCode()}>
+                <View class="flex-row items-center justify-between gap-2">
+                  <Text class="text-xs" style={{ color: theme().muted }}>
+                    Permission
+                  </Text>
+                  <Text class="text-xs font-mono" style={{ color: theme().accent }}>
+                    {PERM_LABELS[conv()?.permission_mode || "ask"] || conv()?.permission_mode || "Ask"}
+                  </Text>
+                </View>
+              </If>
               <If when={Boolean(conv()?.effort || conv()?.last_model_provenance?.resolvedEffort)}>
                 <View class="flex-row items-center justify-between gap-2">
                   <Text class="text-xs" style={{ color: theme().muted }}>
@@ -253,35 +383,50 @@ export default function Details() {
                       }}
                     />
                   </View>
+                  <If when={isCode()}>
+                    <Button
+                      testID="details-compact-btn"
+                      variant="ghost"
+                      class="mt-1 px-2 py-1 rounded border"
+                      style={{ borderColor: theme().border }}
+                      onPress={() => void runCompact()}
+                    >
+                      <Text class="font-mono text-xs" style={{ color: theme().muted }}>
+                        /compact 压缩上下文
+                      </Text>
+                    </Button>
+                  </If>
                 </View>
               </If>
             </View>
           </View>
 
-          <View class="flex-col gap-2">
-            <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
-              CHANGES
-            </Text>
-            <View
-              class="flex-row items-center justify-between p-2.5 rounded-lg border"
-              style={{
-                backgroundColor: theme().surface,
-                borderColor: theme().border,
-              }}
-            >
-              <Text class="text-xs" style={{ color: theme().muted }}>
-                Diff
+          <If when={isCode()}>
+            <View class="flex-col gap-2">
+              <Text class="text-xs font-semibold" style={{ color: theme().muted }}>
+                CHANGES
               </Text>
-              <View class="flex-row items-center gap-2">
-                <Text class="text-xs font-mono" style={{ color: theme().done }}>
-                  {`+${conv()?.diff_added ?? 0}`}
+              <View
+                class="flex-row items-center justify-between p-2.5 rounded-lg border"
+                style={{
+                  backgroundColor: theme().surface,
+                  borderColor: theme().border,
+                }}
+              >
+                <Text class="text-xs" style={{ color: theme().muted }}>
+                  Diff
                 </Text>
-                <Text class="text-xs font-mono" style={{ color: theme().blocked }}>
-                  {`-${conv()?.diff_removed ?? 0}`}
-                </Text>
+                <View class="flex-row items-center gap-2">
+                  <Text class="text-xs font-mono" style={{ color: theme().done }}>
+                    {`+${conv()?.diff_added ?? 0}`}
+                  </Text>
+                  <Text class="text-xs font-mono" style={{ color: theme().blocked }}>
+                    {`-${conv()?.diff_removed ?? 0}`}
+                  </Text>
+                </View>
               </View>
             </View>
-          </View>
+          </If>
 
           <If when={(conv()?.subagent_runs?.length ?? 0) > 0}>
             <View class="flex-col gap-2">

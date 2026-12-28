@@ -108,9 +108,30 @@ const stackMountedSignals = new Map<string, ReturnType<typeof signal<string[]>>>
 const seenVisibleSignals = new Map<string, ReturnType<typeof signal<boolean>>>();
 const floatingSignals = new Map<string, ReturnType<typeof signal<FloatingBlock | null>>>();
 const errors = new Map<string, ReturnType<typeof signal<string>>>();
+const recentErrorsLog: string[] = [];
 const revisions = new Map<string, string>();
 const revSignals = new Map<string, ReturnType<typeof signal<string>>>();
 let reportSeq = 0;
+
+interface WebCompanionController {
+  toggleBubble: () => void;
+  openConsole: () => void;
+  resetPosition: () => void;
+  closeTopLayer: () => boolean;
+}
+let webCompanionCtrl: WebCompanionController | null = null;
+
+export function getRecentErrors(): string[] {
+  return [...recentErrorsLog];
+}
+
+export function getExtensionRevisions(): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const [k, v] of revisions.entries()) {
+    out[k] = v;
+  }
+  return out;
+}
 
 function getRevSignal(key: string) {
   let sig = revSignals.get(key);
@@ -213,6 +234,9 @@ export function setRevision(key: string, revision: string) {
 export function failure(key: string, error: any) {
   const detail = String(error?.stack || error);
   errorSignal(key).set(detail);
+  const firstLine = detail.split("\n")[0]?.trim().slice(0, 200) || "unknown error";
+  recentErrorsLog.unshift(`${key}: ${firstLine}`);
+  if (recentErrorsLog.length > 5) recentErrorsLog.length = 5;
   void call("v1.tree.error", { key, detail }).catch(() => {});
 }
 
@@ -1022,6 +1046,22 @@ function bindGlobalKeys() {
         const off = keymap.bind(
           chord,
           () => {
+            if (name === "companion.toggle") {
+              if (companionToggleHandler) {
+                companionToggleHandler();
+              } else {
+                webCompanionCtrl?.toggleBubble();
+              }
+              return;
+            }
+            if (name === "companion.console.open") {
+              if (companionConsoleHandler) {
+                companionConsoleHandler();
+              } else {
+                webCompanionCtrl?.openConsole();
+              }
+              return;
+            }
             void call("v1.command.run", { name, args }).catch(() => {});
           },
           { when: "always" },
@@ -1035,6 +1075,9 @@ function bindGlobalKeys() {
       const offEsc = keymap.bind(
         "escape",
         () => {
+          if (webCompanionCtrl?.closeTopLayer()) {
+            return;
+          }
           if (activeFrameSignal()) {
             void call("v1.command.run", { name: "frame.close", args: {} }).catch(() => {});
             return;
@@ -1055,8 +1098,78 @@ function bindGlobalKeys() {
   });
 }
 
-export function start(openFolder?: () => Promise<string | null>) {
+let companionToggleHandler: (() => void) | undefined;
+let companionConsoleHandler: (() => void) | undefined;
+
+export interface StartOptions {
+  nativeCompanion?: boolean;
+  onCompanionToggle?: () => void;
+  onCompanionConsole?: () => void;
+  extraRootChildren?: () => any;
+}
+
+function WebCompanionLayer() {
+  const colors = theme();
+  const bridge = {
+    getRecentErrors,
+    getExtensionRevisions,
+    __registerWebController: (ctrl: WebCompanionController) => {
+      webCompanionCtrl = ctrl;
+    },
+  };
+  const companionClient = {
+    props: { mode: "web-floating", bridge },
+    storage: {
+      get: async () => null,
+      set: async () => ({ ok: true }),
+      remove: async () => ({ ok: true, removed: false }),
+    },
+  };
+
+  return (
+    <View
+      testID="ewe-companion-layer"
+      class="absolute inset-0"
+      style={{ pointerEvents: "box-none", zIndex: 75 }}
+    >
+      {() => {
+        void getRevSignal("frame/ewe-companion")();
+        const Companion = __component("frame/ewe-companion");
+        if (!Companion) return null;
+        return (
+          <ErrorBoundary
+            fallback={(err) => (
+              <View
+                testID="pixel-ewe-error-fallback"
+                class="absolute right-4 bottom-4 px-2.5 py-1.5 rounded-lg border"
+                style={{
+                  backgroundColor: colors.popover,
+                  borderColor: colors.blocked,
+                }}
+              >
+                <Text class="text-xs" style={{ color: colors.blocked }}>
+                  {`pixelEwe 恢复中: ${String(err?.message || err)}`}
+                </Text>
+              </View>
+            )}
+          >
+            <PanelContext.Provider value={companionClient}>
+              <Companion />
+            </PanelContext.Provider>
+          </ErrorBoundary>
+        );
+      }}
+    </View>
+  );
+}
+
+export function start(
+  openFolder?: () => Promise<string | null>,
+  options: StartOptions = {},
+) {
   pickFolder = openFolder;
+  companionToggleHandler = options.onCompanionToggle;
+  companionConsoleHandler = options.onCompanionConsole;
   applyLayoutDoc(host.params.__ewe_layout?.effective, host.params.__ewe_layout?.authored);
   applyShellState(host.params.__ewe_state);
 
@@ -1112,6 +1225,10 @@ export function start(openFolder?: () => Promise<string | null>) {
           </View>
         </If>
         <FrameModalOverlay />
+        <If when={!options.nativeCompanion}>
+          <WebCompanionLayer />
+        </If>
+        {options.extraRootChildren ? options.extraRootChildren() : null}
       </View>
     );
   });

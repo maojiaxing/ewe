@@ -468,8 +468,13 @@ mod tests {
         for module in ["ewe", "ewe/agent"] {
             let start = declarations.find(&format!("declare module \"{module}\" {{")).unwrap();
             let body = declarations[start..].split("\n}\n").next().unwrap();
-            assert!(body.contains("export type SessionScope = \"chat\" | \"studio\";"));
-            for helper in ["isStudioSession", "sessionScopeOf", "filterSessionsByScope"] {
+            assert!(body.contains("export type SessionScope = \"chat\" | \"code\" | \"ewe\";"));
+            for helper in [
+                "isEweSession",
+                "isCodeSession",
+                "sessionScopeOf",
+                "filterSessionsByScope",
+            ] {
                 assert!(body.contains(&format!("export function {helper}(")));
             }
         }

@@ -33,6 +33,8 @@ use tokio::sync::watch as latest;
 mod tests;
 
 const EMBEDDED_APP_FRAME_HTML: &str = include_str!("../../../../assets/web/app-frame.html");
+const EMBEDDED_ARTIFACT_SANDBOX_HTML: &str =
+    include_str!("../../../../assets/web/artifact-sandbox.html");
 
 #[derive(Clone, Default)]
 struct Catalog {
@@ -278,9 +280,14 @@ impl Catalog {
                 })
             })
             .collect();
+        let app_fallback = self.errors.contains_key("app") && self.modules.contains_key("app");
+        let companion_fallback = self.errors.contains_key("frame/ewe-companion")
+            && self.modules.contains_key("frame/ewe-companion");
         json!({
             "app": self.modules.get("app").map(|m| &m.revision),
             "error": self.errors.get("app"),
+            "appFallback": app_fallback,
+            "companionFallback": companion_fallback,
             "extensions": extensions,
         })
     }
@@ -562,6 +569,7 @@ async fn prepare_server(
         .route("/", get(web_index))
         .route("/index.html", get(web_index))
         .route("/app-frame.html", get(web_app_frame))
+        .route("/artifact-sandbox.html", get(web_artifact_sandbox))
         .route("/api/app.js", get(source))
         .route("/api/extensions", get(source))
         .route("/ws", get(upgrade))
@@ -632,6 +640,19 @@ async fn web_app_frame(State(tree): State<Tree>, headers: HeaderMap) -> Response
         EMBEDDED_APP_FRAME_HTML,
     );
     sandbox_html(&headers, raw)
+}
+
+async fn web_artifact_sandbox() -> Response {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; font-src data:; connect-src 'none'; frame-src 'none'; object-src 'none'; base-uri 'none'",
+        )
+        .header("X-Frame-Options", "SAMEORIGIN")
+        .body(Body::from(EMBEDDED_ARTIFACT_SANDBOX_HTML))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 async fn serve_shell_trust(

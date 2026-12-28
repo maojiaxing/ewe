@@ -115,7 +115,7 @@ export default function Conversation() {
 
   void store.refresh();
 
-  const isStudio = () => workspace.mode() === "studio";
+  const isStudio = () => workspace.mode() === "code";
 
   const activeSegmentId = (): string | null => {
     if (!store.isRunning()) return null;
@@ -382,7 +382,7 @@ export default function Conversation() {
                 >
                   What’s up next?
                 </Text>
-                <Composer store={store} docked={false} studio={isStudio()} />
+                <Composer store={store} docked={false} variant={workspace.mode()} />
                 <View class="w-full pt-7 px-1">
                   <ProjectInstructions store={store} />
                 </View>
@@ -506,7 +506,7 @@ export default function Conversation() {
 
           <View class="w-full px-6 pt-1 pb-2.5 items-center">
             <View class="w-full" style={{ maxWidth: 760 }}>
-              <Composer store={store} docked={true} studio={isStudio()} />
+              <Composer store={store} docked={true} variant={workspace.mode()} />
               {renderInlineEnvBar()}
             </View>
           </View>

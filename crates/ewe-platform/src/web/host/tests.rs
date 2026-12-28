@@ -2,11 +2,11 @@ use super::*;
 use ewe_core::copy_store::CopyStorage;
 
 #[tokio::test]
-async fn builds_app_and_all_14_shipped_extensions_for_web() -> Result<()> {
+async fn builds_app_and_all_16_shipped_extensions_for_web() -> Result<()> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../defaults")
         .canonicalize()?;
-    assert_eq!(ALL_EXTENSIONS.len(), 14);
+    assert_eq!(ALL_EXTENSIONS.len(), 16);
     let mut catalog = Catalog::default();
     for key in std::iter::once("app").chain(ALL_EXTENSIONS.iter().copied()) {
         catalog
@@ -14,10 +14,10 @@ async fn builds_app_and_all_14_shipped_extensions_for_web() -> Result<()> {
             .await;
     }
     assert!(catalog.errors.is_empty(), "{:?}", catalog.errors);
-    assert_eq!(catalog.modules.len(), 15);
+    assert_eq!(catalog.modules.len(), 17);
     assert_eq!(
         catalog.manifest()["extensions"].as_array().unwrap().len(),
-        14
+        16
     );
     let app = &catalog.modules["app"].code;
     assert!(app.contains("v1.extension.reloaded") && !app.contains("nsh/extensions"));

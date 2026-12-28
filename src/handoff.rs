@@ -16,7 +16,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// 当前数据目录（`conversations.json` 等持久化结构）的 Schema 版本；
 /// 发生不兼容数据迁移时递增此值，阻止 `_handoff` 盲目回退到无法读取新数据的旧版二进制。
-pub const DATA_SCHEMA_VERSION: u32 = 2;
+pub const DATA_SCHEMA_VERSION: u32 = 3;
 
 /// 跨进程 `data_dir` 独占锁，防止新旧 ewe 实例并发写入 `conversations.json`。
 pub struct InstanceLock {

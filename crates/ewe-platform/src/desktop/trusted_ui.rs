@@ -65,7 +65,8 @@ pub struct TrustedApprovalSnapshot {
     pub pending_pair: Option<TrustedPendingPair>,
     pub pending_activation: Option<TrustedPendingActivation>,
     pub untrusted_projects: Vec<TrustedUntrustedProject>,
-    pub active_agent_grant: Option<TrustedActiveAgentGrant>,
+    #[serde(default)]
+    pub active_agent_grants: Vec<TrustedActiveAgentGrant>,
 }
 
 impl TrustedApprovalSnapshot {
@@ -73,7 +74,7 @@ impl TrustedApprovalSnapshot {
         self.pending_pair.is_none()
             && self.pending_activation.is_none()
             && self.untrusted_projects.is_empty()
-            && self.active_agent_grant.is_none()
+            && self.active_agent_grants.is_empty()
     }
 }
 
@@ -186,10 +187,9 @@ pub fn capture_trusted_approvals(
             });
         }
         let agents = ctx.agents.lock().unwrap();
-        let active_id = agents.active_conversation_id().to_string();
-        if let Some(grant) = agents.dev_session_context(&active_id) {
-            snap.active_agent_grant = Some(TrustedActiveAgentGrant {
-                session_id: active_id,
+        for (session_id, grant) in agents.all_dev_session_contexts() {
+            snap.active_agent_grants.push(TrustedActiveAgentGrant {
+                session_id,
                 block_id: grant.block_id.clone(),
                 scope: grant.scope.clone(),
             });
@@ -226,7 +226,7 @@ pub struct TrustedDecisionGuard {
     active_pair: Option<(String, Instant)>,
     active_activation: Option<(String, String, Instant)>,
     active_projects: Vec<(PathBuf, String)>,
-    active_agent_session: Option<String>,
+    active_agent_sessions: Vec<String>,
     active_review_id: Option<String>,
     pair_ttl: Duration,
     activation_ttl: Duration,
@@ -242,7 +242,7 @@ impl TrustedDecisionGuard {
             active_pair: None,
             active_activation: None,
             active_projects: Vec::new(),
-            active_agent_session: None,
+            active_agent_sessions: Vec::new(),
             active_review_id: None,
             pair_ttl,
             activation_ttl,
@@ -286,10 +286,11 @@ impl TrustedDecisionGuard {
             .iter()
             .map(|p| (p.root.clone(), p.digest.clone()))
             .collect();
-        self.active_agent_session = snap
-            .active_agent_grant
-            .as_ref()
-            .map(|g| g.session_id.clone());
+        self.active_agent_sessions = snap
+            .active_agent_grants
+            .iter()
+            .map(|g| g.session_id.clone())
+            .collect();
         self.active_review_id = review.map(|r| r.preview_id.clone());
     }
 
@@ -342,10 +343,14 @@ impl TrustedDecisionGuard {
                 true
             }
             TrustedUiEvent::RevokeAgentSession { session_id } => {
-                if self.active_agent_session.as_deref() != Some(session_id.as_str()) {
+                let Some(pos) = self
+                    .active_agent_sessions
+                    .iter()
+                    .position(|s| s == session_id)
+                else {
                     return false;
-                }
-                self.active_agent_session = None;
+                };
+                self.active_agent_sessions.remove(pos);
                 true
             }
             TrustedUiEvent::ReviewWindowClosed { preview_id } => {
@@ -917,7 +922,7 @@ impl nsh_core::element::Component for TrustedUiRoot {
                             );
                         }
 
-                        if let Some(g) = snap.active_agent_grant {
+                        for g in snap.active_agent_grants {
                             let out_revoke = Arc::clone(&stdout_body);
                             let sid = g.session_id.clone();
                             container = container.child(
@@ -928,7 +933,7 @@ impl nsh_core::element::Component for TrustedUiRoot {
                                     .gap(px(12.0))
                                     .child(
                                         text(format!(
-                                            "当前会话 {} 已授权 DevTools MCP（槽位 {} · 范围 {}）",
+                                            "会话 {} 已授权 DevTools MCP（槽位 {} · 范围 {}）",
                                             g.session_id, g.block_id, g.scope
                                         ))
                                         .text_size(px(12.0))
@@ -1156,11 +1161,18 @@ mod tests {
                 digest: "projdigest".into(),
                 summary_items: ".ewe/extensions/foo".into(),
             }],
-            active_agent_grant: Some(TrustedActiveAgentGrant {
-                session_id: "conv-1".into(),
-                block_id: "workspace-side".into(),
-                scope: "inspect".into(),
-            }),
+            active_agent_grants: vec![
+                TrustedActiveAgentGrant {
+                    session_id: "conv-1".into(),
+                    block_id: "workspace-side".into(),
+                    scope: "inspect".into(),
+                },
+                TrustedActiveAgentGrant {
+                    session_id: "conv-ewe-bg".into(),
+                    block_id: "pane-chat".into(),
+                    scope: "inspect,draft".into(),
+                },
+            ],
         };
         guard.sync_snapshot(&snap, None, t0);
 

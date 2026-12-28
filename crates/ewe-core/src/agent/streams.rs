@@ -1129,7 +1129,7 @@ fn project_stream_envelope(
                 })
                 .unwrap_or_default();
 
-            // 硬拦截：只读 Bot 禁写工具直接自动拒绝
+            // 硬拦截 1：只读 Bot 禁写工具直接自动拒绝
             let disallowed = guard.disallowed_tools(root_conv_id).to_vec();
             if scoped_run_id.is_none() && module::is_tool_disallowed(&disallowed, kind, &title) {
                 let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
@@ -1148,6 +1148,46 @@ fn project_stream_envelope(
                 );
                 outcome.changed = true;
                 outcome.should_notify_now = true;
+                return outcome;
+            }
+
+            // 硬拦截 2：不可绕过的高危命令黑名单（Auto / Accept Edits 均拒绝自动放行）
+            if module::is_hard_denied_dangerous_command(&title) {
+                let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                    TurnControlDecision::PermissionResponse {
+                        request_id,
+                        allow: false,
+                        option_id: None,
+                        remember: Some(false),
+                    },
+                ));
+                guard.push_system_notice(
+                    root_conv_id,
+                    Some(turn_id),
+                    SystemNoticeLevel::Warning,
+                    &format!("已按安全黑名单拦截高危命令请求：{title}"),
+                );
+                outcome.changed = true;
+                outcome.should_notify_now = true;
+                return outcome;
+            }
+
+            // Accept Edits 挡位：仅对校验通过的工作区内编辑/安全测试命令自动放行，其余 fail-closed 保留待审批
+            if scoped_run_id.is_none()
+                && let Some(conv) = guard.get(root_conv_id)
+                && module::PermissionTier::resolve(conv.scope, &conv.permission_mode)
+                    == module::PermissionTier::AcceptEdits
+                && module::should_auto_approve_for_accept_edits(&title, conv.cwd.as_deref())
+            {
+                let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                    TurnControlDecision::PermissionResponse {
+                        request_id,
+                        allow: true,
+                        option_id: None,
+                        remember: Some(false),
+                    },
+                ));
+                outcome.changed = true;
                 return outcome;
             }
 
