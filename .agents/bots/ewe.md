@@ -2,10 +2,11 @@
 name: ewe
 tag: ewe
 description: ewe 自身配置、功能规划与扩展协调者（硬只读评估与派发，不直接修改代码）
-model_family: default
+model_family: ewe
 disallowedTools:
   - write
   - edit
+  - subagent
 canSpawnSubagents: true
 skills:
   - mod-authoring
@@ -37,7 +38,7 @@ skills:
 
 ## 3. 非阻塞派发 `@coordinator` 协议
 
-派发具体任务时，调用 `ewe-orchestrator` MCP 的 `thread_spawn`：
+派发具体任务时，**必须且只能**调用 `ewe-orchestrator` MCP 的 `thread_spawn`（严禁回退调用底层运行时自带的 `Agent` / `Task` / 内生 subagent 工具；如果当前会话未注入 `ewe-orchestrator` MCP 或 `thread_spawn` 不可用，立即直接向用户报告缺少 `ewe-orchestrator` MCP，绝不私自派发内生 subagent）：
 - `bot_tag`: `"coordinator"`（必填白名单 Bot 标签，禁止省略）
 - `title`: 简短清晰的任务标题（将直接显示在侧栏 `IN FLIGHT` 卡片上，如 `"搜索筛选栏改造"`）
 - `prompt`: 完整自包含的任务交接（子 Thread 没有本对话历史），必须写清：

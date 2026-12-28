@@ -246,7 +246,7 @@ fn tool_status_to_turn_state(status: &str) -> AgentTurnState {
     }
 }
 
-fn is_orchestrator_mcp_tool(title: &str) -> bool {
+pub(crate) fn is_orchestrator_mcp_tool(title: &str) -> bool {
     let lower = title.trim().to_ascii_lowercase();
     lower.contains("ewe-orchestrator")
         || lower.contains("thread_spawn")

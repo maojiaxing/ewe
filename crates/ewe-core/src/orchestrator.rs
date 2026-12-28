@@ -1709,10 +1709,17 @@ impl OrchestratorEndpoint {
         ) {
             let cat = cat_store.lock().unwrap();
             let trust_guard = self.trust.as_ref().map(|t| t.lock().unwrap());
-            let is_remote = spec
-                .default_machine_id
-                .as_deref()
-                .is_some_and(|m| !m.is_empty() && m != "local");
+            let local_mid = self
+                .current_bridge()
+                .and_then(|b| b.machine_id())
+                .or_else(|| cat.local_machine_id().map(str::to_string));
+            let is_remote = spec.default_machine_id.as_deref().is_some_and(|m| {
+                let m = m.trim();
+                !m.is_empty()
+                    && m != "local"
+                    && local_mid.as_deref() != Some(m)
+                    && cat.is_remote_machine(Some(m))
+            });
             let prov = mf_store.lock().unwrap().resolve_family_target(
                 fid,
                 spec.default_machine_id.as_deref(),

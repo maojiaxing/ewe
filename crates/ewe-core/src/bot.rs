@@ -480,11 +480,14 @@ mod tests {
         assert_eq!(ewe.tag, "ewe");
         assert_eq!(ewe.name, "ewe");
         assert!(ewe.system_prompt.contains("@ewe"));
-        assert_eq!(ewe.metadata["disallowedTools"], json!(["write", "edit"]));
+        assert_eq!(
+            ewe.metadata["disallowedTools"],
+            json!(["write", "edit", "subagent"])
+        );
         assert_eq!(ewe.metadata["canSpawnSubagents"], json!(true));
         assert!(bot_can_spawn_subagents(&ewe));
         assert_eq!(ewe.metadata["source"], json!("builtin"));
-        assert_eq!(ewe.model_family.as_deref(), Some("default"));
+        assert_eq!(ewe.model_family.as_deref(), Some("ewe"));
         assert!(store.resolve_tag("@ewe").is_some());
     }
 

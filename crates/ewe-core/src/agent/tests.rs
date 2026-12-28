@@ -1396,3 +1396,305 @@ fn legacy_v2_conversations_file_is_backed_up_to_v2_bak_and_cleanly_initialized()
     assert_eq!(persisted["schema_version"], CONVERSATIONS_SCHEMA_VERSION);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[tokio::test]
+async fn ewe_multi_turn_with_real_local_machine_id_keeps_orchestrator_mcp_and_routes_configured_backend() {
+    use crate::bridge::BridgeStreamFrame;
+    use crate::host::HostModule;
+    use crate::model_families::{ModelCatalogStore, ModelFamilyStore, new_settings_file_lock};
+    use crate::orchestrator::OrchestratorEndpoint;
+    use crate::trust::ProjectTrustStore;
+
+    struct LocalUlidBridge {
+        local_mid: String,
+        open_calls: Arc<Mutex<Vec<Value>>>,
+        turn_counter: Arc<Mutex<u32>>,
+        events_tx: broadcast::Sender<DomainEvent>,
+        stream_hold: Arc<Mutex<Vec<mpsc::Sender<BridgeStreamFrame>>>>,
+    }
+
+    impl Bridge for LocalUlidBridge {
+        fn name(&self) -> &'static str {
+            "local-ulid-mock"
+        }
+
+        fn endpoint(&self) -> String {
+            "mock://local-ulid".into()
+        }
+
+        fn machine_id(&self) -> Option<String> {
+            Some(self.local_mid.clone())
+        }
+
+        fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            let m = method.to_string();
+            let local_mid = self.local_mid.clone();
+            let open_calls = Arc::clone(&self.open_calls);
+            let turn_counter = Arc::clone(&self.turn_counter);
+            Box::pin(async move {
+                match m.as_str() {
+                    "agent.profile_list" => Ok(json!({
+                        "machine_id": local_mid,
+                        "items": [
+                            { "profile_id": "claude-code-acp", "available": true, "auth_status": "ready" },
+                            { "profile_id": "codex-acp", "available": true, "auth_status": "ready" }
+                        ]
+                    })),
+                    "agent.session_open" => {
+                        open_calls.lock().unwrap().push(params);
+                        Ok(json!({
+                            "session_id": "bs-ewe-local-1",
+                            "machine_id": local_mid,
+                        }))
+                    }
+                    "agent.turn_start" => {
+                        let mut c = turn_counter.lock().unwrap();
+                        *c += 1;
+                        Ok(json!({ "turn_id": format!("bt-ewe-{}", *c) }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+
+        fn open_stream(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> crate::bridge::BoxFuture<'_, Result<BridgeStream>> {
+            let hold = Arc::clone(&self.stream_hold);
+            Box::pin(async move {
+                let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                let (in_tx, in_rx) = mpsc::channel(32);
+                hold.lock().unwrap().push(in_tx);
+                Ok(BridgeStream::new(1, out_tx, in_rx))
+            })
+        }
+
+        fn send_turn_decision(
+            &self,
+            _channel: u32,
+            _decision: crate::bridge::TurnControlDecision,
+        ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+            self.events_tx.subscribe()
+        }
+
+        fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            Box::pin(async { Ok(json!([])) })
+        }
+    }
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-local-mid-regression-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+    let settings_path = base.join("settings.json");
+    std::fs::write(
+        &settings_path,
+        serde_json::to_string_pretty(&json!({
+            "default_ewe_profile": "codex-acp"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    let projects = Arc::new(Mutex::new(ProjectStore::new()));
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    bots.lock().unwrap().load_builtin_ewe().unwrap();
+    bots.lock().unwrap().load_builtin_coordinator().unwrap();
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+
+    let local_mid = "m_01JQTESTLOCALWORKER".to_string();
+    let mut catalog_store = ModelCatalogStore::new();
+    catalog_store.set_local_machine_id(Some(local_mid.clone()));
+    catalog_store.ingest_profile_list(
+        Some(&local_mid),
+        &json!({
+            "machine_id": local_mid,
+            "items": [
+                { "profile_id": "claude-code-acp", "available": true, "auth_status": "ready" },
+                { "profile_id": "codex-acp", "available": true, "auth_status": "ready" }
+            ]
+        }),
+    );
+    let model_catalog = Arc::new(Mutex::new(catalog_store));
+    let model_families = Arc::new(Mutex::new(ModelFamilyStore::new(
+        settings_path,
+        None,
+        new_settings_file_lock(),
+        false,
+    )));
+    let trust = Arc::new(Mutex::new(ProjectTrustStore::load_or_new(
+        base.join("trust.json"),
+    )));
+
+    let open_calls = Arc::new(Mutex::new(Vec::new()));
+    let (events_tx, _) = broadcast::channel(8);
+    let bridge: Arc<dyn Bridge> = Arc::new(LocalUlidBridge {
+        local_mid: local_mid.clone(),
+        open_calls: Arc::clone(&open_calls),
+        turn_counter: Arc::new(Mutex::new(0)),
+        events_tx,
+        stream_hold: Arc::new(Mutex::new(Vec::new())),
+    });
+
+    let orch = OrchestratorEndpoint::start(
+        base.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&bots),
+        Arc::clone(&snapshots),
+        Arc::clone(&streams),
+        Some(Arc::clone(&bridge)),
+        Some(Arc::clone(&model_families)),
+        Some(Arc::clone(&model_catalog)),
+        Some(Arc::clone(&trust)),
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    let module = AgentModule::new(
+        Arc::clone(&manager),
+        projects,
+        bots,
+        snapshots,
+        Some(bridge),
+        Arc::new(|| {}),
+    )
+    .with_model_families(model_families, model_catalog, trust)
+    .with_orchestrator(Arc::clone(&orch));
+    let mut reg = HostRegistry::new();
+    module.register(&mut reg);
+
+    // Turn 1: fresh @ewe conversation should route to configured default_ewe_profile ("codex-acp")
+    // and attach ewe-orchestrator MCP, saving conv.machine_id = Some("m_01JQTESTLOCALWORKER").
+    let t1 = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-ewe-local",
+                "scope": "ewe",
+                "botTag": "ewe",
+                "text": "glass layer question"
+            }),
+        )
+        .await
+        .expect("turn 1");
+    assert_eq!(t1["turnId"], "bt-ewe-1");
+    assert_eq!(
+        manager
+            .lock()
+            .unwrap()
+            .get("conv-ewe-local")
+            .unwrap()
+            .machine_id
+            .as_deref(),
+        Some(local_mid.as_str())
+    );
+    {
+        let opens = open_calls.lock().unwrap();
+        assert_eq!(opens.len(), 1);
+        assert_eq!(opens[0]["profile_id"], "codex-acp");
+        let mcps = opens[0]["mcp_servers"].as_array().expect("mcp_servers on turn 1");
+        assert!(mcps.iter().any(|m| m["name"] == "ewe-orchestrator"));
+    }
+
+    // Simulate Turn 1 completion revoking turn 1 token
+    orch.revoke_turn_token("conv-ewe-local", Some("bt-ewe-1"));
+    assert!(!orch.has_active_token("conv-ewe-local"));
+
+    // Turn 2: conv.machine_id is now m_01JQTESTLOCALWORKER (local worker, NOT "local").
+    // Must STILL be treated as local: reissues orchestrator token and reuses existing session
+    // without reopening a no-MCP backend session!
+    let t2 = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-ewe-local",
+                "scope": "ewe",
+                "botTag": "ewe",
+                "text": "please adjust it"
+            }),
+        )
+        .await
+        .expect("turn 2");
+    assert_eq!(t2["turnId"], "bt-ewe-2");
+    assert!(
+        orch.has_active_token_for_turn("conv-ewe-local", "bt-ewe-2"),
+        "Turn 2 must keep ewe-orchestrator active for local machine_id"
+    );
+    assert_eq!(
+        open_calls.lock().unwrap().len(),
+        1,
+        "Turn 2 must NOT reopen backend session without ewe-orchestrator MCP"
+    );
+
+    // Remote machine (different from local_mid) must still be fail-closed (no orchestrator MCP)
+    let remote_t = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": "conv-ewe-remote",
+                "scope": "ewe",
+                "botTag": "ewe",
+                "machineId": "m_OTHER_REMOTE_BOX",
+                "text": "remote turn"
+            }),
+        )
+        .await
+        .expect("remote turn");
+    assert_eq!(remote_t["turnId"], "bt-ewe-3");
+    assert!(!orch.has_active_token("conv-ewe-remote"));
+    {
+        let opens = open_calls.lock().unwrap();
+        assert_eq!(opens.len(), 2);
+        assert!(opens[1].get("mcp_servers").is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn disallowed_subagent_rule_blocks_native_agent_tools_but_allows_orchestrator_mcp() {
+    let disallowed = vec!["write".into(), "edit".into(), "subagent".into()];
+    assert!(super::module::is_tool_disallowed(
+        &disallowed,
+        Some("subagent"),
+        "Agent"
+    ));
+    assert!(super::module::is_tool_disallowed(
+        &disallowed,
+        Some("other"),
+        "Agent: coordinator"
+    ));
+    assert!(super::module::is_tool_disallowed(
+        &disallowed,
+        None,
+        "Task"
+    ));
+    assert!(!super::module::is_tool_disallowed(
+        &disallowed,
+        Some("other"),
+        "mcp__ewe-orchestrator__thread_spawn"
+    ));
+    assert!(!super::module::is_tool_disallowed(
+        &disallowed,
+        Some("mcp"),
+        "ewe-orchestrator/thread_spawn"
+    ));
+    assert!(!super::module::is_tool_disallowed(
+        &disallowed,
+        Some("read"),
+        "read_file"
+    ));
+}

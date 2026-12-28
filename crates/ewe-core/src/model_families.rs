@@ -390,7 +390,7 @@ pub struct ConversationFamilyOption {
     pub spec: ModelFamilySpec,
 }
 
-/// 内置 7 个默认家族骨架（编译期常驻，不依赖用户 `settings.json` 种子下发）。
+/// 内置 8 个默认家族骨架（编译期常驻，不依赖用户 `settings.json` 种子下发）。
 pub fn builtin_model_families() -> BTreeMap<String, ModelFamilySpec> {
     let mut map = BTreeMap::new();
     map.insert(
@@ -404,6 +404,19 @@ pub fn builtin_model_families() -> BTreeMap<String, ModelFamilySpec> {
             hidden: false,
             color: Some("#6366f1".to_string()),
             description: Some("For complex work and everyday tasks".to_string()),
+        },
+    );
+    map.insert(
+        "ewe".to_string(),
+        ModelFamilySpec {
+            profile: None,
+            model: None,
+            effort: Some("medium".to_string()),
+            fallbacks: Vec::new(),
+            select: Some(ModelSelectStrategy::First),
+            hidden: false,
+            color: Some("#f97316".to_string()),
+            description: Some("Default agent backend & model for @ewe Studio orchestrator".to_string()),
         },
     );
     map.insert(
@@ -553,6 +566,14 @@ impl ModelCatalogStore {
         self.local_machine_id = machine_id
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty() && s != "local");
+    }
+
+    pub fn local_machine_id(&self) -> Option<&str> {
+        self.local_machine_id.as_deref()
+    }
+
+    pub fn is_remote_machine(&self, machine_id: Option<&str>) -> bool {
+        self.normalize_machine_key(machine_id) != "local"
     }
 
     pub fn normalize_machine_key(&self, machine_id: Option<&str>) -> String {
@@ -1241,6 +1262,16 @@ struct ProjectOverridesSection {
 struct SettingsModelFamiliesFile {
     #[serde(default)]
     model_families: BTreeMap<String, ModelFamilyPatch>,
+    /// 顶层便捷配置：为 `@ewe` 指定默认 Agent 后端 profile（等价于 `modelFamilies.ewe.profile`）。
+    /// 当同层已显式声明 `modelFamilies.ewe.profile` 时，以 `modelFamilies.ewe.profile` 为准。
+    #[serde(
+        default,
+        alias = "default_ewe_profile",
+        alias = "defaultEweProfile",
+        alias = "ewe_profile",
+        alias = "eweProfile"
+    )]
+    default_ewe_profile: Option<String>,
     #[serde(default)]
     projects: BTreeMap<String, ProjectOverridesSection>,
 }
@@ -1270,7 +1301,21 @@ fn parse_settings_families_file(path: &Path) -> SettingsModelFamiliesFile {
         return SettingsModelFamiliesFile::default();
     };
     match serde_json::from_str::<SettingsModelFamiliesFile>(&raw) {
-        Ok(parsed) => parsed,
+        Ok(mut parsed) => {
+            if let Some(prof) = parsed
+                .default_ewe_profile
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            {
+                let entry = parsed.model_families.entry("ewe".to_string()).or_default();
+                if entry.profile.is_none() {
+                    entry.profile = Some(Value::String(prof));
+                }
+            }
+            parsed
+        }
         Err(err) => {
             log::warn!(
                 "[model-families] 解析 {} 失败，已忽略本层配置: {err}",
@@ -2123,6 +2168,16 @@ impl ModelFamilyStore {
                         if mf_obj.is_empty() {
                             root.remove("modelFamilies");
                         }
+                        if id == "ewe" {
+                            for alias in [
+                                "default_ewe_profile",
+                                "defaultEweProfile",
+                                "ewe_profile",
+                                "eweProfile",
+                            ] {
+                                root.remove(alias);
+                            }
+                        }
                     },
                 )?;
             }
@@ -2199,6 +2254,16 @@ impl ModelFamilyStore {
                             mf_obj.remove(&id);
                             if mf_obj.is_empty() {
                                 root.remove("modelFamilies");
+                            }
+                        }
+                        if id == "ewe" {
+                            for alias in [
+                                "default_ewe_profile",
+                                "defaultEweProfile",
+                                "ewe_profile",
+                                "eweProfile",
+                            ] {
+                                root.remove(alias);
                             }
                         }
                     },
@@ -2300,13 +2365,14 @@ impl ModelFamilyModule {
     fn resolve_project_scope(
         payload: &Value,
         projects: &ProjectStore,
+        catalog: &ModelCatalogStore,
     ) -> (Option<PathBuf>, Option<String>, bool) {
         let machine_id = payload
             .get("machineId")
             .or_else(|| payload.get("machine"))
             .and_then(Value::as_str)
             .map(str::trim)
-            .filter(|s| !s.is_empty() && *s != "local");
+            .filter(|s| catalog.is_remote_machine(Some(*s)));
         let is_remote = machine_id.is_some();
 
         let explicit_root = payload
@@ -2346,11 +2412,7 @@ impl ModelFamilyModule {
         if let Some(pid) = project_id
             && let Some(proj) = projects.get(pid)
         {
-            let proj_remote = is_remote
-                || proj
-                    .machine_id
-                    .as_deref()
-                    .is_some_and(|m| !m.is_empty() && m != "local");
+            let proj_remote = is_remote || catalog.is_remote_machine(proj.machine_id.as_deref());
             let root = proj.workspace_path.as_ref().map(PathBuf::from);
             let key = explicit_key.or_else(|| {
                 if proj_remote {
@@ -2429,10 +2491,9 @@ impl HostModule for ModelFamilyModule {
                             .and_then(Value::as_str)
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
-                        let (project_root, project_key, is_remote) =
-                            Self::resolve_project_scope(&payload, &projects.lock().unwrap());
-
                         let cat = catalog.lock().unwrap();
+                        let (project_root, project_key, is_remote) =
+                            Self::resolve_project_scope(&payload, &projects.lock().unwrap(), &cat);
                         let b = bots.lock().unwrap();
                         let t = trust.lock().unwrap();
                         let mut s = store.lock().unwrap();
@@ -2496,8 +2557,10 @@ impl HostModule for ModelFamilyModule {
                             .context("缺少 payload.spec")?;
                         let spec: ModelFamilySpec =
                             serde_json::from_value(spec_val).context("解析 ModelFamilySpec 失败")?;
-                        let (project_root, project_key, is_remote) =
-                            Self::resolve_project_scope(&payload, &projects.lock().unwrap());
+                        let (project_root, project_key, is_remote) = {
+                            let cat = catalog.lock().unwrap();
+                            Self::resolve_project_scope(&payload, &projects.lock().unwrap(), &cat)
+                        };
                         {
                             let t = trust.lock().unwrap();
                             store.lock().unwrap().upsert_family(
@@ -2549,8 +2612,10 @@ impl HostModule for ModelFamilyModule {
                             .or_else(|| payload.get("id"))
                             .and_then(Value::as_str)
                             .context("缺少 payload.familyId")?;
-                        let (project_root, project_key, is_remote) =
-                            Self::resolve_project_scope(&payload, &projects.lock().unwrap());
+                        let (project_root, project_key, is_remote) = {
+                            let cat = catalog.lock().unwrap();
+                            Self::resolve_project_scope(&payload, &projects.lock().unwrap(), &cat)
+                        };
                         store.lock().unwrap().reset_family(
                             scope,
                             project_root.as_deref(),
@@ -2597,8 +2662,10 @@ impl HostModule for ModelFamilyModule {
                             .or_else(|| payload.get("id"))
                             .and_then(Value::as_str)
                             .context("缺少 payload.familyId")?;
-                        let (project_root, project_key, is_remote) =
-                            Self::resolve_project_scope(&payload, &projects.lock().unwrap());
+                        let (project_root, project_key, is_remote) = {
+                            let cat = catalog.lock().unwrap();
+                            Self::resolve_project_scope(&payload, &projects.lock().unwrap(), &cat)
+                        };
                         let affected_bots = {
                             let b = bots.lock().unwrap();
                             store.lock().unwrap().delete_family(
@@ -2956,6 +3023,64 @@ mod tests {
             .is_err()
         );
         assert!(dir_as_file.is_dir());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn builtin_ewe_family_supports_default_ewe_profile_shorthand_and_precedence() {
+        let dir = temp_dir("ewe-mf-ewe-backend");
+        let user_settings = dir.join("settings.json");
+
+        // 1. 顶层 default_ewe_profile 映射到内置 ewe 家族，不影响 default 家族
+        fs::write(
+            &user_settings,
+            r#"{ "default_ewe_profile": "codex-acp" }"#,
+        )
+        .unwrap();
+        let mut store = ModelFamilyStore::new(
+            user_settings.clone(),
+            None,
+            new_settings_file_lock(),
+            false,
+        );
+        let merged = store.merged_families(None, None, false, None);
+        assert_eq!(merged["ewe"].0.profile.as_deref(), Some("codex-acp"));
+        assert_eq!(merged["default"].0.profile, None);
+
+        // 2. 显式 modelFamilies.ewe.profile 优先于顶层 default_ewe_profile
+        fs::write(
+            &user_settings,
+            r#"{
+                "default_ewe_profile": "codex-acp",
+                "modelFamilies": {
+                    "ewe": { "profile": "claude-code-acp" }
+                }
+            }"#,
+        )
+        .unwrap();
+        store.force_reload();
+        let merged = store.merged_families(None, None, false, None);
+        assert_eq!(merged["ewe"].0.profile.as_deref(), Some("claude-code-acp"));
+
+        // 3. 通过 upsert_family 重设为 None（自动）时同步清理顶层 shorthand，避免旧配置回弹
+        let mut spec = builtin_model_families().remove("ewe").unwrap();
+        spec.profile = None;
+        store
+            .upsert_family("user", None, None, false, "ewe", spec, None)
+            .unwrap();
+        let merged = store.merged_families(None, None, false, None);
+        assert_eq!(merged["ewe"].0.profile, None);
+        let raw: Value = serde_json::from_str(&fs::read_to_string(&user_settings).unwrap()).unwrap();
+        assert!(raw.get("default_ewe_profile").is_none());
+
+        // 4. ModelCatalogStore::is_remote_machine 正确识别本机 machine_id
+        let mut cat = ModelCatalogStore::new();
+        cat.set_local_machine_id(Some("m_01JQTESTLOCAL".into()));
+        assert!(!cat.is_remote_machine(None));
+        assert!(!cat.is_remote_machine(Some("local")));
+        assert!(!cat.is_remote_machine(Some("m_01JQTESTLOCAL")));
+        assert!(cat.is_remote_machine(Some("m_REMOTE_NODE")));
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -261,7 +261,9 @@ impl HostModule for AgentModule {
             let projects = Arc::clone(&self.projects);
             let bots = Arc::clone(&self.bots);
             let snapshots = Arc::clone(&self.snapshots);
+            let bridge = self.bridge.clone();
             let model_families = self.model_families.clone();
+            let model_catalog = self.model_catalog.clone();
             let trust = self.trust.clone();
             let on_changed = Arc::clone(&self.on_changed);
             reg.register_method(
@@ -271,7 +273,9 @@ impl HostModule for AgentModule {
                     let projects = Arc::clone(&projects);
                     let bots = Arc::clone(&bots);
                     let snapshots = Arc::clone(&snapshots);
+                    let bridge = bridge.clone();
                     let model_families = model_families.clone();
+                    let model_catalog = model_catalog.clone();
                     let trust = trust.clone();
                     let on_changed = Arc::clone(&on_changed);
                     Box::pin(async move {
@@ -410,9 +414,14 @@ impl HostModule for AgentModule {
                                 .or_else(|| {
                                     existing_conv.as_ref().and_then(|c| c.machine_id.clone())
                                 });
-                            let is_remote = eff_machine
-                                .as_deref()
-                                .is_some_and(|m| !m.is_empty() && m != "local");
+                            let local_mid = resolve_local_machine_id(
+                                bridge.as_deref(),
+                                model_catalog.as_ref(),
+                            );
+                            let is_remote = is_remote_machine_id(
+                                eff_machine.as_deref(),
+                                local_mid.as_deref(),
+                            );
                             let trust_guard = trust.as_ref().map(|t| t.lock().unwrap());
                             let merged = mf_store.lock().unwrap().merged_families(
                                 eff_cwd.as_deref().map(Path::new),
@@ -2425,8 +2434,13 @@ async fn ensure_backend_session(
                 open.target_cwd.clone(),
             );
             guard.set_session_access(open.conversation_id, open.desired_session_access);
-            guard.set_session_mcp_handle(open.conversation_id, open.desired_mcp_handle);
-            guard.set_session_orchestrator_mcp(open.conversation_id, open.orch_handle_path);
+            if mcp_fallback_err.is_some() {
+                guard.set_session_mcp_handle(open.conversation_id, None);
+                guard.set_session_orchestrator_mcp(open.conversation_id, None);
+            } else {
+                guard.set_session_mcp_handle(open.conversation_id, open.desired_mcp_handle);
+                guard.set_session_orchestrator_mcp(open.conversation_id, open.orch_handle_path);
+            }
             if let Some(ref reason) = mcp_fallback_err {
                 guard.push_system_notice(
                     open.conversation_id,
@@ -2871,12 +2885,13 @@ async fn handle_agent_send(
         .or_else(|| conv.cwd.clone())
         .or_else(|| project.as_ref().and_then(|p| p.workspace_path.clone()))
         .filter(|p| Path::new(p).is_absolute());
+    let local_mid = resolve_local_machine_id(Some(br.as_ref()), ctx.model_catalog.as_ref());
     let target_machine = req
         .requested_machine
         .clone()
         .or_else(|| conv.machine_id.clone())
         .or_else(|| project.as_ref().and_then(|p| p.machine_id.clone()))
-        .filter(|m| !m.is_empty() && m != "local");
+        .filter(|m| is_remote_machine_id(Some(m.as_str()), local_mid.as_deref()));
     let is_remote_machine = target_machine.is_some();
     let project_key = project.as_ref().and_then(|p| {
         if is_remote_machine {
@@ -3046,7 +3061,9 @@ async fn handle_agent_send(
         &ctx,
         &conv,
         &req,
-        conv.machine_id.as_deref().filter(|m| !m.is_empty() && *m != "local"),
+        conv.machine_id
+            .as_deref()
+            .filter(|m| is_remote_machine_id(Some(*m), local_mid.as_deref())),
         conv.cwd.as_deref(),
         Some(&profile_id),
     )
@@ -3229,8 +3246,45 @@ pub(crate) fn compute_bot_access_policy(
     compute_bot_access_policy_from_parts(disallowed, bot_allows_spawn, conv_depth)
 }
 
+fn resolve_local_machine_id(
+    bridge: Option<&dyn Bridge>,
+    model_catalog: Option<&Arc<Mutex<crate::model_families::ModelCatalogStore>>>,
+) -> Option<String> {
+    bridge
+        .and_then(|b| b.machine_id())
+        .or_else(|| {
+            model_catalog.and_then(|cat| {
+                cat.lock()
+                    .unwrap()
+                    .local_machine_id()
+                    .map(str::to_string)
+            })
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty() && s != "local")
+}
+
+pub(crate) fn is_remote_machine_id(
+    machine_id: Option<&str>,
+    local_machine_id: Option<&str>,
+) -> bool {
+    let Some(mid) = machine_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    if mid == "local" {
+        return false;
+    }
+    local_machine_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        != Some(mid)
+}
+
 pub(crate) fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, title: &str) -> bool {
     if disallowed.is_empty() {
+        return false;
+    }
+    if super::streams::is_orchestrator_mcp_tool(title) {
         return false;
     }
     let kind_norm = kind.map(|k| k.trim().to_ascii_lowercase());
@@ -3246,6 +3300,7 @@ pub(crate) fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, titl
                 "patch",
                 "delete",
             ],
+            "subagent" => &["subagent", "agent", "task"],
             _ => &single,
         };
         if let Some(ref k) = kind_norm
@@ -3253,9 +3308,11 @@ pub(crate) fn is_tool_disallowed(disallowed: &[String], kind: Option<&str>, titl
         {
             return true;
         }
-        aliases
-            .iter()
-            .any(|a| title_norm == *a || title_norm.starts_with(&format!("{a} ")))
+        aliases.iter().any(|a| {
+            title_norm == *a
+                || title_norm.starts_with(&format!("{a} "))
+                || title_norm.starts_with(&format!("{a}:"))
+        })
     })
 }
 

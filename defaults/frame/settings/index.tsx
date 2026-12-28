@@ -1,6 +1,6 @@
 import { Scroll, signal, Text } from "nsh";
-import { call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { agent, call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
+import { Button, Icon, Select, View } from "ewe/ui";
 import { ModelFamiliesPanel } from "./model-families-panel";
 import { SkillsPanel } from "./skills-panel";
 
@@ -90,6 +90,18 @@ export default function SettingsFrame() {
   const settings = signal<any>({});
   const state = signal<any>({});
   const companionResident = signal<boolean>(false);
+  const eweProfiles = signal<
+    Array<{ profileId: string; displayName?: string | null; available?: boolean; authStatus?: string | null }>
+  >([]);
+  const eweFamilySpec = signal<any>({
+    profile: null,
+    model: null,
+    effort: "medium",
+    fallbacks: [],
+    select: "first",
+    hidden: false,
+  });
+  const eweBackendSaving = signal<boolean>(false);
   const initialTab =
     typeof params.tab === "string" &&
     (PRIMARY_NAV.some((n) => n.id === params.tab) || DESKTOP_NAV.some((n) => n.id === params.tab))
@@ -97,6 +109,22 @@ export default function SettingsFrame() {
       : "general";
   const activeNav = signal<NavId>(initialTab);
   let disposed = false;
+
+  const loadEweBackendConfig = async () => {
+    try {
+      const res = await call<any>("v1.model_families.list", {});
+      if (disposed || !res) return;
+      if (Array.isArray(res.profiles)) {
+        eweProfiles.set(res.profiles);
+      }
+      if (Array.isArray(res.items)) {
+        const eweItem = res.items.find((it: any) => it?.familyId === "ewe");
+        if (eweItem?.spec) {
+          eweFamilySpec.set(eweItem.spec);
+        }
+      }
+    } catch {}
+  };
 
   const applyStateWithParams = (s: any) => {
     if (disposed) return;
@@ -114,6 +142,9 @@ export default function SettingsFrame() {
     if (!disposed) settings.set(s);
   });
   onHostEvent("v1.state.changed", applyStateWithParams);
+  onHostEvent("v1.model_families.changed", () => {
+    if (!disposed) void loadEweBackendConfig();
+  });
   onCleanup(() => {
     disposed = true;
   });
@@ -133,10 +164,76 @@ export default function SettingsFrame() {
       }
     })
     .catch(() => {});
+  void loadEweBackendConfig();
 
   const setGlobal = (key: string, value: unknown) => call("v1.settings.set", { key, value });
   const run = (name: string, args: Record<string, unknown> = {}) =>
     call("v1.command.run", { name, args });
+
+  const eweBackendOptions = () => {
+    const cur = String(eweFamilySpec()?.profile ?? "").trim();
+    const list = eweProfiles();
+    const items = [
+      { value: "", title: "Auto (default ready backend)" },
+      ...list.map((p) => {
+        const base = p.displayName ? `${p.displayName} (${p.profileId})` : p.profileId;
+        const suffix = p.available === false ? " (unavailable)" : "";
+        return { value: p.profileId, title: `${base}${suffix}` };
+      }),
+    ];
+    if (cur && !items.some((it) => it.value === cur)) {
+      items.push({ value: cur, title: cur });
+    }
+    return items;
+  };
+
+  const setDefaultEweBackend = async (nextVal: string | null | undefined) => {
+    const nextProfile = String(nextVal ?? "").trim() || null;
+    const prevSpec = eweFamilySpec() ?? {};
+    const nextSpec = {
+      profile: nextProfile,
+      model: prevSpec.model ?? null,
+      effort: prevSpec.effort ?? "medium",
+      fallbacks: Array.isArray(prevSpec.fallbacks) ? prevSpec.fallbacks : [],
+      select: prevSpec.select === "latest" ? "latest" : "first",
+      hidden: Boolean(prevSpec.hidden),
+      ...(prevSpec.color ? { color: prevSpec.color } : {}),
+      ...(prevSpec.description ? { description: prevSpec.description } : {}),
+    };
+    eweFamilySpec.set(nextSpec);
+    eweBackendSaving.set(true);
+    try {
+      await call("v1.model_families.upsert", {
+        scope: "user",
+        familyId: "ewe",
+        spec: nextSpec,
+      });
+      const mainEwe = agent
+        .sessions()
+        .find(
+          (s) =>
+            (s.scope === "ewe" || s.thread_type === "ewe") &&
+            (s.thread_type === "ewe" || s.active_bot_tag?.toLowerCase() === "ewe"),
+        );
+      if (
+        mainEwe &&
+        mainEwe.turn_state !== "running" &&
+        mainEwe.turn_state !== "waiting_permission"
+      ) {
+        await agent
+          .update({
+            conversationId: mainEwe.id,
+            profileId: nextProfile,
+          })
+          .catch(() => {});
+      }
+      await loadEweBackendConfig();
+    } catch {
+      await loadEweBackendConfig();
+    } finally {
+      if (!disposed) eweBackendSaving.set(false);
+    }
+  };
 
   const activeAppearance = (): "light" | "system" | "dark" => {
     const val = settings().appearance;
@@ -346,6 +443,43 @@ export default function SettingsFrame() {
               );
             })}
           </View>
+        </View>
+      </View>
+
+      <View style={{ height: 1, backgroundColor: colors.border }} />
+
+      <View testID="settings-ewe-backend-section" class="flex-col gap-3">
+        <View class="flex-row items-center justify-between gap-2">
+          <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
+            @ewe Studio
+          </Text>
+          <Button
+            testID="settings-ewe-open-model-families"
+            variant="ghost"
+            class="px-2 py-1 rounded-md"
+            onPress={() => activeNav.set("model-families")}
+          >
+            <Text class="text-xs" style={{ color: colors.muted }}>
+              Model Families →
+            </Text>
+          </Button>
+        </View>
+
+        <View class="flex-col gap-1.5">
+          <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+            Default @ewe agent backend
+          </Text>
+          <Text class="text-xs" style={{ color: colors.dim, lineHeight: 18 }}>
+            Select the default ACP agent backend for @ewe (saved to modelFamilies.ewe.profile in
+            settings.json; also supports top-level default_ewe_profile).
+          </Text>
+          <Select
+            testID="settings-ewe-backend-select"
+            items={eweBackendOptions()}
+            value={String(eweFamilySpec()?.profile ?? "")}
+            disabled={eweBackendSaving()}
+            onChange={(v) => void setDefaultEweBackend(v)}
+          />
         </View>
       </View>
     </View>
