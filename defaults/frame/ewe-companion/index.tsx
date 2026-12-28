@@ -1,6 +1,6 @@
 import { PanResponder, signal, windowSize } from "nsh";
-import { call, theme, usePanelProps, workspace } from "ewe";
-import { Button, View } from "ewe/ui";
+import { agent, call, theme, usePanelProps, workspace } from "ewe";
+import { Button, effect, View } from "ewe/ui";
 import { EweBubble, type CompanionHostBridge } from "./bubble";
 import { SheepAvatar } from "./sheep-avatar";
 
@@ -22,6 +22,24 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
   const contextMenuOpen = signal(false);
   const pos = signal<{ x: number; y: number } | null>(null);
   const dragging = signal(false);
+
+  const inEweView = () => {
+    if (workspace.mode() === "ewe") return true;
+    const conv = agent.conversation();
+    if (!conv) return false;
+    return (
+      conv.scope === "ewe" ||
+      conv.thread_type === "ewe" ||
+      conv.active_bot_tag?.toLowerCase() === "ewe"
+    );
+  };
+
+  effect(() => {
+    if (inEweView()) {
+      if (bubbleOpen()) bubbleOpen.set(false);
+      if (contextMenuOpen()) contextMenuOpen.set(false);
+    }
+  });
 
   const defaultPos = () => {
     const vp = windowSize();
@@ -199,6 +217,10 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
   if (typeof externalToggle === "function") {
     externalToggle({
       toggleBubble: () => {
+        if (inEweView()) {
+          bubbleOpen.set(false);
+          return;
+        }
         if (hidden()) hidden.set(false);
         bubbleOpen.set(!bubbleOpen());
       },
@@ -228,7 +250,7 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
   return (
     <>
       {/* L1 Backdrop to close on outside click */}
-      <If when={bubbleOpen() || contextMenuOpen()}>
+      <If when={!inEweView() && (bubbleOpen() || contextMenuOpen())}>
         <View
           testID="pixel-ewe-l1-backdrop"
           class="absolute inset-0"
@@ -240,8 +262,8 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
         />
       </If>
 
-      {/* L0 Floating Sheep */}
-      <If when={!hidden()}>
+      {/* L0 Floating Sheep (hidden when in Studio view or active @ewe session) */}
+      <If when={!hidden() && !inEweView()}>
         <View
           testID="pixel-ewe-floating-anchor"
           {...responder.panHandlers}
@@ -262,13 +284,13 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
           <SheepAvatar
             size={PET_SIZE}
             muted={muted()}
-            active={bubbleOpen() || workspace.mode() === "ewe" || dragging()}
+            active={bubbleOpen() || dragging()}
           />
         </View>
       </If>
 
       {/* L0 Right-click Context Menu */}
-      <If when={contextMenuOpen()}>
+      <If when={!inEweView() && contextMenuOpen()}>
         <View
           testID="pixel-ewe-context-menu"
           class="flex-col p-1 rounded-xl border gap-0.5"
@@ -303,7 +325,7 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
       </If>
 
       {/* L1 Smart Quadrant Bubble */}
-      <If when={bubbleOpen()}>
+      <If when={!inEweView() && bubbleOpen()}>
         <View style={bubbleStyle()}>
           <EweBubble bridge={bridge} />
         </View>

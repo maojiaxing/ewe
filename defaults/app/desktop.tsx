@@ -12,7 +12,7 @@ import {
   type WindowRef,
 } from "nsh/desktop";
 import { Extensions } from "nsh/extensions";
-import { __component, __PanelContext as PanelContext, call, theme, themeMeta, workspace } from "ewe";
+import { __component, __PanelContext as PanelContext, agent, call, theme, themeMeta, workspace } from "ewe";
 import { effect, View } from "ewe/ui";
 import {
   activeTitle,
@@ -135,7 +135,23 @@ function positionL1BubbleNearPet() {
   } catch {}
 }
 
+function isInEweView(): boolean {
+  if (workspace.mode() === "ewe") return true;
+  const conv = agent.conversation();
+  if (!conv) return false;
+  return (
+    conv.scope === "ewe" ||
+    conv.thread_type === "ewe" ||
+    conv.active_bot_tag?.toLowerCase() === "ewe"
+  );
+}
+
 function toggleCompanionBubble() {
+  if (isInEweView()) {
+    bubbleOpen.set(false);
+    focusMainWindow();
+    return;
+  }
   if (!petOpen()) {
     petOpen.set(true);
     persistCompanionState({ hidden: false });
@@ -405,6 +421,15 @@ function DesktopCompanionWindows() {
     } catch {}
   };
 
+  const petVisible = () => petOpen() && !isInEweView();
+  const bubbleVisible = () => bubbleOpen() && !isInEweView();
+
+  effect(() => {
+    if (isInEweView() && bubbleOpen()) {
+      bubbleOpen.set(false);
+    }
+  });
+
   return (
     <>
       {/* L0: Transparent frameless floating pixelEwe pet window */}
@@ -421,9 +446,9 @@ function DesktopCompanionWindows() {
         workspaces="all"
         resizable={false}
         defaultSize={{ width: PET_SIZE, height: PET_SIZE }}
-        open={petOpen()}
+        open={petVisible()}
         onOpenChange={(ev) => {
-          if (!ev.open) petOpen.set(false);
+          if (!ev.open && !isInEweView()) petOpen.set(false);
         }}
         ref={(node) => {
           l0Ref = node;
@@ -459,7 +484,7 @@ function DesktopCompanionWindows() {
         closeOnBlur={true}
         resizable={false}
         defaultSize={{ width: BUBBLE_W, height: BUBBLE_H }}
-        open={bubbleOpen()}
+        open={bubbleVisible()}
         onOpenChange={(ev) => {
           bubbleOpen.set(ev.open);
         }}

@@ -108,6 +108,7 @@ async fn exercise() -> Result<()> {
     config.viewport = Size::new(Points(1280.), Points(820.));
     let engine = Engine::start(config, || nsh_core::ApproxTextEngine, Sink(tx))?;
     let mut opened_windows = BTreeSet::new();
+    let mut pet_window_id: Option<NodeId> = None;
     let mut nav = None;
     let mut chat_sidebar = None;
     let mut trigger = None;
@@ -115,6 +116,7 @@ async fn exercise() -> Result<()> {
     let mut mode_code = None;
     let mut saw_composer_wrapper = false;
     while !opened_windows.contains("main")
+        || !opened_windows.contains("pixel-ewe-l0")
         || nav.is_none()
         || chat_sidebar.is_none()
         || input.is_none()
@@ -123,14 +125,17 @@ async fn exercise() -> Result<()> {
     {
         match mounts.recv().await.unwrap() {
             MountItem::Command {
+                id,
                 command: Command::Desktop(cmd),
-                ..
             } => {
                 if let DesktopCommand::OpenWindow(open) = *cmd {
                     assert_ne!(
                         open.options.id, "pixel-ewe-l2",
                         "Studio must render inside the main window, not a separate L2 window"
                     );
+                    if open.options.id == "pixel-ewe-l0" {
+                        pet_window_id = Some(id);
+                    }
                     opened_windows.insert(open.options.id.clone());
                 }
             }
@@ -197,7 +202,7 @@ async fn exercise() -> Result<()> {
             break;
         }
     }
-    // Enter Studio ("ewe") mode in the SAME main window, verify Studio sidebar & exit icon, then return to Code
+    // Enter Studio ("ewe") mode in the SAME main window: pet window hides, Studio sidebar & exit icon mount
     {
         let mut sh = shell_ref.lock().unwrap();
         sh.workspace.set_mode("ewe")?;
@@ -206,8 +211,12 @@ async fn exercise() -> Result<()> {
     ctx_notify.notify_state_changed();
     let mut exit_studio = None;
     let mut ewe_sidebar = None;
-    while exit_studio.is_none() || ewe_sidebar.is_none() {
+    let mut pet_hidden = false;
+    while exit_studio.is_none() || ewe_sidebar.is_none() || !pet_hidden {
         match mounts.recv().await.unwrap() {
+            MountItem::Delete { id } if Some(id) == pet_window_id => {
+                pet_hidden = true;
+            }
             MountItem::Command {
                 command: Command::Desktop(cmd),
                 ..
@@ -232,10 +241,32 @@ async fn exercise() -> Result<()> {
             _ => {}
         }
     }
+    // Exiting Studio back to Code reopens the floating pet window
     control.dispatch_event(exit_studio.unwrap(), EventKind::Press, EventPayload::None);
-    let mode_chat = mounted(&mut mounts, "chrome-mode-chat").await;
+    let mut mode_chat = None;
+    let mut pet_restored = false;
+    while mode_chat.is_none() || !pet_restored {
+        match mounts.recv().await.unwrap() {
+            MountItem::Command {
+                command: Command::Desktop(cmd),
+                ..
+            } => {
+                if let DesktopCommand::OpenWindow(open) = *cmd
+                    && open.options.id == "pixel-ewe-l0"
+                {
+                    pet_restored = true;
+                }
+            }
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("chrome-mode-chat") =>
+            {
+                mode_chat = Some(id)
+            }
+            _ => {}
+        }
+    }
     // Switch back to Chat mode (session-1) before draft persistence checks
-    control.dispatch_event(mode_chat, EventKind::Press, EventPayload::None);
+    control.dispatch_event(mode_chat.unwrap(), EventKind::Press, EventPayload::None);
     mounted(&mut mounts, "chat-sidebar").await;
     engine
         .control()
