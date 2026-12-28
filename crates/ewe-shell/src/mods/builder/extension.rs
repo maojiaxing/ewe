@@ -13,7 +13,7 @@ use oxc::{
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc};
 
 pub const APP_ID: &str = "dev.ewe.desktop";
-const NSH: &str = "0.11.0";
+const NSH: &str = "0.11.1";
 
 #[cfg(feature = "nshpkg")]
 mod package;

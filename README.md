@@ -1,6 +1,6 @@
 # ewe (`/juː/`) — Your Personal Shell
 
-ewe 是基于 `longbridge/nsh 0.11.0` 的跨平台个人工作台与单树扩展（Extensions）宿主，面向 macOS、Windows 和 Web，通过 `ewe-bridges` 对接 `sheepcote` 等后端系统。
+ewe 是基于 `longbridge/nsh 0.11.1` 的跨平台个人工作台与单树扩展（Extensions）宿主，面向 macOS、Windows 和 Web，通过 `ewe-bridges` 对接 `sheepcote` 等后端系统。
 
 ## Workspace 架构（核心 Crate + 单一 VM 单渲染树双端适配）
 

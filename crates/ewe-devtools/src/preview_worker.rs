@@ -28,7 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::process::{Child, Command};
 use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 
-pub const NSH_WEB_VERSION: &str = "0.11.0";
+pub const NSH_WEB_VERSION: &str = "0.11.1";
 pub const OFFICIAL_BROWSER_JS_FILES: &[&str] = &[
     "runtime.js",
     "rewrite.js",
