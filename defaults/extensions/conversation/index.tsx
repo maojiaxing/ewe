@@ -1,11 +1,100 @@
-import { Scroll, Text } from "nsh";
+import { Scroll, signal, Text } from "nsh";
 import { theme, usePanelProps, useStorage, workspace } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Button, Icon, Input, View } from "ewe/ui";
 import { Spinner } from "./activity";
 import { Composer } from "./composer";
 import { MessageRow } from "./message-row";
-import { createConversationStore } from "./store";
-import { formatElapsedDuration, getGreeting, groupMessagesIntoTurns } from "./types";
+import { createConversationStore, type ConversationStore } from "./store";
+import { formatElapsedDuration, groupMessagesIntoTurns } from "./types";
+
+function ProjectInstructions({ store }: { store: ConversationStore }) {
+  const colors = theme();
+  const editor = signal<{ sessionId: string; projectId: string | null } | null>(null);
+  const draft = signal("");
+  const saving = signal(false);
+  const error = signal("");
+  const project = () => store.projects().find((p) => p.id === store.selectedProjectId());
+  const isOpen = () =>
+    editor()?.sessionId === store.conversationId() &&
+    editor()?.projectId === (project()?.id ?? null);
+
+  const save = async () => {
+    const target = editor();
+    if (!isOpen() || !target?.projectId || saving()) return;
+    saving.set(true);
+    error.set("");
+    try {
+      await store.saveProjectInstructions(target.projectId, draft());
+      if (editor() === target) editor.set(null);
+    } catch {
+      if (editor() === target) error.set("Couldn’t save instructions. Try again.");
+    } finally {
+      saving.set(false);
+    }
+  };
+
+  return (
+    <If
+      when={isOpen()}
+      else={
+        <View class="w-full flex-row">
+          <Button
+            variant="ghost"
+            testID="conversation-project-instructions-open"
+            onPress={() => {
+              draft.set(project()?.instructions ?? "");
+              error.set("");
+              editor.set({ sessionId: store.conversationId(), projectId: project()?.id ?? null });
+            }}
+          >
+            <Icon name="fileText" size={15} color={colors.muted} />
+            <Text class="text-sm" style={{ color: colors.muted }}>
+              {project()?.instructions?.trim() ? "Edit instructions" : "Add instructions"}
+            </Text>
+          </Button>
+        </View>
+      }
+    >
+      <View
+        testID="conversation-project-instructions-editor"
+        class="w-full flex-col gap-2 rounded-xl border p-3"
+        style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+      >
+        <Text class="text-sm" style={{ color: colors.muted }}>
+          {project() ? `Instructions for ${project()?.name}` : "Choose a project from the folder menu to add instructions."}
+        </Text>
+        <If when={Boolean(project())}>
+          <Input
+            testID="conversation-project-instructions-input"
+            accessibilityLabel="Project instructions"
+            multiline
+            autoFocus
+            value={draft()}
+            disabled={saving()}
+            placeholder="What should the agent know about this project?"
+            class="w-full min-h-20 px-2.5 py-1.5 rounded-md border text-sm"
+            onChangeText={(value) => draft.set(value)}
+          />
+        </If>
+        <If when={Boolean(error())}>
+          <Text class="text-xs" style={{ color: colors.blocked }}>{error()}</Text>
+        </If>
+        <View class="flex-row items-center justify-end gap-2">
+          <Button variant="ghost" label="Cancel" disabled={saving()} onPress={() => editor.set(null)} />
+          <If when={Boolean(project())}>
+            <Button
+              variant="accent"
+              testID="conversation-project-instructions-save"
+              label={saving() ? "Saving…" : "Save instructions"}
+              disabled={saving()}
+              onPress={() => void save()}
+            />
+          </If>
+        </View>
+      </View>
+    </If>
+  );
+}
 
 export default function Conversation() {
   const colors = theme();
@@ -277,20 +366,29 @@ export default function Conversation() {
       </If>
 
       <If
-        when={store.hasMessages()}
+        when={store.hasMessages() || store.isRunning()}
         else={
-          <View class="flex-1 flex-col items-center justify-center px-6 pb-10">
-            <View class="flex-col items-center w-full gap-5" style={{ maxWidth: 720 }}>
-              <View class="flex-row items-center gap-3">
-                <Icon name="spark" size={26} color={colors.accent} />
-                <Text class="text-2xl font-medium" style={{ color: colors.foreground }}>
-                  {isStudio() ? "Start a Studio thread" : getGreeting()}
+          <Scroll class="flex-1 w-full" contentStyle={{ minHeight: "100%", justifyContent: "flex-end" }}>
+            <View class="flex-col items-center px-5 pt-6 pb-10">
+              <View
+                testID="conversation-empty-state"
+                class="flex-col items-center w-full"
+                style={{ maxWidth: 658 }}
+              >
+                <Text
+                  testID="conversation-empty-title"
+                  class="mb-6 text-3xl"
+                  style={{ color: colors.foreground, fontFamily: "Georgia, serif", textAlign: "center" }}
+                >
+                  What’s up next?
                 </Text>
+                <Composer store={store} docked={false} studio={isStudio()} />
+                <View class="w-full pt-7 px-1">
+                  <ProjectInstructions store={store} />
+                </View>
               </View>
-              <Composer store={store} docked={false} studio={isStudio()} />
-              {renderInlineEnvBar()}
             </View>
-          </View>
+          </Scroll>
         }
       >
         <View class="flex-1 flex-col items-center">

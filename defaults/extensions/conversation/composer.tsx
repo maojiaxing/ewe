@@ -1,6 +1,7 @@
 import { keymap, signal, Text } from "nsh";
 import { onCleanup, theme } from "ewe";
-import { Button, effect, Icon, Input, Select, View } from "ewe/ui";
+import { Button, effect, Icon, Image, Input, Select, View } from "ewe/ui";
+import { FolderPicker } from "./folder-picker";
 import { ModelFamilyPicker } from "./model-picker";
 import {
   filterSlashCommands,
@@ -19,6 +20,10 @@ import {
   type PastedJsFile,
 } from "./store";
 import { withAlpha } from "./types";
+
+const pixelEwe = `data:image/svg+xml,${encodeURIComponent(
+  '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 18 12" width="36" height="24"><path fill="white" fill-rule="evenodd" d="M4 0h9v2h2v1h3v2h-3v4h-2v3h-2V9H7v3H5V9H3V5H0V3h3V2h1zM5 3v2h1V3zm7 0v2h1V3zM8 6v1h2V6z"/></svg>',
+)}`;
 
 export interface ComposerProps {
   store: ConversationStore;
@@ -154,7 +159,7 @@ export function Composer(props: ComposerProps) {
   const machineOptions = () =>
     s.machines().map((m) => ({
       value: m.is_local ? "" : m.machine_id,
-      title: m.name || m.machine_id,
+      title: m.is_local && !(props.docked && props.studio) ? "Local" : m.name || m.machine_id,
     }));
 
   const agentOptions = () => [
@@ -485,15 +490,15 @@ export function Composer(props: ComposerProps) {
     finishIfDone();
   };
 
+  const folderLabel = () => {
+    const project = s.projects().find((p) => p.id === s.selectedProjectId());
+    return project?.name || s.selectedCwd()?.split(/[\\/]/).filter(Boolean).pop() || "Choose folder";
+  };
+
   const envSummaryLabel = () => {
     const parts: string[] = [];
     if (s.selectedBotTag()) parts.push(`@${s.selectedBotTag()}`);
-    const proj = s.projects().find((p) => p.id === s.selectedProjectId());
-    if (proj) parts.push(proj.name);
-    else if (s.selectedCwd()) {
-      const segs = s.selectedCwd()!.split(/[\\/]/).filter(Boolean);
-      if (segs.length > 0) parts.push(segs[segs.length - 1]);
-    }
+    if (currentFolderValue()) parts.push(folderLabel());
     return parts.length > 0 ? parts.join(" · ") : "env";
   };
 
@@ -675,7 +680,7 @@ export function Composer(props: ComposerProps) {
         </View>
       </If>
 
-      {props.studio ? (
+      {props.studio && props.docked ? (
         <View class="flex-col w-full gap-1.5">
           <If when={envOpen()}>
             <View
@@ -1014,12 +1019,24 @@ export function Composer(props: ComposerProps) {
         </View>
       ) : (
         <View
-          class="flex-col rounded-2xl border p-3.5 gap-2.5"
+          class="relative flex-col rounded-2xl border px-3 pt-3 pb-2 gap-2"
           style={{
-            backgroundColor: colors.raised,
+            backgroundColor: colors.background,
             borderColor: colors.border,
+            boxShadow: "0 4px 20px rgba(0, 0, 0, 0.07)",
           }}
         >
+          <Image
+            src={pixelEwe}
+            style={{
+              position: "absolute",
+              top: -25,
+              right: 24,
+              width: 36,
+              height: 24,
+              tintColor: colors.accent,
+            }}
+          />
           {renderPasteNotice()}
           {renderActiveCommandChips()}
           {renderAttachments()}
@@ -1032,7 +1049,7 @@ export function Composer(props: ComposerProps) {
             placeholder={
               s.activeSkills().length > 0 || s.activeCommand()
                 ? "Describe your task or arguments..."
-                : "How can I help you today? (@bot · / for skills & commands)"
+                : "Describe a task or ask a question"
             }
             onChangeText={handleDraftChange}
             onSubmit={handleInputSubmit}
@@ -1047,61 +1064,66 @@ export function Composer(props: ComposerProps) {
             }}
           />
           <View class="flex-row items-center justify-between">
-            <Button variant="icon" testID="empty-composer-slash-toggle" onPress={prependSlash}>
+            <Button
+              variant="icon"
+              testID="empty-composer-slash-toggle"
+              accessibilityLabel="Skills and commands"
+              onPress={prependSlash}
+            >
               <Icon
                 name="plus"
                 size={16}
                 color={slashMenuEntries().length > 0 ? colors.accent : colors.muted}
               />
             </Button>
-            <If
-              when={s.isRunning()}
-              else={
-                <Button
-                  testID="conversation-composer-send"
-                  variant="accent"
-                  class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                  style={{ opacity: canSubmit() ? 1 : 0.45 }}
-                  onPress={s.submitMessage}
-                >
-                  <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
-                </Button>
-              }
+            <Button
+              testID="conversation-composer-send"
+              variant="icon"
+              accessibilityLabel="Send message"
+              disabled={!canSubmit()}
+              onPress={s.submitMessage}
             >
-              <Button
-                variant="accent"
-                class="w-8 h-8 rounded-lg flex-row items-center justify-center"
-                onPress={s.cancelTurn}
-              >
-                <Icon name="stop" size={13} color={colors.accent_foreground} />
-              </Button>
-            </If>
+              <Icon name="arrowUp" size={16} color={canSubmit() ? colors.foreground : colors.dim} />
+            </Button>
           </View>
         </View>
       )}
 
-      {!props.studio ? (
+      {!props.studio || !props.docked ? (
         <View class="flex-row flex-wrap items-center justify-between px-1 pt-0.5 gap-x-2 gap-y-1">
           <View class="flex-row flex-wrap items-center gap-x-2 gap-y-1">
+            <FolderPicker store={s} />
             <View class="flex-row items-center gap-1">
               <Icon name="monitor" size={14} color={colors.muted} />
               <Select
                 items={machineOptions()}
                 value={s.selectedMachineId() ?? ""}
-                placeholder="This computer"
+                placeholder="Local"
                 onChange={s.selectMachine}
               />
             </View>
-            <View class="flex-row items-center gap-1">
-              <Icon name="spark" size={14} color={colors.muted} />
-              <Select
-                items={agentOptions()}
-                value={s.selectedProfileId() ?? ""}
-                placeholder="Auto agent"
-                onChange={s.selectProfile}
-              />
-            </View>
-            <If when={s.bots().length > 0}>
+            <If when={!props.docked}>
+              <Button
+                variant="icon"
+                testID="empty-composer-env-toggle"
+                accessibilityLabel="Agent, bot and permissions"
+                onPress={() => envOpen.update((open) => !open)}
+              >
+                <Icon name="sliders" size={14} color={isAuto() || envOpen() ? colors.accent : colors.muted} />
+              </Button>
+            </If>
+            <If when={props.docked || envOpen() || Boolean(s.selectedProfileId())}>
+              <View class="flex-row items-center gap-1">
+                <Icon name="spark" size={14} color={colors.muted} />
+                <Select
+                  items={agentOptions()}
+                  value={s.selectedProfileId() ?? ""}
+                  placeholder="Auto agent"
+                  onChange={s.selectProfile}
+                />
+              </View>
+            </If>
+            <If when={s.bots().length > 0 && (props.docked || envOpen() || Boolean(s.selectedBotTag()))}>
               <View testID="conversation-bot-select-wrap" class="flex-row items-center gap-1">
                 <Icon
                   name="plugins"
@@ -1117,20 +1139,10 @@ export function Composer(props: ComposerProps) {
                 />
               </View>
             </If>
-            <View class="flex-row items-center gap-1">
-              <Icon name="folder" size={14} color={colors.muted} />
-              <Select
-                items={folderOptions()}
-                value={currentFolderValue()}
-                placeholder="Choose folder"
-                searchable
-                onChange={s.selectFolder}
-              />
-            </View>
           </View>
           <View class="flex-row items-center gap-2.5">
             <ModelFamilyPicker store={s} />
-            {props.docked ? (
+            {props.docked || envOpen() || isAuto() ? (
               <Button
                 variant="ghost"
                 class="px-1.5 py-0.5 rounded-md flex-row items-center gap-1.5"

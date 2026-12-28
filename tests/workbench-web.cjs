@@ -11,7 +11,7 @@ const runtime = fs.realpathSync(process.env.EWE_TEST_NSH);
 const root = fs.mkdtempSync(join(tmpdir(), 'ewe-workbench-'));
 const defaults = join(root, 'defaults');
 fs.cpSync('defaults', defaults, { recursive: true });
-fs.symlinkSync(runtime, join(root, 'nsh-web'), 'dir');
+fs.symlinkSync(runtime, join(root, 'nsh-web'), process.platform === 'win32' ? 'junction' : 'dir');
 const panel = join(defaults, 'extensions/conversation/index.tsx');
 const original = fs.readFileSync(panel, 'utf8');
 const server = spawn(
@@ -35,8 +35,8 @@ const server = spawn(
 );
 let log = '';
 for (const stream of [server.stdout, server.stderr]) stream.on('data', (data) => (log += data));
-async function until(test, label = '') {
-  const deadline = Date.now() + 18000;
+async function until(test, label = '', timeoutMs = 18000) {
+  const deadline = Date.now() + timeoutMs;
   do {
     const result = await test();
     if (result) return result;
@@ -50,7 +50,7 @@ async function until(test, label = '') {
   let browser, page;
   try {
     browser = await chromium.launch({ executablePath: process.env.CHROMIUM });
-    const base = await until(() => log.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0], 'server url');
+    const base = await until(() => log.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0], 'server url', 60000);
     page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
     page.setDefaultTimeout(15000);
     const errors = [],
@@ -67,11 +67,11 @@ async function until(test, label = '') {
     const nav = byId('ewe-slot:navigator');
     const chatSlot = byId('ewe-slot:pane-chat');
     const input = byId('conversation-composer-input').locator('textarea');
-    const ready = async () => {
-      await input.waitFor();
+    const ready = async (timeout = 15000) => {
+      await input.waitFor({ timeout });
       await until(() => input.isEnabled(), 'composer enabled');
     };
-    await ready();
+    await ready(60000);
 
     // 1. Single sandbox iframe, single WASM, rewrite.js, scoped querySlot
     assert.equal(await page.locator('iframe').count(), 1);
@@ -96,6 +96,23 @@ async function until(test, label = '') {
       [],
     );
 
+    // The same folder picker serves a docked chat and a blank session.
+    const folder = byId('conversation-folder-select');
+    await folder.click();
+    await byId('folder-menu').waitFor();
+    await byId('folder-list').click();
+    await byId('folder-submenu').waitFor();
+    assert.equal(await byId('folder-open').count(), 0, 'no native folder dialog on Web');
+    await page.screenshot({ path: 'target/workbench-folders.png' });
+    const submenu = byId('folder-submenu');
+    assert((await submenu.innerText()).includes('ewe'));
+    await byId('folder-submenu-search').locator('input').fill('no-matching-folder');
+    await until(async () => (await submenu.innerText()).includes('No matches'), 'filter folders');
+    await byId('folder-environments').click();
+    await until(async () => (await submenu.innerText()).includes('Local'), 'list environments');
+    await page.keyboard.press('Escape');
+    await until(async () => (await byId('folder-menu').count()) === 0, 'folder menu closed');
+
     // 3. Draft persistence across thread switches + reload + legacy disk file
     const draft = '单树草稿 · hello P3';
     await input.fill(draft);
@@ -103,24 +120,62 @@ async function until(test, label = '') {
     const firstId = await firstThread.getAttribute('data-testid');
     await byId('nav-new-session').click();
     await until(async () => (await input.inputValue()) === '', 'new thread empty');
+    await byId('conversation-empty-title').waitFor();
+    await until(async () => (await byId('workspace-title').innerText()).includes('New session'), 'empty title');
+    assert.equal(await byId('chrome-more-trigger').count(), 0);
+    await byId('chrome-side-toggle').waitFor();
+    await page.screenshot({ path: 'target/workbench-empty.png' });
+    await folder.click();
+    await byId('folder-search').locator('input').fill('defaults');
+    await byId('folder-menu').getByText('defaults').click();
+    await until(async () => (await folder.innerText()).includes('defaults'), 'selected test folder');
+    await folder.click();
+    await byId('folder-clear').click();
+    await until(async () => (await folder.innerText()).includes('Choose folder'), 'cleared folder');
+    const instructions = byId('conversation-project-instructions-input').locator('textarea');
+    await byId('empty-composer-env-toggle').click();
+    await byId('conversation-bot-select-wrap').waitFor();
+    await byId('empty-composer-env-toggle').click();
+    await byId('conversation-project-instructions-open').click();
+    await byId('conversation-project-instructions-editor').waitFor();
+    assert.equal(await instructions.count(), 0, 'no implicit project on a general session');
+    await byId('nav-new-session-proj-ewe-workspace').click();
+    await byId('conversation-project-instructions-open').click();
+    await instructions.waitFor();
+    assert.match(await instructions.inputValue(), /AGENTS\.md/);
+    await instructions.fill('Mock project instructions');
+    await byId('conversation-project-instructions-save').click();
+    await byId('conversation-project-instructions-open').click();
+    await until(async () => (await instructions.inputValue()) === 'Mock project instructions', 'saved instructions');
     await byId(firstId).getByRole('button').first().click();
+    await byId('chrome-more-trigger').waitFor();
     await until(async () => (await input.inputValue()) === draft, 'restored draft');
 
-    // 4. Cross-column menu from full-bleed left TitleBarRegion + theme toggle
+    // 4. Shell-owned menu and mode controls in the navigator header + theme toggle
     const color = () => nav.evaluate((el) => getComputedStyle(el).backgroundColor);
     const before = await color();
-    await byId('nav-menu-trigger').click();
-    await byId('nav-menu').waitFor();
+    await byId('chrome-app-menu-trigger').click();
+    await byId('chrome-app-menu').waitFor();
     const left = await nav.boundingBox();
-    const popup = await byId('nav-menu').boundingBox();
+    const mode = await byId('chrome-mode-studio').boundingBox();
+    const title = await byId('workspace-title').boundingBox();
     assert.equal(left.y, 0);
-    assert(popup.x < left.width && popup.x + popup.width > left.width, JSON.stringify({ left, popup }));
+    assert(mode.x + mode.width <= left.x + left.width && title.x >= left.x + left.width);
     await page.screenshot({ path: 'target/workbench-menu.png' });
-    await byId('nav-theme-toggle').click();
+    await byId('app-menu-theme').click();
     await until(async () => (await color()) !== before, 'theme color changed');
+
+    await folder.click();
+    await byId('folder-list').click();
+    await byId('folder-submenu').waitFor();
+    await page.screenshot({ path: 'target/workbench-folders-light.png' });
+    await page.keyboard.press('Escape');
 
     // 5. Sidebar collapse/expand keeps conversation draft
     await byId('nav-collapse').click();
+    await byId('nav-expand').waitFor();
+    await byId('chrome-back').waitFor();
+    assert.equal(await byId('chrome-app-menu-trigger').count(), 1);
     await byId('nav-expand').click();
     await nav.waitFor();
     assert.equal(await input.inputValue(), draft);
@@ -193,10 +248,10 @@ async function until(test, label = '') {
 
     fs.writeFileSync(panel, 'export default function Panel() { throw Error("P3 render error"); }');
     await byId('slot-retry-conversation').waitFor();
-    await byId('nav-menu-trigger').click();
-    await byId('nav-menu').waitFor();
+    await byId('chrome-app-menu-trigger').click();
+    await byId('chrome-app-menu').waitFor();
     assert.equal(await nav.getAttribute('data-live'), 'kept');
-    await byId('nav-menu-trigger').click();
+    await byId('chrome-app-menu-trigger').click();
 
     fs.writeFileSync(panel, original);
     await ready();
@@ -213,13 +268,25 @@ async function until(test, label = '') {
     await ready();
     await until(async () => (await input.inputValue()) === draft, 'draft restored after app shell reload');
 
-    // 12. Send message in offline mock mode
+    // 12. Start a new session from the merged menu and send its first message.
+    await byId('chrome-mode-studio').click();
+    await byId('nav-ewe').waitFor();
+    await byId('chrome-app-menu-trigger').click();
+    await byId('app-menu-new-session').click();
+    await byId('conversation-empty-state').waitFor();
+    await page.screenshot({ path: 'target/workbench-empty-studio.png' });
+    await input.fill('Hello from the new session');
     await byId('conversation-composer-send').click();
+    await byId('chrome-more-trigger').waitFor();
+    assert.equal(await byId('conversation-empty-state').count(), 0);
     await until(
       async () => (await byId('conversation-messages').innerText()).includes('离线预览模式'),
       'offline reply received',
     );
     await until(async () => (await input.inputValue()) === '', 'composer cleared');
+    await byId('studio-composer-box').waitFor();
+    await byId('chrome-mode-chat').click();
+    await byId('nav-new-session-proj-ewe-workspace').waitFor();
 
     // 13. Remove & restore navigator extension
     const dir = join(defaults, 'extensions/navigator');

@@ -436,10 +436,3 @@ export function formatElapsedDuration(ms?: number | null): string {
   const secs = totalSec % 60;
   return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
 }
-
-export function getGreeting(): string {
-  const hour = new Date().getHours();
-  if (hour < 12) return "Good morning";
-  if (hour < 18) return "Good afternoon";
-  return "Good evening";
-}

@@ -6,13 +6,12 @@ import {
   onCleanup,
   onHostEvent,
   theme,
-  themeMeta,
   usePanelProps,
   workspace,
   type AgentState,
   type Conversation,
 } from "ewe";
-import { Button, Icon, type IconName, Input, Popover, TitleBarRegion, View } from "ewe/ui";
+import { Button, Icon, type IconName, Input, View } from "ewe/ui";
 
 interface ProjectItem {
   id: string;
@@ -79,7 +78,6 @@ export default function Navigator() {
   const newProjectPath = signal("");
   const editingConvId = signal<string | null>(null);
   const editingTitle = signal("");
-  const menuOpen = signal(false);
   let disposed = false;
 
   const run = (name: string, args: Record<string, unknown> = {}) =>
@@ -145,6 +143,8 @@ export default function Navigator() {
   const pendingInboxCount = () => countPendingApprovals(sessions());
   const totalRunningCount = () => sessions().filter(isThreadRunning).length;
 
+  const isNewSession = () =>
+    activeSurface() === "pane-chat" && agent.conversation()?.messages.length === 0;
   const startNewSession = async (projectId?: string | null) => {
     selectSurface("pane-chat");
     const st = await agent.setActive({
@@ -444,67 +444,6 @@ export default function Navigator() {
         borderColor: colors.border,
       }}
     >
-      {/* Full-bleed left-segment 40px TitleBarRegion (§3.5) */}
-      <TitleBarRegion inset="left" class="justify-between px-2">
-        <Button
-          testID="nav-collapse"
-          variant="icon"
-          accessibilityLabel="折叠导航栏"
-          onPress={() => void run("layout.toggle", { id: params.blockId })}
-        >
-          <Icon name="sidebar" size={16} color={colors.muted} />
-        </Button>
-
-        <Popover
-          open={menuOpen()}
-          onOpenChange={(next) => menuOpen.set(next)}
-          placement="bottom"
-          align="start"
-          offset={4}
-          popupStyle={{ width: 196 }}
-          trigger={
-            <View
-              testID="nav-menu-trigger"
-              accessibilityLabel="会话菜单"
-              desktop={{ windowDrag: false }}
-              class="w-7 h-7 rounded-md items-center justify-center"
-            >
-              <Icon name="dots" size={16} color={colors.muted} />
-            </View>
-          }
-        >
-          <View testID="nav-menu" class="flex-col gap-1">
-            <Button
-              testID="nav-menu-new-session"
-              variant="ghost"
-              label="新建会话"
-              onPress={() => {
-                menuOpen.set(false);
-                void startNewSession(null);
-              }}
-            />
-            <Button
-              testID="nav-theme-toggle"
-              variant="ghost"
-              label={themeMeta().is_dark ? "切换到浅色主题" : "切换到深色主题"}
-              onPress={() => {
-                menuOpen.set(false);
-                void run("theme.toggle", {});
-              }}
-            />
-            <Button
-              testID="nav-menu-settings"
-              variant="ghost"
-              label="设置"
-              onPress={() => {
-                menuOpen.set(false);
-                void run("frame.open", { screen: "settings" });
-              }}
-            />
-          </View>
-        </Popover>
-      </TitleBarRegion>
-
       <View
         class="flex-col px-2 pt-1 pb-1.5 gap-0.5 border-b"
         style={{ borderColor: colors.border }}
@@ -513,14 +452,11 @@ export default function Navigator() {
           variant="ghost"
           testID="nav-new-session"
           class="w-full h-8 px-2 rounded-md flex-row items-center justify-start gap-2"
+          selected={isNewSession()}
+          style={{ backgroundColor: isNewSession() ? colors.hover : "transparent" }}
           onPress={() => void startNewSession(null)}
         >
-          <View
-            class="w-4 h-4 rounded-full items-center justify-center"
-            style={{ backgroundColor: colors.accent }}
-          >
-            <Icon name="plus" size={11} color={colors.accent_foreground} />
-          </View>
+          <Icon name="plus" size={16} color={colors.foreground} />
           <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
             New
           </Text>
@@ -674,6 +610,8 @@ export default function Navigator() {
                           <Button
                             variant="icon"
                             class="w-5 h-5"
+                            testID={`nav-new-session-${group().projectId}`}
+                            accessibilityLabel={`New session in ${group().label}`}
                             onPress={() => void startNewSession(group().projectId)}
                           >
                             <Icon name="plus" size={11} color={colors.dim} />

@@ -1,7 +1,8 @@
 use super::*;
 use crate::workbench::watch;
 use ewe_core::copy_store::CopyStorage;
-use nsh_core::{EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, Size};
+use nsh_core::file_dialog::{FileRequest, OpenDialogKind};
+use nsh_core::{Command, EventKind, EventPayload, MountBatch, MountItem, NodeId, Points, Size};
 use nsh_engine::{Engine, EngineConfig, MountSink};
 use std::path::Path;
 
@@ -68,30 +69,61 @@ async fn exercise() -> Result<()> {
     config.host = host;
     config.ui_sets = sets;
     config.data_dir = Some(install.support_dir().join(APP_ID));
+    config.environment.os = nsh_engine::Os::Windows;
+    config.environment.file_requests = true;
     config.viewport = Size::new(Points(1280.), Points(820.));
     let engine = Engine::start(config, || nsh_core::ApproxTextEngine, Sink(tx))?;
     let mut nav = None;
     let mut trigger = None;
     let mut input = None;
-    while nav.is_none() || input.is_none() || trigger.is_none() {
+    let mut folder = None;
+    while nav.is_none() || input.is_none() || trigger.is_none() || folder.is_none() {
         match mounts.recv().await.unwrap() {
             MountItem::ViewProps { id, props } if props.test_id.as_deref() == Some("navigator") => {
                 nav = Some(id)
             }
             MountItem::ViewProps { id, props }
-                if props.test_id.as_deref() == Some("nav-menu-trigger") =>
+                if props.test_id.as_deref() == Some("chrome-app-menu-trigger") =>
             {
                 trigger = Some(id)
+            }
+            MountItem::ViewProps { id, props }
+                if props.test_id.as_deref() == Some("conversation-folder-select") =>
+            {
+                folder = Some(id)
             }
             MountItem::Input { id, config } if config.editable => input = Some(id),
             _ => {}
         }
     }
     assert!(failed.try_recv().is_err());
+    let control = engine.control();
+    control.dispatch_event(folder.unwrap(), EventKind::Press, EventPayload::None);
+    let open = mounted(&mut mounts, "folder-open").await;
+    control.dispatch_event(open, EventKind::Press, EventPayload::None);
+    loop {
+        if let MountItem::Command {
+            id: root,
+            command: Command::FileRequest { id, request },
+        } = mounts.recv().await.unwrap()
+        {
+            let FileRequest::OpenDialog(dialog) = *request else {
+                panic!("expected a native open dialog");
+            };
+            assert_eq!(dialog.kind, OpenDialogKind::Folders);
+            assert!(!dialog.multiple);
+            control.dispatch_event(
+                root,
+                EventKind::FileRequest,
+                EventPayload::file_answer(id, vec![]),
+            );
+            break;
+        }
+    }
     engine
         .control()
         .dispatch_event(trigger.unwrap(), EventKind::Press, EventPayload::None);
-    mounted(&mut mounts, "nav-menu").await;
+    mounted(&mut mounts, "chrome-app-menu").await;
     engine.control().dispatch_event(
         input.unwrap(),
         EventKind::ChangeText,
@@ -116,7 +148,8 @@ async fn exercise() -> Result<()> {
     fs::write(&file, &new)?;
     let v2 = mounted(&mut mounts, "navigator-v2").await;
     fs::write(&file, "export default function (")?;
-    assert!(failed.recv().await.unwrap().contains("语法错误"));
+    let error = failed.recv().await.unwrap();
+    assert!(error.contains("语法错误"), "{error}");
     while let Ok(item) = mounts.try_recv() {
         assert!(!matches!(item, MountItem::Delete {id} if id == v2));
     }

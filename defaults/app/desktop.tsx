@@ -1,5 +1,5 @@
 import { host, setColorScheme, windowSize } from "nsh";
-import { currentWindow, Menu, titleBar } from "nsh/desktop";
+import { currentWindow, FileDialog, Menu, titleBar } from "nsh/desktop";
 import { Extensions } from "nsh/extensions";
 import { call, themeMeta, workspace } from "ewe";
 import { effect } from "ewe/ui";
@@ -151,7 +151,7 @@ Menu.setApplicationMenu([
   },
 ]);
 
-start();
+start(() => FileDialog.openFolder());
 effect(() => setColorScheme(themeMeta().is_dark ? "dark" : "light"));
 effect(() => {
   const title = activeTitle();

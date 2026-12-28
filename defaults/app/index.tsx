@@ -17,8 +17,8 @@ import {
   workspace,
   type TopChromeViewModel,
 } from "ewe";
-import { Button, effect, Icon, TitleBarRegion, View } from "ewe/ui";
-import { PanelTabBar, WorkspaceTitleBar } from "./chrome";
+import { Button, effect, View } from "ewe/ui";
+import { NavigatorTitleBar, PanelTabBar, WorkspaceTitleBar } from "./chrome";
 
 interface SlotEntry {
   extKey: string;
@@ -360,6 +360,7 @@ interface ClientHandle {
 }
 
 const clients = new Map<string, ClientHandle>();
+let pickFolder: (() => Promise<string | null>) | undefined;
 
 function clientFor(copyKey: string, extKey: string, fallbackProps: Record<string, any>) {
   const entry = latestSlots[copyKey];
@@ -379,10 +380,8 @@ function clientFor(copyKey: string, extKey: string, fallbackProps: Record<string
       );
       return result as Promise<any>;
     };
-    const propsObj: Record<string, any> = {
-      ...(entry?.props ?? fallbackProps),
-      blockId: copyKey,
-    };
+    const hostProps = extKey === "conversation" ? { blockId: copyKey, pickFolder } : { blockId: copyKey };
+    const propsObj: Record<string, any> = { ...(entry?.props ?? fallbackProps), ...hostProps };
     handle = {
       value: {
         props: propsObj,
@@ -395,7 +394,7 @@ function clientFor(copyKey: string, extKey: string, fallbackProps: Record<string
       update(next: SlotEntry) {
         currentRoute = next.route;
         for (const k of Object.keys(propsObj)) delete propsObj[k];
-        Object.assign(propsObj, next.props ?? {}, { blockId: copyKey });
+        Object.assign(propsObj, next.props ?? {}, hostProps);
       },
     };
     clients.set(copyKey, handle);
@@ -433,11 +432,6 @@ function SlotContent(props: {
   visible: () => boolean;
 }) {
   const colors = theme();
-  const toggleNav = () =>
-    void call("v1.command.run", { name: "layout.toggle", args: { id: "navigator" } }).catch(
-      () => {},
-    );
-
   function renderFallback(key: string, error?: any, reset?: () => void) {
     if (error) {
       failure(key, error);
@@ -445,18 +439,6 @@ function SlotContent(props: {
     }
     return (
       <View class="flex-1 flex-col">
-        <If when={key === "navigator"}>
-          <TitleBarRegion inset="left">
-            <Button
-              variant="icon"
-              testID="nav-collapse"
-              onPress={toggleNav}
-              accessibilityLabel="折叠导航栏"
-            >
-              <Icon name="sidebar" size={16} />
-            </Button>
-          </TitleBarRegion>
-        </If>
         <View class="p-4 gap-2" testID={`slot-status-${key}`}>
           <Text numberOfLines={3} style={{ color: colors.muted }}>
             {errorSignal(key)() || "正在加载…"}
@@ -855,6 +837,9 @@ function BlockNodeView(props: {
       importantForAccessibility={isVisible() ? "auto" : "no-hide-descendants"}
       onFocusIn={focusPane}
     >
+      <If when={props.id === "navigator" && hasWorkspaceSignal() && isVisible()}>
+        <NavigatorTitleBar chrome={currentChrome} />
+      </If>
       <If when={seenSig()}>
         <SlotContent
           copyKey={props.id}
@@ -1070,7 +1055,8 @@ function bindGlobalKeys() {
   });
 }
 
-export function start() {
+export function start(openFolder?: () => Promise<string | null>) {
+  pickFolder = openFolder;
   applyLayoutDoc(host.params.__ewe_layout?.effective, host.params.__ewe_layout?.authored);
   applyShellState(host.params.__ewe_state);
 

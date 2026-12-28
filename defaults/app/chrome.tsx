@@ -1,5 +1,5 @@
 import { signal, Text } from "nsh";
-import { call, theme, workspace, type TopChromeViewModel } from "ewe";
+import { agent, call, theme, workspace, type TopChromeViewModel } from "ewe";
 import { Button, Icon, Popover, TitleBarRegion, View } from "ewe/ui";
 
 const DEFAULT_SIDE_SLOT = "workspace-side";
@@ -159,14 +159,12 @@ export function PanelTabBar(props: {
   );
 }
 
-export function WorkspaceTitleBar(props: {
-  chrome: () => TopChromeViewModel;
-  inset: () => "both" | "right" | "left" | "none";
-}) {
+type ChromeProps = { chrome: () => TopChromeViewModel };
+
+function NavigationButtons(props: ChromeProps) {
   const colors = theme();
   const appMenuOpen = signal(false);
-  const moreMenuOpen = signal(false);
-  const isChat = () => props.chrome().activeSurface === "pane-chat";
+  const collapsed = () => props.chrome().sidebarHidden;
 
   function menuAction(fn: () => void) {
     appMenuOpen.set(false);
@@ -174,112 +172,115 @@ export function WorkspaceTitleBar(props: {
   }
 
   return (
-    <TitleBarRegion
-      testID="workspace-titlebar"
-      inset={props.inset()}
-      class="justify-between px-2 gap-1.5"
-      style={{
-        backgroundColor: colors.background,
-        borderBottomWidth: 1,
-        borderColor: colors.border,
-      }}
-    >
-      {/* Left cluster: App menu, expand sidebar (when hidden), history back/forward, Chat/Studio */}
-      <View class="flex-row items-center gap-0.5" desktop={{ windowDrag: false }}>
-        <Popover
-          open={appMenuOpen()}
-          onOpenChange={(next) => appMenuOpen.set(next)}
-          placement="bottom"
-          align="start"
-          offset={4}
-          popupStyle={{ width: 210 }}
-          trigger={
-            <View
-              testID="chrome-app-menu-trigger"
-              class="w-7 h-7 rounded-md items-center justify-center"
-              desktop={{ windowDrag: false }}
-              accessibilityLabel="应用菜单"
-            >
-              <Icon name="menu" size={16} color={colors.muted} />
-            </View>
-          }
+    <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
+      <Popover
+        open={appMenuOpen()}
+        onOpenChange={(next) => appMenuOpen.set(next)}
+        placement="bottom"
+        align="start"
+        offset={4}
+        popupStyle={{ width: 210 }}
+        trigger={
+          <View
+            testID="chrome-app-menu-trigger"
+            class="w-7 h-7 rounded-md items-center justify-center"
+            desktop={{ windowDrag: false }}
+            accessibilityLabel="应用菜单"
+          >
+            <Icon name="menu" size={16} color={colors.muted} />
+          </View>
+        }
+      >
+        <View testID="chrome-app-menu" class="flex-col gap-0.5">
+          <Button
+            testID="app-menu-new-session"
+            variant="ghost"
+            label="新建会话"
+            onPress={() =>
+              menuAction(() => {
+                runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
+                void agent.setActive({
+                  conversationId: null,
+                  projectId: null,
+                  scope: props.chrome().mode,
+                  threadType: "chat",
+                }).catch(() => {});
+              })
+            }
+          />
+          <Button
+            testID="app-menu-search"
+            variant="ghost"
+            label="搜索 (Cmd+K)"
+            onPress={() => menuAction(() => runCmd("frame.open", { screen: "search" }))}
+          />
+          <Button
+            testID="app-menu-palette"
+            variant="ghost"
+            label="命令面板"
+            onPress={() => menuAction(() => runCmd("frame.open", { screen: "palette" }))}
+          />
+          <Button
+            testID="app-menu-settings"
+            variant="ghost"
+            label="设置"
+            onPress={() => menuAction(() => runCmd("frame.open", { screen: "settings" }))}
+          />
+          <Button
+            testID="app-menu-theme"
+            variant="ghost"
+            label={props.chrome().isDark ? "切换到浅色主题" : "切换到深色主题"}
+            onPress={() => menuAction(() => runCmd("theme.toggle", {}))}
+          />
+          <Button
+            testID="app-menu-devtools"
+            variant="ghost"
+            label="System / DevTools"
+            onPress={() =>
+              menuAction(() =>
+                runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }),
+              )
+            }
+          />
+        </View>
+      </Popover>
+
+      <View class="relative">
+        <Button
+          variant="icon"
+          testID={collapsed() ? "nav-expand" : "nav-collapse"}
+          accessibilityLabel={collapsed() ? "展开导航栏" : "折叠导航栏"}
+          onPress={() => runCmd("layout.toggle", { id: "navigator" })}
         >
-          <View testID="chrome-app-menu" class="flex-col gap-0.5">
-            <Button
-              testID="app-menu-new-session"
-              variant="ghost"
-              label="新建会话"
-              onPress={() =>
-                menuAction(() => {
-                  runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-chat" });
-                  void call("v1.agent.active.set", { scope: props.chrome().mode }).catch(() => {});
-                })
-              }
-            />
-            <Button
-              testID="app-menu-search"
-              variant="ghost"
-              label="搜索 (Cmd+K)"
-              onPress={() => menuAction(() => runCmd("frame.open", { screen: "search" }))}
-            />
-            <Button
-              testID="app-menu-palette"
-              variant="ghost"
-              label="命令面板"
-              onPress={() => menuAction(() => runCmd("frame.open", { screen: "palette" }))}
-            />
-            <Button
-              testID="app-menu-settings"
-              variant="ghost"
-              label="设置"
-              onPress={() => menuAction(() => runCmd("frame.open", { screen: "settings" }))}
-            />
-            <Button
-              testID="app-menu-theme"
-              variant="ghost"
-              label="切换亮/暗主题"
-              onPress={() => menuAction(() => runCmd("theme.toggle", {}))}
-            />
-            <Button
-              testID="app-menu-devtools"
-              variant="ghost"
-              label="System / DevTools"
-              onPress={() =>
-                menuAction(() =>
-                  runCmd("stack.select", { stackId: "workspace-primary", blockId: "pane-system" }),
-                )
-              }
-            />
-          </View>
-        </Popover>
-
-        <If when={props.chrome().sidebarHidden}>
-          <View class="relative" desktop={{ windowDrag: false }}>
-            <Button
-              variant="icon"
-              testID="nav-expand"
-              accessibilityLabel="展开导航栏"
-              onPress={() => runCmd("layout.toggle", { id: "navigator" })}
-            >
-              <Icon name="sidebar" size={16} color={colors.muted} />
-            </Button>
-            <If
-              when={props.chrome().navDot === "working" || props.chrome().navDot === "waiting"}
-            >
-              <View
-                testID="nav-expand-dot"
-                class="absolute right-0.5 top-0.5 rounded-full"
-                style={{
-                  width: 6,
-                  height: 6,
-                  backgroundColor:
-                    props.chrome().navDot === "working" ? colors.working : colors.blocked,
-                }}
-              />
-            </If>
-          </View>
+          <Icon name="sidebar" size={16} color={colors.muted} />
+        </Button>
+        <If when={collapsed() && (props.chrome().navDot === "working" || props.chrome().navDot === "waiting")}>
+          <View
+            testID="nav-expand-dot"
+            class="absolute right-0.5 top-0.5 rounded-full"
+            style={{
+              width: 6,
+              height: 6,
+              backgroundColor: props.chrome().navDot === "working" ? colors.working : colors.blocked,
+            }}
+          />
         </If>
+      </View>
+    </View>
+  );
+}
 
+// Keep history and mode controls together when the sidebar is too narrow for both groups.
+function fitsNavigator(chrome: TopChromeViewModel) {
+  return chrome.sidebarWidth - chrome.chromeInsetLeft >= 212;
+}
+
+function HistoryAndMode(props: ChromeProps) {
+  const colors = theme();
+  const studio = () => props.chrome().mode === "studio";
+  return (
+    <>
+      <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
         <Button
           testID="chrome-back"
           variant="icon"
@@ -299,62 +300,89 @@ export function WorkspaceTitleBar(props: {
         >
           <Icon name="forward" size={15} color={colors.muted} />
         </Button>
-
-        <View
-          class="flex-row items-center gap-0.5 p-0.5 ml-1 rounded-lg border"
-          desktop={{ windowDrag: false }}
-          style={{ backgroundColor: colors.surface, borderColor: colors.border }}
-        >
-          <View
-            testID="chrome-mode-chat"
-            class="px-2 rounded-md items-center justify-center"
-            style={{
-              height: 22,
-              backgroundColor: props.chrome().mode !== "studio" ? colors.background : "transparent",
-            }}
-            onPress={() => void workspace.setMode("chat").catch(() => {})}
-          >
-            <Text
-              class="text-xs font-medium"
-              style={{
-                color: props.chrome().mode !== "studio" ? colors.foreground : colors.muted,
-              }}
-            >
-              Chat
-            </Text>
-          </View>
-          <View
-            testID="chrome-mode-studio"
-            class="px-2 rounded-md items-center justify-center"
-            style={{
-              height: 22,
-              backgroundColor: props.chrome().mode === "studio" ? colors.background : "transparent",
-            }}
-            onPress={() => void workspace.setMode("studio").catch(() => {})}
-          >
-            <Text
-              class="text-xs font-medium"
-              style={{
-                color: props.chrome().mode === "studio" ? colors.foreground : colors.muted,
-              }}
-            >
-              Studio
-            </Text>
-          </View>
-        </View>
       </View>
+      <View
+        class="flex-row items-center rounded-lg border"
+        desktop={{ windowDrag: false }}
+        style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+      >
+        <Button
+          variant="icon"
+          testID="chrome-mode-chat"
+          accessibilityLabel="聊天模式"
+          selected={!studio()}
+          style={{ width: 32, height: 26, backgroundColor: !studio() ? colors.background : "transparent" }}
+          onPress={() => void workspace.setMode("chat").catch(() => {})}
+        >
+          <Icon name="chatMode" size={16} color={!studio() ? colors.foreground : colors.muted} />
+        </Button>
+        <Button
+          variant="icon"
+          testID="chrome-mode-studio"
+          accessibilityLabel="代码模式"
+          selected={studio()}
+          style={{ width: 32, height: 26, backgroundColor: studio() ? colors.background : "transparent" }}
+          onPress={() => void workspace.setMode("studio").catch(() => {})}
+        >
+          <Icon name="codeMode" size={16} color={studio() ? colors.foreground : colors.muted} />
+        </Button>
+      </View>
+    </>
+  );
+}
 
-      {/* Center cluster: Active title + conversation actions */}
-      <View class="flex-1 min-w-0 flex-row items-center justify-center gap-1">
+export function NavigatorTitleBar(props: ChromeProps) {
+  const colors = theme();
+  return (
+    <TitleBarRegion inset="left" class="border-r" style={{ borderColor: colors.border }}>
+      <View class="flex-1 flex-row items-center gap-1 px-2">
+        <NavigationButtons chrome={props.chrome} />
+        <If when={fitsNavigator(props.chrome())}>
+          <View class="flex-1 flex-row items-center justify-between">
+            <HistoryAndMode chrome={props.chrome} />
+          </View>
+        </If>
+      </View>
+    </TitleBarRegion>
+  );
+}
+
+export function WorkspaceTitleBar(props: ChromeProps & {
+  inset: () => "both" | "right" | "left" | "none";
+}) {
+  const colors = theme();
+  const moreMenuOpen = signal(false);
+  const isChat = () => props.chrome().activeSurface === "pane-chat";
+  const isNew = () => isChat() && agent.conversation()?.messages.length === 0;
+  return (
+    <TitleBarRegion
+      testID="workspace-titlebar"
+      inset={props.inset()}
+      class="gap-1"
+      style={{
+        backgroundColor: colors.background,
+        borderBottomWidth: 1,
+        borderColor: colors.border,
+      }}
+    >
+      <If when={props.inset() === "both"}>
+        <View class="ml-2">
+          <NavigationButtons chrome={props.chrome} />
+        </View>
+      </If>
+      <If when={props.inset() === "both" || !fitsNavigator(props.chrome())}>
+        <HistoryAndMode chrome={props.chrome} />
+      </If>
+      <View class="flex-1 min-w-0 flex-row items-center gap-1 px-3">
         <Text
           testID="workspace-title"
-          class="text-xs font-medium"
+          class="text-sm font-medium"
           numberOfLines={1}
-          style={{ color: colors.foreground }}
+          style={{ color: isNew() ? colors.muted : colors.foreground, flexShrink: 1 }}
         >
-          {props.chrome().activeTitle || "ewe"}
+          {isNew() ? "New session" : props.chrome().activeTitle || "ewe"}
         </Text>
-        <If when={isChat() && Boolean(props.chrome().activeConversationId)}>
+        <If when={isChat() && !isNew() && Boolean(props.chrome().activeConversationId)}>
           <Popover
             open={moreMenuOpen()}
             onOpenChange={(next) => moreMenuOpen.set(next)}
@@ -400,27 +428,27 @@ export function WorkspaceTitleBar(props: {
         </If>
       </View>
 
-      {/* Right cluster: Details toggle, merged PanelTabBar, Side panel toggle */}
-      <View class="flex-row items-center gap-1" desktop={{ windowDrag: false }}>
+      <View class="flex-row items-center gap-1 mr-3" desktop={{ windowDrag: false }}>
         <If when={isChat()}>
-          <Button
-            testID="chrome-details-toggle"
-            variant="icon"
-            accessibilityLabel="切换详情抽屉"
-            style={{
-              backgroundColor: props.chrome().detailsOpen ? colors.surface : "transparent",
-            }}
-            onPress={() => void workspace.toggleDetails().catch(() => {})}
-          >
-            <Icon
-              name="list"
-              size={15}
-              color={props.chrome().detailsOpen ? colors.foreground : colors.muted}
-            />
-          </Button>
-
           <If when={props.chrome().mergeSideTabsInHeader && props.chrome().sideOpen}>
             <PanelTabBar chrome={props.chrome} docked={false} />
+          </If>
+          <If when={!isNew() || props.chrome().detailsOpen}>
+            <Button
+              testID="chrome-details-toggle"
+              variant="icon"
+              accessibilityLabel="切换详情抽屉"
+              style={{
+                backgroundColor: props.chrome().detailsOpen ? colors.surface : "transparent",
+              }}
+              onPress={() => void workspace.toggleDetails().catch(() => {})}
+            >
+              <Icon
+                name="list"
+                size={15}
+                color={props.chrome().detailsOpen ? colors.foreground : colors.muted}
+              />
+            </Button>
           </If>
 
           <Button

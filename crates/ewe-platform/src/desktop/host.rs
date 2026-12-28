@@ -630,7 +630,7 @@ async fn prepare_with_devtools(
             r#"{"title":"ewe","titleBar":{"style":"hidden","height":40,"controls":"system"}}"#,
         ))
         .with_application(Some(r#"{"quitMode":"lastWindowClosed"}"#))
-        .with_capabilities_json(Some(r#"{"host":true}"#))
+        .with_capabilities_json(Some(r#"{"host":true,"picker":true}"#))
         .map_err(anyhow::Error::msg)?;
     ensure!(
         bundle.main_window.is_some() && bundle.application.is_some(),

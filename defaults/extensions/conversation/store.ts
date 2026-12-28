@@ -1485,17 +1485,11 @@ export function createConversationStore(options: {
     await refresh();
   };
 
-  const saveProjectInstructions = async (instructions: string) => {
-    const id = selectedProjectId() || "proj-default";
-    const existing = projects().find((p) => p.id === id);
-    await call("v1.projects.upsert", {
-      id,
-      name: existing?.name || "Workspace",
-      instructions,
-      workspace_path: existing?.workspace_path ?? null,
-    });
-    setIfChanged(selectedProjectId, id);
-    await refresh();
+  const saveProjectInstructions = async (id: string, instructions: string) => {
+    // Upsert replaces the entire project, including bindings and knowledge references.
+    const project = await call<ProjectItem>("v1.projects.get", { id });
+    const saved = await call<ProjectItem>("v1.projects.upsert", { ...project, instructions });
+    if (!disposed) projects.update((list) => list.map((p) => (p.id === id ? saved : p)));
   };
 
   const updateWorker = async () => {
