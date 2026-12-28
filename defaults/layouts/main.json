@@ -264,6 +264,18 @@
                   }
                 ]
               },
+              "lonewolf": {
+                "defaultOpen": false,
+                "defaultPanel": "memory",
+                "panels": [
+                  {
+                    "extension": "memory"
+                  },
+                  {
+                    "extension": "toolbox"
+                  }
+                ]
+              },
               "project": {
                 "defaultOpen": false,
                 "defaultPanel": "subagent-pane",

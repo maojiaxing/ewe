@@ -51,6 +51,9 @@ pub mod host_methods {
     pub const AGENT_UPDATE: &str = "v1.agent.update";
     pub const AGENT_DELETE: &str = "v1.agent.delete";
     pub const AGENT_HANDOFF: &str = "v1.agent.handoff";
+    pub const AGENT_HANDOFF_ROTATE: &str = "v1.agent.handoff.rotate";
+    pub const AGENT_HANDOFF_READ: &str = "v1.agent.handoff.read";
+    pub const AGENT_HANDOFF_RESUME: &str = "v1.agent.handoff.resume";
     pub const AGENT_PROFILES_LIST: &str = "v1.agent.profiles.list";
     pub const AGENT_SUBAGENT_GET: &str = "v1.agent.subagent.get";
     pub const AGENT_SUBAGENT_CANCEL: &str = "v1.agent.subagent.cancel";
@@ -301,6 +304,10 @@ pub fn uses_redacted_agent_projection(allowed_methods: &[String]) -> bool {
         host_methods::AGENT_ACTIVE_SET,
         host_methods::AGENT_UPDATE,
         host_methods::AGENT_DELETE,
+        host_methods::AGENT_HANDOFF,
+        host_methods::AGENT_HANDOFF_ROTATE,
+        host_methods::AGENT_HANDOFF_READ,
+        host_methods::AGENT_HANDOFF_RESUME,
         host_methods::AGENT_SUBAGENT_GET,
         host_methods::AGENT_SUBAGENT_CANCEL,
         host_methods::AGENT_SUBAGENT_APPROVE,

@@ -7,12 +7,15 @@
 
 use crate::{
     agent::{
-        ActiveStreamMap, AgentManager, Conversation, MAX_ORCHESTRATION_DEPTH, SessionScope,
-        StepLink, SubagentCarrier, THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ThreadOrigin,
-        next_session_id, next_update_seq, spawn_subagent_stream_consumer,
-        spawn_turn_stream_consumer_with_session_streams,
+        ActiveStreamMap, AgentManager, Conversation, HandoffRecord, HandoffTrigger,
+        MAX_ORCHESTRATION_DEPTH, SessionScope, StepLink, SubagentCarrier, THREAD_TYPE_CHAT,
+        THREAD_TYPE_PROJECT, ThreadOrigin, cleanup_conversation_handoffs,
+        compute_workspace_diff_hash, effective_context_tokens, extract_first_next_step,
+        next_session_id, next_update_seq, normalize_handoff_markdown, now_epoch_ms,
+        spawn_subagent_stream_consumer, spawn_turn_stream_consumer_with_session_streams,
+        validate_handoff_payload, write_handoff_files,
     },
-    bot::{BotStore, bot_can_spawn_subagents},
+    bot::{BotStore, bot_can_spawn_subagents, bot_handoff_policy, bot_is_lonewolf},
     bridge::{AgentTurnState, Bridge, BridgeStreamOutgoing, TurnControlDecision},
     model_families::{ModelCatalogStore, ModelFamilyStore, ResolvedModelProvenance},
     snapshot::LiveSnapshotStore,
@@ -101,6 +104,8 @@ pub struct TurnTokenSpec {
     pub caller_read_only: bool,
     pub allow_thread_tools: bool,
     pub allow_subagent_tools: bool,
+    /// 独狼模式专属开关：仅暴露 `handoff_commit` 工具，零暴露任何 Subagent / Thread 派发工具。
+    pub allow_handoff_tools: bool,
     /// depth-0 硬只读协调者（`@ewe`）调用 `thread_spawn` 必须指定白名单 `bot_tag`，禁止省略。
     pub require_allowlisted_bot_tag_for_thread_spawn: bool,
     pub child_max_access: String,
@@ -304,6 +309,10 @@ impl OrchestratorEndpoint {
         format!("http://{}/rpc", self.addr)
     }
 
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     fn current_bridge(&self) -> Option<Arc<dyn Bridge>> {
         self.bridge.lock().unwrap().clone()
     }
@@ -405,13 +414,15 @@ impl OrchestratorEndpoint {
         }
     }
 
-    /// 删除会话时吊销当前令牌、删除句柄文件并清除该会话的长期编排策略。
+    /// 删除会话时吊销当前令牌、删除句柄文件、清理该会话的长期编排策略与私有 handoff 目录。
     pub fn forget_conversation(&self, conversation_id: &str) {
         let mut guard = self.token_registry.lock().unwrap();
         guard.specs_by_conv.remove(conversation_id);
         guard.tokens_by_conv.remove(conversation_id);
+        drop(guard);
         let path = orchestrator_handle_path(&self.state_dir, conversation_id);
         let _ = std::fs::remove_file(path);
+        cleanup_conversation_handoffs(&self.state_dir, conversation_id);
     }
 
     pub fn notify_subagent_waiter(&self, run_id: &str, event: SubagentWaitEvent) {
@@ -600,6 +611,7 @@ impl OrchestratorEndpoint {
             "subagent_wait" => self.handle_subagent_wait(spec, params, hb_tx).await,
             "subagent_message" => self.handle_subagent_message(spec, params).await,
             "subagent_cancel" => self.handle_subagent_cancel(spec, params).await,
+            "handoff_commit" => self.handle_handoff_commit(spec, params),
             other => Err(("unsupported_tool", format!("未知编排工具: {other}"))),
         }
     }
@@ -689,8 +701,32 @@ impl OrchestratorEndpoint {
             .and_then(Value::as_str)
             .map(str::to_string);
 
-        // 若子 Thread 自身允许继续编排（如 @coordinator, child_depth=1），为其签发独立 Orchestrator 句柄
-        let child_orch_handle = if child_depth < MAX_ORCHESTRATION_DEPTH && bot_allows_spawn {
+        let is_lonewolf_child = resolved_bot.as_ref().is_some_and(bot_is_lonewolf);
+        let lonewolf_bot_policy = resolved_bot.as_ref().and_then(bot_handoff_policy);
+
+        // 若子 Thread 自身允许继续编排（如 @coordinator, child_depth=1）或为独狼模式（@lonewolf），
+        // 为其签发独立 Orchestrator 句柄（独狼模式仅暴露 handoff_commit，零暴露派发工具）。
+        let child_orch_handle = if is_lonewolf_child {
+            self.issue_turn_token(TurnTokenSpec {
+                parent_conversation_id: new_thread_id.clone(),
+                turn_id: "pending".to_string(),
+                caller_depth: child_depth,
+                caller_bot_tag: resolved_bot.as_ref().map(|b| b.tag.clone()),
+                caller_read_only: turn_access == "read_only",
+                allow_thread_tools: false,
+                allow_subagent_tools: false,
+                allow_handoff_tools: true,
+                require_allowlisted_bot_tag_for_thread_spawn: false,
+                child_max_access: "read_only".to_string(),
+                allowed_bots: Vec::new(),
+                default_profile_id: Some(profile_id.clone()),
+                default_cwd: child_cwd.clone(),
+                default_machine_id: spec.default_machine_id.clone(),
+                dev_mcp_spec: spec.dev_mcp_spec.clone(),
+                dev_prompt_section: spec.dev_prompt_section.clone(),
+            })
+            .ok()
+        } else if child_depth < MAX_ORCHESTRATION_DEPTH && bot_allows_spawn {
             self.issue_turn_token(TurnTokenSpec {
                 parent_conversation_id: new_thread_id.clone(),
                 turn_id: "pending".to_string(),
@@ -699,6 +735,7 @@ impl OrchestratorEndpoint {
                 caller_read_only: turn_access == "read_only",
                 allow_thread_tools: true,
                 allow_subagent_tools: true,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: false,
                 child_max_access: spec.child_max_access.clone(),
                 allowed_bots: spec.allowed_bots.clone(),
@@ -801,6 +838,9 @@ impl OrchestratorEndpoint {
             conv.last_model_provenance = provenance;
             conv.orchestration_depth = child_depth;
             conv.turn_state = Some(AgentTurnState::Running);
+            if is_lonewolf_child {
+                conv.ensure_lone_wolf_mode(lonewolf_bot_policy);
+            }
             guard.conversations.insert(new_thread_id.clone(), conv);
             guard.set_backend_binding(
                 &new_thread_id,
@@ -1673,6 +1713,111 @@ impl OrchestratorEndpoint {
         }
     }
 
+    fn handle_handoff_commit(
+        &self,
+        spec: &TurnTokenSpec,
+        params: Value,
+    ) -> std::result::Result<Value, (&'static str, String)> {
+        if !spec.allow_handoff_tools {
+            return Err(("access_denied", "当前会话未启用独狼 Handoff 提交工具".into()));
+        }
+        let status_raw = params["status"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 status（in_progress / waiting_user / completed）".into()))?;
+        let summary_raw = params["summary"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 summary".into()))?;
+        let markdown_raw = params["markdown"]
+            .as_str()
+            .ok_or(("invalid_params", "缺少 markdown".into()))?;
+
+        let (status, summary, validated_md) =
+            validate_handoff_payload(status_raw, summary_raw, markdown_raw)
+                .map_err(|e| ("invalid_params", e.to_string()))?;
+
+        let (epoch, trigger, ctx_tokens, steps, cwd, max_retained) = {
+            let mut guard = self.manager.lock().unwrap();
+            let conv = guard
+                .conversations
+                .get_mut(&spec.parent_conversation_id)
+                .ok_or(("not_found", "所属会话不存在".into()))?;
+            conv.ensure_lone_wolf_mode(None);
+            let policy = conv.effective_lone_wolf_policy();
+            let ctx = effective_context_tokens(conv);
+            let lw = conv.lone_wolf_state.as_ref().unwrap();
+            (
+                lw.epoch,
+                lw.pending_trigger.unwrap_or(HandoffTrigger::Manual),
+                ctx,
+                lw.steps_in_epoch,
+                conv.cwd.clone().or_else(|| spec.default_cwd.clone()),
+                policy.max_retained_epochs,
+            )
+        };
+
+        let created_at_ms = now_epoch_ms();
+        let full_md = normalize_handoff_markdown(
+            epoch,
+            status,
+            trigger,
+            ctx_tokens,
+            steps,
+            created_at_ms,
+            &validated_md,
+        );
+        let diff_hash = compute_workspace_diff_hash(cwd.as_deref());
+        let first_next_step = extract_first_next_step(&full_md);
+        let file_name = write_handoff_files(
+            &self.state_dir,
+            &spec.parent_conversation_id,
+            epoch,
+            &full_md,
+            max_retained,
+        )
+        .map_err(|e| ("io_error", format!("写入 handoff.md 失败: {e}")))?;
+
+        let record = HandoffRecord {
+            epoch,
+            trigger,
+            status,
+            context_tokens_at_handoff: ctx_tokens,
+            steps_at_handoff: steps,
+            summary,
+            file_name: file_name.clone(),
+            fallback_generated: false,
+            created_at_ms,
+            workspace_diff_hash: diff_hash,
+            first_next_step,
+        };
+
+        {
+            let mut guard = self.manager.lock().unwrap();
+            if let Some(conv) = guard.conversations.get_mut(&spec.parent_conversation_id) {
+                conv.ensure_lone_wolf_mode(None);
+                if let Some(ref mut lw) = conv.lone_wolf_state {
+                    if let Some(existing) = lw.history.iter_mut().find(|r| r.epoch == epoch) {
+                        *existing = record;
+                    } else {
+                        lw.history.push(record);
+                    }
+                    lw.committed_epoch = Some(epoch);
+                    lw.pending_handoff_epoch = Some(epoch);
+                }
+            }
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut self.snapshots.lock().unwrap());
+        }
+        (self.on_changed)();
+
+        Ok(json!({
+            "ok": true,
+            "epoch": epoch,
+            "status": status.as_str(),
+            "file_name": file_name,
+            "instruction": "交接单 handoff.md 已保存。请立即结束本回合，不要再调用其他工具。",
+        }))
+    }
+
     fn resolve_model_routing(
         &self,
         spec: &TurnTokenSpec,
@@ -1749,6 +1894,32 @@ impl OrchestratorEndpoint {
 
 fn build_tools_list(spec: &TurnTokenSpec) -> Value {
     let mut tools = Vec::new();
+    if spec.allow_handoff_tools {
+        tools.push(json!({
+            "name": "handoff_commit",
+            "description": "Persist a structured handoff.md before rotating to a clean context window in @lonewolf mode. Call this once work is cleanly paused, then end the current turn immediately.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "status": {
+                        "type": "string",
+                        "enum": ["in_progress", "waiting_user", "completed"],
+                        "description": "in_progress: auto-resume in a fresh context; waiting_user: pause for user input or decision card; completed: all tasks finished."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "description": "1-3 sentence human-readable summary shown on the Handoff divider card."
+                    },
+                    "markdown": {
+                        "type": "string",
+                        "description": "Full structured 5-section handoff.md body (recommended 1.5k-4k tokens, max 64 KiB)."
+                    }
+                },
+                "required": ["status", "summary", "markdown"],
+                "additionalProperties": false
+            }
+        }));
+    }
     if spec.caller_depth >= MAX_ORCHESTRATION_DEPTH {
         return json!({ "tools": tools });
     }
@@ -2124,6 +2295,7 @@ mod tests {
                 caller_read_only: true,
                 allow_thread_tools: true,
                 allow_subagent_tools: false,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: true,
                 child_max_access: "workspace".into(),
                 allowed_bots: vec!["coordinator".into()],
@@ -2222,6 +2394,7 @@ mod tests {
                 caller_read_only: true,
                 allow_thread_tools: true,
                 allow_subagent_tools: false,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: true,
                 child_max_access: "workspace".into(),
                 allowed_bots: vec!["coordinator".into()],
@@ -2562,6 +2735,7 @@ mod tests {
                 caller_read_only: true,
                 allow_thread_tools: true,
                 allow_subagent_tools: false,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: true,
                 child_max_access: "workspace".into(),
                 allowed_bots: vec!["coordinator".into()],
@@ -2675,6 +2849,7 @@ mod tests {
             caller_read_only: false,
             allow_thread_tools: true,
             allow_subagent_tools: true,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: false,
             child_max_access: "workspace".into(),
             allowed_bots: vec![],
@@ -2904,6 +3079,7 @@ mod tests {
                 caller_read_only: true,
                 allow_thread_tools: true,
                 allow_subagent_tools: false,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: true,
                 child_max_access: "workspace".into(),
                 allowed_bots: vec!["coordinator".into()],
@@ -3161,6 +3337,7 @@ mod tests {
             caller_read_only: false,
             allow_thread_tools: false,
             allow_subagent_tools: true,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: false,
             child_max_access: "workspace".into(),
             allowed_bots: vec![],
@@ -3384,6 +3561,7 @@ mod tests {
             caller_read_only: false,
             allow_thread_tools: false,
             allow_subagent_tools: true,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: false,
             child_max_access: "workspace".into(),
             allowed_bots: vec![],
@@ -3623,6 +3801,7 @@ mod tests {
             caller_read_only: false,
             allow_thread_tools: false,
             allow_subagent_tools: true,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: false,
             child_max_access: "workspace".into(),
             allowed_bots: vec![],
@@ -3832,6 +4011,7 @@ mod tests {
             caller_read_only: false,
             allow_thread_tools: false,
             allow_subagent_tools: true,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: false,
             child_max_access: "workspace".into(),
             allowed_bots: vec![],
@@ -3897,6 +4077,217 @@ mod tests {
                 }
             )) if session_id == "ns-yes"
         ));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn lonewolf_thread_spawn_exposes_only_handoff_commit_blocks_subagents_and_cleans_up() {
+        let base = std::env::temp_dir().join(format!(
+            "ewe-orch-lonewolf-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+
+        let mgr = Arc::new(Mutex::new(AgentManager::new()));
+        mgr.lock().unwrap().set_state_dir(base.clone());
+        let bots = Arc::new(Mutex::new(BotStore::new()));
+        bots.lock().unwrap().load_builtin_ewe().unwrap();
+        bots.lock().unwrap().load_builtin_coordinator().unwrap();
+        bots.lock().unwrap().load_builtin_lonewolf().unwrap();
+        let snaps = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+        let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+
+        struct SpawnMockBridge;
+        impl Bridge for SpawnMockBridge {
+            fn name(&self) -> &'static str {
+                "spawn-mock"
+            }
+            fn endpoint(&self) -> String {
+                "mock://local".into()
+            }
+            fn rpc(
+                &self,
+                method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                let m = method.to_string();
+                Box::pin(async move {
+                    match m.as_str() {
+                        "agent.session_open" => Ok(json!({ "session_id": "bs-lw-child" })),
+                        "agent.turn_start" => Ok(json!({ "turn_id": "bt-lw-child-1" })),
+                        _ => Ok(json!({ "ok": true })),
+                    }
+                })
+            }
+            fn open_stream(
+                &self,
+                _method: &str,
+                _params: Value,
+            ) -> crate::bridge::BoxFuture<'_, Result<crate::bridge::BridgeStream>> {
+                Box::pin(async move {
+                    let (out_tx, _out_rx) = tokio::sync::mpsc::unbounded_channel();
+                    let (_in_tx, in_rx) = tokio::sync::mpsc::channel(16);
+                    Ok(crate::bridge::BridgeStream::new(1, out_tx, in_rx))
+                })
+            }
+            fn send_turn_decision(
+                &self,
+                _channel: u32,
+                _decision: TurnControlDecision,
+            ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn subscribe_events(
+                &self,
+            ) -> tokio::sync::broadcast::Receiver<crate::bridge::DomainEvent> {
+                tokio::sync::broadcast::channel(8).1
+            }
+            fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+                Box::pin(async { Ok(json!({})) })
+            }
+        }
+
+        let ep = OrchestratorEndpoint::start(
+            base.clone(),
+            Arc::clone(&mgr),
+            Arc::clone(&bots),
+            Arc::clone(&snaps),
+            Arc::clone(&active_streams),
+            Some(Arc::new(SpawnMockBridge)),
+            None,
+            None,
+            None,
+            Arc::new(|| {}),
+        )
+        .await
+        .unwrap();
+
+        let ewe_spec = TurnTokenSpec {
+            parent_conversation_id: "conv-ewe".into(),
+            turn_id: "turn-ewe-1".into(),
+            caller_depth: 0,
+            caller_bot_tag: Some("ewe".into()),
+            caller_read_only: true,
+            allow_thread_tools: true,
+            allow_subagent_tools: false,
+            allow_handoff_tools: false,
+            require_allowlisted_bot_tag_for_thread_spawn: true,
+            child_max_access: "workspace".into(),
+            allowed_bots: vec!["coordinator".into(), "lonewolf".into()],
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: None,
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        };
+        let spawned = ep
+            .clone()
+            .handle_thread_spawn(
+                &ewe_spec,
+                json!({
+                    "bot_tag": "lonewolf",
+                    "title": "Solo refactor",
+                    "prompt": "Finish the refactor alone",
+                }),
+            )
+            .await
+            .expect("ewe can spawn @lonewolf");
+        let child_id = spawned["thread_id"].as_str().unwrap().to_string();
+
+        // 1. 验证子会话以独狼模式初始化、工作区可写、且禁内生 subagent
+        {
+            let guard = mgr.lock().unwrap();
+            let child = guard.get(&child_id).unwrap();
+            assert!(child.execution_mode.is_lonewolf());
+            assert_eq!(child.active_bot_tag.as_deref(), Some("lonewolf"));
+            assert_eq!(child.thread_type, "lonewolf");
+            assert_eq!(guard.session_access(&child_id), Some("workspace"));
+            assert_eq!(guard.disallowed_tools(&child_id), &["subagent".to_string()]);
+        }
+
+        // 2. 验证 @lonewolf 的 tools/list 仅暴露 handoff_commit（零暴露 subagent_* / thread_*）
+        let lw_spec = ep
+            .token_registry
+            .lock()
+            .unwrap()
+            .specs_by_conv
+            .get(&child_id)
+            .cloned()
+            .expect("lonewolf orchestrator spec issued");
+        let tools_val = build_tools_list(&lw_spec);
+        let tool_names: Vec<&str> = tools_val["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(tool_names, vec!["handoff_commit"]);
+
+        // 3. 强行调用 subagent_run / thread_spawn 返回 access_denied
+        let (hb_tx, _hb_rx) = tokio::sync::mpsc::unbounded_channel();
+        let err_sub = ep
+            .clone()
+            .dispatch_rpc(
+                &lw_spec,
+                "subagent_run",
+                json!({ "prompt": "hi", "role_label": "Developer" }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_sub.0, "access_denied");
+        let err_thr = ep
+            .clone()
+            .dispatch_rpc(
+                &lw_spec,
+                "thread_spawn",
+                json!({ "prompt": "hi", "title": "x" }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_thr.0, "access_denied");
+
+        // 4. 调用 handoff_commit 校验落盘并写入 HandoffRecord
+        let commit_res = ep
+            .clone()
+            .dispatch_rpc(
+                &lw_spec,
+                "handoff_commit",
+                json!({
+                    "status": "in_progress",
+                    "summary": "Completed parser changes; tests remain",
+                    "markdown": "## 1. 目标\n完成重构\n\n## 4. 未完成任务清单\n- [ ] 补齐边界测试\n",
+                }),
+                hb_tx,
+            )
+            .await
+            .expect("handoff_commit succeeds");
+        assert_eq!(commit_res["ok"], true);
+        assert_eq!(commit_res["epoch"], 1);
+        assert_eq!(commit_res["file_name"], "handoff-epoch-001.md");
+
+        let hdir = base.join("handoffs").join(&child_id);
+        assert!(hdir.join("handoff.md").is_file());
+        assert!(hdir.join("handoff-epoch-001.md").is_file());
+        {
+            let guard = mgr.lock().unwrap();
+            let lw = guard.get(&child_id).unwrap().lone_wolf_state.unwrap();
+            assert_eq!(lw.committed_epoch, Some(1));
+            assert_eq!(lw.history.len(), 1);
+            assert_eq!(
+                lw.history[0].first_next_step.as_deref(),
+                Some("补齐边界测试")
+            );
+        }
+
+        // 5. 删除会话（forget_conversation）彻底清除私有 handoff 目录
+        ep.forget_conversation(&child_id);
+        assert!(!hdir.exists());
 
         let _ = std::fs::remove_dir_all(&base);
     }

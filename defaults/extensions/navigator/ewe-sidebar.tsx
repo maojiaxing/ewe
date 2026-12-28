@@ -373,6 +373,20 @@ export function EweSidebar(props: EweSidebarProps) {
                                 {`@${item().active_bot_tag}`}
                               </Text>
                             </If>
+                            <If when={item().execution_mode === "lonewolf" && Boolean(item().lone_wolf_state)}>
+                              <Text
+                                class="font-mono"
+                                style={{
+                                  fontSize: 10,
+                                  color:
+                                    item().lone_wolf_state?.phase === "paused_for_user"
+                                      ? colors.working
+                                      : colors.dim,
+                                }}
+                              >
+                                {`E${item().lone_wolf_state?.epoch ?? 1} · ${item().lone_wolf_state?.stepsInEpoch ?? 0}/${item().lone_wolf_policy?.maxTurnsPerEpoch ?? 50}`}
+                              </Text>
+                            </If>
                             <If when={(item().diff_added ?? 0) > 0 || (item().diff_removed ?? 0) > 0}>
                               <Text class="font-mono" style={{ fontSize: 10, color: colors.done }}>
                                 {`+${item().diff_added ?? 0} -${item().diff_removed ?? 0}`}

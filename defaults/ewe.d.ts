@@ -265,6 +265,90 @@ declare module "ewe" {
     untrustedWorkspaceSkills?: boolean;
   }
 
+  export type AgentExecutionMode = "standard" | "lonewolf";
+
+  export interface LoneWolfPolicy {
+    maxContextTokens: number;
+    maxTurnsPerEpoch: number;
+    steerGraceSteps: number;
+    maxAutoHandoffsPerRun: number;
+    maxRetainedEpochs: number;
+  }
+
+  export type LoneWolfHandoffPhase =
+    | "working"
+    | "handoff_requested"
+    | "handoff_writing"
+    | "rotating"
+    | "resuming"
+    | "paused_for_user";
+
+  export type HandoffTrigger = "context_limit" | "turn_limit" | "manual";
+
+  export type HandoffTaskStatus = "in_progress" | "waiting_user" | "completed";
+
+  export interface HandoffRecord {
+    epoch: number;
+    trigger: HandoffTrigger;
+    status: HandoffTaskStatus;
+    contextTokensAtHandoff: number;
+    stepsAtHandoff: number;
+    summary: string;
+    fileName: string;
+    fallbackGenerated?: boolean;
+    createdAtMs: number;
+    workspaceDiffHash?: string | null;
+    firstNextStep?: string | null;
+  }
+
+  export interface LoneWolfState {
+    epoch: number;
+    phase: LoneWolfHandoffPhase;
+    stepsInEpoch: number;
+    stepsSinceHandoffReq?: number;
+    autoHandoffChainCount?: number;
+    pendingTrigger?: HandoffTrigger | null;
+    committedEpoch?: number | null;
+    pendingHandoffEpoch?: number | null;
+    workspaceFallbackFile?: string | null;
+    pauseReason?: string | null;
+    epochStartMessageIdx?: number;
+    history?: HandoffRecord[];
+  }
+
+  export interface AgentHandoffReadParams {
+    conversationId?: string;
+    epoch?: number;
+  }
+
+  export interface AgentHandoffReadResult {
+    epoch: number;
+    fileName: string;
+    path: string;
+    content: string;
+    record?: HandoffRecord | null;
+  }
+
+  export interface AgentHandoffRotateParams {
+    conversationId?: string;
+  }
+
+  export interface AgentHandoffRotateResult {
+    ok: boolean;
+    mode: "steered" | "writing";
+    epoch: number;
+  }
+
+  export interface AgentHandoffResumeParams {
+    conversationId?: string;
+  }
+
+  export interface AgentHandoffResumeResult {
+    ok: boolean;
+    turnId: string;
+    conversation: Conversation;
+  }
+
   export interface ChatMessage {
     id: string;
     role: AgentMessageRole;
@@ -279,6 +363,7 @@ declare module "ewe" {
     invoked_skills?: InvokedSkill[];
     invoked_command?: InvokedCommand | null;
     session_message?: SessionMessageMeta | null;
+    handoff_record?: HandoffRecord | null;
   }
 
   export interface ChatAttachment {
@@ -371,6 +456,9 @@ declare module "ewe" {
     capability_tags?: string[];
     origin?: ThreadOrigin | null;
     active_bot_tag?: string | null;
+    execution_mode?: AgentExecutionMode;
+    lone_wolf_policy?: LoneWolfPolicy | null;
+    lone_wolf_state?: LoneWolfState | null;
     model_family?: string | null;
     pinned_model?: string | null;
     effort_override?: string | null;
@@ -492,6 +580,7 @@ declare module "ewe" {
     concluded?: boolean;
     scope?: SessionScope | null;
     threadType?: string | null;
+    loneWolfPolicy?: Partial<LoneWolfPolicy> | null;
   }
 
   export interface AgentUpdateResult {
@@ -597,6 +686,9 @@ declare module "ewe" {
     promoteSubagent(params: AgentSubagentPromoteParams): Promise<AgentState>;
     listProfiles(params?: AgentProfilesListParams): Promise<AgentProfilesResponse>;
     listCommands(params?: SlashCommandsListParams): Promise<SlashCommandsListResponse>;
+    handoffRead(params?: AgentHandoffReadParams): Promise<AgentHandoffReadResult>;
+    handoffRotate(params?: AgentHandoffRotateParams): Promise<AgentHandoffRotateResult>;
+    handoffResume(params?: AgentHandoffResumeParams): Promise<AgentHandoffResumeResult>;
   }
 
   /**
@@ -1220,6 +1312,90 @@ declare module "ewe/agent" {
     untrustedWorkspaceSkills?: boolean;
   }
 
+  export type AgentExecutionMode = "standard" | "lonewolf";
+
+  export interface LoneWolfPolicy {
+    maxContextTokens: number;
+    maxTurnsPerEpoch: number;
+    steerGraceSteps: number;
+    maxAutoHandoffsPerRun: number;
+    maxRetainedEpochs: number;
+  }
+
+  export type LoneWolfHandoffPhase =
+    | "working"
+    | "handoff_requested"
+    | "handoff_writing"
+    | "rotating"
+    | "resuming"
+    | "paused_for_user";
+
+  export type HandoffTrigger = "context_limit" | "turn_limit" | "manual";
+
+  export type HandoffTaskStatus = "in_progress" | "waiting_user" | "completed";
+
+  export interface HandoffRecord {
+    epoch: number;
+    trigger: HandoffTrigger;
+    status: HandoffTaskStatus;
+    contextTokensAtHandoff: number;
+    stepsAtHandoff: number;
+    summary: string;
+    fileName: string;
+    fallbackGenerated?: boolean;
+    createdAtMs: number;
+    workspaceDiffHash?: string | null;
+    firstNextStep?: string | null;
+  }
+
+  export interface LoneWolfState {
+    epoch: number;
+    phase: LoneWolfHandoffPhase;
+    stepsInEpoch: number;
+    stepsSinceHandoffReq?: number;
+    autoHandoffChainCount?: number;
+    pendingTrigger?: HandoffTrigger | null;
+    committedEpoch?: number | null;
+    pendingHandoffEpoch?: number | null;
+    workspaceFallbackFile?: string | null;
+    pauseReason?: string | null;
+    epochStartMessageIdx?: number;
+    history?: HandoffRecord[];
+  }
+
+  export interface AgentHandoffReadParams {
+    conversationId?: string;
+    epoch?: number;
+  }
+
+  export interface AgentHandoffReadResult {
+    epoch: number;
+    fileName: string;
+    path: string;
+    content: string;
+    record?: HandoffRecord | null;
+  }
+
+  export interface AgentHandoffRotateParams {
+    conversationId?: string;
+  }
+
+  export interface AgentHandoffRotateResult {
+    ok: boolean;
+    mode: "steered" | "writing";
+    epoch: number;
+  }
+
+  export interface AgentHandoffResumeParams {
+    conversationId?: string;
+  }
+
+  export interface AgentHandoffResumeResult {
+    ok: boolean;
+    turnId: string;
+    conversation: Conversation;
+  }
+
   export interface ChatMessage {
     id: string;
     role: AgentMessageRole;
@@ -1234,6 +1410,7 @@ declare module "ewe/agent" {
     invoked_skills?: InvokedSkill[];
     invoked_command?: InvokedCommand | null;
     session_message?: SessionMessageMeta | null;
+    handoff_record?: HandoffRecord | null;
   }
 
   export interface ChatAttachment {
@@ -1326,6 +1503,9 @@ declare module "ewe/agent" {
     capability_tags?: string[];
     origin?: ThreadOrigin | null;
     active_bot_tag?: string | null;
+    execution_mode?: AgentExecutionMode;
+    lone_wolf_policy?: LoneWolfPolicy | null;
+    lone_wolf_state?: LoneWolfState | null;
     model_family?: string | null;
     pinned_model?: string | null;
     effort_override?: string | null;
@@ -1447,6 +1627,7 @@ declare module "ewe/agent" {
     concluded?: boolean;
     scope?: SessionScope | null;
     threadType?: string | null;
+    loneWolfPolicy?: Partial<LoneWolfPolicy> | null;
   }
 
   export interface AgentUpdateResult {
@@ -1552,6 +1733,9 @@ declare module "ewe/agent" {
     promoteSubagent(params: AgentSubagentPromoteParams): Promise<AgentState>;
     listProfiles(params?: AgentProfilesListParams): Promise<AgentProfilesResponse>;
     listCommands(params?: SlashCommandsListParams): Promise<SlashCommandsListResponse>;
+    handoffRead(params?: AgentHandoffReadParams): Promise<AgentHandoffReadResult>;
+    handoffRotate(params?: AgentHandoffRotateParams): Promise<AgentHandoffRotateResult>;
+    handoffResume(params?: AgentHandoffResumeParams): Promise<AgentHandoffResumeResult>;
   }
 
   /**

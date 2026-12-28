@@ -11,6 +11,7 @@ import type {
   AgentAttachmentInput,
   AgentCommandOption,
   AgentEffortOption,
+  AgentExecutionMode,
   AgentModelOption,
   AgentProfileItem,
   BotItem,
@@ -20,6 +21,8 @@ import type {
   DirEntry,
   InvokedCommand,
   InvokedSkill,
+  LoneWolfPolicy,
+  LoneWolfState,
   MachineItem,
   PendingPermission,
   PendingAttachment,
@@ -57,7 +60,8 @@ function sameMessages(prev: ChatMessage[], next: ChatMessage[]): boolean {
       (a.turn_id ?? null) !== (b.turn_id ?? null) ||
       JSON.stringify(a.attachments ?? []) !== JSON.stringify(b.attachments ?? []) ||
       JSON.stringify(a.invoked_skills ?? []) !== JSON.stringify(b.invoked_skills ?? []) ||
-      JSON.stringify(a.invoked_command ?? null) !== JSON.stringify(b.invoked_command ?? null)
+      JSON.stringify(a.invoked_command ?? null) !== JSON.stringify(b.invoked_command ?? null) ||
+      JSON.stringify(a.handoff_record ?? null) !== JSON.stringify(b.handoff_record ?? null)
     ) {
       return false;
     }
@@ -147,6 +151,11 @@ export function createConversationStore(options: {
   const cacheReadTokens = signal<number>(0);
   const cacheWriteTokens = signal<number>(0);
   const contextWindow = signal<number>(200_000);
+  const executionMode = signal<AgentExecutionMode>("standard");
+  const loneWolfPolicy = signal<LoneWolfPolicy | null>(null);
+  const loneWolfState = signal<LoneWolfState | null>(null);
+  const handoffBusy = signal<boolean>(false);
+  const handoffError = signal<string | null>(null);
   const subagentRuns = signal<SubagentRunSummary[]>([]);
   const sessionsList = signal<Conversation[]>(agent.sessions());
   const cancelNotice = signal<string | null>(null);
@@ -571,6 +580,17 @@ export function createConversationStore(options: {
     }
     if (switched || conv.effort !== undefined) {
       setIfChanged(selectedEffort, conv.effort || null);
+    }
+    const nextExecMode: AgentExecutionMode =
+      conv.execution_mode === "lonewolf" ? "lonewolf" : "standard";
+    setIfChanged(executionMode, nextExecMode);
+    const nextLwPolicy = conv.lone_wolf_policy ?? null;
+    if (switched || !sameJson(loneWolfPolicy(), nextLwPolicy)) {
+      loneWolfPolicy.set(nextLwPolicy);
+    }
+    const nextLwState = conv.lone_wolf_state ?? null;
+    if (switched || !sameJson(loneWolfState(), nextLwState)) {
+      loneWolfState.set(nextLwState);
     }
 
     const nextPerms = conv.pending_permissions ?? [];
@@ -1531,6 +1551,38 @@ export function createConversationStore(options: {
     await refresh();
   };
 
+  const rotateHandoff = async () => {
+    if (handoffBusy()) return;
+    handoffBusy.set(true);
+    handoffError.set(null);
+    try {
+      await agent.handoffRotate({ conversationId: conversationId() });
+      await refresh();
+    } catch (err: any) {
+      if (!disposed) {
+        handoffError.set(String(err?.message || err || "触发交接失败"));
+      }
+    } finally {
+      if (!disposed) handoffBusy.set(false);
+    }
+  };
+
+  const resumeHandoff = async () => {
+    if (handoffBusy()) return;
+    handoffBusy.set(true);
+    handoffError.set(null);
+    try {
+      await agent.handoffResume({ conversationId: conversationId() });
+      await refresh();
+    } catch (err: any) {
+      if (!disposed) {
+        handoffError.set(String(err?.message || err || "恢复执行失败"));
+      }
+    } finally {
+      if (!disposed) handoffBusy.set(false);
+    }
+  };
+
   const saveProjectInstructions = async (id: string, instructions: string) => {
     // Upsert replaces the entire project, including bindings and knowledge references.
     const project = await call<ProjectItem>("v1.projects.get", { id });
@@ -1682,6 +1734,13 @@ export function createConversationStore(options: {
     sendQueuedNow,
     approve,
     cancelTurn,
+    executionMode,
+    loneWolfPolicy,
+    loneWolfState,
+    handoffBusy,
+    handoffError,
+    rotateHandoff,
+    resumeHandoff,
     saveProjectInstructions,
     pendingAttachments,
     addPastedFiles,

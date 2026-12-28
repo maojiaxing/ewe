@@ -262,7 +262,7 @@ export function Composer(props: ComposerProps) {
     caps().filterEweBots
       ? s.bots().filter((b) => {
           const t = b.tag.toLowerCase();
-          return t !== "ewe" && t !== "coordinator";
+          return t !== "ewe" && t !== "coordinator" && t !== "lonewolf";
         })
       : s.bots();
 

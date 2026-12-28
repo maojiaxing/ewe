@@ -249,6 +249,125 @@ export default function Conversation() {
         </View>
       </If>
 
+      <If when={store.executionMode() === "lonewolf"}>
+        {(() => {
+          const lw = () => store.loneWolfState();
+          const pol = () => store.loneWolfPolicy();
+          const maxTokens = () => pol()?.maxContextTokens ?? 200_000;
+          const maxTurns = () => pol()?.maxTurnsPerEpoch ?? 50;
+          const usedTokens = () => {
+            const sum =
+              (store.inputTokens() ?? 0) +
+              (store.cacheReadTokens() ?? 0) +
+              (store.cacheWriteTokens() ?? 0);
+            return Math.max(store.contextTokens() ?? 0, sum);
+          };
+          const steps = () => lw()?.stepsInEpoch ?? 0;
+          const tokenK = () => `${Math.round(usedTokens() / 1000)}k`;
+          const maxTokenK = () => `${Math.round(maxTokens() / 1000)}k`;
+          const phase = () => lw()?.phase ?? "working";
+          const phaseLabel = () => {
+            switch (phase()) {
+              case "handoff_requested":
+                return "引导收尾中…";
+              case "handoff_writing":
+                return "正在编写 handoff.md…";
+              case "rotating":
+                return "正在清空上下文换底…";
+              case "resuming":
+                return "正在加载 handoff.md 续跑…";
+              case "paused_for_user":
+                return "已暂停待确认";
+              default:
+                return null;
+            }
+          };
+          const metricColor = (cur: number, lim: number) =>
+            cur >= lim
+              ? colors.blocked
+              : cur >= lim * 0.8
+                ? colors.working
+                : colors.muted;
+          return (
+            <View class="flex-col">
+              <View
+                testID="conversation-lonewolf-bar"
+                class="flex-row items-center justify-between px-4 py-1.5 border-b gap-2"
+                style={{ backgroundColor: colors.surface, borderColor: colors.border }}
+              >
+                <View class="flex-row items-center gap-2.5 flex-wrap">
+                  <View class="flex-row items-center gap-1">
+                    <Icon name="spark" size={12} color={colors.accent} />
+                    <Text class="font-mono font-medium" style={{ fontSize: 11, color: colors.accent }}>
+                      {`@lonewolf · Epoch #${lw()?.epoch ?? 1}`}
+                    </Text>
+                  </View>
+                  <Text
+                    testID="lonewolf-context-metric"
+                    class="font-mono"
+                    style={{ fontSize: 11, color: metricColor(usedTokens(), maxTokens()) }}
+                  >
+                    {`Context ${tokenK()}/${maxTokenK()}`}
+                  </Text>
+                  <Text
+                    testID="lonewolf-turns-metric"
+                    class="font-mono"
+                    style={{ fontSize: 11, color: metricColor(steps(), maxTurns()) }}
+                  >
+                    {`Turns ${steps()}/${maxTurns()}`}
+                  </Text>
+                  <If when={Boolean(phaseLabel())}>
+                    <Text class="font-mono" style={{ fontSize: 11, color: colors.working }}>
+                      {phaseLabel() || ""}
+                    </Text>
+                  </If>
+                </View>
+                <View class="flex-row items-center gap-1.5">
+                  <If when={Boolean(store.handoffError())}>
+                    <Text class="text-xs" style={{ color: colors.blocked }}>
+                      {store.handoffError() || ""}
+                    </Text>
+                  </If>
+                  <Button
+                    variant="raised"
+                    testID="lonewolf-rotate-btn"
+                    label={store.handoffBusy() ? "交接中…" : "立即交接"}
+                    disabled={
+                      store.handoffBusy() ||
+                      phase() === "rotating" ||
+                      phase() === "resuming" ||
+                      phase() === "handoff_writing"
+                    }
+                    onPress={() => void store.rotateHandoff()}
+                  />
+                </View>
+              </View>
+              <If when={phase() === "paused_for_user"}>
+                <View
+                  testID="conversation-lonewolf-paused-banner"
+                  class="flex-row items-center justify-between px-4 py-2 border-b gap-2"
+                  style={{ backgroundColor: colors.surface, borderColor: colors.working }}
+                >
+                  <View class="flex-row items-center gap-2 flex-1">
+                    <Icon name="alertTriangle" size={14} color={colors.working} />
+                    <Text class="text-xs flex-1" style={{ color: colors.foreground }}>
+                      {lw()?.pauseReason || "独狼交接已暂停，等待确认后继续下一周期。"}
+                    </Text>
+                  </View>
+                  <Button
+                    variant="accent"
+                    testID="lonewolf-resume-btn"
+                    label={store.handoffBusy() ? "恢复中…" : "继续下一周期"}
+                    disabled={store.handoffBusy() || store.isRunning()}
+                    onPress={() => void store.resumeHandoff()}
+                  />
+                </View>
+              </If>
+            </View>
+          );
+        })()}
+      </If>
+
       <If when={store.turnState() === "interrupted"}>
         <View
           testID="conversation-interrupted-banner"
@@ -437,6 +556,7 @@ export default function Conversation() {
                             {(msg) => (
                               <MessageRow
                                 msg={msg}
+                                conversationId={store.conversationId}
                                 isRunning={store.isRunning}
                                 activeTurnId={store.activeTurnId}
                                 isLatestActiveSegment={() => msg().id === activeSegmentId()}

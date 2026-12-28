@@ -343,6 +343,9 @@ impl AppContext {
             if let Err(err) = bot_guard.load_builtin_coordinator() {
                 log::warn!("[bots] 加载内置 @coordinator 定义失败: {err}");
             }
+            if let Err(err) = bot_guard.load_builtin_lonewolf() {
+                log::warn!("[bots] 加载内置 @lonewolf 定义失败: {err}");
+            }
             if !dev_defaults {
                 bot_guard.load_dir(&config_dir.join("bots"), "user");
             }
@@ -384,11 +387,16 @@ impl AppContext {
         let agents = Arc::new(Mutex::new(AgentManager::load_or_new(
             data_dir.join("conversations.json"),
         )));
-        // 启动恢复后立即按 BotStore 重建各会话的只读硬拦截策略，避免 turn_attach 续接 @ewe 时丢失防护
-        agents
-            .lock()
-            .unwrap()
-            .sync_bot_policies(&bots.lock().unwrap());
+        // 启动恢复后立即绑定 state_dir、按 BotStore 重建各会话策略（含 @lonewolf 崩溃恢复）并做孤儿 handoff GC
+        {
+            let mut agent_guard = agents.lock().unwrap();
+            agent_guard.set_state_dir(state_dir.clone());
+            agent_guard.sync_bot_policies(&bots.lock().unwrap());
+            let pruned = agent_guard.gc_stale_handoffs_on_startup();
+            if pruned > 0 {
+                log::info!("[lonewolf] 启动 GC 清理了 {pruned} 个孤儿或过期 handoff 归档目录");
+            }
+        }
         let tasks = Arc::new(TaskCheckpointStore::new(&state_dir));
         let memory = Arc::new(MemoryStore::new(&state_dir));
         // `--dev-defaults` 下仓库 defaults/settings.json 严格只读，开发态用户编辑落盘至 state_dir/dev-settings.json

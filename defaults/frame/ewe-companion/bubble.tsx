@@ -46,11 +46,16 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
   };
 
   const runningCoordinators = () =>
-    eweSessions().filter(
-      (s) =>
-        (s.active_bot_tag?.toLowerCase() === "coordinator" || s.thread_type === "coordinator") &&
-        (s.turn_state === "running" || s.turn_state === "waiting_permission"),
-    );
+    eweSessions().filter((s) => {
+      const tag = s.active_bot_tag?.toLowerCase();
+      const tt = s.thread_type?.toLowerCase();
+      const isTaskBot =
+        tag === "coordinator" ||
+        tt === "coordinator" ||
+        tag === "lonewolf" ||
+        tt === "lonewolf";
+      return isTaskBot && (s.turn_state === "running" || s.turn_state === "waiting_permission");
+    });
 
   const pendingApprovalsCount = () => {
     let count = 0;
@@ -257,7 +262,7 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
                   }}
                 />
                 <Text class="text-xs" numberOfLines={1} style={{ color: colors.foreground }}>
-                  {coord().title || "@coordinator"}
+                  {coord().title || (coord().active_bot_tag?.toLowerCase() === "lonewolf" ? "@lonewolf" : "@coordinator")}
                 </Text>
               </Button>
             )}

@@ -17,6 +17,7 @@ use std::sync::{Arc, Mutex};
 
 const BUILTIN_EWE_BOT_MD: &str = include_str!("../../../.agents/bots/ewe.md");
 const BUILTIN_COORDINATOR_BOT_MD: &str = include_str!("../../../.agents/bots/coordinator.md");
+const BUILTIN_LONEWOLF_BOT_MD: &str = include_str!("../../../.agents/bots/lonewolf.md");
 
 /// 判断 Bot 元数据是否显式声明允许向下派发子代理（例如 `@ewe`、`@coordinator`）。
 pub fn bot_can_spawn_subagents(bot: &Bot) -> bool {
@@ -24,6 +25,29 @@ pub fn bot_can_spawn_subagents(bot: &Bot) -> bool {
         .get("canSpawnSubagents")
         .and_then(Value::as_bool)
         .unwrap_or(false)
+}
+
+/// 判断 Bot 是否运行在独狼模式（`@lonewolf` 或在 frontmatter 中声明 `execution_mode: lonewolf`）。
+pub fn bot_is_lonewolf(bot: &Bot) -> bool {
+    if bot
+        .metadata
+        .get("executionMode")
+        .and_then(Value::as_str)
+        .and_then(crate::agent::AgentExecutionMode::parse)
+        .is_some_and(crate::agent::AgentExecutionMode::is_lonewolf)
+    {
+        return true;
+    }
+    bot.tag.trim_start_matches('@').eq_ignore_ascii_case("lonewolf")
+}
+
+/// 提取 Bot frontmatter 中可选声明的 `handoff_policy` 覆写配置。
+pub fn bot_handoff_policy(bot: &Bot) -> Option<crate::agent::LoneWolfPolicy> {
+    bot.metadata
+        .get("handoffPolicy")
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::from_value::<crate::agent::LoneWolfPolicy>(v.clone()).ok())
+        .map(crate::agent::LoneWolfPolicy::sanitized)
 }
 
 /// Bot frontmatter 中 `workspace_side.panels` 的单个面板声明。
@@ -154,6 +178,12 @@ impl BotStore {
     /// 加载编译期内嵌的默认 `@coordinator` Bot（面向任意项目的单任务协调者）。
     pub fn load_builtin_coordinator(&mut self) -> anyhow::Result<Bot> {
         let bot = parse_bot_markdown("coordinator", BUILTIN_COORDINATOR_BOT_MD, "builtin")?;
+        Ok(self.upsert(bot))
+    }
+
+    /// 加载编译期内嵌的默认 `@lonewolf` Bot（与 `@coordinator` 平级的独狼全栈执行者）。
+    pub fn load_builtin_lonewolf(&mut self) -> anyhow::Result<Bot> {
+        let bot = parse_bot_markdown("lonewolf", BUILTIN_LONEWOLF_BOT_MD, "builtin")?;
         Ok(self.upsert(bot))
     }
 
@@ -289,6 +319,23 @@ pub fn parse_bot_markdown(fallback_name: &str, raw: &str, source: &str) -> anyho
                 metadata.insert("canSpawnSubagents".to_string(), json!(false));
             }
         }
+    }
+    if let Some(raw_mode) = get_str("execution_mode").or_else(|| get_str("executionMode"))
+        && let Some(parsed) = crate::agent::AgentExecutionMode::parse(&raw_mode)
+    {
+        metadata.insert(
+            "executionMode".to_string(),
+            json!(if parsed.is_lonewolf() { "lonewolf" } else { "standard" }),
+        );
+    }
+    if let Some(raw_policy) = fm_map
+        .and_then(|m| m.get("handoff_policy").or_else(|| m.get("handoffPolicy")))
+        .filter(|v| !v.is_null())
+    {
+        let parsed = serde_json::from_value::<crate::agent::LoneWolfPolicy>(raw_policy.clone())
+            .with_context(|| format!("解析 Bot `{fallback_name}` 的 handoff_policy 失败"))?
+            .sanitized();
+        metadata.insert("handoffPolicy".to_string(), json!(parsed));
     }
 
     Ok(Bot {
@@ -506,6 +553,39 @@ mod tests {
         assert_eq!(coord.metadata["source"], json!("builtin"));
         assert_eq!(coord.model_family.as_deref(), Some("coordinator"));
         assert!(store.resolve_tag("@coordinator").is_some());
+    }
+
+    #[test]
+    fn loads_builtin_lonewolf_bot_peer_with_coordinator_and_parses_custom_policy() {
+        let mut store = BotStore::new();
+        let coord = store.load_builtin_coordinator().unwrap();
+        let lw = store.load_builtin_lonewolf().unwrap();
+        assert_eq!(coord.tag, "coordinator");
+        assert_eq!(lw.tag, "lonewolf");
+        assert_eq!(lw.thread_type.as_deref(), Some("lonewolf"));
+        assert_eq!(lw.model_family.as_deref(), Some("coordinator"));
+        assert_eq!(lw.metadata["disallowedTools"], json!(["subagent"]));
+        assert_eq!(lw.metadata["canSpawnSubagents"], json!(false));
+        assert!(!bot_can_spawn_subagents(&lw));
+        assert!(bot_is_lonewolf(&lw));
+        assert!(!bot_is_lonewolf(&coord));
+        assert!(store.resolve_tag("@lonewolf").is_some());
+
+        let custom_raw = r#"---
+name: deep-solo
+tag: deep-solo
+execution_mode: lonewolf
+handoff_policy:
+  max_context_tokens: 150000
+  max_turns_per_epoch: 30
+---
+Custom solo agent.
+"#;
+        let custom = parse_bot_markdown("deep-solo", custom_raw, "workspace").unwrap();
+        assert!(bot_is_lonewolf(&custom));
+        let pol = bot_handoff_policy(&custom).expect("custom handoff policy");
+        assert_eq!(pol.max_context_tokens, 150_000);
+        assert_eq!(pol.max_turns_per_epoch, 30);
     }
 
     #[test]

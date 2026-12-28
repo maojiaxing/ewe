@@ -719,6 +719,35 @@ impl ShellEngine {
                 self.settings.copy_on_select =
                     value.as_bool().context("copy_on_select 必须为布尔值")?;
             }
+            "orchestration" => {
+                let obj = value
+                    .as_object()
+                    .context("orchestration 必须为 JSON 对象")?;
+                let mut normalized = serde_json::Map::new();
+                if let Some(bot_val) = obj.get("defaultTaskBot") {
+                    let tag = bot_val
+                        .as_str()
+                        .context("orchestration.defaultTaskBot 必须为字符串")?
+                        .trim()
+                        .trim_start_matches('@')
+                        .to_ascii_lowercase();
+                    if tag != "coordinator" && tag != "lonewolf" {
+                        bail!(
+                            "orchestration.defaultTaskBot 仅支持 coordinator 或 lonewolf，收到: {tag}"
+                        );
+                    }
+                    normalized.insert("defaultTaskBot".to_string(), json!(tag));
+                }
+                if let Some(lw_val) = obj.get("loneWolf") {
+                    let pol: ewe_core::agent::LoneWolfPolicy =
+                        serde_json::from_value(lw_val.clone())
+                            .context("orchestration.loneWolf 格式无效")?;
+                    normalized.insert("loneWolf".to_string(), json!(pol.sanitized()));
+                }
+                self.settings
+                    .extra
+                    .insert("orchestration".to_string(), Value::Object(normalized));
+            }
             other => bail!("不支持的 settings.json 字段: {other}"),
         }
         self.persist_settings()?;

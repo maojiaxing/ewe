@@ -7,8 +7,15 @@
 
 use super::{
     AgentEffortOption, AgentManager, AgentModelOption, BackendSessionRoute, ChatMessage,
-    ConversationDiskSnapshot, IdleParentResumePlan, MessageRole, PendingPermission, StepLink,
-    SubagentCarrier, SystemNoticeLevel, ToolStep, module, turn_state_to_step_status,
+    ConversationDiskSnapshot, HandoffRecord, HandoffTaskStatus, HandoffTrigger,
+    IdleParentResumePlan, LoneWolfHandoffPhase, MessageRole, PendingPermission, StepLink,
+    SubagentCarrier, SystemNoticeLevel, ToolStep, build_emergency_fallback_handoff,
+    build_handoff_writing_prompt, build_resume_handoff_section, build_steer_handoff_prompt,
+    check_lonewolf_threshold, cleanup_active_handoff_pointer, cleanup_workspace_fallback_handoff,
+    compute_workspace_diff_hash, effective_context_tokens, extract_first_next_step,
+    is_stagnant_handoff, message_contains_decision_card, module, normalize_handoff_markdown,
+    now_epoch_ms, parse_fallback_handoff_file, prepare_workspace_fallback_handoff_path,
+    read_handoff_file, turn_state_to_step_status, write_handoff_files,
 };
 use crate::{
     bridge::{
@@ -16,7 +23,9 @@ use crate::{
         TurnControlDecision,
     },
     commands::AgentCommandOption,
-    orchestrator::{OrchestratorEndpoint, SubagentWaitEvent},
+    orchestrator::{
+        OrchestratorEndpoint, SubagentWaitEvent, TurnTokenSpec, orchestrator_mcp_server_spec,
+    },
     snapshot::LiveSnapshotStore,
 };
 use serde_json::{Value, json};
@@ -172,12 +181,50 @@ impl StreamProjectState {
     }
 }
 
+enum LoneWolfStreamAction {
+    SendSteer {
+        backend_session_id: String,
+        prompt: String,
+    },
+    GraceCancel {
+        backend_session_id: String,
+        turn_id: String,
+    },
+    CancelForbiddenSubagent {
+        backend_session_id: String,
+    },
+}
+
+enum LoneWolfPostTurnPlan {
+    StartHandoffWriting {
+        conversation_id: String,
+        backend_session_id: String,
+        trigger: HandoffTrigger,
+        epoch: u32,
+        has_decision_card: bool,
+        fallback_path: Option<String>,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    RotateAndMaybeResume {
+        conversation_id: String,
+        record: HandoffRecord,
+    },
+    EmergencyFallbackAndRotate {
+        conversation_id: String,
+        trigger: HandoffTrigger,
+        epoch: u32,
+        reason: String,
+    },
+}
+
 struct ProjectedOutcome {
     changed: bool,
     saw_terminal: bool,
     should_notify_now: bool,
     saw_subagent_activity: bool,
     resume_plan: Option<IdleParentResumePlan>,
+    lonewolf_action: Option<LoneWolfStreamAction>,
 }
 
 fn map_subagent_state(
@@ -257,6 +304,128 @@ pub(crate) fn is_orchestrator_mcp_tool(title: &str) -> bool {
         || lower.contains("thread_message")
         || lower.contains("thread_cancel")
         || lower.contains("thread_status")
+        || lower.contains("handoff_commit")
+}
+
+fn is_handoff_commit_tool(title: &str) -> bool {
+    title.trim().to_ascii_lowercase().contains("handoff_commit")
+}
+
+fn resolve_lonewolf_fallback_path(
+    guard: &mut AgentManager,
+    conversation_id: &str,
+) -> Option<String> {
+    let has_orch_mcp = guard
+        .session_orchestrator_mcp_entry(conversation_id)
+        .and_then(Option::as_ref)
+        .is_some();
+    if has_orch_mcp {
+        return None;
+    }
+    let cwd = guard
+        .conversations
+        .get(conversation_id)
+        .and_then(|c| c.cwd.clone())?;
+    let path = prepare_workspace_fallback_handoff_path(&cwd, conversation_id).ok()?;
+    let path_str = path.to_string_lossy().into_owned();
+    if let Some(conv) = guard.conversations.get_mut(conversation_id)
+        && let Some(ref mut lw) = conv.lone_wolf_state
+    {
+        lw.workspace_fallback_file = Some(path_str.clone());
+    }
+    Some(path_str)
+}
+
+fn maybe_trigger_lonewolf_midturn(
+    guard: &mut AgentManager,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Option<LoneWolfStreamAction> {
+    let (is_lw, phase, backend_sid, trigger_opt, grace_exceeded, epoch, ctx_tokens, steps, policy) = {
+        let conv = guard.conversations.get(conversation_id)?;
+        let Some(ref lw) = conv.lone_wolf_state else {
+            return None;
+        };
+        let policy = conv.effective_lone_wolf_policy();
+        let trigger = check_lonewolf_threshold(conv);
+        let grace_exceeded = lw.phase == LoneWolfHandoffPhase::HandoffRequested
+            && lw.committed_epoch != Some(lw.epoch)
+            && lw.steps_since_handoff_req >= policy.steer_grace_steps;
+        (
+            conv.execution_mode.is_lonewolf(),
+            lw.phase,
+            conv.backend_session_id.clone(),
+            trigger,
+            grace_exceeded,
+            lw.epoch,
+            effective_context_tokens(conv),
+            lw.steps_in_epoch,
+            policy,
+        )
+    };
+    if !is_lw {
+        return None;
+    }
+    let backend_sid = backend_sid?;
+    if phase == LoneWolfHandoffPhase::Working
+        && let Some(trigger) = trigger_opt
+    {
+        let fallback_path = resolve_lonewolf_fallback_path(guard, conversation_id);
+        if let Some(conv) = guard.conversations.get_mut(conversation_id)
+            && let Some(ref mut lw) = conv.lone_wolf_state
+        {
+            lw.phase = LoneWolfHandoffPhase::HandoffRequested;
+            lw.pending_trigger = Some(trigger);
+            lw.steps_since_handoff_req = 0;
+            lw.handoff_started_at_ms = Some(now_epoch_ms());
+        }
+        guard.push_system_notice(
+            conversation_id,
+            Some(turn_id),
+            SystemNoticeLevel::Info,
+            &format!(
+                "已触发 @lonewolf Handoff（{} · {} tokens / {} 轮），正在引导当前回合收尾并编写 handoff.md…",
+                trigger.human_label(),
+                ctx_tokens,
+                steps
+            ),
+        );
+        let prompt = build_steer_handoff_prompt(
+            trigger,
+            epoch,
+            ctx_tokens,
+            steps,
+            &policy,
+            fallback_path.as_deref(),
+        );
+        return Some(LoneWolfStreamAction::SendSteer {
+            backend_session_id: backend_sid,
+            prompt,
+        });
+    }
+    if grace_exceeded {
+        guard.mark_internal_handoff_cancel(conversation_id, turn_id);
+        return Some(LoneWolfStreamAction::GraceCancel {
+            backend_session_id: backend_sid,
+            turn_id: turn_id.to_string(),
+        });
+    }
+    None
+}
+
+fn mark_lonewolf_pending_handoff_consumed(guard: &mut AgentManager, conversation_id: &str) {
+    if let Some(conv) = guard.conversations.get_mut(conversation_id)
+        && conv.execution_mode.is_lonewolf()
+        && let Some(ref mut lw) = conv.lone_wolf_state
+    {
+        if lw.phase == LoneWolfHandoffPhase::Resuming {
+            lw.phase = LoneWolfHandoffPhase::Working;
+            lw.pause_reason = None;
+        }
+        if lw.phase == LoneWolfHandoffPhase::Working && lw.pending_handoff_epoch.is_some() {
+            lw.pending_handoff_epoch = None;
+        }
+    }
 }
 
 fn is_embedded_subagent_tool_call(kind: &str, title: &str, input_summary: Option<&str>) -> bool {
@@ -594,6 +763,7 @@ fn project_stream_envelope(
         should_notify_now: false,
         saw_subagent_activity: false,
         resume_plan: None,
+        lonewolf_action: None,
     };
     let event = env.get("event").unwrap_or(env);
     let Some(ev_type) = event.get("type").and_then(Value::as_str) else {
@@ -707,6 +877,28 @@ fn project_stream_envelope(
             }
             outcome.changed = true;
             outcome.saw_subagent_activity = true;
+            if guard
+                .conversations
+                .get(root_conv_id)
+                .is_some_and(|c| c.execution_mode.is_lonewolf())
+                && can_cancel == Some(true)
+                && matches!(
+                    sub_state,
+                    None | Some(AgentTurnState::Running | AgentTurnState::WaitingPermission)
+                )
+            {
+                let _ = tx.send(BridgeStreamOutgoing::TurnDecision(
+                    TurnControlDecision::CancelSubagent {
+                        session_id: child_sid.to_string(),
+                        reason: Some("lonewolf_subagent_forbidden".to_string()),
+                    },
+                ));
+                if let Some(ref bsid) = root_backend_sid {
+                    outcome.lonewolf_action = Some(LoneWolfStreamAction::CancelForbiddenSubagent {
+                        backend_session_id: bsid.clone(),
+                    });
+                }
+            }
         }
         return outcome;
     }
@@ -820,6 +1012,7 @@ fn project_stream_envelope(
                         invoked_command: None,
                         model_provenance: None,
                         session_message: None,
+                        handoff_record: None,
                     });
                 }
                 outcome.changed = true;
@@ -877,6 +1070,22 @@ fn project_stream_envelope(
                 }
                 if let Some(text) = event.get("text").and_then(Value::as_str) {
                     guard.append_assistant_delta(root_conv_id, turn_id, text);
+                    if !text.trim().is_empty() {
+                        mark_lonewolf_pending_handoff_consumed(guard, root_conv_id);
+                        if let Some(conv) = guard.conversations.get_mut(root_conv_id)
+                            && conv.execution_mode.is_lonewolf()
+                            && let Some(ref mut lw) = conv.lone_wolf_state
+                            && lw.phase == LoneWolfHandoffPhase::Working
+                            && !lw.assistant_segment_counted
+                        {
+                            lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                            lw.assistant_segment_counted = true;
+                        }
+                        if outcome.lonewolf_action.is_none() {
+                            outcome.lonewolf_action =
+                                maybe_trigger_lonewolf_midturn(guard, root_conv_id, turn_id);
+                        }
+                    }
                     outcome.changed = true;
                 }
             }
@@ -888,6 +1097,22 @@ fn project_stream_envelope(
                     guard.replace_subagent_text(root_conv_id, rid, turn_id, text);
                 } else {
                     guard.replace_assistant_text(root_conv_id, turn_id, text);
+                    if !text.trim().is_empty() {
+                        mark_lonewolf_pending_handoff_consumed(guard, root_conv_id);
+                        if let Some(conv) = guard.conversations.get_mut(root_conv_id)
+                            && conv.execution_mode.is_lonewolf()
+                            && let Some(ref mut lw) = conv.lone_wolf_state
+                            && lw.phase == LoneWolfHandoffPhase::Working
+                            && !lw.assistant_segment_counted
+                        {
+                            lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                            lw.assistant_segment_counted = true;
+                        }
+                        if outcome.lonewolf_action.is_none() {
+                            outcome.lonewolf_action =
+                                maybe_trigger_lonewolf_midturn(guard, root_conv_id, turn_id);
+                        }
+                    }
                 }
                 outcome.changed = true;
             }
@@ -1046,17 +1271,47 @@ fn project_stream_envelope(
                 root_conv_id,
                 turn_id,
                 ToolStep {
-                    id: tool_id,
+                    id: tool_id.clone(),
                     kind,
-                    label: title,
+                    label: title.clone(),
                     target,
                     command,
                     output,
-                    status,
+                    status: status.clone(),
                     link,
                     ..Default::default()
                 },
             );
+            mark_lonewolf_pending_handoff_consumed(guard, root_conv_id);
+            if let Some(conv) = guard.conversations.get_mut(root_conv_id)
+                && conv.execution_mode.is_lonewolf()
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                let is_new_call = match tool_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    Some(id) => lw.seen_tool_call_ids.insert(id.to_string()),
+                    None => status == "running",
+                };
+                if is_new_call {
+                    match lw.phase {
+                        LoneWolfHandoffPhase::Working => {
+                            lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                            lw.assistant_segment_counted = false;
+                        }
+                        LoneWolfHandoffPhase::HandoffRequested
+                            if !is_handoff_commit_tool(&title) =>
+                        {
+                            lw.steps_since_handoff_req =
+                                lw.steps_since_handoff_req.saturating_add(1);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if outcome.lonewolf_action.is_none() {
+                outcome.lonewolf_action =
+                    maybe_trigger_lonewolf_midturn(guard, root_conv_id, turn_id);
+            }
             outcome.changed = true;
         }
         "state_updated" => {
@@ -1099,6 +1354,10 @@ fn project_stream_envelope(
                     conv.context_window = Some(v);
                 }
                 outcome.changed = true;
+            }
+            if outcome.lonewolf_action.is_none() {
+                outcome.lonewolf_action =
+                    maybe_trigger_lonewolf_midturn(guard, root_conv_id, turn_id);
             }
         }
         "permission_requested" => {
@@ -1243,6 +1502,23 @@ fn project_stream_envelope(
         }
         "turn_completed" | "completed" if scoped_run_id.is_none() => {
             guard.converge_embedded_subagents(root_conv_id, turn_id, AgentTurnState::Completed);
+            mark_lonewolf_pending_handoff_consumed(guard, root_conv_id);
+            if let Some(conv) = guard.conversations.get_mut(root_conv_id)
+                && conv.execution_mode.is_lonewolf()
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                if lw.phase == LoneWolfHandoffPhase::Working
+                    && !lw.assistant_segment_counted
+                    && conv.messages.iter().rev().any(|m| {
+                        m.role == MessageRole::Assistant
+                            && m.turn_id.as_deref() == Some(turn_id)
+                            && !m.content.trim().is_empty()
+                    })
+                {
+                    lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                }
+                lw.assistant_segment_counted = false;
+            }
             guard.set_turn_state(root_conv_id, AgentTurnState::Completed);
             outcome.changed = true;
             outcome.saw_terminal = true;
@@ -1364,6 +1640,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                     let mut should_notify_now;
                     let saw_subagent_activity;
                     let mut resume_plan: Option<IdleParentResumePlan>;
+                    let mut lw_action: Option<LoneWolfStreamAction>;
                     {
                         let mut guard = manager.lock().unwrap();
                         if !active_streams
@@ -1406,6 +1683,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                         should_notify_now = outcome.should_notify_now;
                         saw_subagent_activity = outcome.saw_subagent_activity;
                         resume_plan = outcome.resume_plan;
+                        lw_action = outcome.lonewolf_action;
                         if !saw_terminal
                             && (ev_type.starts_with("permission_")
                                 || last_checkpoint.is_none_or(|t| t.elapsed().as_millis() >= 500))
@@ -1482,6 +1760,66 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                             .await;
                         });
                     }
+                    if let (Some(action), Some(br)) = (lw_action.take(), bridge.as_ref()) {
+                        let br = Arc::clone(br);
+                        tokio::spawn(async move {
+                            match action {
+                                LoneWolfStreamAction::SendSteer {
+                                    backend_session_id,
+                                    prompt,
+                                } => {
+                                    if let Err(err) = br
+                                        .rpc(
+                                            "agent.turn_steer",
+                                            json!({
+                                                "session_id": backend_session_id,
+                                                "delivery": "steer",
+                                                "prompt": [{ "type": "text", "text": prompt }],
+                                            }),
+                                        )
+                                        .await
+                                    {
+                                        log::warn!(
+                                            "[lonewolf] agent.turn_steer 软收尾失败（将由宽限安全阀或回合边界接管）: {err}"
+                                        );
+                                    }
+                                }
+                                LoneWolfStreamAction::GraceCancel {
+                                    backend_session_id,
+                                    turn_id,
+                                } => {
+                                    let _ = br
+                                        .rpc(
+                                            "agent.turn_cancel",
+                                            json!({
+                                                "session_id": backend_session_id,
+                                                "turn_id": turn_id,
+                                                "reason": "lonewolf_handoff_grace_exceeded",
+                                            }),
+                                        )
+                                        .await;
+                                }
+                                LoneWolfStreamAction::CancelForbiddenSubagent {
+                                    backend_session_id,
+                                    ..
+                                } => {
+                                    let _ = br
+                                        .rpc(
+                                            "agent.turn_steer",
+                                            json!({
+                                                "session_id": backend_session_id,
+                                                "delivery": "steer",
+                                                "prompt": [{
+                                                    "type": "text",
+                                                    "text": "[系统纠正] 当前为 @lonewolf 独狼模式，严禁派发任何 Subagent。已取消刚才的子代理调用，请由你本人直接完成该步骤。",
+                                                }],
+                                            }),
+                                        )
+                                        .await;
+                                }
+                            }
+                        });
+                    }
                     if saw_terminal {
                         break;
                     }
@@ -1502,6 +1840,7 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
         }
         let mut should_notify = false;
         let post_close_resume: Option<IdleParentResumePlan>;
+        let post_turn_lonewolf: Option<LoneWolfPostTurnPlan>;
         {
             let mut guard = manager.lock().unwrap();
             let mut streams = active_streams.lock().unwrap();
@@ -1534,18 +1873,39 @@ pub fn spawn_turn_stream_consumer_with_session_streams(
                 should_notify = true;
             }
             post_close_resume = plan;
+            post_turn_lonewolf =
+                plan_lonewolf_post_turn(&mut guard, &conversation_id, &turn_id, orchestrator.as_deref());
+            if post_turn_lonewolf.is_some() {
+                guard.save_to_disk();
+                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                should_notify = true;
+            }
         }
         if should_notify {
             on_changed();
         }
-        if let (Some(plan), Some(br)) = (post_close_resume, bridge) {
+        if let (Some(plan), Some(br)) = (post_close_resume, bridge.clone()) {
+            let mgr = Arc::clone(&manager);
+            let snaps = Arc::clone(&snapshots);
+            let streams = Arc::clone(&active_streams);
+            let orch = orchestrator.clone();
+            let notify = Arc::clone(&on_changed);
             tokio::spawn(async move {
                 execute_idle_parent_auto_resume(
-                    plan,
+                    plan, br, mgr, snaps, streams, orch, notify,
+                )
+                .await;
+            });
+        }
+        if let (Some(lw_plan), Some(br)) = (post_turn_lonewolf, bridge) {
+            tokio::spawn(async move {
+                execute_lonewolf_post_turn_plan(
+                    lw_plan,
                     br,
                     manager,
                     snapshots,
                     active_streams,
+                    session_streams,
                     orchestrator,
                     on_changed,
                 )
@@ -2427,6 +2787,1317 @@ pub async fn execute_idle_parent_auto_resume(
     }
 }
 
+fn resolve_lonewolf_state_dir(
+    guard: &AgentManager,
+    orchestrator: Option<&OrchestratorEndpoint>,
+) -> Option<std::path::PathBuf> {
+    guard
+        .state_dir()
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| orchestrator.map(|o| o.state_dir().to_path_buf()))
+}
+
+fn try_ingest_workspace_fallback_handoff(
+    guard: &mut AgentManager,
+    conversation_id: &str,
+    orchestrator: Option<&OrchestratorEndpoint>,
+) -> Option<HandoffRecord> {
+    let state_dir = resolve_lonewolf_state_dir(guard, orchestrator)?;
+    let (fb_path, epoch, trigger, ctx_tokens, steps, cwd, max_retained, started_at_ms) = {
+        let conv = guard.conversations.get(conversation_id)?;
+        let lw = conv.lone_wolf_state.as_ref()?;
+        if lw.committed_epoch == Some(lw.epoch) {
+            return lw.record_for_epoch(lw.epoch).cloned();
+        }
+        let fb = lw.workspace_fallback_file.clone()?;
+        let policy = conv.effective_lone_wolf_policy();
+        (
+            fb,
+            lw.epoch,
+            lw.pending_trigger.unwrap_or(HandoffTrigger::Manual),
+            effective_context_tokens(conv),
+            lw.steps_in_epoch,
+            conv.cwd.clone(),
+            policy.max_retained_epochs,
+            lw.handoff_started_at_ms,
+        )
+    };
+
+    let path = std::path::Path::new(&fb_path);
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 {
+        return None;
+    }
+    if let Some(started) = started_at_ms
+        && let Ok(modified) = meta.modified()
+        && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+        && (dur.as_millis() as u64).saturating_add(1_000) < started
+    {
+        return None;
+    }
+    let raw = std::fs::read_to_string(path).ok()?;
+    if raw.trim().is_empty() {
+        return None;
+    }
+
+    let (status, summary) = parse_fallback_handoff_file(&raw);
+    let created_at_ms = now_epoch_ms();
+    let full_md = normalize_handoff_markdown(
+        epoch,
+        status,
+        trigger,
+        ctx_tokens,
+        steps,
+        created_at_ms,
+        &raw,
+    );
+    let file_name =
+        write_handoff_files(&state_dir, conversation_id, epoch, &full_md, max_retained).ok()?;
+    let record = HandoffRecord {
+        epoch,
+        trigger,
+        status,
+        context_tokens_at_handoff: ctx_tokens,
+        steps_at_handoff: steps,
+        summary,
+        file_name,
+        fallback_generated: false,
+        created_at_ms,
+        workspace_diff_hash: compute_workspace_diff_hash(cwd.as_deref()),
+        first_next_step: extract_first_next_step(&full_md),
+    };
+    if let Some(conv) = guard.conversations.get_mut(conversation_id)
+        && let Some(ref mut lw) = conv.lone_wolf_state
+    {
+        if let Some(existing) = lw.history.iter_mut().find(|r| r.epoch == epoch) {
+            *existing = record.clone();
+        } else {
+            lw.history.push(record.clone());
+        }
+        lw.committed_epoch = Some(epoch);
+        lw.pending_handoff_epoch = Some(epoch);
+    }
+    Some(record)
+}
+
+fn plan_lonewolf_post_turn(
+    guard: &mut AgentManager,
+    conversation_id: &str,
+    turn_id: &str,
+    orchestrator: Option<&OrchestratorEndpoint>,
+) -> Option<LoneWolfPostTurnPlan> {
+    let was_internal_cancel = guard.take_internal_handoff_cancel(conversation_id, turn_id);
+    let (is_lw, turn_state, phase, epoch, committed_epoch, trigger_opt, backend_sid, model, effort, has_decision_card) = {
+        let conv = guard.conversations.get(conversation_id)?;
+        if !conv.execution_mode.is_lonewolf() {
+            return None;
+        }
+        let lw = conv.lone_wolf_state.as_ref()?;
+        let has_decision = conv
+            .messages
+            .iter()
+            .rev()
+            .find(|m| m.role == MessageRole::Assistant && m.turn_id.as_deref() == Some(turn_id))
+            .is_some_and(|m| message_contains_decision_card(&m.content));
+        (
+            true,
+            conv.turn_state,
+            lw.phase,
+            lw.epoch,
+            lw.committed_epoch,
+            lw.pending_trigger,
+            conv.backend_session_id.clone(),
+            conv.model.clone(),
+            conv.effort.clone(),
+            has_decision,
+        )
+    };
+    if !is_lw {
+        return None;
+    }
+
+    // 用户主动取消：彻底中止自动交接链，绝不强行续跑
+    if !was_internal_cancel && turn_state == Some(AgentTurnState::Cancelled) {
+        if let Some(conv) = guard.conversations.get_mut(conversation_id)
+            && let Some(ref mut lw) = conv.lone_wolf_state
+        {
+            lw.auto_handoff_chain_count = 0;
+            if matches!(
+                lw.phase,
+                LoneWolfHandoffPhase::HandoffRequested
+                    | LoneWolfHandoffPhase::HandoffWriting
+                    | LoneWolfHandoffPhase::Rotating
+                    | LoneWolfHandoffPhase::Resuming
+            ) {
+                lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                lw.pause_reason = Some("已按用户取消操作中止自动交接。".to_string());
+            }
+        }
+        return None;
+    }
+
+    match phase {
+        LoneWolfHandoffPhase::Working => {
+            if turn_state != Some(AgentTurnState::Completed) {
+                return None;
+            }
+            let trigger = guard
+                .conversations
+                .get(conversation_id)
+                .and_then(check_lonewolf_threshold)?;
+            let bsid = backend_sid?;
+            let fallback_path = resolve_lonewolf_fallback_path(guard, conversation_id);
+            if let Some(conv) = guard.conversations.get_mut(conversation_id)
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                lw.phase = LoneWolfHandoffPhase::HandoffWriting;
+                lw.pending_trigger = Some(trigger);
+                lw.handoff_started_at_ms = Some(now_epoch_ms());
+            }
+            Some(LoneWolfPostTurnPlan::StartHandoffWriting {
+                conversation_id: conversation_id.to_string(),
+                backend_session_id: bsid,
+                trigger,
+                epoch,
+                has_decision_card,
+                fallback_path,
+                model,
+                effort,
+            })
+        }
+        LoneWolfHandoffPhase::HandoffRequested => {
+            let committed_record = if committed_epoch == Some(epoch) {
+                guard
+                    .conversations
+                    .get(conversation_id)
+                    .and_then(|c| c.lone_wolf_state.as_ref())
+                    .and_then(|lw| lw.record_for_epoch(epoch))
+                    .cloned()
+            } else {
+                try_ingest_workspace_fallback_handoff(guard, conversation_id, orchestrator)
+            };
+            if let Some(record) = committed_record {
+                return Some(LoneWolfPostTurnPlan::RotateAndMaybeResume {
+                    conversation_id: conversation_id.to_string(),
+                    record,
+                });
+            }
+            let trigger = trigger_opt.unwrap_or(HandoffTrigger::Manual);
+            let Some(bsid) = backend_sid else {
+                return Some(LoneWolfPostTurnPlan::EmergencyFallbackAndRotate {
+                    conversation_id: conversation_id.to_string(),
+                    trigger,
+                    epoch,
+                    reason: "缺少后端会话标识，无法发起专用交接轮".to_string(),
+                });
+            };
+            let fallback_path = resolve_lonewolf_fallback_path(guard, conversation_id);
+            if let Some(conv) = guard.conversations.get_mut(conversation_id)
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                lw.phase = LoneWolfHandoffPhase::HandoffWriting;
+                lw.handoff_started_at_ms = Some(now_epoch_ms());
+            }
+            Some(LoneWolfPostTurnPlan::StartHandoffWriting {
+                conversation_id: conversation_id.to_string(),
+                backend_session_id: bsid,
+                trigger,
+                epoch,
+                has_decision_card,
+                fallback_path,
+                model,
+                effort,
+            })
+        }
+        LoneWolfHandoffPhase::HandoffWriting => {
+            let committed_record = if committed_epoch == Some(epoch) {
+                guard
+                    .conversations
+                    .get(conversation_id)
+                    .and_then(|c| c.lone_wolf_state.as_ref())
+                    .and_then(|lw| lw.record_for_epoch(epoch))
+                    .cloned()
+            } else {
+                try_ingest_workspace_fallback_handoff(guard, conversation_id, orchestrator)
+            };
+            if let Some(record) = committed_record {
+                return Some(LoneWolfPostTurnPlan::RotateAndMaybeResume {
+                    conversation_id: conversation_id.to_string(),
+                    record,
+                });
+            }
+            let trigger = trigger_opt.unwrap_or(HandoffTrigger::Manual);
+            let reason = match turn_state {
+                Some(AgentTurnState::Failed) => "专用交接轮执行失败（可能触发上下文窗口溢出）",
+                _ => "专用交接轮结束但未调用 handoff_commit 或写入交接单",
+            };
+            Some(LoneWolfPostTurnPlan::EmergencyFallbackAndRotate {
+                conversation_id: conversation_id.to_string(),
+                trigger,
+                epoch,
+                reason: reason.to_string(),
+            })
+        }
+        LoneWolfHandoffPhase::Rotating
+        | LoneWolfHandoffPhase::Resuming
+        | LoneWolfHandoffPhase::PausedForUser => None,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_lonewolf_post_turn_plan(
+    plan: LoneWolfPostTurnPlan,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    session_streams: Option<SessionStreamMap>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    match plan {
+        LoneWolfPostTurnPlan::StartHandoffWriting {
+            conversation_id,
+            backend_session_id,
+            trigger,
+            epoch,
+            has_decision_card,
+            fallback_path,
+            model,
+            effort,
+        } => {
+            execute_lonewolf_handoff_writing(
+                conversation_id,
+                backend_session_id,
+                trigger,
+                epoch,
+                has_decision_card,
+                fallback_path,
+                model,
+                effort,
+                bridge,
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            )
+            .await;
+        }
+        LoneWolfPostTurnPlan::RotateAndMaybeResume {
+            conversation_id,
+            record,
+        } => {
+            execute_lonewolf_rotation(
+                conversation_id,
+                record,
+                bridge,
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            )
+            .await;
+        }
+        LoneWolfPostTurnPlan::EmergencyFallbackAndRotate {
+            conversation_id,
+            trigger,
+            epoch,
+            reason,
+        } => {
+            execute_lonewolf_emergency_fallback_and_rotate(
+                conversation_id,
+                trigger,
+                epoch,
+                reason,
+                bridge,
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            )
+            .await;
+        }
+    }
+}
+
+fn build_lonewolf_turn_token_spec(
+    guard: &AgentManager,
+    conversation_id: &str,
+    turn_id: &str,
+) -> Option<TurnTokenSpec> {
+    let conv = guard.conversations.get(conversation_id)?;
+    let dev_ctx = guard.dev_session_context(conversation_id);
+    Some(TurnTokenSpec {
+        parent_conversation_id: conversation_id.to_string(),
+        turn_id: turn_id.to_string(),
+        caller_depth: conv.orchestration_depth,
+        caller_bot_tag: conv.active_bot_tag.clone(),
+        caller_read_only: false,
+        allow_thread_tools: false,
+        allow_subagent_tools: false,
+        allow_handoff_tools: true,
+        require_allowlisted_bot_tag_for_thread_spawn: false,
+        child_max_access: "read_only".to_string(),
+        allowed_bots: Vec::new(),
+        default_profile_id: conv.profile_id.clone(),
+        default_cwd: conv.cwd.clone(),
+        default_machine_id: conv.machine_id.clone(),
+        dev_mcp_spec: dev_ctx.and_then(|c| c.mcp_server_spec()),
+        dev_prompt_section: dev_ctx.map(|c| c.format_prompt_section()),
+    })
+}
+
+/// 发起专用 `HandoffWriting` 交接轮（供自动触发与 `v1.agent.handoff.rotate` 共用）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_lonewolf_handoff_writing(
+    conversation_id: String,
+    backend_session_id: String,
+    trigger: HandoffTrigger,
+    epoch: u32,
+    has_decision_card: bool,
+    fallback_path: Option<String>,
+    model: Option<String>,
+    effort: Option<String>,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    session_streams: Option<SessionStreamMap>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    let issued_token = if let Some(ref orch) = orchestrator {
+        let spec_opt = {
+            let guard = manager.lock().unwrap();
+            build_lonewolf_turn_token_spec(&guard, &conversation_id, "handoff-write")
+        };
+        if let Some(spec) = spec_opt {
+            orch.issue_turn_token(spec).is_ok()
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    let prompt = build_handoff_writing_prompt(
+        trigger,
+        epoch,
+        has_decision_card,
+        fallback_path.as_deref(),
+    );
+    // 有 MCP 时临时收紧为 read_only 防止交接轮乱改代码；无 MCP 降级时保留 workspace 以写 .ewe/handoffs/
+    let write_access = if fallback_path.is_some() {
+        "workspace"
+    } else {
+        "read_only"
+    };
+    let mut start_params = json!({
+        "session_id": backend_session_id,
+        "prompt": [{ "type": "text", "text": prompt }],
+        "access": write_access,
+        "approval_mode": "policy",
+    });
+    if let Some(ref m) = model
+        && !m.trim().is_empty()
+    {
+        start_params["model"] = json!(m);
+    }
+    if let Some(ref e) = effort
+        && !e.trim().is_empty()
+    {
+        start_params["effort"] = json!(e);
+    }
+
+    let new_turn_id = match bridge.rpc("agent.turn_start", start_params).await {
+        Ok(val) => val
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Err(err) => {
+            if issued_token && let Some(ref orch) = orchestrator {
+                orch.revoke_turn_token(&conversation_id, Some("handoff-write"));
+            }
+            execute_lonewolf_emergency_fallback_and_rotate(
+                conversation_id,
+                trigger,
+                epoch,
+                format!("启动专用交接轮失败: {err}"),
+                bridge,
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            )
+            .await;
+            return;
+        }
+    };
+
+    let Some(new_turn_id) = new_turn_id else {
+        if issued_token && let Some(ref orch) = orchestrator {
+            orch.revoke_turn_token(&conversation_id, Some("handoff-write"));
+        }
+        execute_lonewolf_emergency_fallback_and_rotate(
+            conversation_id,
+            trigger,
+            epoch,
+            "专用交接轮响应缺少 turn_id".to_string(),
+            bridge,
+            manager,
+            snapshots,
+            active_streams,
+            session_streams,
+            orchestrator,
+            on_changed,
+        )
+        .await;
+        return;
+    };
+
+    if issued_token && let Some(ref orch) = orchestrator {
+        let _ = orch.update_token_turn_id(&conversation_id, &new_turn_id);
+    }
+    {
+        let mut guard = manager.lock().unwrap();
+        guard.set_turn_state(&conversation_id, AgentTurnState::Running);
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    }
+    on_changed();
+
+    match bridge
+        .open_stream(
+            "agent.turn_attach",
+            json!({
+                "session_id": backend_session_id,
+                "turn_id": new_turn_id,
+            }),
+        )
+        .await
+    {
+        Ok(stream) => {
+            spawn_turn_stream_consumer_with_session_streams(
+                conversation_id,
+                new_turn_id,
+                stream,
+                Some(bridge),
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            );
+        }
+        Err(err) => {
+            if issued_token && let Some(ref orch) = orchestrator {
+                orch.revoke_turn_token(&conversation_id, Some(&new_turn_id));
+            }
+            execute_lonewolf_emergency_fallback_and_rotate(
+                conversation_id,
+                trigger,
+                epoch,
+                format!("挂载专用交接轮流失败: {err}"),
+                bridge,
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            )
+            .await;
+        }
+    }
+}
+
+/// 专用交接轮失败时的应急兜底：采集现场生成 `fallback_generated = true` 交接单，换底后暂停等待用户确认。
+#[allow(clippy::too_many_arguments)]
+async fn execute_lonewolf_emergency_fallback_and_rotate(
+    conversation_id: String,
+    trigger: HandoffTrigger,
+    epoch: u32,
+    reason: String,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    session_streams: Option<SessionStreamMap>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    let (record, full_md, state_dir_opt, max_retained) = {
+        let guard = manager.lock().unwrap();
+        let Some(conv) = guard.conversations.get(&conversation_id) else {
+            return;
+        };
+        let policy = conv.effective_lone_wolf_policy();
+        let (rec, md) = build_emergency_fallback_handoff(conv, epoch, trigger, &reason);
+        (
+            rec,
+            md,
+            resolve_lonewolf_state_dir(&guard, orchestrator.as_deref()),
+            policy.max_retained_epochs,
+        )
+    };
+
+    if let Some(ref sd) = state_dir_opt
+        && let Err(err) =
+            write_handoff_files(sd, &conversation_id, epoch, &full_md, max_retained)
+    {
+        log::warn!("[lonewolf] 写入应急交接单失败 conv={conversation_id}: {err}");
+    }
+
+    {
+        let mut guard = manager.lock().unwrap();
+        if let Some(conv) = guard.conversations.get_mut(&conversation_id)
+            && let Some(ref mut lw) = conv.lone_wolf_state
+        {
+            if let Some(existing) = lw.history.iter_mut().find(|r| r.epoch == epoch) {
+                *existing = record.clone();
+            } else {
+                lw.history.push(record.clone());
+            }
+            lw.committed_epoch = Some(epoch);
+            lw.pending_handoff_epoch = Some(epoch);
+        }
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    }
+    on_changed();
+
+    execute_lonewolf_rotation(
+        conversation_id,
+        record,
+        bridge,
+        manager,
+        snapshots,
+        active_streams,
+        session_streams,
+        orchestrator,
+        on_changed,
+    )
+    .await;
+}
+
+/// 原子执行同 Thread 换底（Backend Session Rotation）并按三道闸门决定自动续跑或 `PausedForUser`。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_lonewolf_rotation(
+    conversation_id: String,
+    record: HandoffRecord,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    session_streams: Option<SessionStreamMap>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) {
+    // 1. 锁定 Rotating 状态并提取会话上下文
+    let snap = {
+        let mut guard = manager.lock().unwrap();
+        let Some(conv) = guard.conversations.get_mut(&conversation_id) else {
+            return;
+        };
+        if !conv.execution_mode.is_lonewolf() {
+            return;
+        }
+        if let Some(ref mut lw) = conv.lone_wolf_state {
+            lw.phase = LoneWolfHandoffPhase::Rotating;
+        }
+        let old_sid = conv.backend_session_id.clone();
+        let profile_id = conv.profile_id.clone();
+        let machine_id = conv.machine_id.clone();
+        let cwd = conv.cwd.clone();
+        let model = conv.model.clone();
+        let effort = conv.effort.clone();
+        let scope = conv.scope;
+        let permission_mode = conv.permission_mode.clone();
+        let active_bot_tag = conv.active_bot_tag.clone();
+        let policy = conv.effective_lone_wolf_policy();
+        let prev_record = conv
+            .lone_wolf_state
+            .as_ref()
+            .and_then(|lw| lw.history.iter().rev().find(|r| r.epoch < record.epoch).cloned());
+        let chain_count = conv
+            .lone_wolf_state
+            .as_ref()
+            .map_or(0, |lw| lw.auto_handoff_chain_count);
+        let dev_ctx = guard.dev_session_context(&conversation_id).cloned();
+        let state_dir = resolve_lonewolf_state_dir(&guard, orchestrator.as_deref());
+        let bot_prompt = active_bot_tag
+            .as_deref()
+            .and_then(|t| guard.cached_bot_prompt(t))
+            .map(str::to_string);
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+        (
+            old_sid,
+            profile_id,
+            machine_id,
+            cwd,
+            model,
+            effort,
+            scope,
+            permission_mode,
+            active_bot_tag,
+            policy,
+            dev_ctx,
+            prev_record,
+            chain_count,
+            state_dir,
+            bot_prompt,
+        )
+    };
+    on_changed();
+
+    let (
+        old_sid,
+        profile_id,
+        machine_id,
+        cwd,
+        model,
+        effort,
+        scope,
+        permission_mode,
+        active_bot_tag,
+        policy,
+        dev_ctx,
+        prev_record,
+        chain_count,
+        state_dir,
+        bot_prompt,
+    ) = snap;
+
+    // 2. 吊销旧令牌、关闭旧流与旧 Sheepcote Session
+    if let Some(ref orch) = orchestrator {
+        orch.revoke_turn_token(&conversation_id, None);
+    }
+    if let Some(ref sstreams) = session_streams {
+        sstreams.close(&conversation_id);
+    }
+    if let Some(ref sid) = old_sid {
+        let _ = bridge
+            .rpc("agent.session_close", json!({ "session_id": sid }))
+            .await;
+    }
+
+    let perm_tier = module::PermissionTier::resolve(scope, &permission_mode);
+    let desired_access = if perm_tier == module::PermissionTier::Plan {
+        "read_only"
+    } else {
+        "workspace"
+    };
+    let is_remote = machine_id
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty() && m != "local" && bridge.machine_id().as_deref() != Some(m));
+
+    // 3. 签发新周期编排句柄（仅暴露 handoff_commit）
+    let new_orch_handle = if !is_remote
+        && let Some(ref orch) = orchestrator
+    {
+        let spec_opt = {
+            let guard = manager.lock().unwrap();
+            build_lonewolf_turn_token_spec(&guard, &conversation_id, "handoff-resume")
+        };
+        spec_opt.and_then(|spec| orch.issue_turn_token(spec).ok())
+    } else {
+        None
+    };
+
+    // 4. 开启全新空上下文 Sheepcote Session（完整继承 DevTools MCP 与环境配置）
+    let mut open_params = json!({
+        "access": desired_access,
+    });
+    if let Some(ref pid) = profile_id {
+        open_params["profile_id"] = json!(pid);
+    }
+    if let Some(ref m) = machine_id
+        && m != "local"
+    {
+        open_params["machine"] = json!(m);
+    }
+    if let Some(ref c) = cwd {
+        open_params["cwd"] = json!(c);
+    }
+    if let Some(ref m) = model {
+        open_params["model"] = json!(m);
+    }
+    let mut mcp_specs = Vec::new();
+    if let Some(ref dctx) = dev_ctx
+        && let Some(mspec) = dctx.mcp_server_spec()
+    {
+        mcp_specs.push(mspec);
+    }
+    if let Some(ref hpath) = new_orch_handle
+        && let Some(mspec) = orchestrator_mcp_server_spec(hpath)
+    {
+        mcp_specs.push(mspec);
+    }
+    let mut open_with_mcp = open_params.clone();
+    let attached_mcp = if !mcp_specs.is_empty() {
+        open_with_mcp["mcp_servers"] = json!(mcp_specs);
+        true
+    } else {
+        false
+    };
+    let (open_res, mcp_fallback) = match bridge.rpc("agent.session_open", open_with_mcp).await {
+        Ok(val) => (Ok(val), false),
+        Err(err) if attached_mcp => {
+            log::warn!(
+                "[lonewolf] conv={} 换底重开 session 附带 MCP 失败，降级无 MCP 重试: {err}",
+                conversation_id
+            );
+            (bridge.rpc("agent.session_open", open_params).await, true)
+        }
+        Err(err) => (Err(err), false),
+    };
+
+    let new_sid = match open_res.ok().and_then(|v| {
+        v.get("session_id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    }) {
+        Some(sid) => sid,
+        None => {
+            if new_orch_handle.is_some()
+                && let Some(ref orch) = orchestrator
+            {
+                orch.revoke_turn_token(&conversation_id, Some("handoff-resume"));
+            }
+            let mut guard = manager.lock().unwrap();
+            if let Some(conv) = guard.conversations.get_mut(&conversation_id) {
+                conv.backend_session_id = None;
+                if let Some(ref mut lw) = conv.lone_wolf_state {
+                    lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                    lw.pause_reason = Some(
+                        "开启新上下文 Session 失败，已保留 handoff.md；请检查连接后点击继续。"
+                            .to_string(),
+                    );
+                }
+            }
+            guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
+            guard.push_system_notice(
+                &conversation_id,
+                None,
+                SystemNoticeLevel::Error,
+                "独狼换底开启新上下文失败，已保留交接单，请稍后重试继续。",
+            );
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+            return;
+        }
+    };
+
+    // 5. 原子更新 Conversation：切换 backend_session_id、归零计数器、递增 Epoch、写入分割线消息
+    let next_epoch = record.epoch.saturating_add(1);
+    let stagnant = prev_record
+        .as_ref()
+        .is_some_and(|prev| is_stagnant_handoff(prev, &record));
+    let pause_reason_opt: Option<String> = if record.fallback_generated {
+        Some(record.summary.clone())
+    } else if record.status == HandoffTaskStatus::Completed {
+        Some("任务已完成并归档本周期交接单。".to_string())
+    } else if record.status == HandoffTaskStatus::WaitingUser {
+        Some("模型正在等待你的确认或决策，已清空上下文待命。".to_string())
+    } else if chain_count >= policy.max_auto_handoffs_per_run {
+        Some(format!(
+            "已达到连续自动交接上限（{} 次），已暂停等待你确认后继续。",
+            policy.max_auto_handoffs_per_run
+        ))
+    } else if stagnant {
+        Some(
+            "检测到连续两次交接工作区改动与首条待办均无进展，已触发防死循环熔断暂停，请人工检查后决定是否继续。"
+                .to_string(),
+        )
+    } else {
+        None
+    };
+
+    let will_auto_resume = pause_reason_opt.is_none();
+
+    {
+        let mut guard = manager.lock().unwrap();
+        guard.set_backend_binding(
+            &conversation_id,
+            new_sid.clone(),
+            machine_id.clone(),
+            profile_id.clone(),
+            cwd.clone(),
+        );
+        guard.set_session_access(&conversation_id, desired_access);
+        if mcp_fallback {
+            guard.set_session_mcp_handle(&conversation_id, None);
+            guard.set_session_orchestrator_mcp(&conversation_id, None);
+        } else {
+            guard.set_session_mcp_handle(
+                &conversation_id,
+                dev_ctx.as_ref().and_then(|c| c.handle_path.clone()),
+            );
+            guard.set_session_orchestrator_mcp(&conversation_id, new_orch_handle.clone());
+        }
+        guard.push_handoff_divider_message(&conversation_id, record.clone(), next_epoch);
+        if let Some(conv) = guard.conversations.get_mut(&conversation_id) {
+            conv.context_tokens = 0;
+            conv.input_tokens = 0;
+            conv.output_tokens = 0;
+            conv.cache_read_tokens = 0;
+            conv.cache_write_tokens = 0;
+            conv.projected_seq = 0;
+            conv.session_projected_seq = 0;
+            conv.last_delta_msg_chars = None;
+            let msg_len = conv.messages.len();
+            if let Some(ref mut lw) = conv.lone_wolf_state {
+                lw.epoch = next_epoch;
+                lw.steps_in_epoch = 0;
+                lw.steps_since_handoff_req = 0;
+                lw.committed_epoch = None;
+                lw.pending_trigger = None;
+                lw.handoff_started_at_ms = None;
+                lw.seen_tool_call_ids.clear();
+                lw.assistant_segment_counted = false;
+                lw.epoch_start_message_idx = msg_len;
+                if record.status == HandoffTaskStatus::Completed {
+                    lw.pending_handoff_epoch = None;
+                    if let Some(ref sd) = state_dir {
+                        cleanup_active_handoff_pointer(sd, &conversation_id);
+                    }
+                    if let Some(fb) = lw.workspace_fallback_file.take() {
+                        cleanup_workspace_fallback_handoff(&fb);
+                    }
+                } else {
+                    lw.pending_handoff_epoch = Some(record.epoch);
+                }
+                if will_auto_resume {
+                    lw.phase = LoneWolfHandoffPhase::Resuming;
+                    lw.auto_handoff_chain_count = lw.auto_handoff_chain_count.saturating_add(1);
+                    lw.pause_reason = None;
+                } else {
+                    lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                    lw.pause_reason = pause_reason_opt.clone();
+                }
+            }
+        }
+        if !will_auto_resume {
+            if let Some(ref reason) = pause_reason_opt
+                && (record.fallback_generated
+                    || chain_count >= policy.max_auto_handoffs_per_run
+                    || stagnant)
+            {
+                guard.push_system_notice(
+                    &conversation_id,
+                    None,
+                    SystemNoticeLevel::Warning,
+                    reason,
+                );
+            }
+            guard.set_turn_state(&conversation_id, AgentTurnState::Completed);
+        } else {
+            guard.set_turn_state(&conversation_id, AgentTurnState::Running);
+        }
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+    }
+    on_changed();
+
+    if !will_auto_resume {
+        if new_orch_handle.is_some()
+            && let Some(ref orch) = orchestrator
+        {
+            orch.revoke_turn_token(&conversation_id, Some("handoff-resume"));
+        }
+        return;
+    }
+
+    // 6. 读取 handoff.md 正文，内联注入并发起新周期第一轮 turn_start
+    let handoff_loaded = state_dir
+        .as_deref()
+        .and_then(|sd| read_handoff_file(sd, &conversation_id, Some(record.epoch)).ok());
+    let (file_path_opt, handoff_md) = match handoff_loaded {
+        Some((_, _, p, content)) => (Some(p), content),
+        None => (None, record.summary.clone()),
+    };
+
+    let mut sections = Vec::new();
+    if let (Some(tag), Some(prompt)) = (active_bot_tag.as_deref(), bot_prompt.as_deref()) {
+        sections.push(format!("[Bot: @{tag}]\n{prompt}"));
+    }
+    if let Some(ref dctx) = dev_ctx {
+        sections.push(dctx.format_prompt_section());
+    }
+    sections.push(build_resume_handoff_section(
+        record.epoch,
+        next_epoch,
+        Some(&record),
+        file_path_opt.as_deref(),
+        &handoff_md,
+    ));
+
+    let mut start_params = json!({
+        "session_id": new_sid,
+        "prompt": [{ "type": "text", "text": sections.join("\n\n") }],
+        "access": desired_access,
+        "approval_mode": perm_tier.approval_mode(),
+    });
+    if let Some(ref m) = model
+        && !m.trim().is_empty()
+    {
+        start_params["model"] = json!(m);
+    }
+    if let Some(ref e) = effort
+        && !e.trim().is_empty()
+    {
+        start_params["effort"] = json!(e);
+    }
+
+    let new_turn_id = match bridge.rpc("agent.turn_start", start_params).await {
+        Ok(val) => val
+            .get("turn_id")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Err(err) => {
+            if new_orch_handle.is_some()
+                && let Some(ref orch) = orchestrator
+            {
+                orch.revoke_turn_token(&conversation_id, Some("handoff-resume"));
+            }
+            let mut guard = manager.lock().unwrap();
+            if let Some(conv) = guard.conversations.get_mut(&conversation_id)
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                lw.pause_reason = Some(format!("新周期自动启动失败（{err}），点击继续重试。"));
+            }
+            guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
+            guard.push_system_notice(
+                &conversation_id,
+                None,
+                SystemNoticeLevel::Warning,
+                &format!("新上下文已就绪但自动续跑失败（{err}）；交接单已保留，请点击继续或手动发送消息。"),
+            );
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+            return;
+        }
+    };
+
+    let Some(new_turn_id) = new_turn_id else {
+        if new_orch_handle.is_some()
+            && let Some(ref orch) = orchestrator
+        {
+            orch.revoke_turn_token(&conversation_id, Some("handoff-resume"));
+        }
+        return;
+    };
+
+    if new_orch_handle.is_some()
+        && let Some(ref orch) = orchestrator
+    {
+        let _ = orch.update_token_turn_id(&conversation_id, &new_turn_id);
+    }
+    if let Some(ref sstreams) = session_streams {
+        sstreams.reopen(&conversation_id);
+    }
+
+    match bridge
+        .open_stream(
+            "agent.turn_attach",
+            json!({
+                "session_id": new_sid,
+                "turn_id": new_turn_id,
+            }),
+        )
+        .await
+    {
+        Ok(stream) => {
+            spawn_turn_stream_consumer_with_session_streams(
+                conversation_id,
+                new_turn_id,
+                stream,
+                Some(bridge),
+                manager,
+                snapshots,
+                active_streams,
+                session_streams,
+                orchestrator,
+                on_changed,
+            );
+        }
+        Err(err) => {
+            log::warn!(
+                "[lonewolf] conv={} turn={} attach 失败: {err}",
+                conversation_id,
+                new_turn_id
+            );
+            let mut guard = manager.lock().unwrap();
+            if let Some(conv) = guard.conversations.get_mut(&conversation_id)
+                && let Some(ref mut lw) = conv.lone_wolf_state
+            {
+                lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                lw.pause_reason = Some(format!("挂载新周期流失败（{err}），交接单已保留。"));
+            }
+            guard.set_turn_state(&conversation_id, AgentTurnState::Failed);
+            guard.save_to_disk();
+            guard.sync_snapshot(&mut snapshots.lock().unwrap());
+            drop(guard);
+            on_changed();
+        }
+    }
+}
+
+/// 供 `v1.agent.handoff.resume` 调用：用户确认后清零连续交接计数并加载 `handoff.md` 继续执行。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn execute_lonewolf_manual_resume(
+    conversation_id: String,
+    bridge: Arc<dyn Bridge>,
+    manager: Arc<Mutex<AgentManager>>,
+    snapshots: Arc<Mutex<LiveSnapshotStore>>,
+    active_streams: ActiveStreamMap,
+    session_streams: Option<SessionStreamMap>,
+    orchestrator: Option<Arc<OrchestratorEndpoint>>,
+    on_changed: Arc<dyn Fn() + Send + Sync>,
+) -> anyhow::Result<Value> {
+    let (
+        backend_sid_opt,
+        profile_id,
+        machine_id,
+        cwd,
+        model,
+        effort,
+        scope,
+        permission_mode,
+        active_bot_tag,
+        dev_ctx,
+        state_dir,
+        bot_prompt,
+        pending_epoch,
+        current_epoch,
+        record_opt,
+    ) = {
+        let mut guard = manager.lock().unwrap();
+        let conv = guard
+            .conversations
+            .get_mut(&conversation_id)
+            .ok_or_else(|| anyhow::anyhow!("会话不存在: {conversation_id}"))?;
+        if !conv.execution_mode.is_lonewolf() {
+            anyhow::bail!("仅 @lonewolf 独狼会话支持 handoff.resume");
+        }
+        let lw = conv
+            .lone_wolf_state
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("缺少独狼状态"))?;
+        lw.auto_handoff_chain_count = 0;
+        lw.pause_reason = None;
+        let pending_ep = lw
+            .pending_handoff_epoch
+            .or_else(|| lw.history.last().map(|r| r.epoch))
+            .ok_or_else(|| anyhow::anyhow!("当前会话没有可恢复的 handoff.md"))?;
+        let cur_ep = lw.epoch;
+        let rec = lw.record_for_epoch(pending_ep).cloned();
+        let bsid = conv.backend_session_id.clone();
+        let pid = conv.profile_id.clone();
+        let mid = conv.machine_id.clone();
+        let c = conv.cwd.clone();
+        let m = conv.model.clone();
+        let e = conv.effort.clone();
+        let sc = conv.scope;
+        let pm = conv.permission_mode.clone();
+        let tag = conv.active_bot_tag.clone();
+        let dctx = guard.dev_session_context(&conversation_id).cloned();
+        let sd = resolve_lonewolf_state_dir(&guard, orchestrator.as_deref());
+        let bp = tag
+            .as_deref()
+            .and_then(|t| guard.cached_bot_prompt(t))
+            .map(str::to_string);
+        (bsid, pid, mid, c, m, e, sc, pm, tag, dctx, sd, bp, pending_ep, cur_ep, rec)
+    };
+
+    let perm_tier = module::PermissionTier::resolve(scope, &permission_mode);
+    let desired_access = if perm_tier == module::PermissionTier::Plan {
+        "read_only"
+    } else {
+        "workspace"
+    };
+    let is_remote = machine_id
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty() && m != "local" && bridge.machine_id().as_deref() != Some(m));
+
+    let orch_handle = if !is_remote
+        && let Some(ref orch) = orchestrator
+    {
+        let spec_opt = {
+            let guard = manager.lock().unwrap();
+            build_lonewolf_turn_token_spec(&guard, &conversation_id, "handoff-manual-resume")
+        };
+        spec_opt.and_then(|spec| orch.issue_turn_token(spec).ok())
+    } else {
+        None
+    };
+
+    // 若崩溃发生在 Rotating 导致 backend_session_id 为空，先补开全新 Session
+    let backend_sid = if let Some(sid) = backend_sid_opt {
+        sid
+    } else {
+        let mut open_params = json!({ "access": desired_access });
+        if let Some(ref pid) = profile_id {
+            open_params["profile_id"] = json!(pid);
+        }
+        if let Some(ref m) = machine_id
+            && m != "local"
+        {
+            open_params["machine"] = json!(m);
+        }
+        if let Some(ref c) = cwd {
+            open_params["cwd"] = json!(c);
+        }
+        if let Some(ref m) = model {
+            open_params["model"] = json!(m);
+        }
+        let mut mcp_specs = Vec::new();
+        if let Some(ref dctx) = dev_ctx
+            && let Some(mspec) = dctx.mcp_server_spec()
+        {
+            mcp_specs.push(mspec);
+        }
+        if let Some(ref hpath) = orch_handle
+            && let Some(mspec) = orchestrator_mcp_server_spec(hpath)
+        {
+            mcp_specs.push(mspec);
+        }
+        if !mcp_specs.is_empty() {
+            open_params["mcp_servers"] = json!(mcp_specs);
+        }
+        let val = bridge.rpc("agent.session_open", open_params).await?;
+        let sid = val
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("session_open 响应缺少 session_id"))?
+            .to_string();
+        let mut guard = manager.lock().unwrap();
+        guard.set_backend_binding(
+            &conversation_id,
+            sid.clone(),
+            machine_id.clone(),
+            profile_id.clone(),
+            cwd.clone(),
+        );
+        guard.set_session_access(&conversation_id, desired_access);
+        guard.set_session_orchestrator_mcp(&conversation_id, orch_handle.clone());
+        sid
+    };
+
+    let (file_path_opt, handoff_md) = match state_dir
+        .as_deref()
+        .and_then(|sd| read_handoff_file(sd, &conversation_id, Some(pending_epoch)).ok())
+    {
+        Some((_, _, p, content)) => (Some(p), content),
+        None => anyhow::bail!("未能读取 Epoch #{pending_epoch} 的 handoff.md"),
+    };
+
+    let mut sections = Vec::new();
+    if let (Some(tag), Some(prompt)) = (active_bot_tag.as_deref(), bot_prompt.as_deref()) {
+        sections.push(format!("[Bot: @{tag}]\n{prompt}"));
+    }
+    if let Some(ref dctx) = dev_ctx {
+        sections.push(dctx.format_prompt_section());
+    }
+    sections.push(build_resume_handoff_section(
+        pending_epoch,
+        current_epoch,
+        record_opt.as_ref(),
+        file_path_opt.as_deref(),
+        &handoff_md,
+    ));
+
+    let mut start_params = json!({
+        "session_id": backend_sid,
+        "prompt": [{ "type": "text", "text": sections.join("\n\n") }],
+        "access": desired_access,
+        "approval_mode": perm_tier.approval_mode(),
+    });
+    if let Some(ref m) = model
+        && !m.trim().is_empty()
+    {
+        start_params["model"] = json!(m);
+    }
+    if let Some(ref e) = effort
+        && !e.trim().is_empty()
+    {
+        start_params["effort"] = json!(e);
+    }
+
+    let val = bridge.rpc("agent.turn_start", start_params).await?;
+    let turn_id = val
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .unwrap_or("turn-lw-resume")
+        .to_string();
+    if orch_handle.is_some()
+        && let Some(ref orch) = orchestrator
+    {
+        let _ = orch.update_token_turn_id(&conversation_id, &turn_id);
+    }
+    let conv_json = {
+        let mut guard = manager.lock().unwrap();
+        if let Some(conv) = guard.conversations.get_mut(&conversation_id)
+            && let Some(ref mut lw) = conv.lone_wolf_state
+        {
+            lw.phase = LoneWolfHandoffPhase::Resuming;
+            lw.pending_handoff_epoch = Some(pending_epoch);
+        }
+        guard.set_turn_state(&conversation_id, AgentTurnState::Running);
+        guard.save_to_disk();
+        guard.sync_snapshot(&mut snapshots.lock().unwrap());
+        guard
+            .get(&conversation_id)
+            .map(|c| c.to_broadcast_json())
+            .unwrap_or(Value::Null)
+    };
+    on_changed();
+
+    if let Some(ref sstreams) = session_streams {
+        sstreams.reopen(&conversation_id);
+    }
+    if let Ok(stream) = bridge
+        .open_stream(
+            "agent.turn_attach",
+            json!({ "session_id": backend_sid, "turn_id": turn_id }),
+        )
+        .await
+    {
+        spawn_turn_stream_consumer_with_session_streams(
+            conversation_id,
+            turn_id.clone(),
+            stream,
+            Some(bridge),
+            manager,
+            snapshots,
+            active_streams,
+            session_streams,
+            orchestrator,
+            on_changed,
+        );
+    }
+
+    Ok(json!({
+        "ok": true,
+        "turnId": turn_id,
+        "conversation": conv_json,
+    }))
+}
+
 /// 消费 Bridge 广播的通用事件：仅凭 `BackendSessionRoute` 按 `backend_session_id` 精准分流至 Thread 或 SubagentRun，
 /// 零依赖 Sheepcote 侧任何 ewe 产品语义字段。
 #[allow(clippy::too_many_arguments)]
@@ -2714,6 +4385,7 @@ mod tests {
                 caller_read_only: false,
                 allow_thread_tools: true,
                 allow_subagent_tools: true,
+                allow_handoff_tools: false,
                 require_allowlisted_bot_tag_for_thread_spawn: false,
                 child_max_access: "workspace".into(),
                 allowed_bots: vec![],

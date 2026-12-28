@@ -558,6 +558,140 @@ export default function SettingsFrame() {
 
         <View style={{ height: 1, backgroundColor: colors.border }} />
 
+        <Text class="text-base font-semibold" style={{ color: colors.foreground }}>
+          Orchestration &amp; @lonewolf
+        </Text>
+
+        {(() => {
+          const orch = (settings().orchestration ?? {}) as Record<string, any>;
+          const lw = (orch.loneWolf ?? {}) as Record<string, any>;
+          const defaultTaskBot =
+            orch.defaultTaskBot === "lonewolf" ? "lonewolf" : "coordinator";
+          const maxCtxK = Math.round(Number(lw.maxContextTokens ?? 200_000) / 1000);
+          const maxTurns = Number(lw.maxTurnsPerEpoch ?? 50);
+          const maxAuto = Number(lw.maxAutoHandoffsPerRun ?? 5);
+          const patchOrch = (nextOrch: Record<string, any>) =>
+            void setGlobal("orchestration", { ...orch, ...nextOrch });
+          const patchLw = (nextLw: Record<string, any>) =>
+            patchOrch({ loneWolf: { ...lw, ...nextLw } });
+          return (
+            <View testID="settings-lonewolf-section" class="flex-col gap-4">
+              <View class="flex-row items-center justify-between gap-4">
+                <View class="flex-col gap-0.5 flex-1">
+                  <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                    Default task bot
+                  </Text>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    @ewe 派发任务时默认选用 @coordinator（多 Agent 编排）或平级 @lonewolf（独狼单线程）。
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-1.5">
+                  <Button
+                    variant={defaultTaskBot === "coordinator" ? "accent" : "raised"}
+                    testID="settings-default-bot-coordinator"
+                    label="@coordinator"
+                    onPress={() => patchOrch({ defaultTaskBot: "coordinator" })}
+                  />
+                  <Button
+                    variant={defaultTaskBot === "lonewolf" ? "accent" : "raised"}
+                    testID="settings-default-bot-lonewolf"
+                    label="@lonewolf"
+                    onPress={() => patchOrch({ defaultTaskBot: "lonewolf" })}
+                  />
+                </View>
+              </View>
+
+              <View class="flex-row items-center justify-between gap-4">
+                <View class="flex-col gap-0.5 flex-1">
+                  <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                    @lonewolf context threshold
+                  </Text>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    单周期上下文达到此阈值时严格触发 Handoff（默认 200k tokens）。
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <Button
+                    variant="raised"
+                    label="-"
+                    onPress={() =>
+                      patchLw({ maxContextTokens: Math.max(50, maxCtxK - 25) * 1000 })
+                    }
+                  />
+                  <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
+                    {`${maxCtxK}k`}
+                  </Text>
+                  <Button
+                    variant="raised"
+                    label="+"
+                    onPress={() =>
+                      patchLw({ maxContextTokens: Math.min(1000, maxCtxK + 25) * 1000 })
+                    }
+                  />
+                </View>
+              </View>
+
+              <View class="flex-row items-center justify-between gap-4">
+                <View class="flex-col gap-0.5 flex-1">
+                  <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                    @lonewolf turn threshold
+                  </Text>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    单周期对话轮次（含 assistant 输出与工具调用）上限（默认 50 轮）。
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <Button
+                    variant="raised"
+                    label="-"
+                    onPress={() => patchLw({ maxTurnsPerEpoch: Math.max(10, maxTurns - 10) })}
+                  />
+                  <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
+                    {`${maxTurns}`}
+                  </Text>
+                  <Button
+                    variant="raised"
+                    label="+"
+                    onPress={() => patchLw({ maxTurnsPerEpoch: Math.min(200, maxTurns + 10) })}
+                  />
+                </View>
+              </View>
+
+              <View class="flex-row items-center justify-between gap-4">
+                <View class="flex-col gap-0.5 flex-1">
+                  <Text class="text-sm font-medium" style={{ color: colors.foreground }}>
+                    Max consecutive auto-handoffs
+                  </Text>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    连续自动交接熔断上限（默认 5 次；连续两次无进展也会提前暂停）。
+                  </Text>
+                </View>
+                <View class="flex-row items-center gap-2">
+                  <Button
+                    variant="raised"
+                    label="-"
+                    onPress={() =>
+                      patchLw({ maxAutoHandoffsPerRun: Math.max(1, maxAuto - 1) })
+                    }
+                  />
+                  <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
+                    {`${maxAuto}`}
+                  </Text>
+                  <Button
+                    variant="raised"
+                    label="+"
+                    onPress={() =>
+                      patchLw({ maxAutoHandoffsPerRun: Math.min(20, maxAuto + 1) })
+                    }
+                  />
+                </View>
+              </View>
+            </View>
+          );
+        })()}
+
+        <View style={{ height: 1, backgroundColor: colors.border }} />
+
         <View class="flex-row items-center justify-between gap-4">
           <View class="flex-col gap-0.5">
             <Text class="text-sm font-medium" style={{ color: colors.foreground }}>

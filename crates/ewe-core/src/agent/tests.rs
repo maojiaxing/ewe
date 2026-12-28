@@ -507,6 +507,7 @@ async fn auto_resume_reissues_and_syncs_orchestrator_token_after_prior_turn_revo
             caller_read_only: true,
             allow_thread_tools: true,
             allow_subagent_tools: false,
+            allow_handoff_tools: false,
             require_allowlisted_bot_tag_for_thread_spawn: true,
             child_max_access: "workspace".into(),
             allowed_bots: vec!["coordinator".into()],
@@ -1697,4 +1698,531 @@ fn disallowed_subagent_rule_blocks_native_agent_tools_but_allows_orchestrator_mc
         Some("read"),
         "read_file"
     ));
+    assert!(!super::module::is_tool_disallowed(
+        &["subagent".into()],
+        Some("mcp"),
+        "mcp__ewe-orchestrator__handoff_commit"
+    ));
+}
+
+#[tokio::test]
+async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_resumes() {
+    use crate::orchestrator::OrchestratorEndpoint;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-lw-e2e-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    manager.lock().unwrap().set_state_dir(base.clone());
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    bots.lock().unwrap().load_builtin_lonewolf().unwrap();
+    manager
+        .lock()
+        .unwrap()
+        .sync_bot_policies(&bots.lock().unwrap());
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let session_streams = SessionStreamMap::new();
+
+    // 初始化独狼会话（max_turns_per_epoch = 3 便于单测快速命中）并绑定 DevTools 上下文
+    let conv_id = "session-lw-e2e".to_string();
+    {
+        let mut guard = manager.lock().unwrap();
+        let mut conv = Conversation::new(&conv_id);
+        conv.scope = SessionScope::Ewe;
+        conv.active_bot_tag = Some("lonewolf".into());
+        conv.thread_type = "lonewolf".into();
+        conv.model = Some("claude-opus".into());
+        conv.ensure_lone_wolf_mode(Some(LoneWolfPolicy {
+            max_context_tokens: 200_000,
+            max_turns_per_epoch: 3,
+            steer_grace_steps: 2,
+            max_auto_handoffs_per_run: 5,
+            max_retained_epochs: 10,
+        }));
+        guard.conversations.insert(conv_id.clone(), conv);
+        guard.set_backend_binding(
+            &conv_id,
+            "bs-epoch-1".into(),
+            Some("local".into()),
+            Some("claude".into()),
+            None,
+        );
+        guard.set_dev_session_context(
+            &conv_id,
+            DevSessionPromptContext {
+                instance_id: "inst-1".into(),
+                view_id: "view-1".into(),
+                block_id: "pane-chat".into(),
+                scope: "inspect".into(),
+                sdk_path: base.join("ewe.d.ts"),
+                skill_path: base.join("SKILL.md"),
+                handle_path: Some(base.join("dev-handle.json")),
+            },
+        );
+    }
+
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let open_counter = Arc::new(AtomicUsize::new(1));
+    let steer_notify = Arc::new(tokio::sync::Notify::new());
+    let resume_turn_notify = Arc::new(tokio::sync::Notify::new());
+
+    struct LwMockBridge {
+        calls: Arc<Mutex<Vec<(String, Value)>>>,
+        open_counter: Arc<AtomicUsize>,
+        steer_notify: Arc<tokio::sync::Notify>,
+        resume_turn_notify: Arc<tokio::sync::Notify>,
+        events_tx: broadcast::Sender<DomainEvent>,
+    }
+
+    impl Bridge for LwMockBridge {
+        fn name(&self) -> &'static str {
+            "lw-mock"
+        }
+        fn endpoint(&self) -> String {
+            "mock://local".into()
+        }
+        fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_string(), params.clone()));
+            let m = method.to_string();
+            let counter = Arc::clone(&self.open_counter);
+            let steer_n = Arc::clone(&self.steer_notify);
+            let resume_n = Arc::clone(&self.resume_turn_notify);
+            Box::pin(async move {
+                match m.as_str() {
+                    "agent.turn_steer" => {
+                        steer_n.notify_one();
+                        Ok(json!({ "ok": true }))
+                    }
+                    "agent.session_open" => {
+                        let n = counter.fetch_add(1, Ordering::Relaxed) + 1;
+                        Ok(json!({ "session_id": format!("bs-epoch-{n}"), "machine_id": "local" }))
+                    }
+                    "agent.turn_start" => {
+                        resume_n.notify_one();
+                        Ok(json!({ "turn_id": "bt-epoch-2" }))
+                    }
+                    _ => Ok(json!({ "ok": true })),
+                }
+            })
+        }
+        fn open_stream(
+            &self,
+            _method: &str,
+            _params: Value,
+        ) -> crate::bridge::BoxFuture<'_, Result<BridgeStream>> {
+            Box::pin(async move {
+                let (out_tx, _out_rx) = mpsc::unbounded_channel();
+                let (_in_tx, in_rx) = mpsc::channel(16);
+                Ok(BridgeStream::new(2, out_tx, in_rx))
+            })
+        }
+        fn send_turn_decision(
+            &self,
+            _channel: u32,
+            _decision: crate::bridge::TurnControlDecision,
+        ) -> crate::bridge::BoxFuture<'_, Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe_events(&self) -> broadcast::Receiver<DomainEvent> {
+            self.events_tx.subscribe()
+        }
+        fn poll_events(&self) -> crate::bridge::BoxFuture<'_, Result<Value>> {
+            Box::pin(async { Ok(json!({})) })
+        }
+    }
+
+    let (ev_tx, _) = broadcast::channel(8);
+    let bridge: Arc<dyn Bridge> = Arc::new(LwMockBridge {
+        calls: Arc::clone(&calls),
+        open_counter,
+        steer_notify: Arc::clone(&steer_notify),
+        resume_turn_notify: Arc::clone(&resume_turn_notify),
+        events_tx: ev_tx,
+    });
+
+    let orch = OrchestratorEndpoint::start(
+        base.clone(),
+        Arc::clone(&manager),
+        Arc::clone(&bots),
+        Arc::clone(&snapshots),
+        Arc::clone(&active_streams),
+        Some(Arc::clone(&bridge)),
+        None,
+        None,
+        None,
+        Arc::new(|| {}),
+    )
+    .await
+    .unwrap();
+
+    let handle_path = orch
+        .issue_turn_token(crate::orchestrator::TurnTokenSpec {
+            parent_conversation_id: conv_id.clone(),
+            turn_id: "bt-epoch-1".into(),
+            caller_depth: 0,
+            caller_bot_tag: Some("lonewolf".into()),
+            caller_read_only: false,
+            allow_thread_tools: false,
+            allow_subagent_tools: false,
+            allow_handoff_tools: true,
+            require_allowlisted_bot_tag_for_thread_spawn: false,
+            child_max_access: "read_only".into(),
+            allowed_bots: Vec::new(),
+            default_profile_id: Some("claude".into()),
+            default_cwd: None,
+            default_machine_id: Some("local".into()),
+            dev_mcp_spec: None,
+            dev_prompt_section: None,
+        })
+        .unwrap();
+    manager
+        .lock()
+        .unwrap()
+        .set_session_orchestrator_mcp(&conv_id, Some(handle_path));
+
+    // 启动 Epoch #1 的流消费器
+    let (out_tx, _out_rx) = mpsc::unbounded_channel();
+    let (in_tx, in_rx) = mpsc::channel(64);
+    let stream = BridgeStream::new(1, out_tx, in_rx);
+    spawn_turn_stream_consumer_with_session_streams(
+        conv_id.clone(),
+        "bt-epoch-1".into(),
+        stream,
+        Some(Arc::clone(&bridge)),
+        Arc::clone(&manager),
+        Arc::clone(&snapshots),
+        Arc::clone(&active_streams),
+        Some(session_streams.clone()),
+        Some(Arc::clone(&orch)),
+        Arc::new(|| {}),
+    );
+
+    // 1. 发送多个 text_delta 分片（仅计 1 轮）+ 同一 tool_call_id 的 running/done（仅计 1 轮）+ 第二个工具（计第 3 轮 -> 命中阈值！）
+    let frames = [
+        json!({ "seq": 1, "event": { "type": "text_delta", "text": "Part 1 " } }),
+        json!({ "seq": 2, "event": { "type": "text_delta", "text": "Part 2" } }),
+        json!({ "seq": 3, "event": { "type": "tool_call", "tool_call_id": "tc-1", "kind": "read", "title": "read_file", "status": "running" } }),
+        json!({ "seq": 4, "event": { "type": "tool_call", "tool_call_id": "tc-1", "kind": "read", "title": "read_file", "status": "completed" } }),
+        json!({ "seq": 5, "event": { "type": "tool_call", "tool_call_id": "tc-2", "kind": "edit", "title": "edit_file", "status": "running" } }),
+    ];
+    for f in frames {
+        in_tx
+            .send(crate::bridge::BridgeStreamFrame::Data(
+                serde_json::to_vec(&f).unwrap(),
+            ))
+            .await
+            .unwrap();
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(3), steer_notify.notified())
+        .await
+        .expect("mid-turn threshold must trigger agent.turn_steer");
+
+    {
+        let guard = manager.lock().unwrap();
+        let lw = guard.get(&conv_id).unwrap().lone_wolf_state.unwrap();
+        assert_eq!(lw.steps_in_epoch, 3, "deduplicated count must be exactly 3");
+        assert_eq!(lw.phase, LoneWolfHandoffPhase::HandoffRequested);
+    }
+
+    // 2. 模拟模型响应 steer，经由真实 loopback HTTP 调用 handoff_commit(in_progress)（覆盖全链路 Bearer 认证）
+    let handle_raw: crate::orchestrator::OrchestratorHandleFile = serde_json::from_str(
+        &std::fs::read_to_string(crate::orchestrator::orchestrator_handle_path(&base, &conv_id))
+            .unwrap(),
+    )
+    .unwrap();
+    let mut sock = tokio::net::TcpStream::connect(orch.addr()).await.unwrap();
+    let body = serde_json::to_vec(&json!({
+        "method": "handoff_commit",
+        "params": {
+            "status": "in_progress",
+            "summary": "Finished step 1, ready for step 2",
+            "markdown": "## 1. 目标\n完成端到端重构\n\n## 4. 未完成任务清单\n- [ ] 实现第二阶段校验\n",
+        }
+    }))
+    .unwrap();
+    let req = format!(
+        "POST /rpc HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        orch.addr(),
+        handle_raw.token,
+        body.len()
+    );
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    sock.write_all(req.as_bytes()).await.unwrap();
+    sock.write_all(&body).await.unwrap();
+    sock.flush().await.unwrap();
+    let mut resp_buf = Vec::new();
+    sock.read_to_end(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf);
+    assert!(resp_str.contains("\"ok\":true"), "resp={resp_str}");
+
+    // 3. 发送 turn_completed，触发同 Thread 换底 + 自动续跑！
+    in_tx
+        .send(crate::bridge::BridgeStreamFrame::Data(
+            serde_json::to_vec(&json!({ "seq": 6, "event": { "type": "turn_completed" } }))
+                .unwrap(),
+        ))
+        .await
+        .unwrap();
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        resume_turn_notify.notified(),
+    )
+    .await
+    .expect("rotation must automatically invoke agent.turn_start for Epoch #2");
+
+    // 4. 校验换底后状态：旧 session 关闭、新 session 携带 ewe-devtools + ewe-orchestrator、计数器归零、prompt 内联 handoff.md
+    let recorded = calls.lock().unwrap().clone();
+    assert!(recorded
+        .iter()
+        .any(|(m, p)| m == "agent.session_close" && p["session_id"] == "bs-epoch-1"));
+    let open_call = recorded
+        .iter()
+        .find(|(m, _)| m == "agent.session_open")
+        .expect("new session opened");
+    let mcp_names: Vec<&str> = open_call.1["mcp_servers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert!(
+        mcp_names.contains(&"ewe-devtools"),
+        "DevTools MCP must be preserved across rotation: {mcp_names:?}"
+    );
+    assert!(
+        mcp_names.contains(&"ewe-orchestrator"),
+        "Handoff MCP must be attached to rotated session: {mcp_names:?}"
+    );
+
+    let start_call = recorded
+        .iter()
+        .find(|(m, _)| m == "agent.turn_start")
+        .expect("resume turn_start invoked");
+    assert_eq!(start_call.1["session_id"], "bs-epoch-2");
+    let prompt_txt = start_call.1["prompt"][0]["text"].as_str().unwrap();
+    assert!(prompt_txt.contains("[Handoff Context · Epoch #1 -> #2]"));
+    assert!(prompt_txt.contains("实现第二阶段校验"));
+    assert!(prompt_txt.contains("[DevTools Session]"));
+
+    {
+        let guard = manager.lock().unwrap();
+        let conv = guard.get(&conv_id).unwrap();
+        assert_eq!(conv.backend_session_id.as_deref(), Some("bs-epoch-2"));
+        assert_eq!(conv.context_tokens, 0);
+        let lw = conv.lone_wolf_state.unwrap();
+        assert_eq!(lw.epoch, 2);
+        assert_eq!(lw.steps_in_epoch, 0);
+        assert_eq!(lw.auto_handoff_chain_count, 1);
+        assert!(conv.messages.iter().any(|m| m.handoff_record.is_some()));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn lonewolf_circuit_breaker_stagnation_emergency_fallback_and_crash_recovery() {
+    let base = std::env::temp_dir().join(format!(
+        "ewe-lw-guardrails-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let manager = Arc::new(Mutex::new(AgentManager::new()));
+    manager.lock().unwrap().set_state_dir(base.clone());
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let active_streams: ActiveStreamMap = Arc::new(Mutex::new(HashMap::new()));
+    let (ev_tx, _) = broadcast::channel(8);
+    let calls: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+    let bridge: Arc<dyn Bridge> = Arc::new(MockBridge {
+        calls: Arc::clone(&calls),
+        events_tx: ev_tx,
+    });
+
+    // 1. 连续 5 次自动交接熔断：chain_count == 5 -> 换底后进入 PausedForUser，不发 turn_start
+    let conv_cb = "session-lw-cb".to_string();
+    let rec5 = HandoffRecord {
+        epoch: 5,
+        trigger: HandoffTrigger::TurnLimit,
+        status: HandoffTaskStatus::InProgress,
+        context_tokens_at_handoff: 120_000,
+        steps_at_handoff: 50,
+        summary: "Epoch 5 progress".into(),
+        file_name: "handoff-epoch-005.md".into(),
+        fallback_generated: false,
+        created_at_ms: now_epoch_ms(),
+        workspace_diff_hash: Some("hash-5".into()),
+        first_next_step: Some("step 6".into()),
+    };
+    write_handoff_files(
+        &base,
+        &conv_cb,
+        5,
+        "## 1. 目标\n继续\n\n## 4. 未完成任务清单\n- [ ] step 6\n",
+        10,
+    )
+    .unwrap();
+    {
+        let mut guard = manager.lock().unwrap();
+        let mut conv = Conversation::new(&conv_cb);
+        conv.active_bot_tag = Some("lonewolf".into());
+        conv.ensure_lone_wolf_mode(None);
+        let lw = conv.lone_wolf_state.as_mut().unwrap();
+        lw.epoch = 5;
+        lw.auto_handoff_chain_count = 5; // 已达上限 5 次
+        lw.history.push(rec5.clone());
+        guard.conversations.insert(conv_cb.clone(), conv);
+        guard.set_backend_binding(
+            &conv_cb,
+            "bs-old-5".into(),
+            Some("local".into()),
+            Some("claude".into()),
+            None,
+        );
+    }
+
+    super::streams::execute_lonewolf_rotation(
+        conv_cb.clone(),
+        rec5,
+        Arc::clone(&bridge),
+        Arc::clone(&manager),
+        Arc::clone(&snapshots),
+        Arc::clone(&active_streams),
+        None,
+        None,
+        Arc::new(|| {}),
+    )
+    .await;
+
+    {
+        let guard = manager.lock().unwrap();
+        let lw = guard.get(&conv_cb).unwrap().lone_wolf_state.unwrap();
+        assert_eq!(lw.epoch, 6);
+        assert_eq!(lw.phase, LoneWolfHandoffPhase::PausedForUser);
+        assert!(
+            lw.pause_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("连续自动交接上限")
+        );
+        assert_eq!(lw.pending_handoff_epoch, Some(5));
+    }
+    assert!(
+        !calls.lock().unwrap().iter().any(|(m, _)| m == "agent.turn_start"),
+        "circuit breaker must NOT auto-start turn"
+    );
+
+    // 2. 人工确认继续（execute_lonewolf_manual_resume）：清零 chain_count 并启动续跑
+    let resume_res = super::streams::execute_lonewolf_manual_resume(
+        conv_cb.clone(),
+        Arc::clone(&bridge),
+        Arc::clone(&manager),
+        Arc::clone(&snapshots),
+        Arc::clone(&active_streams),
+        None,
+        None,
+        Arc::new(|| {}),
+    )
+    .await
+    .expect("manual resume succeeds");
+    assert_eq!(resume_res["ok"], true);
+    {
+        let guard = manager.lock().unwrap();
+        let lw = guard.get(&conv_cb).unwrap().lone_wolf_state.unwrap();
+        assert_eq!(lw.auto_handoff_chain_count, 0);
+        assert_eq!(lw.phase, LoneWolfHandoffPhase::Resuming);
+    }
+
+    // 3. 连续两次无进展熔断（workspace_diff_hash 与 first_next_step 均相同）
+    calls.lock().unwrap().clear();
+    let conv_stag = "session-lw-stagnant".to_string();
+    let prev_rec = HandoffRecord {
+        epoch: 1,
+        trigger: HandoffTrigger::TurnLimit,
+        status: HandoffTaskStatus::InProgress,
+        context_tokens_at_handoff: 80_000,
+        steps_at_handoff: 50,
+        summary: "Epoch 1".into(),
+        file_name: "handoff-epoch-001.md".into(),
+        fallback_generated: false,
+        created_at_ms: 1,
+        workspace_diff_hash: Some("same-diff".into()),
+        first_next_step: Some("fix flaky test".into()),
+    };
+    let cur_rec = HandoffRecord {
+        epoch: 2,
+        file_name: "handoff-epoch-002.md".into(),
+        ..prev_rec.clone()
+    };
+    {
+        let mut guard = manager.lock().unwrap();
+        let mut conv = Conversation::new(&conv_stag);
+        conv.active_bot_tag = Some("lonewolf".into());
+        conv.ensure_lone_wolf_mode(None);
+        let lw = conv.lone_wolf_state.as_mut().unwrap();
+        lw.epoch = 2;
+        lw.auto_handoff_chain_count = 1;
+        lw.history.push(prev_rec);
+        lw.history.push(cur_rec.clone());
+        guard.conversations.insert(conv_stag.clone(), conv);
+        guard.set_backend_binding(
+            &conv_stag,
+            "bs-stag-1".into(),
+            Some("local".into()),
+            Some("claude".into()),
+            None,
+        );
+    }
+    super::streams::execute_lonewolf_rotation(
+        conv_stag.clone(),
+        cur_rec,
+        Arc::clone(&bridge),
+        Arc::clone(&manager),
+        Arc::clone(&snapshots),
+        Arc::clone(&active_streams),
+        None,
+        None,
+        Arc::new(|| {}),
+    )
+    .await;
+    {
+        let guard = manager.lock().unwrap();
+        let lw = guard.get(&conv_stag).unwrap().lone_wolf_state.unwrap();
+        assert_eq!(lw.phase, LoneWolfHandoffPhase::PausedForUser);
+        assert!(lw.pause_reason.as_deref().unwrap_or("").contains("无进展"));
+    }
+    assert!(
+        !calls.lock().unwrap().iter().any(|(m, _)| m == "agent.turn_start"),
+        "stagnant handoff must pause for user"
+    );
+
+    // 4. 启动崩溃恢复：Resuming / Rotating 状态落盘后重启不丢 pending_handoff_epoch
+    {
+        let mut guard = manager.lock().unwrap();
+        let conv = guard.conversations.get_mut(&conv_cb).unwrap();
+        conv.lone_wolf_state.as_mut().unwrap().phase = LoneWolfHandoffPhase::Rotating;
+        guard.recover_lonewolf_states_on_startup();
+        let recovered = guard.get(&conv_cb).unwrap();
+        assert!(recovered.backend_session_id.is_none());
+        let lw = recovered.lone_wolf_state.unwrap();
+        assert_eq!(lw.phase, LoneWolfHandoffPhase::PausedForUser);
+        assert_eq!(lw.pending_handoff_epoch, Some(5));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
 }

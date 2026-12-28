@@ -22,6 +22,7 @@ import {
 
 export interface MessageRowProps {
   msg: () => ChatMessage;
+  conversationId?: () => string;
   isRunning: () => boolean;
   activeTurnId: () => string | null;
   isLatestActiveSegment?: () => boolean;
@@ -171,6 +172,138 @@ export function MessageRow(props: MessageRowProps) {
   }
 
   if (props.msg().role === "system") {
+    const hrec = () => props.msg().handoff_record;
+    if (hrec()) {
+      const expanded = signal(false);
+      const loading = signal(false);
+      const docContent = signal<string | null>(null);
+      const docError = signal<string | null>(null);
+      const toggleDoc = async () => {
+        if (expanded()) {
+          expanded.set(false);
+          return;
+        }
+        expanded.set(true);
+        if (docContent() !== null || loading()) return;
+        loading.set(true);
+        docError.set(null);
+        try {
+          const rec = hrec();
+          const res = await agent.handoffRead({
+            conversationId: props.conversationId?.() || agent.activeConversationId(),
+            epoch: rec?.epoch,
+          });
+          docContent.set(res.content);
+        } catch (err: any) {
+          docError.set(String(err?.message || err || "读取 handoff.md 失败"));
+        } finally {
+          loading.set(false);
+        }
+      };
+      const triggerText = () => {
+        switch (hrec()?.trigger) {
+          case "context_limit":
+            return "200k Context";
+          case "turn_limit":
+            return "50 Turns";
+          default:
+            return "Manual";
+        }
+      };
+      const statusText = () => {
+        switch (hrec()?.status) {
+          case "in_progress":
+            return "Auto-resumed";
+          case "waiting_user":
+            return "Waiting user";
+          case "completed":
+            return "Completed";
+          default:
+            return "";
+        }
+      };
+      const isFallback = () => Boolean(hrec()?.fallbackGenerated);
+      const accentColor = () => (isFallback() ? colors.working : colors.accent);
+      return (
+        <View class="w-full flex-col py-1">
+          <View
+            testID={`message-handoff-card-${hrec()?.epoch ?? 1}`}
+            class="w-full px-3 py-2.5 rounded-lg border flex-col gap-1.5"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: isFallback() ? colors.working : colors.border,
+            }}
+          >
+            <View class="flex-row items-center justify-between gap-2 flex-wrap">
+              <View class="flex-row items-center gap-2 flex-wrap">
+                <Icon
+                  name={isFallback() ? "alertTriangle" : "spark"}
+                  size={12}
+                  color={accentColor()}
+                />
+                <Text class="font-mono font-medium" style={{ fontSize: 11.5, color: accentColor() }}>
+                  {`Context Handoff · Epoch #${hrec()?.epoch ?? 1} → #${(hrec()?.epoch ?? 1) + 1}`}
+                </Text>
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                  {`${triggerText()} · ${statusText()}`}
+                </Text>
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.dim }}>
+                  {`${Math.round((hrec()?.contextTokensAtHandoff ?? 0) / 1000)}k tok · ${hrec()?.stepsAtHandoff ?? 0} turns`}
+                </Text>
+              </View>
+              <Button
+                variant="ghost"
+                testID={`message-handoff-toggle-${hrec()?.epoch ?? 1}`}
+                class="h-5 px-1.5 rounded flex-row items-center gap-1"
+                onPress={() => void toggleDoc()}
+              >
+                <Icon name="fileText" size={10} color={colors.accent} />
+                <Text class="font-mono" style={{ fontSize: 10.5, color: colors.accent }}>
+                  {expanded() ? "收起 handoff.md" : "查看 handoff.md"}
+                </Text>
+              </Button>
+            </View>
+            <If when={Boolean(hrec()?.summary)}>
+              <Text class="text-xs" style={{ color: colors.foreground, lineHeight: 18 }}>
+                {hrec()?.summary || ""}
+              </Text>
+            </If>
+            <If when={expanded()}>
+              <View
+                testID={`message-handoff-body-${hrec()?.epoch ?? 1}`}
+                class="w-full p-2.5 rounded-md border flex-col gap-1"
+                style={{ backgroundColor: colors.canvas, borderColor: colors.border }}
+              >
+                <If when={loading()}>
+                  <Text class="text-xs" style={{ color: colors.dim }}>
+                    正在读取 handoff.md…
+                  </Text>
+                </If>
+                <If when={Boolean(docError())}>
+                  <Text class="text-xs" style={{ color: colors.blocked }}>
+                    {docError() || ""}
+                  </Text>
+                </If>
+                <If when={docContent() !== null}>
+                  <Text
+                    class="font-mono"
+                    style={{
+                      fontSize: 11,
+                      color: colors.foreground,
+                      lineHeight: 17,
+                      userSelect: "text",
+                    }}
+                  >
+                    {docContent() || ""}
+                  </Text>
+                </If>
+              </View>
+            </If>
+          </View>
+        </View>
+      );
+    }
+
     const sm = () => props.msg().session_message;
     if (sm()) {
       const isOut = () => sm()?.direction === "outgoing";

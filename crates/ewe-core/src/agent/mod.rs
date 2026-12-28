@@ -4,11 +4,27 @@
 //! - `BackendSessionRoute` 按 `backend_session_id` 将 Sheepcote 通用事件精准路由至 Thread 或 SubagentRun；
 //! - 持久化 Schema 版本为 `3`，检测到旧版 `conversations.json` 时自动备份为 `conversations.v<old>.bak.json` 并干净初始化。
 
+pub mod lonewolf;
 mod module;
 mod streams;
 #[cfg(test)]
 mod tests;
 
+pub use lonewolf::{
+    AgentExecutionMode, DEFAULT_LONEWOLF_CONCLUDED_RETENTION_DAYS,
+    DEFAULT_LONEWOLF_MAX_AUTO_HANDOFFS_PER_RUN, DEFAULT_LONEWOLF_MAX_CONTEXT_TOKENS,
+    DEFAULT_LONEWOLF_MAX_RETAINED_EPOCHS, DEFAULT_LONEWOLF_MAX_TURNS_PER_EPOCH,
+    DEFAULT_LONEWOLF_STEER_GRACE_STEPS, HandoffRecord, HandoffTaskStatus, HandoffTrigger,
+    LoneWolfHandoffPhase, LoneWolfPolicy, LoneWolfState, build_emergency_fallback_handoff,
+    build_handoff_writing_prompt, build_resume_handoff_section, build_steer_handoff_prompt,
+    check_lonewolf_threshold, cleanup_active_handoff_pointer, cleanup_conversation_handoffs,
+    cleanup_workspace_fallback_handoff, compute_workspace_diff_hash, effective_context_tokens,
+    estimate_epoch_tokens, extract_first_next_step, gc_stale_handoffs, handoff_dir,
+    handoff_epoch_file_name, is_stagnant_handoff, message_contains_decision_card,
+    normalize_handoff_markdown, now_epoch_ms, parse_fallback_handoff_file,
+    prepare_workspace_fallback_handoff_path, read_handoff_file, validate_handoff_payload,
+    write_handoff_files,
+};
 pub use module::AgentModule;
 pub use streams::{
     ActiveStreamMap, SessionStreamMap, ensure_session_stream, execute_idle_parent_auto_resume,
@@ -146,7 +162,11 @@ impl ActiveConversationsByScope {
 pub(crate) fn is_ewe_bot_tag(tag: Option<&str>) -> bool {
     tag.map(str::trim)
         .map(|t| t.trim_start_matches('@'))
-        .is_some_and(|t| t.eq_ignore_ascii_case("ewe") || t.eq_ignore_ascii_case("coordinator"))
+        .is_some_and(|t| {
+            t.eq_ignore_ascii_case("ewe")
+                || t.eq_ignore_ascii_case("coordinator")
+                || t.eq_ignore_ascii_case("lonewolf")
+        })
 }
 
 pub(crate) fn is_strict_ewe_bot_tag(tag: Option<&str>) -> bool {
@@ -764,6 +784,9 @@ pub struct ChatMessage {
     pub model_provenance: Option<ResolvedModelProvenance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_message: Option<SessionMessageMeta>,
+    /// 独狼模式 Handoff 换底分割线元数据（仅交接分割系统消息携带）
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_record: Option<HandoffRecord>,
 }
 
 impl ChatMessage {
@@ -850,6 +873,13 @@ pub struct Conversation {
     pub project_id: Option<String>,
     #[serde(default)]
     pub active_bot_tag: Option<String>,
+    /// 会话执行模式（`standard` 或与 `@coordinator` 平级的 `lonewolf`）
+    #[serde(default, skip_serializing_if = "AgentExecutionMode::is_standard")]
+    pub execution_mode: AgentExecutionMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lone_wolf_policy: Option<LoneWolfPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lone_wolf_state: Option<LoneWolfState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_family: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -946,6 +976,12 @@ struct ConversationBroadcast<'a> {
     updated_at: u64,
     project_id: &'a Option<String>,
     active_bot_tag: &'a Option<String>,
+    #[serde(skip_serializing_if = "AgentExecutionMode::is_standard")]
+    execution_mode: AgentExecutionMode,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lone_wolf_policy: &'a Option<LoneWolfPolicy>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lone_wolf_state: &'a Option<LoneWolfState>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model_family: &'a Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1007,6 +1043,9 @@ impl Conversation {
             updated_at: 0,
             project_id: None,
             active_bot_tag: None,
+            execution_mode: AgentExecutionMode::Standard,
+            lone_wolf_policy: None,
+            lone_wolf_state: None,
             model_family: None,
             pinned_model: None,
             effort_override: None,
@@ -1063,6 +1102,9 @@ impl Conversation {
             updated_at: self.updated_at,
             project_id: &self.project_id,
             active_bot_tag: &self.active_bot_tag,
+            execution_mode: self.execution_mode,
+            lone_wolf_policy: &self.lone_wolf_policy,
+            lone_wolf_state: &self.lone_wolf_state,
             model_family: &self.model_family,
             pinned_model: &self.pinned_model,
             effort_override: &self.effort_override,
@@ -1102,6 +1144,26 @@ impl Conversation {
             subagent_runs: summaries,
         };
         serde_json::to_value(&view).unwrap_or(Value::Null)
+    }
+
+    pub fn effective_lone_wolf_policy(&self) -> LoneWolfPolicy {
+        self.lone_wolf_policy
+            .clone()
+            .unwrap_or_default()
+            .sanitized()
+    }
+
+    pub fn ensure_lone_wolf_mode(&mut self, policy: Option<LoneWolfPolicy>) {
+        self.execution_mode = AgentExecutionMode::LoneWolf;
+        if let Some(p) = policy {
+            self.lone_wolf_policy = Some(p.sanitized());
+        }
+        if self.lone_wolf_state.is_none() {
+            self.lone_wolf_state = Some(LoneWolfState {
+                epoch_start_message_idx: self.messages.len(),
+                ..LoneWolfState::default()
+            });
+        }
     }
 }
 
@@ -1196,6 +1258,7 @@ fn default_bot_policies() -> HashMap<String, (Vec<String>, bool)> {
         "coordinator".to_string(),
         (vec!["write".to_string(), "edit".to_string()], true),
     );
+    map.insert("lonewolf".to_string(), (vec!["subagent".to_string()], false));
     map
 }
 
@@ -1313,6 +1376,7 @@ pub struct AgentManager {
     active_conversation_id: String,
     active_by_scope: ActiveConversationsByScope,
     persist_path: Option<PathBuf>,
+    state_dir: Option<PathBuf>,
     persist_seq: AtomicU64,
     persist_queue: Arc<ConversationPersistQueue>,
     backend_routes: HashMap<String, BackendSessionRoute>,
@@ -1324,7 +1388,9 @@ pub struct AgentManager {
     command_catalog: Option<Arc<Mutex<CommandCatalogStore>>>,
     disallowed_tools: HashMap<String, Vec<String>>,
     bot_policies: HashMap<String, (Vec<String>, bool)>,
+    bot_prompts: HashMap<String, String>,
     explicitly_cancelled_turns: HashSet<(String, String)>,
+    internal_handoff_cancelled_turns: HashSet<(String, String)>,
 }
 
 impl Default for AgentManager {
@@ -1335,6 +1401,7 @@ impl Default for AgentManager {
             active_conversation_id: active_by_scope.chat.clone(),
             active_by_scope,
             persist_path: None,
+            state_dir: None,
             persist_seq: AtomicU64::new(0),
             persist_queue: Arc::new(ConversationPersistQueue::default()),
             backend_routes: HashMap::new(),
@@ -1346,7 +1413,9 @@ impl Default for AgentManager {
             command_catalog: None,
             disallowed_tools: HashMap::new(),
             bot_policies: default_bot_policies(),
+            bot_prompts: HashMap::new(),
             explicitly_cancelled_turns: HashSet::new(),
+            internal_handoff_cancelled_turns: HashSet::new(),
         }
     }
 }
@@ -1365,6 +1434,113 @@ impl AgentManager {
 
     pub fn set_command_catalog(&mut self, catalog: Arc<Mutex<CommandCatalogStore>>) {
         self.command_catalog = Some(catalog);
+    }
+
+    pub fn set_state_dir(&mut self, state_dir: PathBuf) {
+        self.state_dir = Some(state_dir);
+    }
+
+    pub fn state_dir(&self) -> Option<&Path> {
+        self.state_dir.as_deref()
+    }
+
+    pub fn mark_internal_handoff_cancel(&mut self, conversation_id: &str, turn_id: &str) {
+        self.internal_handoff_cancelled_turns
+            .insert((conversation_id.to_string(), turn_id.to_string()));
+    }
+
+    pub fn take_internal_handoff_cancel(&mut self, conversation_id: &str, turn_id: &str) -> bool {
+        self.internal_handoff_cancelled_turns
+            .remove(&(conversation_id.to_string(), turn_id.to_string()))
+    }
+
+    /// 启动期 GC：清理孤儿 handoff 目录与超过保留天数（30 天）的已结案归档目录。
+    pub fn gc_stale_handoffs_on_startup(&self) -> usize {
+        let Some(ref state_dir) = self.state_dir else {
+            return 0;
+        };
+        let active_ids: HashSet<String> = self.conversations.keys().cloned().collect();
+        let concluded_ts: HashMap<String, u64> = self
+            .conversations
+            .iter()
+            .filter(|(_, c)| c.concluded)
+            .map(|(id, c)| (id.clone(), c.updated_at))
+            .collect();
+        gc_stale_handoffs(
+            state_dir,
+            &active_ids,
+            &concluded_ts,
+            DEFAULT_LONEWOLF_CONCLUDED_RETENTION_DAYS,
+        )
+    }
+
+    /// 启动崩溃恢复：按持久化的 `LoneWolfHandoffPhase` 确定性修复中间态并重建 `seen_tool_call_ids`。
+    pub fn recover_lonewolf_states_on_startup(&mut self) {
+        let state_dir = self.state_dir.clone();
+        let mut dirty = false;
+        for (conv_id, conv) in &mut self.conversations {
+            if !conv.execution_mode.is_lonewolf() {
+                continue;
+            }
+            let Some(ref mut lw) = conv.lone_wolf_state else {
+                conv.lone_wolf_state = Some(LoneWolfState {
+                    epoch_start_message_idx: conv.messages.len(),
+                    ..LoneWolfState::default()
+                });
+                dirty = true;
+                continue;
+            };
+            lw.rebuild_seen_tool_ids(&conv.messages);
+            match lw.phase {
+                LoneWolfHandoffPhase::Working | LoneWolfHandoffPhase::PausedForUser => {}
+                LoneWolfHandoffPhase::HandoffRequested | LoneWolfHandoffPhase::HandoffWriting => {
+                    let has_archive = state_dir.as_deref().is_some_and(|sd| {
+                        handoff_dir(sd, conv_id)
+                            .ok()
+                            .is_some_and(|d| d.join(handoff_epoch_file_name(lw.epoch)).is_file())
+                    });
+                    if has_archive {
+                        lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                        lw.pending_handoff_epoch = Some(lw.epoch);
+                        lw.pause_reason = Some(
+                            "进程重启前已完成本周期交接单落盘，点击继续即可开启干净新周期。"
+                                .to_string(),
+                        );
+                    } else {
+                        lw.phase = LoneWolfHandoffPhase::Working;
+                        lw.steps_since_handoff_req = 0;
+                    }
+                    dirty = true;
+                }
+                LoneWolfHandoffPhase::Rotating => {
+                    conv.backend_session_id = None;
+                    lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                    if lw.pending_handoff_epoch.is_none() && lw.epoch > 1 {
+                        lw.pending_handoff_epoch = Some(lw.epoch.saturating_sub(1));
+                    }
+                    lw.pause_reason = Some(
+                        "进程在上下文换底期间重启，已保留交接单；发送消息或点击继续将开启全新会话并加载 handoff.md。"
+                            .to_string(),
+                    );
+                    dirty = true;
+                }
+                LoneWolfHandoffPhase::Resuming => {
+                    lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                    if lw.pending_handoff_epoch.is_none() && lw.epoch > 1 {
+                        lw.pending_handoff_epoch = Some(lw.epoch.saturating_sub(1));
+                    }
+                    lw.pause_reason = Some(
+                        "进程在新周期启动前重启，交接单尚未消费；发送消息或点击继续即可无缝恢复。"
+                            .to_string(),
+                    );
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.rebuild_backend_routes();
+            self.save_to_disk();
+        }
     }
 
     /// 绑定离线本地历史持久化文件（`data_dir/conversations.json`，Schema v2）。
@@ -1607,30 +1783,44 @@ impl AgentManager {
         let key = bot.tag.trim().trim_start_matches('@').to_ascii_lowercase();
         if !key.is_empty() {
             self.bot_policies.insert(
-                key,
+                key.clone(),
                 (
                     module::bot_disallowed_tools(bot),
                     crate::bot::bot_can_spawn_subagents(bot),
                 ),
             );
+            if !bot.system_prompt.trim().is_empty() {
+                self.bot_prompts
+                    .insert(key, bot.system_prompt.trim().to_string());
+            }
         }
+    }
+
+    pub fn cached_bot_prompt(&self, tag: &str) -> Option<&str> {
+        let key = tag.trim().trim_start_matches('@').to_ascii_lowercase();
+        self.bot_prompts.get(&key).map(String::as_str)
     }
 
     pub fn sync_bot_policies(&mut self, bots: &BotStore) {
         let mut policies = default_bot_policies();
+        let mut prompts = HashMap::new();
         for bot in bots.list() {
             let key = bot.tag.trim().trim_start_matches('@').to_ascii_lowercase();
             if !key.is_empty() {
                 policies.insert(
-                    key,
+                    key.clone(),
                     (
                         module::bot_disallowed_tools(&bot),
                         crate::bot::bot_can_spawn_subagents(&bot),
                     ),
                 );
+                if !bot.system_prompt.trim().is_empty() {
+                    prompts.insert(key, bot.system_prompt.trim().to_string());
+                }
             }
         }
         self.bot_policies = policies;
+        self.bot_prompts = prompts;
 
         let entries: Vec<(String, Option<String>, u8)> = self
             .conversations
@@ -1642,8 +1832,15 @@ impl AgentManager {
             let (disallowed, _turn_access, session_access, _allows_spawn) =
                 module::compute_bot_access_policy(resolved.as_ref(), depth);
             self.set_disallowed_tools(conv_id.clone(), disallowed);
-            self.set_session_access(conv_id, session_access);
+            self.set_session_access(conv_id.clone(), session_access);
+            if resolved.as_ref().is_some_and(crate::bot::bot_is_lonewolf) {
+                let bot_policy = resolved.as_ref().and_then(crate::bot::bot_handoff_policy);
+                if let Some(conv) = self.conversations.get_mut(&conv_id) {
+                    conv.ensure_lone_wolf_mode(bot_policy);
+                }
+            }
         }
+        self.recover_lonewolf_states_on_startup();
     }
 
     pub fn mark_history_incomplete(&mut self, conversation_id: &str, incomplete: bool) {
@@ -1940,6 +2137,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             });
         }
         let run = SubagentRun {
@@ -2191,6 +2389,7 @@ impl AgentManager {
                             invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
                         },
                     );
                 }
@@ -2224,6 +2423,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             });
         }
         let run = SubagentRun {
@@ -2336,6 +2536,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             });
         }
     }
@@ -3365,6 +3566,16 @@ impl AgentManager {
         self.session_mcp_handle.remove(conversation_id);
         self.session_orchestrator_mcp.remove(conversation_id);
         self.clear_explicit_cancel(conversation_id);
+        self.internal_handoff_cancelled_turns
+            .retain(|(cid, _)| cid != conversation_id);
+        if let Some(ref lw) = removed_conv.lone_wolf_state
+            && let Some(ref fb) = lw.workspace_fallback_file
+        {
+            cleanup_workspace_fallback_handoff(fb);
+        }
+        if let Some(ref sd) = self.state_dir {
+            cleanup_conversation_handoffs(sd, conversation_id);
+        }
         let fallback_for_scope = |sessions: &[Conversation], scope: SessionScope| -> String {
             sessions
                 .iter()
@@ -3520,6 +3731,15 @@ impl AgentManager {
         if user_takeover && matches!(conv.origin, ThreadOrigin::Spawned { .. }) {
             conv.orchestration_depth = 0;
         }
+        if user_takeover {
+            if let Some(ref mut lw) = conv.lone_wolf_state {
+                lw.auto_handoff_chain_count = 0;
+                if lw.phase == LoneWolfHandoffPhase::PausedForUser {
+                    lw.phase = LoneWolfHandoffPhase::Working;
+                    lw.pause_reason = None;
+                }
+            }
+        }
         conv.awaiting_subagents_resume = false;
         conv.auto_resume_count = 0;
         conv.turn_state = Some(AgentTurnState::Running);
@@ -3538,9 +3758,18 @@ impl AgentManager {
             invoked_skills,
             invoked_command,
             session_message: None,
+            handoff_record: None,
         });
         conv.last_delta_msg_chars = None;
-        conv.context_tokens = estimate_tokens(&conv.messages);
+        if conv.execution_mode.is_lonewolf() {
+            let start = conv
+                .lone_wolf_state
+                .as_ref()
+                .map_or(0, |s| s.epoch_start_message_idx.min(conv.messages.len()));
+            conv.context_tokens = estimate_epoch_tokens(&conv.messages[start..]);
+        } else {
+            conv.context_tokens = estimate_tokens(&conv.messages);
+        }
         let cloned = conv.clone();
         self.save_to_disk();
         (turn_id, cloned)
@@ -3570,6 +3799,7 @@ impl AgentManager {
             invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
         });
         conv.last_delta_msg_chars = None;
         conv.context_tokens = estimate_tokens(&conv.messages);
@@ -3653,6 +3883,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             });
         }
         conv.last_delta_msg_chars = None;
@@ -3705,6 +3936,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             });
         }
     }
@@ -3959,6 +4191,7 @@ impl AgentManager {
         capability_tags: Option<Vec<String>>,
         concluded: Option<bool>,
     ) -> Conversation {
+        let state_dir = self.state_dir.clone();
         let conv = self.get_or_create(conversation_id);
         if let Some(tt) = thread_type.filter(|s| !s.trim().is_empty()) {
             conv.thread_type = tt.trim().to_string();
@@ -3968,11 +4201,81 @@ impl AgentManager {
         }
         if let Some(done) = concluded {
             conv.concluded = done;
+            if done {
+                if let Some(ref sd) = state_dir {
+                    cleanup_active_handoff_pointer(sd, conversation_id);
+                }
+                if let Some(ref mut lw) = conv.lone_wolf_state {
+                    lw.pending_handoff_epoch = None;
+                    if let Some(fb) = lw.workspace_fallback_file.take() {
+                        cleanup_workspace_fallback_handoff(&fb);
+                    }
+                }
+            }
         }
         conv.updated_at = next_update_seq();
         let cloned = conv.clone();
         self.save_to_disk();
         cloned
+    }
+
+    pub fn update_lone_wolf_policy(
+        &mut self,
+        conversation_id: &str,
+        policy: Option<LoneWolfPolicy>,
+    ) -> Conversation {
+        let conv = self.get_or_create(conversation_id);
+        conv.lone_wolf_policy = policy.map(LoneWolfPolicy::sanitized);
+        conv.updated_at = next_update_seq();
+        let cloned = conv.clone();
+        self.save_to_disk();
+        cloned
+    }
+
+    pub fn push_handoff_divider_message(
+        &mut self,
+        conversation_id: &str,
+        record: HandoffRecord,
+        next_epoch: u32,
+    ) {
+        let conv = self.get_or_create(conversation_id);
+        conv.updated_at = next_update_seq();
+        let status_label = match record.status {
+            HandoffTaskStatus::InProgress => "自动续跑",
+            HandoffTaskStatus::WaitingUser => "等待用户确认",
+            HandoffTaskStatus::Completed => "任务已完成",
+        };
+        let text = format!(
+            "Context Handoff · Epoch #{} → #{}（{} · {} · {} tokens / {} 轮）\n{}",
+            record.epoch,
+            next_epoch,
+            record.trigger.human_label(),
+            status_label,
+            record.context_tokens_at_handoff,
+            record.steps_at_handoff,
+            record.summary
+        );
+        conv.messages.push(ChatMessage {
+            id: format!("msg-handoff-{}-{}", record.epoch, conv.messages.len() + 1),
+            role: MessageRole::System,
+            level: Some(if record.fallback_generated {
+                SystemNoticeLevel::Warning
+            } else {
+                SystemNoticeLevel::Info
+            }),
+            content: text,
+            thinking: None,
+            thinking_duration_ms: None,
+            bot_tag: conv.active_bot_tag.clone(),
+            turn_id: None,
+            steps: Vec::new(),
+            attachments: Vec::new(),
+            model_provenance: None,
+            invoked_skills: Vec::new(),
+            invoked_command: None,
+            session_message: None,
+            handoff_record: Some(record),
+        });
     }
 
     pub fn list_activity(
@@ -4180,6 +4483,7 @@ impl AgentManager {
         if bots.list().is_empty() {
             let _ = bots.load_builtin_ewe();
             let _ = bots.load_builtin_coordinator();
+            let _ = bots.load_builtin_lonewolf();
         }
 
         let now = next_update_seq();
@@ -4208,6 +4512,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
                 invoked_command: None,
                 session_message: None,
+                handoff_record: None,
             },
             ChatMessage {
                 id: "msg-chat-a-1".into(),
@@ -4224,6 +4529,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
                 invoked_command: None,
                 session_message: None,
+                handoff_record: None,
             },
         ];
 
@@ -4260,6 +4566,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             },
             ChatMessage {
                 id: "msg-a-1".into(),
@@ -4300,6 +4607,7 @@ impl AgentManager {
                 invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
             },
         ];
         conv.subagent_runs = vec![
@@ -4349,6 +4657,7 @@ impl AgentManager {
                     invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
                 }],
             },
             SubagentRun {
@@ -4399,6 +4708,7 @@ impl AgentManager {
                     invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
                 }],
             },
         ];
@@ -4426,6 +4736,7 @@ impl AgentManager {
             invoked_skills: Vec::new(),
             invoked_command: None,
             session_message: None,
+            handoff_record: None,
         }];
 
         self.conversations.insert(chat_id.clone(), chat_conv);
@@ -4508,6 +4819,7 @@ pub(crate) fn upsert_tool_step_in_messages(
         invoked_skills: Vec::new(),
         invoked_command: None,
         session_message: None,
+        handoff_record: None,
     });
 }
 
@@ -4540,6 +4852,7 @@ pub(crate) fn append_assistant_delta_in_messages(
         invoked_skills: Vec::new(),
         invoked_command: None,
         session_message: None,
+        handoff_record: None,
     });
 }
 
@@ -4577,6 +4890,7 @@ pub(crate) fn append_assistant_thinking_in_messages(
         invoked_skills: Vec::new(),
         invoked_command: None,
         session_message: None,
+        handoff_record: None,
     });
 }
 
