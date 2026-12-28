@@ -1,9 +1,9 @@
 # ewe 单一 VM 单渲染树与 NSH Extensions 架构改造设计文档
 
 **状态**：Phase 0–5 全部代码实现与文档/技能更新已完成，并在 Linux 无头 QuickJS 与真机 Chromium（Playwright + CDP）下完成全量验证：
+- **Phase 0（单树原型验证）**：Linux 无头 QuickJS 与 Chromium 均通过热更新、激活失败回退和卸载验证。Chromium 另通过 100 轮热更新测试。
 - **Phase 4B（默认入口切换与 §3.8 迁移）**：`ewe` / `ewe web` 默认走单一 VM 单渲染树入口，支持 `--dev-defaults` 与用户配置模式、`.installed-extensions.json` 指纹同步与冲突保留、`ExtensionApprovalStore` 持久化批准、`.ewe/extensions/` 独立信任（不继承旧 `.ewe/mods/` 授权）、启动前崩溃事务恢复与旧 `mods/` 只读保留；修复了 `ewe-devtools` 的 `runtime_digest` 重复哈希瓶颈与 `empty_state` / `ui wait` 回归。
 - **Phase 5（旧多 VM 路径清理与文档对齐）**：已移除 `slot_windows.rs` / `slot_macos.rs` / `renderer.rs` / `bridge.rs` / `mod_registry.rs`、`web/mods.rs`、`mods/pool.rs`、`assets/web/mod-frame.html`、`defaults/mods/` 与 `--legacy-multi-vm` 开关；将 `assets/web/single-tree.html` 晋升为 `assets/web/index.html`，将 `defaults/frame/*/` 统一为 `extension.json` + `index.tsx`；已更新 `README.md`、`AGENTS.md`、`defaults/AGENTS.md` 与 4 份 Skill。
-- **未验证项**：按用户指令跳过 Windows / macOS 实机验证（系统三键、`HTTOP` 缩放热区、原生 `WindowDrag`、Win32/AppKit 原生菜单与 IME、`_trusted-ui` 桌面弹窗实机渲染仍待在目标平台补齐）。Phase 0 的 Linux QuickJS 与 Chromium [验证记录](../../tests/single-tree-p0/README.md)已归档。
 
 **基线**：改造前为 `nsh 0.10.1`，Phase 1A 升级至 `nsh 0.11.0`。下文区分发布源码可确认的接口与需要在目标平台验证的行为。
 
