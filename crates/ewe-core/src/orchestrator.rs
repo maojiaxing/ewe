@@ -647,7 +647,7 @@ impl OrchestratorEndpoint {
             let Some(ref tag) = raw_bot_tag else {
                 return Err((
                     "bot_tag_required",
-                    "只读总控（@ewe）调用 thread_spawn 必须指定白名单 bot_tag（如 \"coordinator\"）"
+                    "只读总控（@ewe）调用 thread_spawn 必须指定白名单 bot_tag（默认 \"coordinator\" 编排模式；用户明确要求独狼模式时传 \"lonewolf\"）"
                         .into(),
                 ));
             };
@@ -1926,20 +1926,27 @@ fn build_tools_list(spec: &TurnTokenSpec) -> Value {
     if spec.allow_thread_tools {
         tools.push(json!({
             "name": "thread_spawn",
-            "description": "Spawn a new independent user-facing Thread (appears in the sidebar, supports multi-turn interaction). Returns immediately with thread_id and turn_id.",
+            "description": "Spawn a new independent user-facing Thread (appears in the sidebar IN FLIGHT list, supports multi-turn interaction). Returns immediately with thread_id and turn_id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "prompt": { "type": "string" },
                     "title": { "type": "string" },
-                    "bot_tag": { "type": "string" },
+                    "bot_tag": {
+                        "type": "string",
+                        "description": "Target task bot tag. Use \"coordinator\" by default (orchestrator multi-agent mode). Use \"lonewolf\" when the user explicitly requests lone-wolf mode to spawn a new standalone @lonewolf Thread."
+                    },
                     "model_family": { "type": "string" },
                     "model": { "type": "string" },
                     "effort": { "type": "string" },
                     "cwd": { "type": "string" },
                     "tool_call_id": { "type": "string" }
                 },
-                "required": ["prompt", "title"],
+                "required": if spec.require_allowlisted_bot_tag_for_thread_spawn {
+                    json!(["prompt", "title", "bot_tag"])
+                } else {
+                    json!(["prompt", "title"])
+                },
                 "additionalProperties": false
             }
         }));

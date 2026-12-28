@@ -1302,7 +1302,7 @@ export function Composer(props: ComposerProps) {
 
           <View class="flex-row items-center gap-2.5">
             <ModelFamilyPicker store={s} />
-            <If when={caps().showReadOnlyBadge}>
+            <If when={caps().showReadOnlyBadge && s.isMainEweSession()}>
               <View
                 testID="ewe-composer-readonly-badge"
                 class="h-6 px-2 rounded-md border flex-row items-center gap-1"

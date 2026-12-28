@@ -2226,3 +2226,137 @@ async fn lonewolf_circuit_breaker_stagnation_emergency_fallback_and_crash_recove
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[tokio::test]
+async fn main_ewe_session_cannot_be_overwritten_and_heals_corrupted_state() {
+    use crate::host::HostModule;
+
+    let base = std::env::temp_dir().join(format!(
+        "ewe-main-ewe-protect-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&base).unwrap();
+
+    let manager = Arc::new(Mutex::new(AgentManager::load_or_new(
+        base.join("conversations.json"),
+    )));
+    let projects = Arc::new(Mutex::new(ProjectStore::new()));
+    let bots = Arc::new(Mutex::new(BotStore::new()));
+    {
+        let mut bg = bots.lock().unwrap();
+        bg.load_builtin_ewe().unwrap();
+        bg.load_builtin_coordinator().unwrap();
+        bg.load_builtin_lonewolf().unwrap();
+    }
+    let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
+    let module = AgentModule::new(
+        Arc::clone(&manager),
+        projects,
+        Arc::clone(&bots),
+        snapshots,
+        None,
+        Arc::new(|| {}),
+    );
+    let mut reg = HostRegistry::new();
+    module.register(&mut reg);
+
+    // 1. 初始化 @ewe 主会话
+    let ewe_id = {
+        let mut guard = manager.lock().unwrap();
+        let conv = guard.create_new_session_with_scope(None, SessionScope::Ewe, Some("ewe".into()));
+        conv.id
+    };
+
+    // 2. v1.agent.update 企图覆盖 botTag / threadType / loneWolfPolicy 必须被拒绝
+    let err_bot = reg
+        .call(
+            host_methods::AGENT_UPDATE,
+            json!({
+                "conversationId": ewe_id,
+                "botTag": "lonewolf"
+            }),
+        )
+        .await
+        .expect_err("overwriting @ewe botTag must fail");
+    assert!(err_bot.to_string().contains("不可覆盖"), "err={err_bot}");
+
+    let err_tt = reg
+        .call(
+            host_methods::AGENT_UPDATE,
+            json!({
+                "conversationId": ewe_id,
+                "threadType": "lonewolf"
+            }),
+        )
+        .await
+        .expect_err("overwriting @ewe threadType must fail");
+    assert!(err_tt.to_string().contains("不可覆盖"), "err={err_tt}");
+
+    let err_lw = reg
+        .call(
+            host_methods::AGENT_UPDATE,
+            json!({
+                "conversationId": ewe_id,
+                "loneWolfPolicy": { "maxTurnsPerEpoch": 30 }
+            }),
+        )
+        .await
+        .expect_err("setting loneWolfPolicy on @ewe must fail");
+    assert!(err_lw.to_string().contains("独狼"), "err={err_lw}");
+
+    // 3. v1.agent.send 带 botTag="lonewolf" 指向 @ewe 主会话时，保持 @ewe 不被覆盖并保留 @lonewolf 文本意图
+    let res = reg
+        .call(
+            host_methods::AGENT_SEND,
+            json!({
+                "conversationId": ewe_id,
+                "scope": "ewe",
+                "botTag": "lonewolf",
+                "text": "帮我改侧栏"
+            }),
+        )
+        .await
+        .expect("send to @ewe succeeds without overwriting role");
+    assert_eq!(res["conversation"]["active_bot_tag"], "ewe");
+    assert_eq!(res["conversation"]["thread_type"], "ewe");
+    assert!(
+        res["conversation"]["execution_mode"].is_null()
+            || res["conversation"]["execution_mode"] == "standard"
+    );
+    assert!(res["conversation"]["lone_wolf_state"].is_null());
+    {
+        let guard = manager.lock().unwrap();
+        let conv = guard.get(&ewe_id).unwrap();
+        assert_eq!(conv.active_bot_tag.as_deref(), Some("ewe"));
+        assert_eq!(conv.thread_type, "ewe");
+        assert_eq!(conv.execution_mode, super::AgentExecutionMode::Standard);
+        assert!(conv.lone_wolf_state.is_none());
+        let user_msg = conv
+            .messages
+            .iter()
+            .find(|m| m.role == MessageRole::User)
+            .expect("user message recorded");
+        assert_eq!(user_msg.content, "@lonewolf 帮我改侧栏");
+    }
+
+    // 4. 启动自愈：历史已损坏的 @ewe 主会话在 sync_bot_policies 后自动恢复为 @ewe Standard
+    {
+        let mut guard = manager.lock().unwrap();
+        let conv = guard.conversations.get_mut(&ewe_id).unwrap();
+        conv.active_bot_tag = Some("lonewolf".to_string());
+        conv.execution_mode = super::AgentExecutionMode::LoneWolf;
+        conv.lone_wolf_state = Some(super::LoneWolfState::default());
+        guard.sync_bot_policies(&bots.lock().unwrap());
+        let repaired = guard.get(&ewe_id).unwrap();
+        assert_eq!(repaired.scope, SessionScope::Ewe);
+        assert_eq!(repaired.thread_type, "ewe");
+        assert_eq!(repaired.active_bot_tag.as_deref(), Some("ewe"));
+        assert_eq!(repaired.execution_mode, super::AgentExecutionMode::Standard);
+        assert!(repaired.lone_wolf_state.is_none());
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

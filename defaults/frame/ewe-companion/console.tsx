@@ -520,7 +520,7 @@ export function EweConsole(props: {
                         when={inFlightThreads().length > 0}
                         else={
                           <Text class="px-2 py-1 text-xs" style={{ color: colors.dim }}>
-                            暂无进行中的 @coordinator 任务
+                            暂无进行中的后台演进任务
                           </Text>
                         }
                       >
@@ -569,6 +569,33 @@ export function EweConsole(props: {
                                   </Text>
                                 </View>
                                 <View class="flex-row items-center gap-1.5 flex-wrap">
+                                  <If when={Boolean(item().active_bot_tag)}>
+                                    <Text
+                                      class="font-mono"
+                                      style={{ fontSize: 9.5, color: colors.accent }}
+                                    >
+                                      {`@${item().active_bot_tag}`}
+                                    </Text>
+                                  </If>
+                                  <If
+                                    when={
+                                      item().execution_mode === "lonewolf" &&
+                                      Boolean(item().lone_wolf_state)
+                                    }
+                                  >
+                                    <Text
+                                      class="font-mono"
+                                      style={{
+                                        fontSize: 9.5,
+                                        color:
+                                          item().lone_wolf_state?.phase === "paused_for_user"
+                                            ? colors.working
+                                            : colors.dim,
+                                      }}
+                                    >
+                                      {`E${item().lone_wolf_state?.epoch ?? 1} · ${item().lone_wolf_state?.stepsInEpoch ?? 0}/${item().lone_wolf_policy?.maxTurnsPerEpoch ?? 50}`}
+                                    </Text>
+                                  </If>
                                   <If when={waiting()}>
                                     <Text
                                       class="font-mono"

@@ -139,6 +139,7 @@ export function createConversationStore(options: {
       "session-1",
   );
   const title = signal<string>("");
+  const threadType = signal<string>("");
   const branch = signal<string>("main");
   const permissionMode = signal<string>("ask");
   const useWorktree = signal<boolean>(false);
@@ -364,6 +365,12 @@ export function createConversationStore(options: {
     }
   };
 
+  const isMainEweSession = (): boolean => {
+    const tt = threadType().trim().toLowerCase();
+    const bt = (selectedBotTag() || "").trim().replace(/^@/, "").toLowerCase();
+    return tt === "ewe" || bt === "ewe";
+  };
+
   const isRunning = () => sending() || turnState() === "running";
   const queuedMessages = () => queuedByConv()[conversationId()] ?? [];
   const activeTaskCheckpoints = () =>
@@ -499,6 +506,9 @@ export function createConversationStore(options: {
       clearPasteNotice();
     }
     setIfChanged(title, conv.title || "");
+    if (switched || conv.thread_type !== undefined) {
+      setIfChanged(threadType, conv.thread_type || "");
+    }
     setIfChanged(branch, conv.branch || "main");
     setIfChanged(permissionMode, conv.permission_mode || "manual");
     const nextTurnState = conv.turn_state ?? null;
@@ -895,6 +905,12 @@ export function createConversationStore(options: {
 
   const selectBot = async (val: string | null) => {
     const next = val ? val.trim().replace(/^@/, "") || null : null;
+    if (isMainEweSession() && next?.toLowerCase() !== "ewe") {
+      showPasteNotice(
+        "@ewe 主会话角色不可覆盖；请直接向 @ewe 说明用独狼模式或输入 @lonewolf <任务> 以派发新 Thread",
+      );
+      return;
+    }
     setIfChanged(selectedBotTag, next);
     await agent
       .update({
@@ -1106,6 +1122,12 @@ export function createConversationStore(options: {
       case "bot": {
         if (!arg) return false;
         const clean = arg.replace(/^@/, "").toLowerCase();
+        if (isMainEweSession() && clean !== "ewe") {
+          showPasteNotice(
+            "@ewe 主会话角色不可覆盖；请直接向 @ewe 说明用独狼模式或输入 @lonewolf <任务> 以派发新 Thread",
+          );
+          return true;
+        }
         if (clean === "none" || clean === "clear" || clean === "off") {
           await selectBot(null);
           return true;
@@ -1172,8 +1194,10 @@ export function createConversationStore(options: {
 
     if (!raw && atts.length === 0 && skills.length === 0 && !invokedCmd) return;
 
-    const tagMatch = raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
-    const botTag = tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
+    // 常驻 @ewe 主会话不可被行首 @tag 覆盖角色；保留完整文本（如 `@lonewolf ...`）交给 @ewe 派发新 Thread
+    const mainEwe = isMainEweSession();
+    const tagMatch = mainEwe ? null : raw.match(/^@([a-zA-Z0-9_-]+)\s+/);
+    const botTag = mainEwe ? "ewe" : tagMatch ? tagMatch[1] : selectedBotTag() || undefined;
     let text = tagMatch ? raw.slice(tagMatch[0].length).trim() : raw;
 
     // 兼容用户手打 `/cmd args`（未点击菜单）：自动按命令目录分流 Builtin / Skill / Prompt / Native
@@ -1708,6 +1732,8 @@ export function createConversationStore(options: {
     selectedEffort,
     draft,
     setDraftText,
+    threadType,
+    isMainEweSession,
     sending,
     isRunning,
     queuedMessages,

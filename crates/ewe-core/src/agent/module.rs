@@ -7,7 +7,8 @@ use super::{
     SystemNoticeLevel, THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ToolStep,
     build_resume_handoff_section, build_steer_handoff_prompt, decode_attachment_data,
     describe_attachments, effective_context_tokens, encoded_base64_exceeds_limit, is_ewe_bot_tag,
-    mime_ext, now_epoch_ms, prepare_workspace_fallback_handoff_path, read_handoff_file,
+    is_strict_ewe_bot_tag, mime_ext, now_epoch_ms, prepare_workspace_fallback_handoff_path,
+    read_handoff_file,
     sanitize_attachment_name,
     streams::{
         ActiveStreamMap, SessionStreamMap, ensure_session_stream, execute_idle_parent_auto_resume,
@@ -398,8 +399,39 @@ impl HostModule for AgentModule {
                             .transpose()?;
                         let mut resolved_lonewolf_bot: Option<Option<LoneWolfPolicy>> = None;
 
+                        // 保护常驻 @ewe 主会话角色不被覆盖为其他 Bot 或独狼模式
+                        let existing_is_main_ewe = manager
+                            .lock()
+                            .unwrap()
+                            .get(&conversation_id)
+                            .is_some_and(|c| c.is_main_ewe_session());
+                        if existing_is_main_ewe {
+                            if let Some(ref target_bot) = bot_tag {
+                                let stays_ewe = target_bot
+                                    .as_deref()
+                                    .is_some_and(|t| is_strict_ewe_bot_tag(Some(t)));
+                                if !stays_ewe {
+                                    bail!(
+                                        "@ewe 主会话角色不可覆盖；请直接向 @ewe 派发任务（默认使用 @coordinator 编排，明确要求独狼模式时由 @ewe 派生新的 @lonewolf Thread）"
+                                    );
+                                }
+                            }
+                            if let Some(ref tt) = thread_type
+                                && !tt.eq_ignore_ascii_case("ewe")
+                            {
+                                bail!("@ewe 主会话类型不可覆盖");
+                            }
+                            if lone_wolf_policy.as_ref().is_some_and(Option::is_some) {
+                                bail!(
+                                    "@ewe 主会话不可直接切换为独狼模式，请让 @ewe 派生新的 @lonewolf Thread"
+                                );
+                            }
+                        }
+
                         // 切换 Bot 时若未显式传 thread_type，按 Bot 声明推导
-                        if let Some(Some(ref tag)) = bot_tag {
+                        if !existing_is_main_ewe
+                            && let Some(Some(ref tag)) = bot_tag
+                        {
                             let resolved_bot = bots.lock().unwrap().resolve_tag(tag);
                             if thread_type.is_none() {
                                 thread_type = resolved_bot
@@ -2188,61 +2220,91 @@ fn record_send_user_turn(
     manager: &Mutex<AgentManager>,
     snapshots: &Mutex<LiveSnapshotStore>,
     bots: &Mutex<BotStore>,
-    req: &ParsedSendRequest,
+    req: &mut ParsedSendRequest,
     attachments: Vec<super::MessageAttachment>,
 ) -> (String, Conversation) {
-    let bot_for_type = req
-        .bot_tag
+    let mut guard = manager.lock().unwrap();
+    let existing_is_main_ewe = guard
+        .get(&req.conversation_id)
+        .is_some_and(|c| c.is_main_ewe_session());
+    // 常驻 @ewe 主会话角色不可被消息中的 botTag 覆盖；若传入了其他 botTag（如 @lonewolf），
+    // 将其还原保留在消息正文中交给 @ewe 识别并派生独立子 Thread。
+    if existing_is_main_ewe {
+        if let Some(tag) = req.bot_tag.as_deref()
+            && !is_strict_ewe_bot_tag(Some(tag))
+        {
+            let clean = tag.trim().trim_start_matches('@');
+            let prefix = format!("@{clean}");
+            let trimmed = req.text.trim_start();
+            let already_mentioned = trimmed.len() >= prefix.len()
+                && trimmed[..prefix.len()].eq_ignore_ascii_case(&prefix);
+            if !clean.is_empty() && !already_mentioned {
+                req.text = if req.text.trim().is_empty() {
+                    prefix
+                } else {
+                    format!("{prefix} {}", req.text)
+                };
+            }
+        }
+        req.bot_tag = Some("ewe".to_string());
+    }
+    let effective_bot_tag = req.bot_tag.clone();
+    let effective_text = req.text.clone();
+    let bot_for_type = effective_bot_tag
         .as_deref()
         .and_then(|t| bots.lock().unwrap().resolve_tag(t));
-    let mut guard = manager.lock().unwrap();
     let is_fresh = guard
         .get(&req.conversation_id)
         .is_none_or(|c| c.messages.is_empty());
     if is_fresh {
         let c = guard.get_or_create(&req.conversation_id);
-        if let Some(s) = req.requested_scope {
-            c.scope = s;
-        } else if is_ewe_bot_tag(req.bot_tag.as_deref()) {
+        if existing_is_main_ewe {
             c.scope = SessionScope::Ewe;
-        }
-        // 新建 Thread 的 thread_type 确定链：
-        // 显式传入 > Bot frontmatter thread_type (或 Bot name) > 绑定 project_id/cwd 默认 "project" > "chat"
-        let resolved_tt = req
-            .requested_thread_type
-            .clone()
-            .or_else(|| {
-                bot_for_type.as_ref().map(|b| {
-                    b.thread_type
-                        .clone()
-                        .unwrap_or_else(|| b.tag.to_ascii_lowercase())
+            c.thread_type = "ewe".to_string();
+        } else {
+            if let Some(s) = req.requested_scope {
+                c.scope = s;
+            } else if is_ewe_bot_tag(effective_bot_tag.as_deref()) {
+                c.scope = SessionScope::Ewe;
+            }
+            // 新建 Thread 的 thread_type 确定链：
+            // 显式传入 > Bot frontmatter thread_type (或 Bot name) > 绑定 project_id/cwd 默认 "project" > "chat"
+            let resolved_tt = req
+                .requested_thread_type
+                .clone()
+                .or_else(|| {
+                    bot_for_type.as_ref().map(|b| {
+                        b.thread_type
+                            .clone()
+                            .unwrap_or_else(|| b.tag.to_ascii_lowercase())
+                    })
                 })
-            })
-            .or_else(|| {
-                req.bot_tag
-                    .as_deref()
-                    .map(|t| t.trim_start_matches('@').to_ascii_lowercase())
-            })
-            .or_else(|| {
-                if req.project_id.is_some()
-                    || req.requested_cwd.is_some()
-                    || c.project_id.is_some()
-                    || c.cwd.is_some()
-                {
-                    Some(THREAD_TYPE_PROJECT.to_string())
-                } else {
-                    None
-                }
-            })
-            .unwrap_or_else(|| THREAD_TYPE_CHAT.to_string());
-        c.thread_type = resolved_tt;
+                .or_else(|| {
+                    effective_bot_tag
+                        .as_deref()
+                        .map(|t| t.trim_start_matches('@').to_ascii_lowercase())
+                })
+                .or_else(|| {
+                    if req.project_id.is_some()
+                        || req.requested_cwd.is_some()
+                        || c.project_id.is_some()
+                        || c.cwd.is_some()
+                    {
+                        Some(THREAD_TYPE_PROJECT.to_string())
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or_else(|| THREAD_TYPE_CHAT.to_string());
+            c.thread_type = resolved_tt;
+        }
     }
     let out = guard.record_user_turn_with_commands(
         &req.conversation_id,
         req.project_id.clone(),
-        req.bot_tag.clone(),
+        effective_bot_tag,
         req.model.clone(),
-        req.text.clone(),
+        effective_text,
         attachments,
         req.invoked_skills.clone(),
         req.invoked_command.clone(),
@@ -3153,7 +3215,7 @@ async fn handle_agent_send(
     payload: Value,
     default_delivery: Option<&'static str>,
 ) -> anyhow::Result<Value> {
-    let req = parse_send_request(&payload, default_delivery, &ctx.manager)?;
+    let mut req = parse_send_request(&payload, default_delivery, &ctx.manager)?;
     let attachments_base = ctx
         .attachments_root
         .clone()
@@ -3168,7 +3230,7 @@ async fn handle_agent_send(
         &ctx.manager,
         &ctx.snapshots,
         &ctx.bots,
-        &req,
+        &mut req,
         attachments.clone(),
     );
     let project = req
@@ -3176,11 +3238,12 @@ async fn handle_agent_send(
         .as_deref()
         .or(conv.project_id.as_deref())
         .and_then(|id| ctx.projects.lock().unwrap().get(id));
-    let bot = req
-        .bot_tag
-        .as_deref()
-        .or(conv.active_bot_tag.as_deref())
-        .and_then(|tag| ctx.bots.lock().unwrap().resolve_tag(tag));
+    let effective_bot_tag = if conv.is_main_ewe_session() {
+        Some("ewe")
+    } else {
+        req.bot_tag.as_deref().or(conv.active_bot_tag.as_deref())
+    };
+    let bot = effective_bot_tag.and_then(|tag| ctx.bots.lock().unwrap().resolve_tag(tag));
     (ctx.on_changed)();
 
     let Some(br) = ctx.bridge.clone() else {
@@ -3310,10 +3373,11 @@ async fn handle_agent_send(
     };
 
     let perm_tier = PermissionTier::resolve(conv.scope, &conv.permission_mode);
-    let is_lonewolf = bot
-        .as_ref()
-        .is_some_and(crate::bot::bot_is_lonewolf)
-        || conv.execution_mode.is_lonewolf();
+    let is_lonewolf = !conv.is_main_ewe_session()
+        && (bot
+            .as_ref()
+            .is_some_and(crate::bot::bot_is_lonewolf)
+            || conv.execution_mode.is_lonewolf());
     let (mut disallowed, mut desired_turn_access, mut desired_session_access, bot_allows_spawn) =
         compute_bot_access_policy(bot.as_ref(), conv_depth);
     if is_lonewolf {

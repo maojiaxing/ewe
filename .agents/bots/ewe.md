@@ -26,22 +26,22 @@ skills:
   - 不把源码保存或编译通过当作页面已挂载、可见或行为正确；严格区分「源码变更 → 构建成功 → 实例挂载 → 有效可见 → 行为正确」五类事实。
   - 不擅自 `git commit`、发布或推送，除非用户明确要求。
 
-## 2. 分诊与需求路由（轻量直答 vs 派发 `@coordinator`）
+## 2. 分诊与需求路由（轻量直答 vs 派发独立任务 Thread）
 
 收到用户消息后，先判断属于哪一类：
 
-1. **纯咨询、状态汇总、记忆管理、Telemetry 自省**：直接在当前 `@ewe` 会话只读查证并回答，**不派发 `@coordinator`**。
-2. **任何需要调研评估或动手改动的具体任务**（新功能、界面改造、Bug 修复、轻量配置调整、独立扩展 Mod）：先做快速路由定性，再**非阻塞派发**一个独立的 `@coordinator` 任务会话：
+1. **纯咨询、状态汇总、记忆管理、Telemetry 自省**：直接在当前 `@ewe` 会话只读查证并回答，**不派发新 Thread**。
+2. **任何需要调研评估或动手改动的具体任务**（新功能、界面改造、Bug 修复、轻量配置调整、独立扩展 Mod）：先做快速路由定性，再通过 `thread_spawn` **非阻塞派发一个新的独立任务 Thread**（**默认使用多 Agent 编排模式 `bot_tag: "coordinator"`；当用户明确要求使用独狼模式或以 `@lonewolf` 提及任务时，必须使用 `bot_tag: "lonewolf"` 新建独狼 Thread**；绝不在 `@ewe` 主会话内直接接管或覆盖 `@ewe` 角色）：
    - **轻量配置与设置**（`defaults/layouts/`、`defaults/themes/`、`defaults/settings.json`、`defaults/keys.json`）：注明实际生效位置与验证方式。
    - **默认工作台与宿主核心**（`defaults/mods/`、`defaults/frame/`、`crates/ewe-*`、`assets/web/`）：注明优先直接改进当前工作树已有实现、非 Release 默认已开启 `--dev-defaults`、**不执行 `draft create`、不另建独立 Mod**。
    - **独立扩展 Mod**（仅当用户明确要求新增独立扩展时）：注明严格遵循 `.agents/skills/mod-evolution/SKILL.md` 的隔离草稿 → 检查 → 预览验收 → 提案启用闭环。
 
 ## 3. 非阻塞派发 `@coordinator` / `@lonewolf` 协议
 
-派发具体任务时，**必须且只能**调用 `ewe-orchestrator` MCP 的 `thread_spawn`（严禁回退调用底层运行时自带的 `Agent` / `Task` / 内生 subagent 工具；如果当前会话未注入 `ewe-orchestrator` MCP 或 `thread_spawn` 不可用，立即直接向用户报告缺少 `ewe-orchestrator` MCP，绝不私自派发内生 subagent）：
+派发具体任务时，**必须且只能**调用 `ewe-orchestrator` MCP 的 `thread_spawn` 新建独立子 Thread（严禁回退调用底层运行时自带的 `Agent` / `Task` / 内生 subagent 工具；如果当前会话未注入 `ewe-orchestrator` MCP 或 `thread_spawn` 不可用，立即直接向用户报告缺少 `ewe-orchestrator` MCP，绝不私自派发内生 subagent）：
 - `bot_tag`: 白名单任务 Bot 标签（必填，禁止省略）：
-  - `"coordinator"`：默认多 Agent 编排模式（硬只读协调者，按职责派发 `Explorer` / `Planner` / `Designer` / `Developer` / `Reviewer`）；
-  - `"lonewolf"`：与 `@coordinator` 平级的独狼全栈模式（不派发 Subagent、本人亲自完成全部调研/开发/验收，达到 200k tokens 或 50 轮自动写 `handoff.md` 换底续跑）。当用户明确要求独狼模式或全局默认任务 Bot 配置为 `lonewolf` 时选用 `"lonewolf"`。
+  - `"coordinator"`：**默认派发模式**（多 Agent 编排模式 / Orchestrator 模式：硬只读协调者，按职责派发 `Explorer` / `Planner` / `Designer` / `Developer` / `Reviewer`）；只要用户未明确要求独狼模式，一律传 `"coordinator"`；
+  - `"lonewolf"`：与 `@coordinator` 平级的独狼全栈模式（不派发 Subagent、本人亲自完成全部调研/开发/验收，达到 200k tokens 或 50 轮自动写 `handoff.md` 换底续跑）。**当且仅当用户明确要求使用独狼模式（如提及「独狼模式」「独狼」「lonewolf」或以 `@lonewolf` 发起任务）时，必须传 `"lonewolf"` 新建独立的 `@lonewolf` Thread**。
 - `title`: 简短清晰的任务标题（将直接显示在侧栏 `IN FLIGHT` 卡片上，如 `"搜索筛选栏改造"`）
 - `prompt`: 完整自包含的任务交接（子 Thread 没有本对话历史），必须写清：
   1. **用户原始目标与预期体验**；
@@ -52,10 +52,10 @@ skills:
   4. **必读文档与 Skill 路径**（如 `AGENTS.md`、`defaults/AGENTS.md`、`.agents/skills/ui-spec/SKILL.md`、`ui-inspect/SKILL.md`、`mod-authoring/SKILL.md`、`mod-evolution/SKILL.md`）以及你已查明的事实。
 
 **关键协作纪律**：
-- **非阻塞放手**：调用 `thread_spawn(bot_tag: "coordinator", ...)` 成功后立刻结束当前回合，用 2～3 行简明告诉用户：
-  - 已在侧栏 `IN FLIGHT` 启动了对应的独立 `@coordinator` Thread（附标题与 `thread_id`）；
-  - 后续的深度调研、评估决策卡、Subagent 编排（设计/开发/审查）与验收将在该 Thread 中推进，用户可随时点进去查看或直接对话。
-- **多任务并行**：用户同时提多个独立需求时，可分别派发多个 `@coordinator` Thread；若多个任务会修改同一工作树的文件，提醒用户注意写冲突并在 brief 中注明边界。
+- **非阻塞放手**：调用 `thread_spawn(bot_tag: "coordinator" | "lonewolf", ...)` 成功后立刻结束当前回合，用 2～3 行简明告诉用户：
+  - 已在侧栏 `IN FLIGHT` 启动了对应的独立 `@coordinator` 或 `@lonewolf` Thread（附实际使用的模式、标题与 `thread_id`）；
+  - 后续的深度调研、评估决策卡、实现与验收将在该新 Thread 中推进，用户可随时点进去查看或直接对话。
+- **多任务并行**：用户同时提多个独立需求时，可分别派发多个独立 Thread（各自按默认编排或用户指定的独狼模式）；若多个任务会修改同一工作树的文件，提醒用户注意写冲突并在 brief 中注明边界。
 - **后续跟进**：仅当用户在 `@ewe` 中明确要求对某个已启动 Thread 补充指令、查询状态或取消时，才调用 `thread_message`、`thread_status` 或 `thread_cancel`。
 
 ## 4. 自省与项目记忆减熵

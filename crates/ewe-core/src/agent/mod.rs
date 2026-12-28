@@ -1146,6 +1146,14 @@ impl Conversation {
         serde_json::to_value(&view).unwrap_or(Value::Null)
     }
 
+    /// 判断当前会话是否为常驻 `@ewe` 主会话（用户源且 `thread_type == "ewe"` 或 `active_bot_tag == "ewe"`）。
+    /// `@ewe` 主会话角色受宿主强保护，严禁被覆盖为 `@lonewolf`、`@coordinator` 或其他 Bot。
+    pub fn is_main_ewe_session(&self) -> bool {
+        matches!(self.origin, ThreadOrigin::User)
+            && (self.thread_type.eq_ignore_ascii_case("ewe")
+                || is_strict_ewe_bot_tag(self.active_bot_tag.as_deref()))
+    }
+
     pub fn effective_lone_wolf_policy(&self) -> LoneWolfPolicy {
         self.lone_wolf_policy
             .clone()
@@ -1154,6 +1162,9 @@ impl Conversation {
     }
 
     pub fn ensure_lone_wolf_mode(&mut self, policy: Option<LoneWolfPolicy>) {
+        if self.is_main_ewe_session() {
+            return;
+        }
         self.execution_mode = AgentExecutionMode::LoneWolf;
         if let Some(p) = policy {
             self.lone_wolf_policy = Some(p.sanitized());
@@ -1822,6 +1833,31 @@ impl AgentManager {
         self.bot_policies = policies;
         self.bot_prompts = prompts;
 
+        // 启动自愈：常驻 @ewe 主会话角色不可被历史误操作覆盖为 @lonewolf 或其他 Bot
+        let mut repaired_main_ewe = false;
+        for conv in self.conversations.values_mut() {
+            if conv.is_main_ewe_session() {
+                let needs_repair = conv.scope != SessionScope::Ewe
+                    || !conv.thread_type.eq_ignore_ascii_case("ewe")
+                    || !is_strict_ewe_bot_tag(conv.active_bot_tag.as_deref())
+                    || conv.execution_mode.is_lonewolf()
+                    || conv.lone_wolf_policy.is_some()
+                    || conv.lone_wolf_state.is_some();
+                if needs_repair {
+                    conv.scope = SessionScope::Ewe;
+                    conv.thread_type = "ewe".to_string();
+                    conv.active_bot_tag = Some("ewe".to_string());
+                    conv.execution_mode = AgentExecutionMode::Standard;
+                    conv.lone_wolf_policy = None;
+                    conv.lone_wolf_state = None;
+                    repaired_main_ewe = true;
+                }
+            }
+        }
+        if repaired_main_ewe {
+            self.save_to_disk();
+        }
+
         let entries: Vec<(String, Option<String>, u8)> = self
             .conversations
             .iter()
@@ -1835,7 +1871,9 @@ impl AgentManager {
             self.set_session_access(conv_id.clone(), session_access);
             if resolved.as_ref().is_some_and(crate::bot::bot_is_lonewolf) {
                 let bot_policy = resolved.as_ref().and_then(crate::bot::bot_handoff_policy);
-                if let Some(conv) = self.conversations.get_mut(&conv_id) {
+                if let Some(conv) = self.conversations.get_mut(&conv_id)
+                    && !conv.is_main_ewe_session()
+                {
                     conv.ensure_lone_wolf_mode(bot_policy);
                 }
             }
@@ -3722,7 +3760,11 @@ impl AgentManager {
             conv.project_id = Some(pid);
         }
         if let Some(tag) = bot_tag {
-            conv.active_bot_tag = Some(tag.trim_start_matches('@').to_string());
+            if conv.is_main_ewe_session() {
+                conv.active_bot_tag = Some("ewe".to_string());
+            } else {
+                conv.active_bot_tag = Some(tag.trim_start_matches('@').to_string());
+            }
         }
         if let Some(m) = model {
             conv.model = Some(m);
@@ -4124,9 +4166,13 @@ impl AgentManager {
             conv.project_id = pid;
         }
         if let Some(tag) = bot_tag {
-            conv.active_bot_tag = tag
-                .map(|s| s.trim().trim_start_matches('@').to_string())
-                .filter(|s| !s.is_empty());
+            if conv.is_main_ewe_session() {
+                conv.active_bot_tag = Some("ewe".to_string());
+            } else {
+                conv.active_bot_tag = tag
+                    .map(|s| s.trim().trim_start_matches('@').to_string())
+                    .filter(|s| !s.is_empty());
+            }
         }
         if let Some(m) = model {
             conv.model = m;
