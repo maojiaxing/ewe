@@ -277,6 +277,8 @@ enum BackendSessionRoute {
 }
 ```
 
+> 下表描述目标行为。父回合停止、后台任务隔离和自动唤醒的调度约束见[会话级回合调度、取消与恢复设计](conversation_scheduler_design.md)。`cascade_cancel` 的实际支持需在目标 Worker 上验证，不能仅凭 ewe 发出了该字段判定后台任务会保留。
+
 | 触发事件 | 确定性行为 |
 |---|---|
 | **Sheepcote 推送任意通用事件** | 仅凭 `backend_session_id` 查 `BackendSessionRoute` 精准分流，零依赖 Sheepcote 侧任何 ewe 字段 |

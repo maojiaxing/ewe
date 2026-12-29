@@ -210,7 +210,10 @@ sheepcote-transport = { git = "https://github.com/maojiaxing/sheepcote.git", bra
 - 保留通用桥接原语 `v1.cloud.{rpc,stream.send,events.poll}` 与兼容别名 `v1.hub.*`，**但仅向受信任的内置 `frame/*` 授权**；普通业务 Mod 通过领域方法调用，避免任意 Mod 借 `v1.cloud.rpc` 绕过权限直接调用 `machine.exec` / `filesystem.write`。
 - 补充只读状态查询方法（或经 `LiveSnapshotStore` 主题暴露）：`v1.connection.get`、`v1.agent.profiles.list`、`v1.terminal.{run,kill,list}`。
 
-### 5.2 Agent 对话主链路对齐（`crates/ewe-core/src/agent.rs`）
+### 5.2 Agent 对话主链路对齐（`crates/ewe-core/src/agent/`）
+
+> 取消后在原会话续发、队列所有权、Busy 处理与重连核对的目标行为见[会话级回合调度、取消与恢复设计](conversation_scheduler_design.md)。取消 RPC 返回不代表 Worker 已释放会话锁。
+
 解决当前 `v1.agent.send` 直接发送非标准参数导致 `InvalidParams` 且无流式输出的问题：
 1. **会话模型扩展**：在 `Conversation` 增加 `backend_session_id: Option<String>`、`machine_id: Option<String>`、`profile_id: Option<String>`；离线模式下由 `ewe-core` 将对话历史轻量持久化到 `paths.data_dir/conversations/`（因 Worker 不含 `redb`）。
 2. **映射规则**：
