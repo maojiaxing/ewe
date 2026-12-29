@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import { agent, call, theme, workspace } from "ewe";
-import { Button, Icon, Input, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 const COMMANDS = [
   { label: "New Session", hint: "⌘N", action: "agent.new" as const },
@@ -96,18 +97,21 @@ export default function CommandPaletteFrame() {
           autoFocus
           value={query()}
           placeholder="Type a command..."
-          onChangeText={(t: string) => query.set(t)}
+          onChange={(e) => query.set(e.value)}
           class="flex-1 text-sm py-0.5"
           style={{
             backgroundColor: "transparent",
             borderColor: "transparent",
             borderWidth: 0,
             color: colors.foreground,
+            placeholderColor: colors.dim,
           }}
         />
         <Button
           testID="palette-close"
-          variant="icon"
+          class="w-7 h-7 rounded-md flex-row items-center justify-center"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => void call("v1.command.run", { name: "frame.close", args: {} })}
         >
           <Icon name="close" size={16} color={colors.muted} />
@@ -119,8 +123,9 @@ export default function CommandPaletteFrame() {
           {COMMANDS.filter((c) => c.label.toLowerCase().includes(query().toLowerCase())).map(
             (cmd) => (
               <Button
-                variant="ghost"
                 class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => void exec(cmd)}
               >
                 <Text class="text-sm" style={{ color: colors.foreground }}>

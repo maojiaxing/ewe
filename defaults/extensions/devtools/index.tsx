@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 type TabId = "Runtime" | "Mods" | "Layout" | "Console" | "Preview" | "Tests";
 
@@ -463,16 +464,22 @@ export default function DevToolsFrame() {
           </Text>
         </View>
         <View class="flex-row items-center gap-1.5">
-          <Button variant="ghost" class="h-7 px-2 rounded-md" onPress={() => void refresh()}>
+          <Button
+            class="h-7 px-2 rounded-md"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
+            onPress={() => void refresh()}
+          >
             <Text class="font-mono text-xs" style={{ color: colors.muted }}>
               {loading() ? "Refreshing..." : "Refresh"}
             </Text>
           </Button>
           {isSurface ? (
             <Button
-              variant="ghost"
               testID="system-back-agent"
               class="h-7 px-2 rounded-md"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() =>
                 void call("v1.command.run", {
                   name: "stack.select",
@@ -485,7 +492,12 @@ export default function DevToolsFrame() {
               </Text>
             </Button>
           ) : !embedded ? (
-            <Button variant="icon" onPress={() => void close()}>
+            <Button
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
+              onPress={() => void close()}
+            >
               <Icon name="close" size={16} color={colors.muted} />
             </Button>
           ) : null}
@@ -499,12 +511,13 @@ export default function DevToolsFrame() {
               const selected = activeTab() === tab;
               return (
                 <Button
-                  variant="ghost"
                   testID={`devtools-tab-${tab.toLowerCase()}`}
                   class="px-2.5 py-1 rounded-md"
                   style={{
                     backgroundColor: selected ? colors.raised : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => activeTab.set(tab)}
                 >
                   <Text

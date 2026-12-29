@@ -1,4 +1,5 @@
 import {
+  effect,
   ErrorBoundary,
   host,
   keymap,
@@ -7,8 +8,10 @@ import {
   PanResponder,
   signal,
   Text,
+  View,
   windowSize,
 } from "nsh";
+import { Button } from "nsh/base";
 import {
   __component,
   __PanelContext as PanelContext,
@@ -18,7 +21,6 @@ import {
   workspace,
   type TopChromeViewModel,
 } from "ewe";
-import { Button, effect, View } from "ewe/ui";
 import { NavigatorTitleBar, PanelTabBar, WorkspaceTitleBar } from "./chrome";
 
 interface SlotEntry {
@@ -471,13 +473,23 @@ function SlotContent(props: {
           </Text>
           <If when={Boolean(reset)}>
             <Button
-              label="重试"
               testID={`slot-retry-${key}`}
+              class="px-2.5 py-1.5 rounded-md border flex-row items-center justify-center gap-1.5"
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => {
                 clearError(key);
                 reset?.();
               }}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                重试
+              </Text>
+            </Button>
           </If>
         </View>
       </View>
@@ -1215,7 +1227,7 @@ export function start(
     const colors = theme();
     const chrome = () => currentChrome();
     return (
-      <View class="flex-1 flex-col relative" tone="background">
+      <View class="flex-1 flex-col relative" style={{ backgroundColor: colors.background }}>
         <If when={!rootIdSignal()}>
           <WorkspaceTitleBar chrome={chrome} inset={() => "both"} />
           <View class="flex-1 items-center justify-center">

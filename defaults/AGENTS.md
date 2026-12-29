@@ -37,9 +37,10 @@
 ## `ewe` SDK（单一 VM 共享运行时）
 主应用在单一 NSH VM 中初始化一份 `ewe` 运行时，所有扩展通过 `SdkMode::Shim` 共享同一份响应式状态与主题：
 ```tsx
+import { Text, View } from "nsh";
+import { Button, Input, Link, Select } from "nsh/base";
 import { agent, theme, themeMeta, useStorage, usePanelProps, runCommand } from "ewe";
-import { View, Button, Input, Link, Select, TitleBarRegion } from "ewe/ui";
-import { Text } from "nsh";
+import { Icon } from "ewe/ui";
 
 export default function MyPanel() {
   const colors = theme(); // 23 个语义色 + ansi0..ansi15，随主题切换响应式更新
@@ -52,7 +53,7 @@ export default function MyPanel() {
   );
 }
 ```
-扩展从 `ewe/ui` 导入 `View`、`Image`、`Button`、`Icon`、`Input`、`Link`、`Select`、`TextView`、`TitleBarRegion`、`Animated`、`createMotion`、`Easing`、`effect`。基础原语（如 `Text`、`signal`、`ErrorBoundary`）从 `nsh` 导入；**扩展内禁止调用 `mount()`**。
+基础原语（`View`、`Text`、`Image`、`signal`、`effect`、`ErrorBoundary`、`Animated`、`createMotion`、`Easing` 等）直接从 `nsh` 导入；基础交互控件（`Button`、`Input`、`Link`、`Popover`、`Select`、`TextView`、`TitleBar` 等）直接从 `nsh/base` 导入；`ewe/ui` 仅保留 NSH 未提供的组件（当前为 `Icon`）。**扩展内禁止调用 `mount()`**。
 
 ## 可用宿主命令（通过 `runCommand(name, args)` 或 `host.call("v1.command.run", { name, args })` 调用）
 - `layout.switch` `{ "name": "main" | "<custom>" }`：切换当前激活布局。

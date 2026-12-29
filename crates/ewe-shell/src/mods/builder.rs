@@ -183,7 +183,13 @@ fn check_draft_imports(source: &str, source_type: SourceType) -> Result<()> {
                         || import.with_clause.is_some()
                         || !(matches!(
                             spec,
-                            "ewe" | "ewe/ui" | "ewe/agent" | "ewe/theme" | "ewe/workspace" | "nsh"
+                            "ewe"
+                                | "ewe/ui"
+                                | "ewe/agent"
+                                | "ewe/theme"
+                                | "ewe/workspace"
+                                | "nsh"
+                                | "nsh/base"
                         )
                             || self.compiled && spec == "nsh:rt")
                 }
@@ -255,7 +261,7 @@ fn check_draft_imports(source: &str, source_type: SourceType) -> Result<()> {
     imports.visit_program(&parsed.program);
     ensure!(
         !imports.forbidden,
-        "草稿仅允许静态导入 ewe、ewe/ui、ewe/agent、ewe/theme、ewe/workspace 和 nsh，不支持外部资源"
+        "草稿仅允许静态导入 ewe、ewe/ui、ewe/agent、ewe/theme、ewe/workspace、nsh 和 nsh/base，不支持外部资源"
     );
     Ok(())
 }
@@ -413,7 +419,6 @@ mod draft_tests {
             "import 'https://example.invalid/a';",
             "import './asset.png?url';",
             "import 'nsh:rt';",
-            "import 'nsh/base';",
             r#"import '\u002e\u002e/outside';"#,
             "import data from 'ewe' with { type: 'json' };",
             "export * from 'ewe';",
@@ -439,7 +444,7 @@ mod draft_tests {
         }
         check_draft_imports(
             r#"// import 'another-package'
-            import 'ewe'; import 'ewe/ui'; import 'ewe/agent'; import 'ewe/theme'; import 'nsh';
+            import 'ewe'; import 'ewe/ui'; import 'ewe/agent'; import 'ewe/theme'; import 'nsh'; import 'nsh/base';
             const msg = "require('../outside')";"#,
             SourceType::tsx(),
         )

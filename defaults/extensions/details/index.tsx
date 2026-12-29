@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import { agent, call, onCleanup, theme, workspace, type SubagentRunSummary } from "ewe";
-import { Button, effect, Icon, Input, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 interface MachineEntry {
   machine_id?: string;
@@ -138,8 +139,10 @@ export default function Details() {
           {isCode() ? "Context & Details" : "Details"}
         </Text>
         <Button
-          variant="icon"
           testID="details-close"
+          class="w-7 h-7 rounded-md flex-row items-center justify-center"
+          style={{ backgroundColor: "transparent", color: theme().muted }}
+          hoverStyle={{ backgroundColor: theme().hover }}
           onPress={() => workspace.setDetails(false).catch(() => {})}
         >
           <Icon name="close" size={13} color={theme().muted} />
@@ -211,8 +214,9 @@ export default function Details() {
                 >
                   <Button
                     testID="details-agents-md-toggle"
-                    variant="ghost"
                     class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                    style={{ backgroundColor: "transparent", color: theme().muted }}
+                    hoverStyle={{ backgroundColor: theme().hover }}
                     onPress={() => agentsMdExpanded.set(!agentsMdExpanded())}
                   >
                     <Icon
@@ -225,8 +229,9 @@ export default function Details() {
                     </Text>
                   </Button>
                   <Button
-                    variant="ghost"
                     class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                    style={{ backgroundColor: "transparent", color: theme().muted }}
+                    hoverStyle={{ backgroundColor: theme().hover }}
                     onPress={openMemory}
                   >
                     <Icon name="brain" size={11} color={theme().accent} />
@@ -257,8 +262,9 @@ export default function Details() {
                           backgroundColor: theme().background,
                           borderColor: theme().border,
                           color: theme().foreground,
+                          placeholderColor: theme().dim,
                         }}
-                        onChangeText={(t: string) => agentsMdContent.set(t)}
+                        onChange={(e) => agentsMdContent.set(e.value)}
                       />
                       <View class="flex-row items-center justify-between">
                         <Text class="text-xs" style={{ color: theme().done }}>
@@ -266,9 +272,13 @@ export default function Details() {
                         </Text>
                         <Button
                           testID="details-agents-md-save"
-                          variant="accent"
                           disabled={agentsMdSaving()}
                           class="px-2.5 py-1 rounded"
+                          style={{
+                            backgroundColor: theme().accent,
+                            color: theme().accent_foreground,
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
                           onPress={() => void saveAgentsMd()}
                         >
                           <Text class="text-xs" style={{ color: theme().accent_foreground }}>
@@ -302,8 +312,9 @@ export default function Details() {
                   </Text>
                 </View>
                 <Button
-                  variant="ghost"
                   class="px-1.5 py-1 rounded flex-row items-center gap-1.5"
+                  style={{ backgroundColor: "transparent", color: theme().muted }}
+                  hoverStyle={{ backgroundColor: theme().hover }}
                   onPress={openMemory}
                 >
                   <Icon name="brain" size={12} color={theme().accent} />
@@ -386,9 +397,13 @@ export default function Details() {
                   <If when={isCode()}>
                     <Button
                       testID="details-compact-btn"
-                      variant="ghost"
                       class="mt-1 px-2 py-1 rounded border"
-                      style={{ borderColor: theme().border }}
+                      style={{
+                        backgroundColor: "transparent",
+                        color: theme().muted,
+                        borderColor: theme().border,
+                      }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       onPress={() => void runCompact()}
                     >
                       <Text class="font-mono text-xs" style={{ color: theme().muted }}>
@@ -437,12 +452,13 @@ export default function Details() {
                 <Each of={conv()?.subagent_runs ?? []} key={(r) => r.id}>
                   {(run) => (
                     <Button
-                      variant="surface"
                       class="w-full px-2.5 py-2 rounded-lg flex-row items-center justify-between border"
                       style={{
                         backgroundColor: theme().surface,
                         borderColor: theme().border,
+                        color: theme().foreground,
                       }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       onPress={() => openSubagent(run())}
                     >
                       <View class="flex-row items-center gap-1.5 flex-1">

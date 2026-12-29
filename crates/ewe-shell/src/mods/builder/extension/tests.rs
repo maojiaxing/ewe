@@ -1,8 +1,8 @@
 use super::*;
 use crate::mods::extensions::{ExtensionSnapshot, ExtensionSource};
 
-const PANEL: &str = r#"import { onHostEvent, agent, useStorage } from 'ewe';
-import { View } from 'ewe/ui';
+const PANEL: &str = r#"import { View } from 'nsh';
+import { onHostEvent, agent, useStorage } from 'ewe';
 export function setup() { onHostEvent('probe', () => {}); }
 export default function Panel() { const store = useStorage(); return <View testID="snapshot" />; }"#;
 

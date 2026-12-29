@@ -13,21 +13,12 @@ pub enum SdkMode {
 pub(crate) const RUNTIME: &str = include_str!("../../../sdk/runtime.ts");
 const EXTENSION: &str = include_str!("../../../sdk/extension.ts");
 const EXTENSION_DTS: &str = include_str!("../../../sdk/dts/extension.d.ts");
-const THEME: &str = include_str!("../../../sdk/theme-runtime.ts");
-const TITLE: &str = include_str!("../../../sdk/ui/title-bar-region.tsx");
 
 pub(crate) fn fingerprint() -> &'static str {
     static KEY: OnceLock<String> = OnceLock::new();
     KEY.get_or_init(|| {
         let mut hash = blake3::Hasher::new();
-        for part in [
-            sdk_fingerprint(),
-            RUNTIME,
-            EXTENSION,
-            EXTENSION_DTS,
-            THEME,
-            TITLE,
-        ] {
+        for part in [sdk_fingerprint(), RUNTIME, EXTENSION, EXTENSION_DTS] {
             hash.update(part.as_bytes()).update(&[0]);
         }
         hash.finalize().to_hex().to_string()
@@ -72,16 +63,11 @@ pub fn write_package(stage: &Path, mode: SdkMode) -> Result<()> {
         writeln!(dest, "\n{contents}")?;
         Ok(())
     };
-    append("theme.ts", THEME)?;
-    append(
-        "ui/index.ts",
-        r#"export { TitleBarRegion } from "./title-bar-region";"#,
-    )?;
     append("index.d.ts", EXTENSION_DTS)?;
     append("index.ts", r#"export * from "./extension";"#)?;
     fs::write(pkg.join("extension.ts"), EXTENSION)?;
     match mode {
-        SdkMode::Runtime => fs::write(pkg.join("ui/title-bar-region.tsx"), TITLE)?,
+        SdkMode::Runtime => {}
         SdkMode::Shim => {
             for sub in BUILTIN_SUBMODULES {
                 shim(&pkg.join(sub.entry))?;
@@ -115,8 +101,7 @@ fn shim_matches_runtime_without_initializers() -> Result<()> {
         "agent",
         "workspace",
         "theme",
-        "TitleBarRegion",
-        "View",
+        "Icon",
         "__createExtension",
         "useStorage",
     ] {

@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import {
   agent,
   call,
@@ -13,7 +14,7 @@ import {
   type Conversation,
   type SessionScope,
 } from "ewe";
-import { Button, Icon, type IconName, View } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 
 type ActivityFilter = "all" | "landed" | "branches" | "problems";
 type ActivityRange = "24h" | "7d" | "all";
@@ -350,8 +351,9 @@ export default function Activity() {
         <View class="flex-row items-center gap-2">
           <If when={problemCount() > 0 && filter() !== "problems"}>
             <Button
-              variant="ghost"
               class="px-1 py-0.5 rounded"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => filter.set("problems")}
             >
               <Text class="font-mono" style={{ fontSize: 11, color: colors.working }}>
@@ -360,9 +362,10 @@ export default function Activity() {
             </Button>
           </If>
           <Button
-            variant="ghost"
             testID="activity-open-system"
             class="px-1 py-0.5 rounded flex-row items-center gap-1"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={openSystemSurface}
           >
             <Text class="font-mono" style={{ fontSize: 11, color: colors.dim }}>
@@ -380,7 +383,6 @@ export default function Activity() {
               const isProb = () => opt() === "problems";
               return (
                 <Button
-                  variant="ghost"
                   testID={`activity-filter-${opt()}`}
                   class="h-5 px-1.5 rounded flex-row items-center justify-center"
                   style={{
@@ -389,7 +391,9 @@ export default function Activity() {
                         ? withAlpha(colors.working, 0.18)
                         : colors.raised
                       : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => filter.set(opt())}
                 >
                   <Text
@@ -423,12 +427,13 @@ export default function Activity() {
               const active = () => range() === opt();
               return (
                 <Button
-                  variant="ghost"
                   testID={`activity-range-${opt()}`}
                   class="h-4 px-1.5 rounded flex-row items-center justify-center"
                   style={{
                     backgroundColor: active() ? colors.raised : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => range.set(opt())}
                 >
                   <Text
@@ -469,10 +474,9 @@ export default function Activity() {
                 const isDark = () => themeMeta().is_dark;
                 return (
                   <Button
-                    variant="ghost"
                     testID={`activity-row-${item().id}`}
                     class="w-full px-2.5 rounded-none flex-row items-center gap-1.5"
-                    style={{ height: 24 }}
+                    style={{ backgroundColor: "transparent", color: colors.muted, height: 24 }}
                     hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => void openConversation(item().conversationId)}
                   >
@@ -530,9 +534,10 @@ export default function Activity() {
           }
         >
           <Button
-            variant="ghost"
             testID="activity-load-older"
             class="px-1 py-0.5 rounded"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => visibleLimit.update((n) => n + 50)}
           >
             <Text class="font-mono" style={{ fontSize: 10.5, color: colors.muted }}>

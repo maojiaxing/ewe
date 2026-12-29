@@ -1,6 +1,5 @@
-import { Text } from "nsh";
+import { Image, Text, View } from "nsh";
 import { agent, theme, type Conversation } from "ewe";
-import { Image, View } from "ewe/ui";
 
 export type CompanionVisualState = "idle" | "working" | "waiting" | "notice";
 

@@ -1,6 +1,7 @@
-import { Scroll, Text } from "nsh";
+import { Scroll, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { theme, useWorkspacePanel, workspace } from "ewe";
-import { Button, Icon, type IconName, View } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 
 const VALID_ICONS = new Set<string>([
   "layers",
@@ -61,13 +62,14 @@ export default function PanelLauncherFrame() {
             <Each of={ctx().panels} key={(p) => p.id}>
               {(panel) => (
                 <Button
-                  variant="surface"
                   testID={`launcher-open-${panel().id}`}
                   class="w-full px-3 py-2.5 rounded-lg flex-row items-center justify-between border"
                   style={{
                     backgroundColor: theme().surface,
                     borderColor: theme().border,
+                    color: theme().foreground,
                   }}
+                  hoverStyle={{ backgroundColor: theme().hover }}
                   onPress={() => openPanel(panel().id)}
                 >
                   <View class="flex-row items-center gap-2.5">

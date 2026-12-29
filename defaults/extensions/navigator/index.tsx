@@ -1,4 +1,4 @@
-import { signal } from "nsh";
+import { signal, View } from "nsh";
 import {
   agent,
   call,
@@ -11,7 +11,6 @@ import {
   type AgentState,
   type Conversation,
 } from "ewe";
-import { View } from "ewe/ui";
 import { ChatSidebar, type ProjectItem } from "./chat-sidebar";
 import { CodeSidebar } from "./code-sidebar";
 import { EweSidebar } from "./ewe-sidebar";

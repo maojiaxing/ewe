@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import {
   agent,
   call,
@@ -10,7 +11,7 @@ import {
   type Conversation,
   type PendingPermission,
 } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 interface ApprovalItem {
   key: string;
@@ -164,7 +165,12 @@ export default function Review() {
                   </Text>
                 </View>
               </View>
-              <Button variant="ghost" class="px-2 py-1 rounded-md" onPress={refresh}>
+              <Button
+                class="px-2 py-1 rounded-md"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
+                onPress={refresh}
+              >
                 <Text class="text-xs" style={{ color: colors.muted }}>
                   Refresh
                 </Text>
@@ -229,8 +235,9 @@ export default function Review() {
                           </If>
                         </View>
                         <Button
-                          variant="ghost"
                           class="px-2 py-0.5 rounded"
+                          style={{ backgroundColor: "transparent", color: colors.muted }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => openTarget(item())}
                         >
                           <Text class="text-xs" style={{ color: colors.muted }}>
@@ -245,10 +252,14 @@ export default function Review() {
 
                       <View class="flex-row items-center justify-end gap-2">
                         <Button
-                          variant="ghost"
                           testID={`approval-deny-${item().permission.request_id}`}
                           class="px-3 py-1 rounded-md border"
-                          style={{ borderColor: colors.border }}
+                          style={{
+                            backgroundColor: "transparent",
+                            color: colors.muted,
+                            borderColor: colors.border,
+                          }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           disabled={isBusy()}
                           onPress={() => handleDecision(item(), false)}
                         >
@@ -257,9 +268,13 @@ export default function Review() {
                           </Text>
                         </Button>
                         <Button
-                          variant="accent"
                           testID={`approval-allow-${item().permission.request_id}`}
                           class="px-3 py-1 rounded-md"
+                          style={{
+                            backgroundColor: colors.accent,
+                            color: colors.accent_foreground,
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
                           disabled={isBusy()}
                           onPress={() => handleDecision(item(), true)}
                         >

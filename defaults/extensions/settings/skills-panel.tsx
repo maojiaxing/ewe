@@ -1,6 +1,7 @@
-import { host, signal, Text } from "nsh";
+import { effect, host, signal, Text, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 import { theme } from "ewe";
-import { Button, effect, Icon, Input, Select, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 let unsubscribeSkillsChanged: (() => void) | null = null;
 
@@ -410,17 +411,17 @@ export function SkillsPanel() {
 
   const renderToggle = (checked: boolean, onToggle: () => void, testID: string) => (
     <Button
-      variant="ghost"
       testID={testID}
       class="flex-row items-center rounded-full"
       style={{
+        color: colors.muted,
         width: 38,
         height: 20,
         padding: 2.5,
         justifyContent: checked ? "flex-end" : "flex-start",
         backgroundColor: checked ? colors.accent : colors.input,
       }}
-      hoverStyle={{ opacity: 0.92 }}
+      hoverStyle={{ backgroundColor: colors.hover, opacity: 0.92 }}
       onPress={onToggle}
     >
       <View
@@ -450,10 +451,14 @@ export function SkillsPanel() {
         </View>
         <View class="flex-row items-center gap-2">
           <Button
-            variant="surface"
             testID="settings-skills-hub-sync"
             class="px-3 py-1.5 rounded-lg border flex-row items-center gap-1.5"
-            style={{ borderColor: colors.border }}
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             disabled={busy()}
             onPress={() => void handleHubSync()}
           >
@@ -463,13 +468,14 @@ export function SkillsPanel() {
             </Text>
           </Button>
           <Button
-            variant="surface"
             testID="settings-skills-import-toggle"
             class="px-3 py-1.5 rounded-lg border flex-row items-center gap-1.5"
             style={{
               backgroundColor: showImport() ? colors.raised : colors.surface,
               borderColor: showImport() ? colors.accent : colors.border,
+              color: colors.foreground,
             }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               showImport.set(!showImport());
               errorNotice.set(null);
@@ -492,12 +498,13 @@ export function SkillsPanel() {
         <View class="flex-row items-center justify-between gap-3">
           <View class="flex-row items-center gap-1.5">
             <Button
-              variant="ghost"
               testID="settings-skills-scope-global"
               class="px-2.5 py-1 rounded-md"
               style={{
                 backgroundColor: scope() === "global" ? colors.raised : "transparent",
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => {
                 scope.set("global");
                 void loadAll(true);
@@ -511,12 +518,13 @@ export function SkillsPanel() {
               </Text>
             </Button>
             <Button
-              variant="ghost"
               testID="settings-skills-scope-project"
               class="px-2.5 py-1 rounded-md"
               style={{
                 backgroundColor: scope() === "project" ? colors.raised : "transparent",
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => {
                 scope.set("project");
                 void loadAll(true);
@@ -552,10 +560,35 @@ export function SkillsPanel() {
               testID="settings-skills-project-select"
               items={projectOptions()}
               value={selectedProjectId()}
-              onChange={(v) => {
-                selectedProjectId.set(v ?? "");
+              onChange={(e) => {
+                selectedProjectId.set(e.value ?? "");
                 void loadAll(true);
               }}
+              popupClass="rounded-lg border p-1"
+              popupStyle={{
+                width: 240,
+                backgroundColor: colors.popover,
+                borderColor: colors.border,
+              }}
+              itemClass="px-2.5 py-1.5 rounded-md"
+              itemStyle={{ color: colors.foreground, fontSize: 13 }}
+              trigger={
+                <View
+                  class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent" }}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: selectedProjectId() ? colors.foreground : colors.muted,
+                    }}
+                  >
+                    {projectOptions().find((item) => item.value === selectedProjectId())?.title ||
+                      "Select"}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
           </If>
         </If>
@@ -628,12 +661,13 @@ export function SkillsPanel() {
             <View class="flex-row items-center gap-1">
               {IMPORT_MODES.map((m) => (
                 <Button
-                  variant="ghost"
                   testID={`settings-skills-import-mode-${m.id}`}
                   class="px-2.5 py-1 rounded-md"
                   style={{
                     backgroundColor: importMode() === m.id ? colors.raised : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => importMode.set(m.id)}
                 >
                   <Text
@@ -667,8 +701,9 @@ export function SkillsPanel() {
                   backgroundColor: colors.input,
                   borderColor: colors.border,
                   color: colors.foreground,
+                  placeholderColor: colors.dim,
                 }}
-                onChangeText={(t: string) => importPath.set(t)}
+                onChange={(e) => importPath.set(e.value)}
               />
             </View>
           </If>
@@ -688,8 +723,9 @@ export function SkillsPanel() {
                     backgroundColor: colors.input,
                     borderColor: colors.border,
                     color: colors.foreground,
+                    placeholderColor: colors.dim,
                   }}
-                  onChangeText={(t: string) => inlineName.set(t)}
+                  onChange={(e) => inlineName.set(e.value)}
                 />
               </View>
               <View class="flex-col gap-1">
@@ -705,8 +741,9 @@ export function SkillsPanel() {
                     backgroundColor: colors.input,
                     borderColor: colors.border,
                     color: colors.foreground,
+                    placeholderColor: colors.dim,
                   }}
-                  onChangeText={(t: string) => inlineDescription.set(t)}
+                  onChange={(e) => inlineDescription.set(e.value)}
                 />
               </View>
               <View class="flex-col gap-1">
@@ -723,8 +760,9 @@ export function SkillsPanel() {
                     backgroundColor: colors.input,
                     borderColor: colors.border,
                     color: colors.foreground,
+                    placeholderColor: colors.dim,
                   }}
-                  onChangeText={(t: string) => inlineBody.set(t)}
+                  onChange={(e) => inlineBody.set(e.value)}
                 />
               </View>
             </View>
@@ -732,8 +770,9 @@ export function SkillsPanel() {
 
           <View class="flex-row items-center justify-between gap-3">
             <Button
-              variant="ghost"
               class="flex-row items-center gap-2 px-1 py-1"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => importOverwrite.set(!importOverwrite())}
             >
               <Icon
@@ -747,17 +786,31 @@ export function SkillsPanel() {
             </Button>
             <View class="flex-row items-center gap-2">
               <Button
-                variant="ghost"
-                label="Cancel"
+                class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => showImport.set(false)}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                  Cancel
+                </Text>
+              </Button>
               <Button
-                variant="raised"
                 testID="settings-skills-import-submit"
-                label={busy() ? "Working..." : importMode() === "inline" ? "Create" : "Import"}
+                class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                style={{
+                  backgroundColor: colors.raised,
+                  borderColor: colors.border,
+                  color: colors.foreground,
+                }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 disabled={busy()}
                 onPress={() => void handleImportSubmit()}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                  {busy() ? "Working..." : importMode() === "inline" ? "Create" : "Import"}
+                </Text>
+              </Button>
             </View>
           </View>
         </View>
@@ -799,19 +852,21 @@ export function SkillsPanel() {
             backgroundColor: colors.input,
             borderColor: colors.border,
             color: colors.foreground,
+            placeholderColor: colors.dim,
           }}
-          onChangeText={(t: string) => searchQuery.set(t)}
+          onChange={(e) => searchQuery.set(e.value)}
         />
         <View class="flex-row items-center gap-1.5 flex-wrap">
           {ORIGIN_FILTERS.map((f) => (
             <Button
-              variant="ghost"
               testID={`settings-skills-filter-${f.id}`}
               class="px-2.5 py-1 rounded-md border"
               style={{
                 backgroundColor: originFilter() === f.id ? colors.raised : "transparent",
                 borderColor: originFilter() === f.id ? colors.accent : colors.border,
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => originFilter.set(f.id)}
             >
               <Text
@@ -854,9 +909,13 @@ export function SkillsPanel() {
                   }}
                 >
                   <Button
-                    variant="ghost"
                     class="flex-1 flex-col items-start gap-0.5"
-                    style={{ minWidth: 0 }}
+                    style={{
+                      backgroundColor: "transparent",
+                      color: colors.muted,
+                      minWidth: 0,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => {
                       pendingDeleteId.set(null);
                       if (selectedId() === item().id) {
@@ -939,12 +998,13 @@ export function SkillsPanel() {
                       return (
                         <Button
                           testID={`settings-skill-scope-${item().name}-${sc.id}`}
-                          variant="ghost"
                           class="px-1.5 py-0.5 rounded border"
                           style={{
                             backgroundColor: active() ? colors.selected : "transparent",
                             borderColor: active() ? colors.accent : colors.border,
+                            color: colors.muted,
                           }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => void handleToggleScope(item(), sc.id)}
                         >
                           <Text
@@ -992,10 +1052,14 @@ export function SkillsPanel() {
             <View class="flex-row items-center gap-2">
               <If when={activeRecord() !== null && activeRecord()!.origin !== "hub"}>
                 <Button
-                  variant="surface"
                   testID="settings-skill-hub-publish"
                   class="px-2.5 py-1 rounded-md border"
-                  style={{ borderColor: colors.border }}
+                  style={{
+                    backgroundColor: colors.surface,
+                    borderColor: colors.border,
+                    color: colors.foreground,
+                  }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   disabled={busy()}
                   onPress={() => {
                     const rec = activeRecord();
@@ -1009,9 +1073,10 @@ export function SkillsPanel() {
               </If>
               <If when={Boolean(activeRecord()?.hubSynced)}>
                 <Button
-                  variant="ghost"
                   testID="settings-skill-hub-remove"
                   class="px-2.5 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   disabled={busy()}
                   onPress={() => {
                     const rec = activeRecord();
@@ -1025,9 +1090,10 @@ export function SkillsPanel() {
               </If>
               <If when={Boolean(activeRecord()?.deletable)}>
                 <Button
-                  variant="ghost"
                   testID="settings-skill-delete"
                   class="px-2.5 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   disabled={busy()}
                   onPress={() => pendingDeleteId.set(activeRecord()?.id ?? null)}
                 >
@@ -1049,16 +1115,30 @@ export function SkillsPanel() {
               </Text>
               <View class="flex-row items-center gap-2">
                 <Button
-                  variant="ghost"
-                  label="Cancel"
+                  class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => pendingDeleteId.set(null)}
-                />
+                >
+                  <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                    Cancel
+                  </Text>
+                </Button>
                 <Button
-                  variant="raised"
                   testID="settings-skill-delete-confirm"
-                  label="Confirm Delete"
+                  class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                  style={{
+                    backgroundColor: colors.raised,
+                    borderColor: colors.border,
+                    color: colors.foreground,
+                  }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => void handleConfirmDelete()}
-                />
+                >
+                  <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                    Confirm Delete
+                  </Text>
+                </Button>
               </View>
             </View>
           </If>

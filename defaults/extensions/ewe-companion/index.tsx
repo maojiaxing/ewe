@@ -1,6 +1,6 @@
-import { PanResponder, signal, windowSize } from "nsh";
+import { effect, PanResponder, signal, Text, View, windowSize } from "nsh";
+import { Button } from "nsh/base";
 import { agent, call, theme, usePanelProps, workspace } from "ewe";
-import { Button, effect, View } from "ewe/ui";
 import { EweBubble, type CompanionHostBridge } from "./bubble";
 import { SheepAvatar } from "./sheep-avatar";
 
@@ -297,30 +297,50 @@ function WebFloatingCompanion(props: { bridge: CompanionHostBridge }) {
           style={menuStyle()}
         >
           <Button
-            variant="ghost"
-            label="进入 @ewe Studio"
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => bridge.onOpenConsole?.()}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+              进入 @ewe Studio
+            </Text>
+          </Button>
           <Button
-            variant="ghost"
-            label={muted() ? "开启状态提醒" : "静音状态提醒"}
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               const next = !muted();
               muted.set(next);
               contextMenuOpen.set(false);
               void call("v1.companion.state.set", { muted: next }).catch(() => {});
             }}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+              {muted() ? "开启状态提醒" : "静音状态提醒"}
+            </Text>
+          </Button>
           <Button
-            variant="ghost"
-            label="重置小羊位置"
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => bridge.onResetPosition?.()}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+              重置小羊位置
+            </Text>
+          </Button>
           <Button
-            variant="ghost"
-            label="隐藏小羊"
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => bridge.onHidePet?.()}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+              隐藏小羊
+            </Text>
+          </Button>
         </View>
       </If>
 

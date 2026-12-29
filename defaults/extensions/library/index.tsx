@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { agent, call, theme, usePanelProps, workspace } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 interface ArtifactSummary {
   id: string;
@@ -103,11 +104,12 @@ export default function LibraryView() {
           {(["all", "markdown", "html", "svg", "code"] as KindFilter[]).map((k) => (
             <Button
               testID={`library-filter-${k}`}
-              variant="ghost"
               class="px-2 py-1 rounded-md"
               style={{
                 backgroundColor: filter() === k ? colors.selected : "transparent",
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => filter.set(k)}
             >
               <Text
@@ -118,7 +120,12 @@ export default function LibraryView() {
               </Text>
             </Button>
           ))}
-          <Button variant="ghost" class="px-2 py-1 rounded" onPress={() => void loadList()}>
+          <Button
+            class="px-2 py-1 rounded"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
+            onPress={() => void loadList()}
+          >
             <Text class="text-xs" style={{ color: colors.muted }}>
               {loading() ? "…" : "刷新"}
             </Text>
@@ -149,8 +156,9 @@ export default function LibraryView() {
                     }}
                   >
                     <Button
-                      variant="ghost"
                       class="w-full flex-col items-start gap-0.5"
+                      style={{ backgroundColor: "transparent", color: colors.muted }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => void openArtifact(art())}
                     >
                       <Text
@@ -166,8 +174,9 @@ export default function LibraryView() {
                     </Button>
                     <View class="flex-row items-center justify-between pt-1">
                       <Button
-                        variant="ghost"
                         class="px-1.5 py-0.5 rounded"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={() => void openSourceChat(art().conversationId)}
                       >
                         <Text class="text-xs" style={{ color: colors.accent }}>
@@ -175,8 +184,9 @@ export default function LibraryView() {
                         </Text>
                       </Button>
                       <Button
-                        variant="icon"
                         class="w-5 h-5"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={() => void deleteArtifact(art())}
                       >
                         <Icon name="trash" size={11} color={colors.dim} />

@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
+import { Button, Input, Link } from "nsh/base";
 import { agent, call, theme, usePanelProps, useWorkspacePanel, workspace } from "ewe";
-import { Button, effect, Icon, Input, Link, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 
 type ToolboxTab = "changes" | "terminal" | "preview" | "artifacts";
 
@@ -286,11 +287,12 @@ export default function Toolbox() {
             return (
               <Button
                 testID={`toolbox-tab-${t.id}`}
-                variant="ghost"
                 class="h-7 px-2 rounded-md flex-row items-center gap-1"
                 style={{
                   backgroundColor: active() ? colors.surface : "transparent",
+                  color: colors.muted,
                 }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => activeTab.set(t.id)}
               >
                 <Icon name={t.icon} size={13} color={active() ? colors.foreground : colors.muted} />
@@ -307,8 +309,9 @@ export default function Toolbox() {
         <If when={activeTab() === "changes"}>
           <Button
             testID="toolbox-git-refresh"
-            variant="ghost"
             class="h-6 px-2 rounded"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => void loadGitStatus()}
           >
             <Text class="font-mono" style={{ fontSize: 10, color: colors.muted }}>
@@ -379,9 +382,13 @@ export default function Toolbox() {
                 <If when={Boolean(gitStatus()?.isWorktree)}>
                   <Button
                     testID="worktree-cleanup-btn"
-                    variant="ghost"
                     class="px-1.5 py-0.5 rounded border"
-                    style={{ borderColor: colors.border }}
+                    style={{
+                      backgroundColor: "transparent",
+                      color: colors.muted,
+                      borderColor: colors.border,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => void removeWorktree(false)}
                   >
                     <Text class="font-mono" style={{ fontSize: 9.5, color: colors.muted }}>
@@ -415,8 +422,9 @@ export default function Toolbox() {
                           }}
                         >
                           <Button
-                            variant="ghost"
                             class="flex-1 min-w-0 flex-row items-center justify-start gap-1.5"
+                            style={{ backgroundColor: "transparent", color: colors.muted }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             onPress={() => void loadFileDiff(file().path)}
                           >
                             <Text
@@ -445,8 +453,9 @@ export default function Toolbox() {
                             </Text>
                             <Button
                               testID={`diff-revert-${file().path}`}
-                              variant="icon"
                               class="w-5 h-5"
+                              style={{ backgroundColor: "transparent", color: colors.muted }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               accessibilityLabel={`撤回 ${file().path}`}
                               onPress={() => void revertFile(file().path)}
                             >
@@ -480,7 +489,6 @@ export default function Toolbox() {
                       const isHunk = () => line().text.startsWith("@@");
                       return (
                         <Button
-                          variant="ghost"
                           class="w-full px-1.5 py-0.5 rounded flex-row items-start justify-start"
                           style={{
                             backgroundColor: isAdd()
@@ -488,7 +496,9 @@ export default function Toolbox() {
                               : isDel()
                                 ? colors.raised
                                 : "transparent",
+                            color: colors.muted,
                           }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => {
                             const f = selectedFile();
                             if (f) {
@@ -534,7 +544,12 @@ export default function Toolbox() {
                   <Text class="font-mono" style={{ fontSize: 10, color: colors.accent }}>
                     {`留评 ${commentLine()?.file}:L${(commentLine()?.lineIdx ?? 0) + 1}`}
                   </Text>
-                  <Button variant="icon" class="w-5 h-5" onPress={() => commentLine.set(null)}>
+                  <Button
+                    class="w-5 h-5"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
+                    onPress={() => commentLine.set(null)}
+                  >
                     <Icon name="close" size={11} color={colors.muted} />
                   </Button>
                 </View>
@@ -549,14 +564,16 @@ export default function Toolbox() {
                       backgroundColor: colors.input,
                       borderColor: colors.border,
                       color: colors.foreground,
+                      placeholderColor: colors.dim,
                     }}
-                    onChangeText={(t: string) => commentDraft.set(t)}
+                    onChange={(e) => commentDraft.set(e.value)}
                     onSubmit={() => void sendInlineComment()}
                   />
                   <Button
                     testID="diff-inline-comment-send"
-                    variant="accent"
                     class="px-2.5 py-1 rounded"
+                    style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                    hoverStyle={{ opacity: 0.9 }}
                     onPress={() => void sendInlineComment()}
                   >
                     <Text class="text-xs" style={{ color: colors.accent_foreground }}>
@@ -581,8 +598,9 @@ export default function Toolbox() {
               {cwd() || "local shell"}
             </Text>
             <Button
-              variant="ghost"
               class="px-1.5 py-0.5 rounded"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => termLines.set([])}
             >
               <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -636,15 +654,17 @@ export default function Toolbox() {
                 backgroundColor: colors.input,
                 borderColor: colors.border,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => termCmd.set(t)}
+              onChange={(e) => termCmd.set(e.value)}
               onSubmit={() => void runTerminalCommand()}
             />
             <Button
               testID="toolbox-terminal-run"
-              variant="accent"
               disabled={termBusy() || !termCmd().trim()}
               class="px-2.5 py-1 rounded"
+              style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+              hoverStyle={{ opacity: 0.9 }}
               onPress={() => void runTerminalCommand()}
             >
               <Text class="text-xs" style={{ color: colors.accent_foreground }}>
@@ -671,17 +691,22 @@ export default function Toolbox() {
                 backgroundColor: colors.input,
                 borderColor: colors.border,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => previewInput.set(t)}
+              onChange={(e) => previewInput.set(e.value)}
               onSubmit={() => {
                 previewUrl.set(previewInput().trim() || "http://127.0.0.1:3000");
                 previewKey.update((k) => k + 1);
               }}
             />
             <Button
-              variant="surface"
               class="px-2 py-1 rounded border"
-              style={{ borderColor: colors.border }}
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => {
                 previewUrl.set(previewInput().trim() || "http://127.0.0.1:3000");
                 previewKey.update((k) => k + 1);
@@ -691,7 +716,7 @@ export default function Toolbox() {
                 Go
               </Text>
             </Button>
-            <Link href={previewUrl()} openWith="system">
+            <Link href={previewUrl()} openWith="system" class="text-sm" style={{ color: colors.accent }}>
               <Text class="text-xs" style={{ color: colors.accent }}>
                 新标签页 ↗
               </Text>
@@ -731,12 +756,13 @@ export default function Toolbox() {
                 <Each of={artifacts()} key={(a) => a.id}>
                   {(art) => (
                     <Button
-                      variant="ghost"
                       class="px-2 py-0.5 rounded"
                       style={{
                         backgroundColor:
                           activeArtifact()?.id === art().id ? colors.selected : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={async () => {
                         const cid = conv()?.id;
                         if (!cid) return;

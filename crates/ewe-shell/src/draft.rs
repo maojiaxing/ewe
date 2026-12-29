@@ -13,9 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 pub const SCENARIO: &str = "session-count-reactivity";
 pub const SLOT: &str = "workspace-side";
 const HOST: [&str; 2] = ["v1.agent.active.get", "v1.theme.get"];
-const SOURCE: &str = r#"import { mount, Text } from "nsh";
+const SOURCE: &str = r#"import { mount, Text, View } from "nsh";
 import { agent, theme } from "ewe";
-import { View } from "ewe/ui";
 
 function SessionStats() {
   const colors = theme();
@@ -345,9 +344,8 @@ pub mod extension {
     use serde_json::{Value, json};
     use std::collections::BTreeMap;
 
-    const EXT_SOURCE: &str = r#"import { Text } from "nsh";
+    const EXT_SOURCE: &str = r#"import { Text, View } from "nsh";
 import { agent, theme } from "ewe";
-import { View } from "ewe/ui";
 
 export default function SessionStats() {
   const colors = theme();
@@ -437,7 +435,14 @@ export default function SessionStats() {
             allocator::Allocator, ast::AstKind, ast_visit::Visit, parser::Parser, span::SourceType,
             syntax::module_record::ImportImportName,
         };
-        const ALLOWED_IMPORTS: &[&str] = &["nsh", "ewe", "ewe/ui", "ewe/agent", "ewe/theme"];
+        const ALLOWED_IMPORTS: &[&str] = &[
+            "nsh",
+            "nsh/base",
+            "ewe",
+            "ewe/ui",
+            "ewe/agent",
+            "ewe/theme",
+        ];
         let alloc = Allocator::default();
         let parsed = Parser::new(&alloc, source, SourceType::tsx()).parse();
         ensure!(parsed.diagnostics.is_empty(), "草稿源码存在语法错误");

@@ -1,4 +1,15 @@
-import { ErrorBoundary, host, PanResponder, platform, setColorScheme, signal, Text, windowSize } from "nsh";
+import {
+  effect,
+  ErrorBoundary,
+  host,
+  PanResponder,
+  platform,
+  setColorScheme,
+  signal,
+  Text,
+  View,
+  windowSize,
+} from "nsh";
 import {
   Application,
   displays,
@@ -13,7 +24,6 @@ import {
 } from "nsh/desktop";
 import { Extensions } from "nsh/extensions";
 import { __component, __PanelContext as PanelContext, agent, call, theme, themeMeta, workspace } from "ewe";
-import { effect, View } from "ewe/ui";
 import {
   activeTitle,
   clearError,

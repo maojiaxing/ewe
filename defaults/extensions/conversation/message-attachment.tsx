@@ -1,6 +1,6 @@
-import { signal, Text } from "nsh";
+import { Image, signal, Text, View } from "nsh";
 import { call, onCleanup, theme } from "ewe";
-import { Icon, Image, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import type { ChatAttachment } from "./types";
 
 interface Thumbnail {
@@ -75,7 +75,6 @@ export function MessageAttachment(props: {
             width: thumbnail()?.width,
             height: thumbnail()?.height,
             objectFit: "contain",
-            tintColor: undefined, // Clear ewe/ui Image’s default icon tint.
           }}
           onError={() => thumbnail.set(null)}
         />

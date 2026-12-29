@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input, Popover } from "nsh/base";
 import { theme } from "ewe";
-import { Button, Icon, Input, Popover, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import type { ConversationStore } from "./store";
 import type { ConversationFamilyOption } from "./types";
 
@@ -189,14 +190,15 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
                 const isDisabled = () => !item().available;
                 return (
                   <Button
-                    variant="ghost"
                     testID={`conversation-family-item-${item().familyId}`}
                     disabled={isDisabled()}
                     class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
                     style={{
                       backgroundColor: isSelected() ? colors.hover : "transparent",
+                      color: colors.muted,
                       opacity: isDisabled() ? 0.5 : 1,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => {
                       if (isDisabled()) return;
                       void s.selectModelFamily(item().familyId);
@@ -262,9 +264,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
 
         {/* Effort drill-down row (aligned with reference screenshot) */}
         <Button
-          variant="ghost"
           testID="conversation-effort-row"
           class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => menuView.set("effort")}
         >
           <Text class="text-sm" style={{ color: colors.foreground }}>
@@ -280,9 +283,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
 
         {/* Raw model escape hatch row */}
         <Button
-          variant="ghost"
           testID="conversation-more-models-row"
           class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => menuView.set("models")}
         >
           <Text class="text-sm" style={{ color: colors.foreground }}>
@@ -305,9 +309,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
         />
 
         <Button
-          variant="ghost"
           testID="conversation-configure-families"
           class="w-full px-3 py-1.5 rounded-lg flex-row items-center gap-2"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => {
             closeMenu();
             s.openModelFamiliesSettings();
@@ -338,9 +343,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
     return (
       <View class="flex-col gap-0.5" testID="conversation-model-picker-effort">
         <Button
-          variant="ghost"
           testID="conversation-effort-back"
           class="w-full px-2 py-1.5 rounded-lg flex-row items-center gap-1.5"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => menuView.set("main")}
         >
           <Icon name="back" size={14} color={colors.muted} />
@@ -355,10 +361,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
         />
 
         <Button
-          variant="ghost"
           testID="conversation-effort-auto"
           class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
-          style={{ backgroundColor: !curOv ? colors.hover : "transparent" }}
+          style={{ backgroundColor: !curOv ? colors.hover : "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => {
             void s.selectEffortOverride(null);
             closeMenu();
@@ -382,12 +388,13 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
             const selected = () => curOv === opt().value;
             return (
               <Button
-                variant="ghost"
                 testID={`conversation-effort-item-${opt().value}`}
                 class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
                 style={{
                   backgroundColor: selected() ? colors.hover : "transparent",
+                  color: colors.muted,
                 }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => {
                   void s.selectEffortOverride(opt().value);
                   closeMenu();
@@ -427,9 +434,10 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
     return (
       <View class="flex-col gap-1" testID="conversation-model-picker-raw">
         <Button
-          variant="ghost"
           testID="conversation-more-models-back"
           class="w-full px-2 py-1.5 rounded-lg flex-row items-center gap-1.5"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => menuView.set("main")}
         >
           <Icon name="back" size={14} color={colors.muted} />
@@ -449,17 +457,19 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
                 backgroundColor: colors.input,
                 borderColor: colors.border,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => modelSearch.set(t)}
+              onChange={(e) => modelSearch.set(e.value)}
             />
           </View>
         </If>
 
         <If when={Boolean(curPin)}>
           <Button
-            variant="ghost"
             testID="conversation-unpin-model"
             class="w-full px-3 py-1.5 rounded-lg flex-row items-center justify-between"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               void s.selectPinnedModel(null);
               closeMenu();
@@ -488,12 +498,13 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
                   const selected = () => curPin === opt().model_id;
                   return (
                     <Button
-                      variant="ghost"
                       testID={`conversation-raw-model-${opt().model_id}`}
                       class="w-full px-3 py-2 rounded-lg flex-row items-center justify-between"
                       style={{
                         backgroundColor: selected() ? colors.hover : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => {
                         void s.selectPinnedModel(opt().model_id);
                         closeMenu();
@@ -530,7 +541,7 @@ export function ModelFamilyPicker(props: ModelFamilyPickerProps) {
   return (
     <Popover
       open={open()}
-      onOpenChange={handleOpenChange}
+      onOpenChange={(e) => handleOpenChange(e.open)}
       placement="top"
       align="end"
       offset={6}

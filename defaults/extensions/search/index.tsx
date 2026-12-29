@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import {
   agent,
   call,
@@ -10,7 +11,7 @@ import {
   type Conversation,
   type SessionScope,
 } from "ewe";
-import { Button, Icon, Input, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 type SearchTab = "All" | "Artifacts" | "Sessions" | "Code" | "Projects" | "Scheduled";
 
@@ -138,17 +139,24 @@ export default function SearchFrame() {
             value={query()}
             autoFocus
             placeholder="Search"
-            onChangeText={(t: string) => query.set(t)}
+            onChange={(e) => query.set(e.value)}
             class="w-full text-sm py-1"
             style={{
               backgroundColor: "transparent",
               borderColor: "transparent",
               borderWidth: 0,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
           />
         </View>
-        <Button testID="search-close" variant="icon" onPress={() => void close()}>
+        <Button
+          testID="search-close"
+          class="w-7 h-7 rounded-md flex-row items-center justify-center"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
+          onPress={() => void close()}
+        >
           <Icon name="close" size={16} color={colors.muted} />
         </Button>
       </View>
@@ -161,11 +169,12 @@ export default function SearchFrame() {
           const isActive = activeTab() === tab;
           return (
             <Button
-              variant="ghost"
               class="px-2.5 py-1 rounded-md flex-row items-center justify-center"
               style={{
                 backgroundColor: isActive ? colors.raised : "transparent",
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => activeTab.set(tab)}
             >
               <Text
@@ -187,14 +196,28 @@ export default function SearchFrame() {
                 {activeTab() === "All" ? "No results found" : `No results in ${activeTab()}`}
               </Text>
               {activeTab() !== "All" ? (
-                <Button variant="raised" label="Search all" onPress={() => activeTab.set("All")} />
+                <Button
+                  class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                  style={{
+                    backgroundColor: colors.raised,
+                    borderColor: colors.border,
+                    color: colors.foreground,
+                  }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
+                  onPress={() => activeTab.set("All")}
+                >
+                  <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                    Search all
+                  </Text>
+                </Button>
               ) : null}
             </View>
           ) : (
             results().map((item) => (
               <Button
-                variant="ghost"
                 class="w-full px-3 py-2 rounded-lg flex-col items-start gap-0.5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => void item.onSelect()}
               >
                 <View class="w-full flex-row items-center justify-between gap-2">
@@ -223,7 +246,16 @@ export default function SearchFrame() {
         <Text class="text-xs" style={{ color: colors.dim }}>
           Close [Esc] · Change type [← →] · Filters [/]
         </Text>
-        <Button variant="ghost" label="Compose [Tab]" onPress={() => void composeNew()} />
+        <Button
+          class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
+          onPress={() => void composeNew()}
+        >
+          <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+            Compose [Tab]
+          </Text>
+        </Button>
       </View>
     </View>
   );

@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import { theme, type Conversation } from "ewe";
-import { Button, Icon, Input, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 import type { ProjectItem } from "./chat-sidebar";
 
 type StatusFilter = "all" | "running" | "waiting";
@@ -113,10 +114,13 @@ export function CodeSidebar(props: CodeSidebarProps) {
     onPress: () => void,
   ) => (
     <Button
-      variant="ghost"
       testID={testId}
       class="w-full h-7 px-2 rounded-md flex-row items-center justify-between gap-2"
-      style={{ backgroundColor: isActive ? colors.selected : "transparent" }}
+      style={{
+        backgroundColor: isActive ? colors.selected : "transparent",
+        color: colors.muted,
+      }}
+      hoverStyle={{ backgroundColor: colors.hover }}
       onPress={onPress}
     >
       <View class="flex-row items-center gap-2 min-w-0">
@@ -169,8 +173,9 @@ export function CodeSidebar(props: CodeSidebarProps) {
               {/* Row 1: status dot + title + quick actions */}
               <View class="flex-row items-center justify-between gap-1">
                 <Button
-                  variant="ghost"
                   class="flex-1 min-w-0 flex-row items-center justify-start gap-1.5"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => props.onOpenSession(conv().id)}
                 >
                   <View
@@ -198,16 +203,18 @@ export function CodeSidebar(props: CodeSidebarProps) {
                 </Button>
                 <View class="flex-row items-center gap-0.5">
                   <Button
-                    variant="icon"
                     class="w-5 h-5"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     accessibilityLabel={conv().concluded ? "Restore" : "Archive"}
                     onPress={() => props.onToggleConcluded(conv())}
                   >
                     <Icon name={conv().concluded ? "back" : "check"} size={11} color={colors.dim} />
                   </Button>
                   <Button
-                    variant="icon"
                     class="w-5 h-5"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     accessibilityLabel="Rename"
                     onPress={() => {
                       editingConvId.set(conv().id);
@@ -217,8 +224,9 @@ export function CodeSidebar(props: CodeSidebarProps) {
                     <Icon name="pencil" size={11} color={colors.dim} />
                   </Button>
                   <Button
-                    variant="icon"
                     class="w-5 h-5"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     accessibilityLabel="Delete"
                     onPress={() => props.onDeleteSession(conv().id)}
                   >
@@ -241,9 +249,10 @@ export function CodeSidebar(props: CodeSidebarProps) {
                 </View>
                 <If when={hasDiff()}>
                   <Button
-                    variant="ghost"
                     testID={`code-nav-diff-${conv().id}`}
                     class="px-1 py-0.5 rounded"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => props.onOpenSessionDiff(conv().id)}
                   >
                     <Text class="font-mono" style={{ fontSize: 10, color: colors.done }}>
@@ -268,10 +277,14 @@ export function CodeSidebar(props: CodeSidebarProps) {
                   </If>
                   <If when={subCount() > 0}>
                     <Button
-                      variant="ghost"
                       testID={`nav-subagents-${conv().id}`}
                       class="px-1.5 py-0.5 rounded-full border"
-                      style={{ backgroundColor: colors.chrome, borderColor: colors.border }}
+                      style={{
+                        backgroundColor: colors.chrome,
+                        borderColor: colors.border,
+                        color: colors.muted,
+                      }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => props.onOpenSessionSubagents(conv().id)}
                     >
                       <Text class="font-mono" style={{ fontSize: 9.5, color: colors.accent }}>
@@ -293,11 +306,17 @@ export function CodeSidebar(props: CodeSidebarProps) {
                 backgroundColor: colors.background,
                 borderColor: colors.accent,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => editingTitle.set(t)}
+              onChange={(e) => editingTitle.set(e.value)}
               onSubmit={commitRename}
             />
-            <Button variant="icon" onPress={commitRename}>
+            <Button
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
+              onPress={commitRename}
+            >
               <Icon name="check" size={12} color={colors.accent} />
             </Button>
           </View>
@@ -321,9 +340,10 @@ export function CodeSidebar(props: CodeSidebarProps) {
         style={{ borderColor: colors.border }}
       >
         <Button
-          variant="ghost"
           testID="nav-new-session"
           class="w-full h-8 px-2 rounded-md flex-row items-center justify-start gap-2"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => props.onNewSession(null)}
         >
           <Icon name="plus" size={15} color={colors.accent} />
@@ -362,11 +382,12 @@ export function CodeSidebar(props: CodeSidebarProps) {
           {(["all", "running", "waiting"] as StatusFilter[]).map((sf) => (
             <Button
               testID={`code-filter-${sf}`}
-              variant="ghost"
               class="px-1.5 py-0.5 rounded"
               style={{
                 backgroundColor: statusFilter() === sf ? colors.selected : "transparent",
+                color: colors.muted,
               }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => statusFilter.set(sf)}
             >
               <Text
@@ -383,9 +404,13 @@ export function CodeSidebar(props: CodeSidebarProps) {
         </View>
         <Button
           testID="code-group-toggle"
-          variant="ghost"
           class="px-1.5 py-0.5 rounded border"
-          style={{ borderColor: colors.border }}
+          style={{
+            backgroundColor: "transparent",
+            color: colors.muted,
+            borderColor: colors.border,
+          }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => groupBy.set(groupBy() === "recent" ? "repo" : "recent")}
         >
           <Text class="font-mono" style={{ fontSize: 9.5, color: colors.muted }}>
@@ -427,9 +452,10 @@ export function CodeSidebar(props: CodeSidebarProps) {
       >
         <If when={archivedSessions().length > 0}>
           <Button
-            variant="ghost"
             testID="code-archived-toggle"
             class="w-full flex-row items-center justify-between px-1 py-0.5"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => archivedCollapsed.set(!archivedCollapsed())}
           >
             <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -454,8 +480,9 @@ export function CodeSidebar(props: CodeSidebarProps) {
           <If when={props.totalRunningCount() > 0}>
             <Button
               testID="code-stop-all"
-              variant="ghost"
               class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={props.onStopAllActive}
             >
               <Icon name="stop" size={10} color={colors.blocked} />

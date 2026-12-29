@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import { theme, type Conversation } from "ewe";
-import { Button, Icon, Input, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 
 export interface ProjectItem {
   id: string;
@@ -83,12 +84,13 @@ export function ChatSidebar(props: ChatSidebarProps) {
     onPress: () => void,
   ) => (
     <Button
-      variant="ghost"
       testID={testId}
       class="w-full h-8 px-2.5 rounded-lg flex-row items-center justify-start gap-2"
       style={{
         backgroundColor: isActive ? colors.selected : "transparent",
+        color: colors.muted,
       }}
+      hoverStyle={{ backgroundColor: colors.hover }}
       onPress={onPress}
     >
       <Icon name={icon} size={15} color={isActive ? colors.foreground : colors.muted} />
@@ -128,8 +130,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
           else={
             <View class="w-full flex-row items-center gap-1 px-2 py-1.5">
               <Button
-                variant="ghost"
                 class="flex-1 min-w-0 flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => props.onOpenSession(conv().id)}
               >
                 <If when={isRunning()}>
@@ -157,16 +160,18 @@ export function ChatSidebar(props: ChatSidebarProps) {
                 </Text>
               </Button>
               <Button
-                variant="icon"
                 class="w-5 h-5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 accessibilityLabel={isPinned() ? "Unpin" : "Pin"}
                 onPress={() => props.onTogglePin(conv().id)}
               >
                 <Icon name="spark" size={11} color={isPinned() ? colors.accent : colors.dim} />
               </Button>
               <Button
-                variant="icon"
                 class="w-5 h-5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 testID={`chat-handoff-${conv().id}`}
                 accessibilityLabel="在 Code 中落地"
                 onPress={() => props.onHandoffToCode(conv())}
@@ -174,8 +179,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
                 <Icon name="codeMode" size={11} color={colors.dim} />
               </Button>
               <Button
-                variant="icon"
                 class="w-5 h-5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 accessibilityLabel="Rename"
                 onPress={() => {
                   editingConvId.set(conv().id);
@@ -185,8 +191,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
                 <Icon name="pencil" size={11} color={colors.dim} />
               </Button>
               <Button
-                variant="icon"
                 class="w-5 h-5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 accessibilityLabel="Delete"
                 onPress={() => props.onDeleteSession(conv().id)}
               >
@@ -204,11 +211,17 @@ export function ChatSidebar(props: ChatSidebarProps) {
                 backgroundColor: colors.background,
                 borderColor: colors.accent,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => editingTitle.set(t)}
+              onChange={(e) => editingTitle.set(e.value)}
               onSubmit={commitRename}
             />
-            <Button variant="icon" onPress={commitRename}>
+            <Button
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
+              onPress={commitRename}
+            >
               <Icon name="check" size={12} color={colors.accent} />
             </Button>
           </View>
@@ -232,9 +245,10 @@ export function ChatSidebar(props: ChatSidebarProps) {
         style={{ borderColor: colors.border }}
       >
         <Button
-          variant="ghost"
           testID="nav-new-session"
           class="w-full h-8 px-2.5 rounded-lg flex-row items-center justify-start gap-2"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => props.onNewChat(null)}
         >
           <Icon name="squarePen" size={15} color={colors.accent} />
@@ -273,8 +287,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
             backgroundColor: colors.input,
             borderColor: colors.border,
             color: colors.foreground,
+            placeholderColor: colors.dim,
           }}
-          onChangeText={(t: string) => filterQuery.set(t)}
+          onChange={(e) => filterQuery.set(e.value)}
         />
       </View>
 
@@ -306,9 +321,10 @@ export function ChatSidebar(props: ChatSidebarProps) {
                   PROJECTS
                 </Text>
                 <Button
-                  variant="icon"
                   testID="nav-new-project"
                   class="w-5 h-5"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   accessibilityLabel="New Project"
                   onPress={() => creatingProject.set(!creatingProject())}
                 >
@@ -330,8 +346,9 @@ export function ChatSidebar(props: ChatSidebarProps) {
                       backgroundColor: colors.background,
                       borderColor: colors.border,
                       color: colors.foreground,
+                      placeholderColor: colors.dim,
                     }}
-                    onChangeText={(t: string) => newProjectName.set(t)}
+                    onChange={(e) => newProjectName.set(e.value)}
                     onSubmit={async () => {
                       const n = newProjectName().trim();
                       if (!n) return;
@@ -341,12 +358,18 @@ export function ChatSidebar(props: ChatSidebarProps) {
                     }}
                   />
                   <View class="flex-row justify-end gap-1">
-                    <Button variant="ghost" class="px-2 py-0.5" onPress={() => creatingProject.set(false)}>
+                    <Button
+                      class="px-2 py-0.5"
+                      style={{ backgroundColor: "transparent", color: colors.muted }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
+                      onPress={() => creatingProject.set(false)}
+                    >
                       <Text class="text-xs" style={{ color: colors.muted }}>Cancel</Text>
                     </Button>
                     <Button
-                      variant="accent"
                       class="px-2 py-0.5 rounded"
+                      style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                      hoverStyle={{ opacity: 0.9 }}
                       onPress={async () => {
                         const n = newProjectName().trim();
                         if (!n) return;
@@ -381,9 +404,10 @@ export function ChatSidebar(props: ChatSidebarProps) {
                         </Text>
                       </View>
                       <Button
-                        variant="icon"
                         testID={`nav-new-session-${proj().id}`}
                         class="w-5 h-5"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         accessibilityLabel={`New chat in ${proj().name}`}
                         onPress={() => props.onNewChat(proj().id)}
                       >

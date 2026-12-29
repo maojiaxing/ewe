@@ -71,7 +71,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       const res = await page.request.post(`${url}/api/command`, { data: { name, args } });
       assert.equal(res.status(), 200, `command ${name} failed: ${await res.text()}`);
     };
-    const good = `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+    const good = `import { Text, View } from 'nsh';
       export default function Panel() { return <View testID="session-count"><Text>会话 2</Text></View>; }`;
     const original = fs.readFileSync(src);
     const page = await browser.newPage({ viewport: { width: 1400, height: 900 } });
@@ -304,7 +304,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     // M4 反例 1：修改草稿使当前预览候选过期，verify/ui 必须返回 stale。
     const previewEntry = `${previewDraft.workDir}/index.tsx`;
     const previewOrigCode = fs.readFileSync(previewEntry, 'utf8');
-    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+    fs.writeFileSync(previewEntry, `import { Text, View } from 'nsh';
       export default function Panel() { return <View testID="session-count"><Text>会话 2</Text></View>; }`);
     assert.equal(dev('ui', 'get', '--preview', opened.previewId, '--test-id', 'session-count').error.kind, 'stale');
     assert.equal(dev('verify', '--preview', opened.previewId, '--operation-id', 'm4-verify-stale').error.kind, 'stale');
@@ -323,7 +323,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     dev('preview', 'close', '--preview', staticPreview.previewId, '--operation-id', 'm4-static-close');
 
     // M4 反例 3：重复 testID -> failed (duplicate_test_id)。
-    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+    fs.writeFileSync(previewEntry, `import { Text, View } from 'nsh';
       export default function Panel() { return <View><View testID="session-count"><Text>会话 2</Text></View><View testID="session-count"><Text>会话 2</Text></View></View>; }`);
     const dupCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-dup-check');
     assert.equal(dupCheck.status, 'checked');
@@ -334,7 +334,7 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
     dev('preview', 'close', '--preview', dupPreview.previewId, '--operation-id', 'm4-dup-close');
 
     // M4 反例 4：隐藏节点 -> failed (not_visible)。
-    fs.writeFileSync(previewEntry, `import { Text } from 'nsh'; import { View } from 'ewe/ui';
+    fs.writeFileSync(previewEntry, `import { Text, View } from 'nsh';
       export default function Panel() { return <View testID="session-count" style={{ opacity: 0 }}><Text>会话 2</Text></View>; }`);
     const hiddenCheck = dev('check', ...previewIdArgs, '--operation-id', 'm4-hidden-check');
     assert.equal(hiddenCheck.status, 'checked');

@@ -1,5 +1,6 @@
+import { Animated, createMotion, Easing, effect, View } from "nsh";
 import { theme } from "ewe";
-import { Animated, createMotion, Easing, effect, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 export interface SpinnerProps {
   size?: number;

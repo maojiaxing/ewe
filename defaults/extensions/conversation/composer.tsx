@@ -1,6 +1,7 @@
-import { keymap, signal, Text } from "nsh";
+import { effect, keymap, signal, Text, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 import { onCleanup, theme } from "ewe";
-import { Button, effect, Icon, Image, Input, Select, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import { FolderPicker } from "./folder-picker";
 import { ModelFamilyPicker } from "./model-picker";
 import {
@@ -353,8 +354,10 @@ export function Composer(props: ComposerProps) {
               {`/${s.activeCommand()?.name || ""}`}
             </Text>
             <Button
-              variant="icon"
               testID="conversation-composer-command-chip-remove"
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={s.clearActiveCommand}
             >
               <Icon name="close" size={11} color={colors.muted} />
@@ -376,8 +379,10 @@ export function Composer(props: ComposerProps) {
                 {`/${sk().name}`}
               </Text>
               <Button
-                variant="icon"
                 testID={`conversation-composer-skill-remove-${sk().name}`}
+                class="w-7 h-7 rounded-md flex-row items-center justify-center"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => s.removeSkill(sk().name)}
               >
                 <Icon name="close" size={11} color={colors.muted} />
@@ -417,8 +422,10 @@ export function Composer(props: ComposerProps) {
                 {attachmentChipLabel(att().name, att().size)}
               </Text>
               <Button
-                variant="icon"
                 testID={`conversation-composer-attachment-remove-${att().id}`}
+                class="w-7 h-7 rounded-md flex-row items-center justify-center"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => s.removeAttachment(att().id)}
               >
                 <Icon name="close" size={12} color={colors.muted} />
@@ -449,8 +456,10 @@ export function Composer(props: ComposerProps) {
           {s.pasteNotice() || ""}
         </Text>
         <Button
-          variant="icon"
           testID="conversation-paste-notice-dismiss"
+          class="w-7 h-7 rounded-md flex-row items-center justify-center"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={s.clearPasteNotice}
         >
           <Icon name="close" size={12} color={colors.muted} />
@@ -696,6 +705,25 @@ export function Composer(props: ComposerProps) {
     return Math.min(100, Math.round(((s.contextTokens() || 0) / win) * 100));
   };
 
+  const selectTrigger = (
+    items: () => Array<{ value: string; title: string }>,
+    value: () => string,
+    placeholder: string,
+  ) => (
+    <View
+      class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+      style={{ backgroundColor: "transparent" }}
+    >
+      <Text
+        class="text-xs"
+        style={{ color: value() ? colors.foreground : colors.muted }}
+      >
+        {items().find((item) => item.value === value())?.title || placeholder || "Select"}
+      </Text>
+      <Icon name="chevronDown" size={13} color={colors.dim} />
+    </View>
+  );
+
   return (
     <View class="flex-col w-full gap-1.5">
       <If when={s.queuedMessages().length > 0}>
@@ -719,8 +747,13 @@ export function Composer(props: ComposerProps) {
                 </Text>
                 <View class="flex-row items-center gap-1">
                   <Button
-                    variant="surface"
                     class="px-2 py-0.5 rounded-md border flex-row items-center justify-center"
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => s.sendQueuedNow(item().id)}
                   >
                     <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
@@ -728,7 +761,9 @@ export function Composer(props: ComposerProps) {
                     </Text>
                   </Button>
                   <Button
-                    variant="icon"
+                    class="w-7 h-7 rounded-md flex-row items-center justify-center"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => s.removeQueued(item().id)}
                   >
                     <Icon name="close" size={13} color={colors.muted} />
@@ -760,9 +795,10 @@ export function Composer(props: ComposerProps) {
           <Each of={mentionCandidates()} key={(b) => b.id}>
             {(bot) => (
               <Button
-                variant="ghost"
                 testID={`conversation-bot-mention-${bot().tag}`}
                 class="w-full px-2.5 py-1.5 rounded-lg flex-row items-center justify-between gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => applyBotMention(bot().tag)}
               >
                 <View class="flex-row items-center gap-1.5">
@@ -806,7 +842,12 @@ export function Composer(props: ComposerProps) {
                   items={machineOptions()}
                   value={s.selectedMachineId() ?? ""}
                   placeholder="This computer"
-                  onChange={s.selectMachine}
+                  trigger={selectTrigger(machineOptions, () => s.selectedMachineId() ?? "", "This computer")}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectMachine(e.value)}
                 />
               </View>
               <View class="flex-row items-center gap-1">
@@ -815,7 +856,12 @@ export function Composer(props: ComposerProps) {
                   items={agentOptions()}
                   value={s.selectedProfileId() ?? ""}
                   placeholder="Auto agent"
-                  onChange={s.selectProfile}
+                  trigger={selectTrigger(agentOptions, () => s.selectedProfileId() ?? "", "Auto agent")}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectProfile(e.value)}
                 />
               </View>
               <If when={filteredBots().length > 0}>
@@ -830,7 +876,12 @@ export function Composer(props: ComposerProps) {
                     items={botOptions()}
                     value={s.selectedBotTag() ?? ""}
                     placeholder="@bot"
-                    onChange={s.selectBot}
+                    trigger={selectTrigger(botOptions, () => s.selectedBotTag() ?? "", "@bot")}
+                    popupClass="rounded-lg border p-1"
+                    popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                    itemClass="px-2.5 py-1.5 rounded-md"
+                    itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                    onChange={(e) => s.selectBot(e.value)}
                   />
                 </View>
               </If>
@@ -841,17 +892,23 @@ export function Composer(props: ComposerProps) {
                   value={currentFolderValue()}
                   placeholder="Choose folder"
                   searchable
-                  onChange={s.selectFolder}
+                  trigger={selectTrigger(folderOptions, currentFolderValue, "Choose folder")}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectFolder(e.value)}
                 />
               </View>
               <Button
                 testID="code-worktree-toggle"
-                variant="ghost"
                 class="h-6 px-2 rounded border flex-row items-center gap-1"
                 style={{
                   borderColor: s.useWorktree() ? colors.accent : colors.border,
                   backgroundColor: s.useWorktree() ? colors.selected : "transparent",
+                  color: colors.muted,
                 }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => s.useWorktree.set(!s.useWorktree())}
               >
                 <Icon
@@ -890,7 +947,7 @@ export function Composer(props: ComposerProps) {
                     ? "Describe your task or arguments..."
                     : caps().placeholder
               }
-              onChangeText={handleDraftChange}
+              onChange={(e) => handleDraftChange(e.value)}
               onSubmit={handleInputSubmit}
               onPaste={handlePaste}
               pasteMaxSize={MAX_ATTACHMENT_BYTES}
@@ -900,19 +957,21 @@ export function Composer(props: ComposerProps) {
                 borderColor: "transparent",
                 borderWidth: 0,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
             />
 
             <View class="flex-row items-center justify-between gap-2">
               <View class="flex-row flex-wrap items-center gap-2">
                 <Button
-                  variant="ghost"
                   testID="code-composer-slash-toggle"
                   class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
                   style={{
                     backgroundColor:
                       slashMenuEntries().length > 0 ? colors.raised : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={prependSlash}
                 >
                   <Icon
@@ -941,12 +1000,13 @@ export function Composer(props: ComposerProps) {
                 <ModelFamilyPicker store={s} compact />
 
                 <Button
-                  variant="ghost"
                   testID="code-composer-env-toggle"
                   class="h-6 px-1.5 rounded-md flex-row items-center gap-1"
                   style={{
                     backgroundColor: envOpen() ? colors.raised : "transparent",
+                    color: colors.muted,
                   }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => envOpen.update((v) => !v)}
                 >
                   <Icon
@@ -969,10 +1029,14 @@ export function Composer(props: ComposerProps) {
                 </Button>
 
                 <Button
-                  variant="ghost"
                   testID="code-composer-permission-toggle"
                   class="h-6 px-2 rounded-md border flex-row items-center gap-1.5"
-                  style={{ borderColor: colors.border, backgroundColor: colors.background }}
+                  style={{
+                    borderColor: colors.border,
+                    backgroundColor: colors.background,
+                    color: colors.muted,
+                  }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={s.togglePermissionMode}
                 >
                   <View
@@ -999,13 +1063,14 @@ export function Composer(props: ComposerProps) {
                 when={s.isRunning()}
                 else={
                   <Button
-                    variant="accent"
                     testID="code-composer-send"
                     class="w-7 h-7 rounded-full flex-row items-center justify-center"
                     style={{
                       backgroundColor: canSubmit() ? colors.solid : colors.raised,
+                      color: colors.accent_foreground,
                       opacity: canSubmit() ? 1 : 0.7,
                     }}
+                    hoverStyle={{ opacity: 0.9 }}
                     onPress={s.submitMessage}
                   >
                     <Icon
@@ -1020,8 +1085,13 @@ export function Composer(props: ComposerProps) {
                   <If when={canSubmit()}>
                     <View class="flex-row items-center gap-1">
                       <Button
-                        variant="surface"
                         class="h-6 px-2 rounded-md border flex-row items-center justify-center"
+                        style={{
+                          backgroundColor: colors.surface,
+                          borderColor: colors.border,
+                          color: colors.foreground,
+                        }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={s.queueMessage}
                       >
                         <Text class="font-mono" style={{ fontSize: 11, color: colors.muted }}>
@@ -1029,8 +1099,9 @@ export function Composer(props: ComposerProps) {
                         </Text>
                       </Button>
                       <Button
-                        variant="accent"
                         class="h-6 px-2 rounded-md flex-row items-center justify-center"
+                        style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                        hoverStyle={{ opacity: 0.9 }}
                         onPress={s.submitMessage}
                       >
                         <Text
@@ -1043,8 +1114,13 @@ export function Composer(props: ComposerProps) {
                     </View>
                   </If>
                   <Button
-                    variant="surface"
                     class="w-7 h-7 rounded-full border flex-row items-center justify-center"
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={s.cancelTurn}
                   >
                     <Icon name="stop" size={11} color={colors.foreground} />
@@ -1096,7 +1172,13 @@ export function Composer(props: ComposerProps) {
           {renderActiveCommandChips()}
           {renderAttachments()}
           <View class="flex-row items-center gap-2">
-          <Button variant="icon" testID="docked-composer-slash-toggle" onPress={prependSlash}>
+          <Button
+            testID="docked-composer-slash-toggle"
+            class="w-7 h-7 rounded-md flex-row items-center justify-center"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
+            onPress={prependSlash}
+          >
             <Icon
               name="plus"
               size={16}
@@ -1116,7 +1198,7 @@ export function Composer(props: ComposerProps) {
                   ? "Describe your task or arguments..."
                   : "Type @ for bots · / for skills & commands"
             }
-            onChangeText={handleDraftChange}
+            onChange={(e) => handleDraftChange(e.value)}
             onSubmit={handleInputSubmit}
             onPaste={handlePaste}
             pasteMaxSize={MAX_ATTACHMENT_BYTES}
@@ -1126,6 +1208,7 @@ export function Composer(props: ComposerProps) {
               borderColor: "transparent",
               borderWidth: 0,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
           />
           <If
@@ -1133,9 +1216,13 @@ export function Composer(props: ComposerProps) {
             else={
               <Button
                 testID="conversation-composer-send"
-                variant="accent"
                 class="w-7 h-7 rounded-lg flex-row items-center justify-center"
-                style={{ opacity: canSubmit() ? 1 : 0.45 }}
+                style={{
+                  backgroundColor: colors.accent,
+                  color: colors.accent_foreground,
+                  opacity: canSubmit() ? 1 : 0.45,
+                }}
+                hoverStyle={{ opacity: 0.9 }}
                 onPress={s.submitMessage}
               >
                 <Icon name="arrowUp" size={16} color={colors.accent_foreground} />
@@ -1146,8 +1233,13 @@ export function Composer(props: ComposerProps) {
               <If when={canSubmit()}>
                 <View class="flex-row items-center gap-1.5">
                   <Button
-                    variant="surface"
                     class="h-7 px-2 rounded-lg border flex-row items-center justify-center"
+                    style={{
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={s.queueMessage}
                   >
                     <Text class="text-xs font-medium" style={{ color: colors.muted }}>
@@ -1155,8 +1247,9 @@ export function Composer(props: ComposerProps) {
                     </Text>
                   </Button>
                   <Button
-                    variant="accent"
                     class="h-7 px-2 rounded-lg flex-row items-center justify-center"
+                    style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                    hoverStyle={{ opacity: 0.9 }}
                     onPress={s.submitMessage}
                   >
                     <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
@@ -1166,8 +1259,13 @@ export function Composer(props: ComposerProps) {
                 </View>
               </If>
               <Button
-                variant="surface"
                 class="w-7 h-7 rounded-lg border flex-row items-center justify-center"
+                style={{
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  color: colors.foreground,
+                }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={s.cancelTurn}
               >
                 <Icon name="stop" size={12} color={colors.foreground} />
@@ -1199,7 +1297,7 @@ export function Composer(props: ComposerProps) {
                 ? "Describe your task or arguments..."
                 : caps().placeholder
             }
-            onChangeText={handleDraftChange}
+            onChange={(e) => handleDraftChange(e.value)}
             onSubmit={handleInputSubmit}
             onPaste={handlePaste}
             pasteMaxSize={MAX_ATTACHMENT_BYTES}
@@ -1209,13 +1307,16 @@ export function Composer(props: ComposerProps) {
               borderColor: "transparent",
               borderWidth: 0,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
           />
           <View class="flex-row items-center justify-between">
             <Button
-              variant="icon"
               testID="empty-composer-slash-toggle"
               accessibilityLabel="Skills and commands"
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={prependSlash}
             >
               <Icon
@@ -1226,8 +1327,10 @@ export function Composer(props: ComposerProps) {
             </Button>
             <Button
               testID="conversation-composer-send"
-              variant="icon"
               accessibilityLabel="Send message"
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               disabled={!canSubmit()}
               onPress={s.submitMessage}
             >
@@ -1252,7 +1355,16 @@ export function Composer(props: ComposerProps) {
                   items={projectOnlyOptions()}
                   value={s.selectedProjectId() ? `project:${s.selectedProjectId()}` : ""}
                   placeholder="Project"
-                  onChange={s.selectFolder}
+                  trigger={selectTrigger(
+                    projectOnlyOptions,
+                    () => (s.selectedProjectId() ? `project:${s.selectedProjectId()}` : ""),
+                    "Project",
+                  )}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectFolder(e.value)}
                 />
               </View>
             </If>
@@ -1266,17 +1378,23 @@ export function Composer(props: ComposerProps) {
                   items={machineOptions()}
                   value={s.selectedMachineId() ?? ""}
                   placeholder="Local"
-                  onChange={s.selectMachine}
+                  trigger={selectTrigger(machineOptions, () => s.selectedMachineId() ?? "", "Local")}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectMachine(e.value)}
                 />
               </View>
               <Button
                 testID="code-worktree-toggle"
-                variant="ghost"
                 class="h-6 px-2 rounded border flex-row items-center gap-1"
                 style={{
                   borderColor: s.useWorktree() ? colors.accent : colors.border,
                   backgroundColor: s.useWorktree() ? colors.selected : "transparent",
+                  color: colors.muted,
                 }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => s.useWorktree.set(!s.useWorktree())}
               >
                 <Icon
@@ -1294,7 +1412,12 @@ export function Composer(props: ComposerProps) {
                   items={agentOptions()}
                   value={s.selectedProfileId() ?? ""}
                   placeholder="Auto agent"
-                  onChange={s.selectProfile}
+                  trigger={selectTrigger(agentOptions, () => s.selectedProfileId() ?? "", "Auto agent")}
+                  popupClass="rounded-lg border p-1"
+                  popupStyle={{ width: 240, backgroundColor: colors.popover, borderColor: colors.border }}
+                  itemClass="px-2.5 py-1.5 rounded-md"
+                  itemStyle={{ color: colors.foreground, fontSize: 13 }}
+                  onChange={(e) => s.selectProfile(e.value)}
                 />
               </View>
             </If>
@@ -1315,10 +1438,14 @@ export function Composer(props: ComposerProps) {
             </If>
             <If when={caps().showPermissions}>
               <Button
-                variant="ghost"
                 testID="code-composer-permission-toggle"
                 class="h-6 px-2 rounded-md border flex-row items-center gap-1.5"
-                style={{ borderColor: colors.border, backgroundColor: colors.surface }}
+                style={{
+                  borderColor: colors.border,
+                  backgroundColor: colors.surface,
+                  color: colors.muted,
+                }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={s.togglePermissionMode}
               >
                 <View

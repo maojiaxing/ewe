@@ -1,7 +1,8 @@
-import { signal, Text } from "nsh";
+import { signal, Text, View } from "nsh";
+import { Button, TextView } from "nsh/base";
 import { theme, themeMeta, workspace, type SubagentRunSummary } from "ewe";
 import { agent } from "ewe/agent";
-import { Button, Icon, TextView, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import { isImageAttachment, MessageAttachment } from "./message-attachment";
 import { Spinner } from "./activity";
 import {
@@ -100,8 +101,9 @@ export function MessageRow(props: MessageRowProps) {
               </Text>
               <If when={Boolean(props.msg().session_message?.peer_conversation_id)}>
                 <Button
-                  variant="ghost"
                   class="h-4 px-1 rounded"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => {
                     const pid = props.msg().session_message?.peer_conversation_id;
                     if (pid) void agent.setActive({ conversationId: pid });
@@ -274,9 +276,10 @@ export function MessageRow(props: MessageRowProps) {
                 </Text>
               </View>
               <Button
-                variant="ghost"
                 testID={`message-handoff-toggle-${hrec()?.epoch ?? 1}`}
                 class="h-5 px-1.5 rounded flex-row items-center gap-1"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => void toggleDoc()}
               >
                 <Icon name="fileText" size={10} color={colors.accent} />
@@ -357,8 +360,9 @@ export function MessageRow(props: MessageRowProps) {
               </View>
               <If when={Boolean(peerConvId())}>
                 <Button
-                  variant="ghost"
                   class="h-5 px-1.5 rounded flex-row items-center gap-1"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => {
                     const pid = peerConvId();
                     if (pid) void agent.setActive({ conversationId: pid });
@@ -536,6 +540,9 @@ export function MessageRow(props: MessageRowProps) {
   const thinkingMarkdownStyles = () => ({
     root: { color: colors.muted, fontSize: 13.5, lineHeight: 22 },
     paragraph: { color: colors.muted },
+    heading1: { color: colors.foreground, fontSize: 17, fontWeight: "600" },
+    heading2: { color: colors.foreground, fontSize: 15.5, fontWeight: "600" },
+    heading3: { color: colors.foreground, fontSize: 14.5, fontWeight: "600" },
     strong: { color: colors.foreground, fontWeight: "600" },
     blockquote: { borderColor: colors.border, color: colors.dim },
     listMarker: { color: colors.dim },
@@ -580,8 +587,9 @@ export function MessageRow(props: MessageRowProps) {
           }}
         >
           <Button
-            variant="ghost"
             class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => thinkingOverride.set(!thinkingOpen())}
           >
             <View class="flex-row items-center gap-1.5">
@@ -722,8 +730,9 @@ export function MessageRow(props: MessageRowProps) {
               }}
             >
               <Button
-                variant="ghost"
                 class="w-full px-3 py-1.5 flex-row items-center justify-between gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => {
                   const rid = linkedSubagentId();
                   if (rid) {
@@ -839,8 +848,9 @@ export function MessageRow(props: MessageRowProps) {
                         </Text>
                         <View class="flex-row items-center gap-1">
                           <Button
-                            variant="accent"
                             class="px-2 py-0.5 rounded"
+                            style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                            hoverStyle={{ opacity: 0.9 }}
                             onPress={() => {
                               const rid = linkedSubagentId();
                               if (rid && props.onApproveSubagent) {
@@ -853,9 +863,13 @@ export function MessageRow(props: MessageRowProps) {
                             </Text>
                           </Button>
                           <Button
-                            variant="ghost"
                             class="px-2 py-0.5 rounded border"
-                            style={{ borderColor: colors.border }}
+                            style={{
+                              backgroundColor: "transparent",
+                              color: colors.muted,
+                              borderColor: colors.border,
+                            }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             onPress={() => {
                               const rid = linkedSubagentId();
                               if (rid && props.onApproveSubagent) {
@@ -1006,8 +1020,9 @@ export function MessageRow(props: MessageRowProps) {
           else={
             <View class="w-full flex-col items-start gap-0">
               <Button
-                variant="ghost"
                 class="self-start px-0 py-0.5 rounded-md flex-row items-center justify-start gap-1.5"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => processOverride.set(!processOpen())}
               >
                 <If when={isActiveProcess()}>
@@ -1032,15 +1047,16 @@ export function MessageRow(props: MessageRowProps) {
               </Button>
 
               <If when={processOpen()}>
-                <View class="w-full flex-col gap-0" tone="background">
+                <View class="w-full flex-col gap-0" style={{ backgroundColor: colors.background }}>
                   <If when={hasThinking()}>
                     <View
                       class="w-full flex-col border-b"
                       style={{ borderColor: colors.border }}
                     >
                       <Button
-                        variant="ghost"
                         class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={() => thinkingOverride.set(!thinkingOpen())}
                       >
                         <Text
@@ -1112,8 +1128,9 @@ export function MessageRow(props: MessageRowProps) {
                             }}
                           >
                             <Button
-                              variant="ghost"
                               class="w-full px-3 py-2 flex-row items-center justify-between gap-2"
+                              style={{ backgroundColor: "transparent", color: colors.muted }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               onPress={() => {
                                 if (hasPanel()) toggleStep(idx(), stepExpanded());
                               }}

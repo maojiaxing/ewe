@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { call, onCleanup, onHostEvent, theme, type Conversation } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 interface MemorySummary {
   total: number;
@@ -144,8 +145,9 @@ export function EweSidebar(props: EweSidebarProps) {
           </View>
           <Button
             testID="ewe-sidebar-exit-studio"
-            variant="ghost"
             class="px-2 py-0.5 rounded flex-row items-center gap-1"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={props.onExitStudio}
           >
             <Icon
@@ -162,12 +164,15 @@ export function EweSidebar(props: EweSidebarProps) {
         <View class="flex-row items-center gap-1">
           <Button
             testID="ewe-sidebar-system"
-            variant={props.activeSurface() === "pane-system" ? "surface" : "ghost"}
             class="flex-1 px-2 py-1 rounded-md flex-row items-center gap-1.5"
             style={{
+              ...(props.activeSurface() === "pane-system"
+                ? { borderColor: colors.border, color: colors.foreground }
+                : { color: colors.muted }),
               backgroundColor:
                 props.activeSurface() === "pane-system" ? colors.selected : "transparent",
             }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={props.onOpenSystem}
           >
             <Icon name="cpu" size={13} color={colors.muted} />
@@ -184,7 +189,6 @@ export function EweSidebar(props: EweSidebarProps) {
           {/* 1. Permanent EWE @ewe row */}
           <Button
             testID="ewe-sidebar-main-row"
-            variant="ghost"
             class="w-full px-2.5 py-2 rounded-lg border flex-row items-center justify-between"
             style={{
               backgroundColor:
@@ -193,7 +197,9 @@ export function EweSidebar(props: EweSidebarProps) {
                   ? colors.selected
                   : colors.surface,
               borderColor: colors.border,
+              color: colors.muted,
             }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={props.onOpenMainEwe}
           >
             <View class="flex-row items-center gap-2 min-w-0 flex-1">
@@ -223,8 +229,9 @@ export function EweSidebar(props: EweSidebarProps) {
           <If when={landedThreads().length > 0}>
             <View class="flex-col gap-1">
               <Button
-                variant="ghost"
                 class="w-full flex-row items-center justify-between px-1.5 py-1"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => landedCollapsed.set(!landedCollapsed())}
               >
                 <Text class="font-mono" style={{ fontSize: 10, color: colors.done }}>
@@ -235,7 +242,6 @@ export function EweSidebar(props: EweSidebarProps) {
                 <Each of={landedThreads()} key={(t) => t.id}>
                   {(item) => (
                     <Button
-                      variant="ghost"
                       class="w-full px-2 py-1.5 rounded-md flex-row items-center justify-between gap-1"
                       style={{
                         backgroundColor:
@@ -243,7 +249,9 @@ export function EweSidebar(props: EweSidebarProps) {
                           props.activeConversationId() === item().id
                             ? colors.selected
                             : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => props.onOpenSession(item().id)}
                     >
                       <Text
@@ -266,12 +274,13 @@ export function EweSidebar(props: EweSidebarProps) {
           {/* 3. Memory summary card */}
           <Button
             testID="ewe-sidebar-memory-card"
-            variant="ghost"
             class="w-full p-2.5 rounded-lg border flex-col gap-1"
             style={{
               backgroundColor: colors.surface,
               borderColor: colors.border,
+              color: colors.muted,
             }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={props.onOpenMemoryPanel}
           >
             <View class="flex-row items-center justify-between w-full">
@@ -299,8 +308,9 @@ export function EweSidebar(props: EweSidebarProps) {
           {/* 4. IN FLIGHT @coordinator threads */}
           <View class="flex-col gap-1">
             <Button
-              variant="ghost"
               class="w-full flex-row items-center justify-between px-1.5 py-1"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => inFlightCollapsed.set(!inFlightCollapsed())}
             >
               <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -333,8 +343,9 @@ export function EweSidebar(props: EweSidebarProps) {
                         }}
                       >
                         <Button
-                          variant="ghost"
                           class="w-full p-0 flex-row items-center justify-between gap-1.5"
+                          style={{ backgroundColor: "transparent", color: colors.muted }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => props.onOpenSession(item().id)}
                         >
                           <View class="flex-row items-center gap-1.5 min-w-0 flex-1">
@@ -399,8 +410,9 @@ export function EweSidebar(props: EweSidebarProps) {
                             </If>
                             <If when={runningSubs() > 0}>
                               <Button
-                                variant="ghost"
                                 class="px-1 py-0 rounded"
+                                style={{ backgroundColor: "transparent", color: colors.muted }}
+                                hoverStyle={{ backgroundColor: colors.hover }}
                                 onPress={() => props.onOpenSessionSubagents(item().id)}
                               >
                                 <Text
@@ -413,8 +425,9 @@ export function EweSidebar(props: EweSidebarProps) {
                             </If>
                           </View>
                           <Button
-                            variant="ghost"
                             class="px-1 py-0 rounded"
+                            style={{ backgroundColor: "transparent", color: colors.muted }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             accessibilityLabel="归档任务"
                             onPress={() => props.onToggleConcluded(item())}
                           >
@@ -433,8 +446,9 @@ export function EweSidebar(props: EweSidebarProps) {
           <If when={concludedThreads().length > 0}>
             <View class="flex-col gap-1">
               <Button
-                variant="ghost"
                 class="w-full flex-row items-center justify-between px-1.5 py-1"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => concludedCollapsed.set(!concludedCollapsed())}
               >
                 <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -445,7 +459,6 @@ export function EweSidebar(props: EweSidebarProps) {
                 <Each of={concludedThreads()} key={(t) => t.id}>
                   {(item) => (
                     <Button
-                      variant="ghost"
                       class="w-full px-2 py-1 rounded-md flex-row items-center justify-between gap-1"
                       style={{
                         backgroundColor:
@@ -453,7 +466,9 @@ export function EweSidebar(props: EweSidebarProps) {
                           props.activeConversationId() === item().id
                             ? colors.selected
                             : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => props.onOpenSession(item().id)}
                     >
                       <Text
@@ -496,8 +511,9 @@ export function EweSidebar(props: EweSidebarProps) {
         <If when={runningCount() > 0}>
           <Button
             testID="ewe-sidebar-stop-all"
-            variant="ghost"
             class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={props.onStopAllActive}
           >
             <Icon name="stop" size={10} color={colors.blocked} />

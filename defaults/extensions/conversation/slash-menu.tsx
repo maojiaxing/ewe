@@ -1,6 +1,7 @@
-import { Scroll, Text } from "nsh";
+import { Scroll, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import { theme } from "ewe";
-import { Button, Icon, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 import {
   withAlpha,
   type SlashCommandItem,
@@ -188,8 +189,10 @@ export function SlashMenu(props: SlashMenuProps) {
               ↑↓ Navigate · ↵ Select · Esc
             </Text>
             <Button
-              variant="icon"
               testID="conversation-slash-menu-close"
+              class="w-7 h-7 rounded-md flex-row items-center justify-center"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={props.onDismiss}
             >
               <Icon name="close" size={11} color={colors.muted} />
@@ -220,14 +223,15 @@ export function SlashMenu(props: SlashMenuProps) {
                 if (entry.kind === "arg") {
                   return (
                     <Button
-                      variant="ghost"
                       testID={`conversation-slash-arg-${entry.arg.id}`}
                       class="w-full px-2.5 py-1.5 rounded-lg flex-row items-center justify-between gap-2"
                       style={{
                         backgroundColor: isSelected()
                           ? withAlpha(colors.accent, 0.14)
                           : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => props.onSelect(entry)}
                     >
                       <View class="flex-row items-center gap-2">
@@ -275,14 +279,15 @@ export function SlashMenu(props: SlashMenuProps) {
                 const badge = sourceBadgeLabel(item.kind, item.source);
                 return (
                   <Button
-                    variant="ghost"
                     testID={`conversation-slash-item-${item.name}`}
                     class="w-full px-2.5 py-1.5 rounded-lg flex-row items-center justify-between gap-2"
                     style={{
                       backgroundColor: isSelected()
                         ? withAlpha(colors.accent, 0.14)
                         : "transparent",
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => props.onSelect(entry)}
                   >
                     <View class="flex-row items-center gap-2">

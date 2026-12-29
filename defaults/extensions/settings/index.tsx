@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Select } from "nsh/base";
 import { agent, call, onCleanup, onHostEvent, theme, usePanelProps } from "ewe";
-import { Button, Icon, Select, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import { ModelFamiliesPanel } from "./model-families-panel";
 import { SkillsPanel } from "./skills-panel";
 
@@ -251,16 +252,16 @@ export default function SettingsFrame() {
 
   const renderToggle = (checked: boolean, onToggle: () => void) => (
     <Button
-      variant="ghost"
       class="flex-row items-center rounded-full"
       style={{
+        color: colors.muted,
         width: 40,
         height: 22,
         padding: 3,
         justifyContent: checked ? "flex-end" : "flex-start",
         backgroundColor: checked ? colors.ansi4 : colors.input,
       }}
-      hoverStyle={{ opacity: 0.92 }}
+      hoverStyle={{ backgroundColor: colors.hover, opacity: 0.92 }}
       onPress={onToggle}
     >
       <View
@@ -351,12 +352,13 @@ export default function SettingsFrame() {
     const isActive = activeNav() === item.id;
     return (
       <Button
-        variant="ghost"
         testID={`settings-nav-${item.id}`}
         class="w-full px-3 py-2 rounded-lg flex-row items-center justify-start"
         style={{
           backgroundColor: isActive ? colors.raised : "transparent",
+          color: colors.muted,
         }}
+        hoverStyle={{ backgroundColor: colors.hover }}
         onPress={() => activeNav.set(item.id)}
       >
         <Text
@@ -386,13 +388,14 @@ export default function SettingsFrame() {
               return (
                 <View class="flex-1 flex-col items-center gap-1.5">
                   <Button
-                    variant="ghost"
                     class="w-full rounded-xl p-1 flex-col"
                     style={{
                       backgroundColor: colors.surface,
                       borderWidth: selected ? 2 : 1,
                       borderColor: selected ? colors.ansi4 : colors.border,
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => void setGlobal("appearance", mode.value)}
                   >
                     {renderModePreview(mode.value)}
@@ -419,14 +422,15 @@ export default function SettingsFrame() {
               return (
                 <View class="flex-1 flex-col items-center gap-1.5">
                   <Button
-                    variant="ghost"
                     class="w-full rounded-xl items-center justify-center"
                     style={{
                       height: 60,
                       backgroundColor: colors.surface,
                       borderWidth: selected ? 2 : 1,
                       borderColor: selected ? colors.ansi4 : colors.border,
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => void setGlobal("font", font.value)}
                   >
                     <Text class="text-lg font-medium" style={{ color: colors.foreground }}>
@@ -455,8 +459,9 @@ export default function SettingsFrame() {
           </Text>
           <Button
             testID="settings-ewe-open-model-families"
-            variant="ghost"
             class="px-2 py-1 rounded-md"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => activeNav.set("model-families")}
           >
             <Text class="text-xs" style={{ color: colors.muted }}>
@@ -478,7 +483,35 @@ export default function SettingsFrame() {
             items={eweBackendOptions()}
             value={String(eweFamilySpec()?.profile ?? "")}
             disabled={eweBackendSaving()}
-            onChange={(v) => void setDefaultEweBackend(v)}
+            onChange={(e) => void setDefaultEweBackend(e.value)}
+            popupClass="rounded-lg border p-1"
+            popupStyle={{
+              width: 240,
+              backgroundColor: colors.popover,
+              borderColor: colors.border,
+            }}
+            itemClass="px-2.5 py-1.5 rounded-md"
+            itemStyle={{ color: colors.foreground, fontSize: 13 }}
+            trigger={
+              <View
+                class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                style={{ backgroundColor: "transparent" }}
+              >
+                <Text
+                  class="text-xs"
+                  style={{
+                    color: String(eweFamilySpec()?.profile ?? "")
+                      ? colors.foreground
+                      : colors.muted,
+                  }}
+                >
+                  {eweBackendOptions().find(
+                    (item) => item.value === String(eweFamilySpec()?.profile ?? ""),
+                  )?.title || "Select"}
+                </Text>
+                <Icon name="chevronDown" size={13} color={colors.dim} />
+              </View>
+            }
           />
         </View>
       </View>
@@ -525,18 +558,36 @@ export default function SettingsFrame() {
           </View>
           <View class="flex-row items-center gap-2">
             <Button
-              variant="raised"
-              label="-"
+              class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+              style={{
+                backgroundColor: colors.raised,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => void setGlobal("font_size", Math.max(10, fontSize - 1))}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                -
+              </Text>
+            </Button>
             <Text class="text-xs font-medium px-2" style={{ color: colors.foreground }}>
               {`${fontSize}px`}
             </Text>
             <Button
-              variant="raised"
-              label="+"
+              class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+              style={{
+                backgroundColor: colors.raised,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => void setGlobal("font_size", Math.min(28, fontSize + 1))}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                +
+              </Text>
+            </Button>
           </View>
         </View>
 
@@ -550,10 +601,19 @@ export default function SettingsFrame() {
             </Text>
           </View>
           <Button
-            variant="raised"
-            label={String(lineHeight)}
+            class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+            style={{
+              backgroundColor: colors.raised,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => void setGlobal("line_height", lineHeight >= 1.4 ? 1.2 : 1.45)}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+              {String(lineHeight)}
+            </Text>
+          </Button>
         </View>
 
         <View style={{ height: 1, backgroundColor: colors.border }} />
@@ -587,17 +647,81 @@ export default function SettingsFrame() {
                 </View>
                 <View class="flex-row items-center gap-1.5">
                   <Button
-                    variant={defaultTaskBot === "coordinator" ? "accent" : "raised"}
                     testID="settings-default-bot-coordinator"
-                    label="@coordinator"
+                    class={
+                      defaultTaskBot === "coordinator"
+                        ? "px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                        : "px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    }
+                    style={
+                      defaultTaskBot === "coordinator"
+                        ? {
+                            backgroundColor: colors.accent,
+                            color: colors.accent_foreground,
+                          }
+                        : {
+                            backgroundColor: colors.raised,
+                            borderColor: colors.border,
+                            color: colors.foreground,
+                          }
+                    }
+                    hoverStyle={
+                      defaultTaskBot === "coordinator"
+                        ? { opacity: 0.9 }
+                        : { backgroundColor: colors.hover }
+                    }
                     onPress={() => patchOrch({ defaultTaskBot: "coordinator" })}
-                  />
+                  >
+                    <Text
+                      class="text-xs font-medium"
+                      style={{
+                        color:
+                          defaultTaskBot === "coordinator"
+                            ? colors.accent_foreground
+                            : colors.foreground,
+                      }}
+                    >
+                      @coordinator
+                    </Text>
+                  </Button>
                   <Button
-                    variant={defaultTaskBot === "lonewolf" ? "accent" : "raised"}
                     testID="settings-default-bot-lonewolf"
-                    label="@lonewolf"
+                    class={
+                      defaultTaskBot === "lonewolf"
+                        ? "px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                        : "px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    }
+                    style={
+                      defaultTaskBot === "lonewolf"
+                        ? {
+                            backgroundColor: colors.accent,
+                            color: colors.accent_foreground,
+                          }
+                        : {
+                            backgroundColor: colors.raised,
+                            borderColor: colors.border,
+                            color: colors.foreground,
+                          }
+                    }
+                    hoverStyle={
+                      defaultTaskBot === "lonewolf"
+                        ? { opacity: 0.9 }
+                        : { backgroundColor: colors.hover }
+                    }
                     onPress={() => patchOrch({ defaultTaskBot: "lonewolf" })}
-                  />
+                  >
+                    <Text
+                      class="text-xs font-medium"
+                      style={{
+                        color:
+                          defaultTaskBot === "lonewolf"
+                            ? colors.accent_foreground
+                            : colors.foreground,
+                      }}
+                    >
+                      @lonewolf
+                    </Text>
+                  </Button>
                 </View>
               </View>
 
@@ -612,22 +736,40 @@ export default function SettingsFrame() {
                 </View>
                 <View class="flex-row items-center gap-2">
                   <Button
-                    variant="raised"
-                    label="-"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() =>
                       patchLw({ maxContextTokens: Math.max(50, maxCtxK - 25) * 1000 })
                     }
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      -
+                    </Text>
+                  </Button>
                   <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
                     {`${maxCtxK}k`}
                   </Text>
                   <Button
-                    variant="raised"
-                    label="+"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() =>
                       patchLw({ maxContextTokens: Math.min(1000, maxCtxK + 25) * 1000 })
                     }
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      +
+                    </Text>
+                  </Button>
                 </View>
               </View>
 
@@ -642,18 +784,36 @@ export default function SettingsFrame() {
                 </View>
                 <View class="flex-row items-center gap-2">
                   <Button
-                    variant="raised"
-                    label="-"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => patchLw({ maxTurnsPerEpoch: Math.max(10, maxTurns - 10) })}
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      -
+                    </Text>
+                  </Button>
                   <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
                     {`${maxTurns}`}
                   </Text>
                   <Button
-                    variant="raised"
-                    label="+"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => patchLw({ maxTurnsPerEpoch: Math.min(200, maxTurns + 10) })}
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      +
+                    </Text>
+                  </Button>
                 </View>
               </View>
 
@@ -668,22 +828,40 @@ export default function SettingsFrame() {
                 </View>
                 <View class="flex-row items-center gap-2">
                   <Button
-                    variant="raised"
-                    label="-"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() =>
                       patchLw({ maxAutoHandoffsPerRun: Math.max(1, maxAuto - 1) })
                     }
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      -
+                    </Text>
+                  </Button>
                   <Text class="text-xs font-mono px-2" style={{ color: colors.foreground }}>
                     {`${maxAuto}`}
                   </Text>
                   <Button
-                    variant="raised"
-                    label="+"
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() =>
                       patchLw({ maxAutoHandoffsPerRun: Math.min(20, maxAuto + 1) })
                     }
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      +
+                    </Text>
+                  </Button>
                 </View>
               </View>
             </View>
@@ -702,10 +880,19 @@ export default function SettingsFrame() {
             </Text>
           </View>
           <Button
-            variant="raised"
-            label="Reset layout"
+            class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+            style={{
+              backgroundColor: colors.raised,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => void run("layout.state.reset", {})}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+              Reset layout
+            </Text>
+          </Button>
         </View>
       </View>
     );
@@ -757,7 +944,13 @@ export default function SettingsFrame() {
 
       <View class="flex-1 flex-col">
         <View class="flex-row items-center justify-end px-4 pt-3">
-          <Button testID="settings-close" variant="icon" onPress={() => void run("frame.close", {})}>
+          <Button
+            testID="settings-close"
+            class="w-7 h-7 rounded-md flex-row items-center justify-center"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
+            onPress={() => void run("frame.close", {})}
+          >
             <Icon name="close" size={16} color={colors.muted} />
           </Button>
         </View>

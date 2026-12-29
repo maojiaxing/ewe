@@ -1,6 +1,7 @@
-import { signal, Text } from "nsh";
+import { signal, Text, View } from "nsh";
+import { Button, Link } from "nsh/base";
 import { theme } from "ewe";
-import { Button, Icon, Link, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 export interface DecisionOption {
   id: string;
@@ -265,13 +266,14 @@ export function DecisionCard(props: DecisionCardProps) {
                     const isSelected = () => selections()[q().id] === opt().id;
                     return (
                       <Button
-                        variant="ghost"
                         testID={`decision-opt-${q().id}-${opt().id}`}
                         class="w-full px-3 py-2 rounded-lg border flex-row items-start justify-between gap-2"
                         style={{
                           backgroundColor: isSelected() ? colors.selected : colors.background,
                           borderColor: isSelected() ? colors.accent : colors.border,
+                          color: colors.muted,
                         }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={() => selectOption(q().id, opt().id)}
                       >
                         <View class="flex-col gap-0.5 flex-1" style={{ minWidth: 0 }}>
@@ -326,20 +328,31 @@ export function DecisionCard(props: DecisionCardProps) {
         </Text>
         <View class="flex-row items-center gap-1.5" style={{ flexShrink: 0 }}>
           <Button
-            variant="surface"
             testID={`decision-fill-${props.cardIndex}`}
             class="px-2.5 py-1 rounded-lg border"
-            label="填入草稿"
+            style={{
+              backgroundColor: colors.surface,
+              borderColor: colors.border,
+              color: colors.foreground,
+            }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               const text = replyText();
               if (text) props.onFillDraft(text);
             }}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+              填入草稿
+            </Text>
+          </Button>
           <Button
-            variant="accent"
             testID={`decision-confirm-${props.cardIndex}`}
             class="px-3 py-1 rounded-lg"
-            label={submitted() ? "已确认" : "确认发送"}
+            style={{
+              backgroundColor: colors.accent,
+              color: colors.accent_foreground,
+            }}
+            hoverStyle={{ opacity: 0.9 }}
             disabled={!canSubmit()}
             onPress={() => {
               const text = replyText();
@@ -347,7 +360,11 @@ export function DecisionCard(props: DecisionCardProps) {
               submitted.set(true);
               props.onConfirmSend(text);
             }}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+              {submitted() ? "已确认" : "确认发送"}
+            </Text>
+          </Button>
         </View>
       </View>
     </View>

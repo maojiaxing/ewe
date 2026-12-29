@@ -51,8 +51,8 @@ Extensions.activate({}).then(results => {
 });
 "#;
 const PANEL: &str = r#"
+import { View } from 'nsh';
 import { onHostEvent, onCleanup, usePanelProps, useStorage, agent } from 'ewe';
-import { View } from 'ewe/ui';
 export function setup() {
   onHostEvent('pulse', () => globalThis.events.push('setup'));
   onCleanup(() => globalThis.events.push('cleanup-1'));

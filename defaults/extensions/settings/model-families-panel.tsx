@@ -1,7 +1,8 @@
-import { host, signal, Text } from "nsh";
+import { effect, host, signal, Text, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 import { theme } from "ewe";
 import type { ConversationFamilyOption, FallbackRule, ModelFamilySpec } from "ewe/agent";
-import { Button, effect, Icon, Input, Select, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 let unsubscribeModelFamiliesChanged: (() => void) | null = null;
 
@@ -333,10 +334,14 @@ export function ModelFamiliesPanel() {
           </Text>
         </View>
         <Button
-          variant="surface"
           testID="settings-mf-add-button"
           class="px-3 py-1.5 rounded-lg border flex-row items-center gap-1.5"
-          style={{ borderColor: colors.border }}
+          style={{
+            backgroundColor: colors.surface,
+            borderColor: colors.border,
+            color: colors.foreground,
+          }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => {
             creatingNew.set(true);
             draftDirty.set(true);
@@ -376,23 +381,63 @@ export function ModelFamiliesPanel() {
       {/* Scope Switcher */}
       <View class="flex-row flex-wrap items-center gap-2">
         <Button
-          variant={scope() === "user" ? "raised" : "ghost"}
           testID="settings-mf-scope-user"
-          label="Global (User)"
+          class={
+            scope() === "user"
+              ? "px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+              : "px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+          }
+          style={
+            scope() === "user"
+              ? {
+                  backgroundColor: colors.raised,
+                  borderColor: colors.border,
+                  color: colors.foreground,
+                }
+              : { backgroundColor: "transparent", color: colors.muted }
+          }
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => {
             scope.set("user");
             void loadAll(true);
           }}
-        />
+        >
+          <Text
+            class="text-xs font-medium"
+            style={{ color: scope() === "user" ? colors.foreground : colors.muted }}
+          >
+            Global (User)
+          </Text>
+        </Button>
         <Button
-          variant={scope() === "project" ? "raised" : "ghost"}
           testID="settings-mf-scope-project"
-          label="Project Override"
+          class={
+            scope() === "project"
+              ? "px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+              : "px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+          }
+          style={
+            scope() === "project"
+              ? {
+                  backgroundColor: colors.raised,
+                  borderColor: colors.border,
+                  color: colors.foreground,
+                }
+              : { backgroundColor: "transparent", color: colors.muted }
+          }
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => {
             scope.set("project");
             void loadAll(true);
           }}
-        />
+        >
+          <Text
+            class="text-xs font-medium"
+            style={{ color: scope() === "project" ? colors.foreground : colors.muted }}
+          >
+            Project Override
+          </Text>
+        </Button>
         <If when={scope() === "project"}>
           <If
             when={projectOptions().length > 0}
@@ -407,12 +452,37 @@ export function ModelFamiliesPanel() {
               items={projectOptions()}
               value={selectedProjectId()}
               placeholder="Choose project"
-              onChange={(val) => {
-                if (val) {
-                  selectedProjectId.set(val);
+              onChange={(e) => {
+                if (e.value) {
+                  selectedProjectId.set(e.value);
                   void loadAll(true);
                 }
               }}
+              popupClass="rounded-lg border p-1"
+              popupStyle={{
+                width: 240,
+                backgroundColor: colors.popover,
+                borderColor: colors.border,
+              }}
+              itemClass="px-2.5 py-1.5 rounded-md"
+              itemStyle={{ color: colors.foreground, fontSize: 13 }}
+              trigger={
+                <View
+                  class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent" }}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: selectedProjectId() ? colors.foreground : colors.muted,
+                    }}
+                  >
+                    {projectOptions().find((item) => item.value === selectedProjectId())?.title ||
+                      "Choose project"}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
           </If>
         </If>
@@ -425,14 +495,15 @@ export function ModelFamiliesPanel() {
             const isSelected = () => !creatingNew() && selectedId() === item().familyId;
             return (
               <Button
-                variant="ghost"
                 testID={`settings-mf-row-${item().familyId}`}
                 class="w-full rounded-lg border px-3 py-2 flex-row items-center justify-between gap-2"
                 style={{
                   backgroundColor: isSelected() ? colors.hover : colors.surface,
                   borderColor: isSelected() ? colors.accent : colors.border,
+                  color: colors.muted,
                   opacity: item().hidden ? 0.65 : 1,
                 }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => handleSelectFamily(item())}
               >
                 <View class="flex-1 flex-col gap-0.5" style={{ minWidth: 0 }}>
@@ -525,10 +596,11 @@ export function ModelFamiliesPanel() {
                 backgroundColor: colors.input,
                 borderColor: colors.border,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => {
+              onChange={(e) => {
                 draftDirty.set(true);
-                newFamilyId.set(t);
+                newFamilyId.set(e.value);
               }}
             />
           </View>
@@ -543,10 +615,35 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-profile-select"
               items={profileOptions()}
               value={draftProfile()}
-              onChange={(v) => {
+              onChange={(e) => {
                 draftDirty.set(true);
-                draftProfile.set(v ?? "");
+                draftProfile.set(e.value ?? "");
               }}
+              popupClass="rounded-lg border p-1"
+              popupStyle={{
+                width: 240,
+                backgroundColor: colors.popover,
+                borderColor: colors.border,
+              }}
+              itemClass="px-2.5 py-1.5 rounded-md"
+              itemStyle={{ color: colors.foreground, fontSize: 13 }}
+              trigger={
+                <View
+                  class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent" }}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: draftProfile() ? colors.foreground : colors.muted,
+                    }}
+                  >
+                    {profileOptions().find((item) => item.value === draftProfile())?.title ||
+                      "Select"}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
           </View>
           <View class="flex-1 flex-col gap-1">
@@ -557,10 +654,35 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-effort-select"
               items={EFFORT_OPTIONS}
               value={draftEffort()}
-              onChange={(v) => {
+              onChange={(e) => {
                 draftDirty.set(true);
-                draftEffort.set(v ?? "");
+                draftEffort.set(e.value ?? "");
               }}
+              popupClass="rounded-lg border p-1"
+              popupStyle={{
+                width: 240,
+                backgroundColor: colors.popover,
+                borderColor: colors.border,
+              }}
+              itemClass="px-2.5 py-1.5 rounded-md"
+              itemStyle={{ color: colors.foreground, fontSize: 13 }}
+              trigger={
+                <View
+                  class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent" }}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: draftEffort() ? colors.foreground : colors.muted,
+                    }}
+                  >
+                    {EFFORT_OPTIONS.find((item) => item.value === draftEffort())?.title ||
+                      "Select"}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
           </View>
         </View>
@@ -578,10 +700,11 @@ export function ModelFamiliesPanel() {
               backgroundColor: colors.input,
               borderColor: colors.border,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
-            onChangeText={(t: string) => {
+            onChange={(e) => {
               draftDirty.set(true);
-              draftModel.set(t);
+              draftModel.set(e.value);
             }}
           />
           <If when={candidateModelsForEditor().length > 0}>
@@ -590,12 +713,13 @@ export function ModelFamiliesPanel() {
                 .slice(0, 6)
                 .map((m) => (
                   <Button
-                    variant="ghost"
                     class="px-2 py-0.5 rounded-md border"
                     style={{
                       backgroundColor: colors.background,
                       borderColor: colors.border,
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => {
                       draftDirty.set(true);
                       draftModel.set(m.model_id);
@@ -619,10 +743,35 @@ export function ModelFamiliesPanel() {
               testID="settings-mf-select-strategy"
               items={SELECT_STRATEGY_OPTIONS}
               value={draftSelect()}
-              onChange={(v) => {
+              onChange={(e) => {
                 draftDirty.set(true);
-                draftSelect.set(v === "latest" ? "latest" : "first");
+                draftSelect.set(e.value === "latest" ? "latest" : "first");
               }}
+              popupClass="rounded-lg border p-1"
+              popupStyle={{
+                width: 240,
+                backgroundColor: colors.popover,
+                borderColor: colors.border,
+              }}
+              itemClass="px-2.5 py-1.5 rounded-md"
+              itemStyle={{ color: colors.foreground, fontSize: 13 }}
+              trigger={
+                <View
+                  class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                  style={{ backgroundColor: "transparent" }}
+                >
+                  <Text
+                    class="text-xs"
+                    style={{
+                      color: draftSelect() ? colors.foreground : colors.muted,
+                    }}
+                  >
+                    {SELECT_STRATEGY_OPTIONS.find((item) => item.value === draftSelect())?.title ||
+                      "Select"}
+                  </Text>
+                  <Icon name="chevronDown" size={13} color={colors.dim} />
+                </View>
+              }
             />
           </View>
           <View class="flex-1 flex-col gap-1">
@@ -638,10 +787,11 @@ export function ModelFamiliesPanel() {
                 backgroundColor: colors.input,
                 borderColor: colors.border,
                 color: colors.foreground,
+                placeholderColor: colors.dim,
               }}
-              onChangeText={(t: string) => {
+              onChange={(e) => {
                 draftDirty.set(true);
-                draftColor.set(t);
+                draftColor.set(e.value);
               }}
             />
           </View>
@@ -661,10 +811,11 @@ export function ModelFamiliesPanel() {
               backgroundColor: colors.input,
               borderColor: colors.border,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
-            onChangeText={(t: string) => {
+            onChange={(e) => {
               draftDirty.set(true);
-              draftFallbacks.set(t);
+              draftFallbacks.set(e.value);
             }}
           />
         </View>
@@ -682,10 +833,11 @@ export function ModelFamiliesPanel() {
               backgroundColor: colors.input,
               borderColor: colors.border,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
-            onChangeText={(t: string) => {
+            onChange={(e) => {
               draftDirty.set(true);
-              draftDescription.set(t);
+              draftDescription.set(e.value);
             }}
           />
         </View>
@@ -701,14 +853,38 @@ export function ModelFamiliesPanel() {
               </Text>
             </View>
             <Button
-              variant={draftHidden() ? "accent" : "raised"}
               testID="settings-mf-hidden-toggle"
-              label={draftHidden() ? "Hidden" : "Visible"}
+              class={
+                draftHidden()
+                  ? "px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                  : "px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+              }
+              style={
+                draftHidden()
+                  ? { backgroundColor: colors.accent, color: colors.accent_foreground }
+                  : {
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }
+              }
+              hoverStyle={
+                draftHidden() ? { opacity: 0.9 } : { backgroundColor: colors.hover }
+              }
               onPress={() => {
                 draftDirty.set(true);
                 draftHidden.update((v) => !v);
               }}
-            />
+            >
+              <Text
+                class="text-xs font-medium"
+                style={{
+                  color: draftHidden() ? colors.accent_foreground : colors.foreground,
+                }}
+              >
+                {draftHidden() ? "Hidden" : "Visible"}
+              </Text>
+            </Button>
           </View>
         </If>
 
@@ -745,16 +921,26 @@ export function ModelFamiliesPanel() {
             </Text>
             <View class="flex-row justify-end gap-2">
               <Button
-                variant="ghost"
-                label="Cancel"
+                class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => pendingDeleteId.set(null)}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                  Cancel
+                </Text>
+              </Button>
               <Button
-                variant="accent"
                 testID="settings-mf-confirm-delete"
-                label="Confirm Delete"
+                class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                hoverStyle={{ opacity: 0.9 }}
                 onPress={handleConfirmDelete}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                  Confirm Delete
+                </Text>
+              </Button>
             </View>
           </View>
         </If>
@@ -763,41 +949,61 @@ export function ModelFamiliesPanel() {
           <View class="flex-row items-center gap-2">
             <If when={!creatingNew()}>
               <Button
-                variant="ghost"
                 testID="settings-mf-reset"
-                label="Reset layer"
+                class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 disabled={saving()}
                 onPress={handleReset}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                  Reset layer
+                </Text>
+              </Button>
             </If>
             <If when={!creatingNew() && activeItem() && !activeItem()!.isBuiltin}>
               <Button
-                variant="ghost"
                 testID="settings-mf-delete"
-                label="Delete"
+                class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 disabled={saving()}
                 onPress={() => pendingDeleteId.set(selectedId())}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                  Delete
+                </Text>
+              </Button>
             </If>
           </View>
           <View class="flex-row items-center gap-2">
             <If when={creatingNew()}>
               <Button
-                variant="ghost"
-                label="Cancel"
+                class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                style={{ backgroundColor: "transparent", color: colors.muted }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => {
                   creatingNew.set(false);
                   hydrateDraft(activeItem());
                 }}
-              />
+              >
+                <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                  Cancel
+                </Text>
+              </Button>
             </If>
             <Button
-              variant="accent"
               testID="settings-mf-save"
-              label={saving() ? "Saving…" : "Save"}
+              class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+              style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+              hoverStyle={{ opacity: 0.9 }}
               disabled={saving()}
               onPress={handleSave}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                {saving() ? "Saving…" : "Save"}
+              </Text>
+            </Button>
           </View>
         </View>
       </View>

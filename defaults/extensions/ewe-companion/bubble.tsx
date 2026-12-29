@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import {
   agent,
   call,
@@ -8,7 +9,7 @@ import {
   type Conversation,
   type UiContextSnapshot,
 } from "ewe";
-import { Button, Icon, Input, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 export interface CompanionHostBridge {
   getUiContext?: () => Promise<UiContextSnapshot>;
@@ -186,8 +187,9 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
         <View class="flex-row items-center gap-1">
           <Button
             testID="pixel-ewe-l1-open-l2"
-            variant="ghost"
             class="px-2 py-1 rounded flex-row items-center gap-1"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => props.bridge.onOpenConsole?.(activeEweConv()?.id ?? null)}
           >
             <Text class="text-xs" style={{ color: colors.accent }}>
@@ -197,8 +199,9 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
           </Button>
           <Button
             testID="pixel-ewe-l1-close"
-            variant="icon"
             class="w-6 h-6"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             accessibilityLabel="收起气泡"
             onPress={() => props.bridge.onCloseBubble?.()}
           >
@@ -218,8 +221,9 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
             {`有 ${pendingApprovalsCount()} 项待审批操作`}
           </Text>
           <Button
-            variant="ghost"
             class="px-2 py-0.5 rounded"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               props.bridge.onCloseBubble?.();
               props.bridge.onFocusMain?.();
@@ -245,9 +249,13 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
           <Each of={runningCoordinators()} key={(c) => c.id}>
             {(coord) => (
               <Button
-                variant="surface"
                 class="px-2 py-0.5 rounded-full border flex-row items-center gap-1"
-                style={{ borderColor: colors.border }}
+                style={{
+                  backgroundColor: colors.surface,
+                  borderColor: colors.border,
+                  color: colors.foreground,
+                }}
+                hoverStyle={{ backgroundColor: colors.hover }}
                 onPress={() => props.bridge.onOpenConsole?.(coord().id)}
               >
                 <View
@@ -329,12 +337,13 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
         <View class="flex-row items-center justify-between gap-2">
           <Button
             testID="pixel-ewe-l1-ui-ctx-toggle"
-            variant="ghost"
             class="px-2 py-0.5 rounded-full border flex-row items-center gap-1"
             style={{
               backgroundColor: includeUiCtx() ? colors.surface : "transparent",
               borderColor: includeUiCtx() ? colors.accent : colors.border,
+              color: colors.muted,
             }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => includeUiCtx.set(!includeUiCtx())}
           >
             <Icon
@@ -369,8 +378,9 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
               backgroundColor: colors.input,
               borderColor: colors.border,
               color: colors.foreground,
+              placeholderColor: colors.dim,
             }}
-            onChangeText={(t: string) => draft.set(t)}
+            onChange={(e) => draft.set(e.value)}
             onSubmit={() => void handleSend()}
           />
           <If
@@ -378,9 +388,10 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
             else={
               <Button
                 testID="pixel-ewe-l1-send"
-                variant="accent"
                 disabled={sending() || !draft().trim()}
                 class="w-8 h-8 rounded-lg items-center justify-center"
+                style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                hoverStyle={{ opacity: 0.9 }}
                 onPress={() => void handleSend()}
               >
                 <Icon name="arrowUp" size={14} color={colors.accent_foreground} />
@@ -389,8 +400,13 @@ export function EweBubble(props: { bridge: CompanionHostBridge }) {
           >
             <Button
               testID="pixel-ewe-l1-stop"
-              variant="surface"
               class="w-8 h-8 rounded-lg border items-center justify-center"
+              style={{
+                backgroundColor: colors.surface,
+                borderColor: colors.border,
+                color: colors.foreground,
+              }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => void handleCancel()}
             >
               <Icon name="stop" size={12} color={colors.foreground} />

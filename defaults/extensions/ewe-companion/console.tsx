@@ -1,4 +1,5 @@
-import { ErrorBoundary, Scroll, signal, Text } from "nsh";
+import { ErrorBoundary, Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import {
   __component,
   __PanelContext as PanelContext,
@@ -10,7 +11,7 @@ import {
   type Conversation,
   type UiContextSnapshot,
 } from "ewe";
-import { Button, Icon, Input, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 import type { CompanionHostBridge } from "./bubble";
 
 type RightTab = "activity" | "memory" | "subagents" | "system";
@@ -331,8 +332,15 @@ export function EweConsole(props: {
         <View class="flex-row items-center gap-1.5">
           <Button
             testID="pixel-ewe-l2-system-toggle"
-            variant={fullSystemView() ? "accent" : "ghost"}
             class="px-2 py-1 rounded flex-row items-center gap-1"
+            style={
+              fullSystemView()
+                ? { backgroundColor: colors.accent, color: colors.accent_foreground }
+                : { backgroundColor: "transparent", color: colors.muted }
+            }
+            hoverStyle={
+              fullSystemView() ? { opacity: 0.9 } : { backgroundColor: colors.hover }
+            }
             onPress={() => fullSystemView.set(!fullSystemView())}
           >
             <Icon
@@ -352,8 +360,9 @@ export function EweConsole(props: {
           <If when={!props.standaloneWindow}>
             <Button
               testID="pixel-ewe-l2-close"
-              variant="icon"
               class="w-7 h-7"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               accessibilityLabel="关闭控制面"
               onPress={() => props.bridge.onCloseConsole?.()}
             >
@@ -383,7 +392,6 @@ export function EweConsole(props: {
                   {/* 1. Permanent EWE @ewe row */}
                   <Button
                     testID="pixel-ewe-l2-main-row"
-                    variant="ghost"
                     class="w-full px-2.5 py-2 rounded-lg border flex-row items-center justify-between"
                     style={{
                       backgroundColor:
@@ -391,7 +399,9 @@ export function EweConsole(props: {
                           ? colors.selected
                           : colors.surface,
                       borderColor: colors.border,
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => void selectMainEwe()}
                   >
                     <View class="flex-row items-center gap-2 min-w-0 flex-1">
@@ -428,8 +438,9 @@ export function EweConsole(props: {
                   <If when={landedThreads().length > 0}>
                     <View class="flex-col gap-1">
                       <Button
-                        variant="ghost"
                         class="w-full flex-row items-center justify-between px-1.5 py-1"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         onPress={() => landedCollapsed.set(!landedCollapsed())}
                       >
                         <Text class="font-mono" style={{ fontSize: 10, color: colors.done }}>
@@ -440,14 +451,15 @@ export function EweConsole(props: {
                         <Each of={landedThreads()} key={(t) => t.id}>
                           {(item) => (
                             <Button
-                              variant="ghost"
                               class="w-full px-2 py-1.5 rounded-md flex-row items-center justify-between gap-1"
                               style={{
                                 backgroundColor:
                                   currentThread()?.id === item().id
                                     ? colors.selected
                                     : "transparent",
+                                color: colors.muted,
                               }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               onPress={() => void selectThread(item().id)}
                             >
                               <Text
@@ -470,12 +482,13 @@ export function EweConsole(props: {
                   {/* 3. Memory summary card */}
                   <Button
                     testID="pixel-ewe-l2-memory-card"
-                    variant="ghost"
                     class="w-full p-2.5 rounded-lg border flex-col gap-1"
                     style={{
                       backgroundColor: colors.surface,
                       borderColor: colors.border,
+                      color: colors.muted,
                     }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => rightTab.set("memory")}
                   >
                     <View class="flex-row items-center justify-between w-full">
@@ -507,8 +520,9 @@ export function EweConsole(props: {
                   {/* 4. IN FLIGHT @coordinator threads */}
                   <View class="flex-col gap-1">
                     <Button
-                      variant="ghost"
                       class="w-full flex-row items-center justify-between px-1.5 py-1"
+                      style={{ backgroundColor: "transparent", color: colors.muted }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => inFlightCollapsed.set(!inFlightCollapsed())}
                     >
                       <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -532,14 +546,15 @@ export function EweConsole(props: {
                             const subCount = () => item().subagent_runs?.length ?? 0;
                             return (
                               <Button
-                                variant="ghost"
                                 class="w-full px-2 py-1.5 rounded-md flex-col gap-1"
                                 style={{
                                   backgroundColor:
                                     currentThread()?.id === item().id
                                       ? colors.selected
                                       : "transparent",
+                                  color: colors.muted,
                                 }}
+                                hoverStyle={{ backgroundColor: colors.hover }}
                                 onPress={() => void selectThread(item().id)}
                               >
                                 <View class="flex-row items-center justify-between gap-1 w-full">
@@ -643,8 +658,9 @@ export function EweConsole(props: {
 
                 <If when={concludedThreads().length > 0}>
                   <Button
-                    variant="ghost"
                     class="w-full flex-row items-center justify-between px-1 py-0.5"
+                    style={{ backgroundColor: "transparent", color: colors.muted }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     onPress={() => concludedCollapsed.set(!concludedCollapsed())}
                   >
                     <Text class="font-mono" style={{ fontSize: 10, color: colors.dim }}>
@@ -655,8 +671,9 @@ export function EweConsole(props: {
                     <Each of={concludedThreads()} key={(t) => t.id}>
                       {(item) => (
                         <Button
-                          variant="ghost"
                           class="w-full px-2 py-1 rounded flex-row items-center justify-between"
+                          style={{ backgroundColor: "transparent", color: colors.muted }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => void selectThread(item().id)}
                         >
                           <Text class="text-xs" numberOfLines={1} style={{ color: colors.muted }}>
@@ -674,8 +691,9 @@ export function EweConsole(props: {
                   </Text>
                   <If when={activeEweRunningCount() > 0}>
                     <Button
-                      variant="ghost"
                       class="px-1.5 py-0.5 rounded flex-row items-center gap-1"
+                      style={{ backgroundColor: "transparent", color: colors.muted }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => void stopAllEwe()}
                     >
                       <Icon name="stop" size={10} color={colors.blocked} />
@@ -764,12 +782,13 @@ export function EweConsole(props: {
                       </Text>
                     </View>
                     <Button
-                      variant="ghost"
                       class="px-2 py-0.5 rounded-full border flex-row items-center gap-1"
                       style={{
                         borderColor: includeUiCtx() ? colors.accent : colors.border,
                         backgroundColor: includeUiCtx() ? colors.surface : "transparent",
+                        color: colors.muted,
                       }}
+                      hoverStyle={{ backgroundColor: colors.hover }}
                       onPress={() => includeUiCtx.set(!includeUiCtx())}
                     >
                       <Icon
@@ -800,15 +819,17 @@ export function EweConsole(props: {
                       backgroundColor: colors.input,
                       borderColor: colors.border,
                       color: colors.foreground,
+                      placeholderColor: colors.dim,
                     }}
-                    onChangeText={(t: string) => draft.set(t)}
+                    onChange={(e) => draft.set(e.value)}
                     onSubmit={() => void handleSend()}
                   />
                   <Button
                     testID="pixel-ewe-l2-send"
-                    variant="accent"
                     disabled={sending() || !draft().trim()}
                     class="h-10 px-3 rounded-xl items-center justify-center"
+                    style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                    hoverStyle={{ opacity: 0.9 }}
                     onPress={() => void handleSend()}
                   >
                     <Icon name="arrowUp" size={15} color={colors.accent_foreground} />
@@ -838,11 +859,12 @@ export function EweConsole(props: {
                     return (
                       <Button
                         testID={`pixel-ewe-l2-tab-${t.id}`}
-                        variant="ghost"
                         class="h-7 px-2 rounded-md flex-row items-center gap-1"
                         style={{
                           backgroundColor: active() ? colors.surface : "transparent",
+                          color: colors.muted,
                         }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         accessibilityLabel={t.label}
                         onPress={() => {
                           rightTab.set(t.id);
@@ -864,8 +886,9 @@ export function EweConsole(props: {
                   })}
                 </View>
                 <Button
-                  variant="ghost"
                   class="px-1.5 py-0.5 rounded"
+                  style={{ backgroundColor: "transparent", color: colors.muted }}
+                  hoverStyle={{ backgroundColor: colors.hover }}
                   onPress={() => fullSystemView.set(true)}
                 >
                   <Text class="font-mono" style={{ fontSize: 10, color: colors.accent }}>
@@ -885,11 +908,12 @@ export function EweConsole(props: {
                       <View class="flex-row items-center gap-1">
                         {(["all", "landed", "branches", "problems"] as ActivityFilter[]).map((f) => (
                           <Button
-                            variant="ghost"
                             class="px-1.5 py-0.5 rounded"
                             style={{
                               backgroundColor: actFilter() === f ? colors.selected : "transparent",
+                              color: colors.muted,
                             }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             onPress={() => {
                               actFilter.set(f);
                               void refreshMeta();
@@ -910,11 +934,12 @@ export function EweConsole(props: {
                       <View class="flex-row items-center gap-0.5">
                         {(["24h", "7d", "all"] as ActivityRange[]).map((r) => (
                           <Button
-                            variant="ghost"
                             class="px-1 py-0.5 rounded"
                             style={{
                               backgroundColor: actRange() === r ? colors.surface : "transparent",
+                              color: colors.muted,
                             }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             onPress={() => {
                               actRange.set(r);
                               void refreshMeta();
@@ -1057,8 +1082,9 @@ export function EweConsole(props: {
                             : "点击下方展开全宽 System / DevTools 面板查看五层宿主证据与隔离预览。"}
                         </Text>
                         <Button
-                          variant="accent"
                           class="mt-1 px-3 py-1.5 rounded-lg"
+                          style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                          hoverStyle={{ opacity: 0.9 }}
                           onPress={() => fullSystemView.set(true)}
                         >
                           <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>

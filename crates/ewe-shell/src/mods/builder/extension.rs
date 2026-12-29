@@ -107,9 +107,8 @@ impl ExtensionBuilder {
     /// to mount a `SdkMode::Shim` extension bundle without production channels or host permissions.
     pub async fn preview_harness(&mut self) -> Result<Arc<BuiltModule>> {
         const HARNESS_TSX: &str = r#"
-import { ErrorBoundary, host, mount, signal, Text } from "nsh";
+import { ErrorBoundary, host, mount, signal, Text, View } from "nsh";
 import { __component, __PanelContext as PanelContext, theme } from "ewe";
-import { View } from "ewe/ui";
 
 const extKey = String(host.params.__ewe_preview_ext_key || "preview-extension");
 const extId = String(host.params.__ewe_preview_ext_id || "mod.local.preview");

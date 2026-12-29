@@ -1,6 +1,7 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input } from "nsh/base";
 import { theme, usePanelProps, useStorage, workspace } from "ewe";
-import { Button, Icon, Input, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 import { Spinner } from "./activity";
 import { Composer } from "./composer";
 import { MessageColumn, MessageRow } from "./message-row";
@@ -39,8 +40,10 @@ function ProjectInstructions({ store }: { store: ConversationStore }) {
       else={
         <View class="w-full flex-row">
           <Button
-            variant="ghost"
             testID="conversation-project-instructions-open"
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
             onPress={() => {
               draft.set(project()?.instructions ?? "");
               error.set("");
@@ -73,22 +76,43 @@ function ProjectInstructions({ store }: { store: ConversationStore }) {
             disabled={saving()}
             placeholder="What should the agent know about this project?"
             class="w-full min-h-20 px-2.5 py-1.5 rounded-md border text-sm"
-            onChangeText={(value) => draft.set(value)}
+            style={{
+              backgroundColor: colors.input,
+              color: colors.foreground,
+              borderColor: colors.border,
+              placeholderColor: colors.dim,
+            }}
+            onChange={(e) => draft.set(e.value)}
           />
         </If>
         <If when={Boolean(error())}>
           <Text class="text-xs" style={{ color: colors.blocked }}>{error()}</Text>
         </If>
         <View class="flex-row items-center justify-end gap-2">
-          <Button variant="ghost" label="Cancel" disabled={saving()} onPress={() => editor.set(null)} />
+          <Button
+            class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+            style={{ backgroundColor: "transparent", color: colors.muted }}
+            hoverStyle={{ backgroundColor: colors.hover }}
+            disabled={saving()}
+            onPress={() => editor.set(null)}
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+              Cancel
+            </Text>
+          </Button>
           <If when={Boolean(project())}>
             <Button
-              variant="accent"
               testID="conversation-project-instructions-save"
-              label={saving() ? "Saving…" : "Save instructions"}
+              class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+              style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+              hoverStyle={{ opacity: 0.9 }}
               disabled={saving()}
               onPress={() => void save()}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                {saving() ? "Saving…" : "Save instructions"}
+              </Text>
+            </Button>
           </If>
         </View>
       </View>
@@ -223,7 +247,7 @@ export default function Conversation() {
   );
 
   return (
-    <View testID="conversation" class="flex-1 flex-col" tone="background">
+    <View testID="conversation" class="flex-1 flex-col" style={{ backgroundColor: colors.background }}>
       <If when={store.workerUpdateAvailable()}>
         <View
           testID="conversation-worker-update-banner"
@@ -235,11 +259,16 @@ export default function Conversation() {
               后台本地 Worker 版本与当前 ewe 不一致，可在无活跃任务时安全更新。
             </Text>
             <Button
-              variant="accent"
-              label={store.workerUpdating() ? "Updating…" : "Update Worker"}
+              class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+              style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+              hoverStyle={{ opacity: 0.9 }}
               disabled={store.workerUpdating() || store.isRunning()}
               onPress={() => void store.updateWorker()}
-            />
+            >
+              <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                {store.workerUpdating() ? "Updating…" : "Update Worker"}
+              </Text>
+            </Button>
           </View>
           <If when={Boolean(store.workerUpdateError())}>
             <Text class="text-xs" style={{ color: colors.blocked }}>
@@ -329,9 +358,14 @@ export default function Conversation() {
                     </Text>
                   </If>
                   <Button
-                    variant="raised"
                     testID="lonewolf-rotate-btn"
-                    label={store.handoffBusy() ? "交接中…" : "立即交接"}
+                    class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                    style={{
+                      backgroundColor: colors.raised,
+                      borderColor: colors.border,
+                      color: colors.foreground,
+                    }}
+                    hoverStyle={{ backgroundColor: colors.hover }}
                     disabled={
                       store.handoffBusy() ||
                       phase() === "rotating" ||
@@ -339,7 +373,11 @@ export default function Conversation() {
                       phase() === "handoff_writing"
                     }
                     onPress={() => void store.rotateHandoff()}
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                      {store.handoffBusy() ? "交接中…" : "立即交接"}
+                    </Text>
+                  </Button>
                 </View>
               </View>
               <If when={phase() === "paused_for_user"}>
@@ -355,12 +393,17 @@ export default function Conversation() {
                     </Text>
                   </View>
                   <Button
-                    variant="accent"
                     testID="lonewolf-resume-btn"
-                    label={store.handoffBusy() ? "恢复中…" : "继续下一周期"}
+                    class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                    style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                    hoverStyle={{ opacity: 0.9 }}
                     disabled={store.handoffBusy() || store.isRunning()}
                     onPress={() => void store.resumeHandoff()}
-                  />
+                  >
+                    <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                      {store.handoffBusy() ? "恢复中…" : "继续下一周期"}
+                    </Text>
+                  </Button>
                 </View>
               </If>
             </View>
@@ -381,14 +424,19 @@ export default function Conversation() {
             </Text>
           </View>
           <Button
-            variant="accent"
             testID="conversation-try-again"
-            label="Try again"
+            class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+            style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+            hoverStyle={{ opacity: 0.9 }}
             disabled={store.isRunning()}
             onPress={() => {
               void store.sendDirectMessage("请检查上次中断前的状态并继续完成任务。");
             }}
-          />
+          >
+            <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+              Try again
+            </Text>
+          </Button>
         </View>
       </If>
 
@@ -452,25 +500,33 @@ export default function Conversation() {
                       <If when={!isWaitingUpgrade()}>
                         <Button
                           testID={`task-checkpoint-resume-${cp().taskId}`}
-                          variant="accent"
-                          label={
-                            store.resumingTaskId() === cp().taskId
+                          class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                          style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                          hoverStyle={{ opacity: 0.9 }}
+                          disabled={busy()}
+                          onPress={() => void store.resumeTaskCheckpoint(cp().taskId)}
+                        >
+                          <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                            {store.resumingTaskId() === cp().taskId
                               ? "Resuming…"
                               : needsConfirm()
                                 ? "已核对，新 Turn 续接"
-                                : "开启新 Turn 续接"
-                          }
-                          disabled={busy()}
-                          onPress={() => void store.resumeTaskCheckpoint(cp().taskId)}
-                        />
+                                : "开启新 Turn 续接"}
+                          </Text>
+                        </Button>
                       </If>
                       <Button
                         testID={`task-checkpoint-dismiss-${cp().taskId}`}
-                        variant="ghost"
-                        label="忽略"
+                        class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         disabled={store.resumingTaskId() === cp().taskId}
                         onPress={() => void store.dismissTaskCheckpoint(cp().taskId)}
-                      />
+                      >
+                        <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                          忽略
+                        </Text>
+                      </Button>
                     </View>
                   </View>
                   <Text class="text-xs" style={{ color: colors.muted }}>
@@ -615,15 +671,29 @@ export default function Conversation() {
                         </Text>
                         <View class="flex-row gap-2">
                           <Button
-                            variant="accent"
-                            label="Allow"
+                            class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                            style={{ backgroundColor: colors.accent, color: colors.accent_foreground }}
+                            hoverStyle={{ opacity: 0.9 }}
                             onPress={() => void store.approve(perm().request_id, true)}
-                          />
+                          >
+                            <Text class="text-xs font-medium" style={{ color: colors.accent_foreground }}>
+                              Allow
+                            </Text>
+                          </Button>
                           <Button
-                            variant="surface"
-                            label="Deny"
+                            class="px-2.5 py-1.5 rounded-md border flex-row items-center justify-center gap-1.5"
+                            style={{
+                              backgroundColor: colors.surface,
+                              borderColor: colors.border,
+                              color: colors.foreground,
+                            }}
+                            hoverStyle={{ backgroundColor: colors.hover }}
                             onPress={() => void store.approve(perm().request_id, false)}
-                          />
+                          >
+                            <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                              Deny
+                            </Text>
+                          </Button>
                         </View>
                       </View>
                     </MessageColumn>

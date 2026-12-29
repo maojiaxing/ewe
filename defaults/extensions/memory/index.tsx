@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 import {
   agent,
   call,
@@ -8,7 +9,7 @@ import {
   usePanelProps,
   type AgentState,
 } from "ewe";
-import { Button, Input, Select, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 type MemoryKind = "decision" | "fact" | "lesson" | "archive";
 
@@ -414,9 +415,14 @@ export default function Memory() {
           </View>
           <View class="flex-row items-center gap-1">
             <Button
-              variant="surface"
               testID="memory-add-btn"
               class="px-2 py-1 rounded-md"
+              style={{
+                backgroundColor: theme().surface,
+                borderColor: theme().border,
+                color: theme().foreground,
+              }}
+              hoverStyle={{ backgroundColor: theme().hover }}
               onPress={openAddForm}
             >
               <Text class="text-xs" style={{ color: theme().foreground }}>
@@ -424,9 +430,14 @@ export default function Memory() {
               </Text>
             </Button>
             <Button
-              variant="surface"
               testID="memory-dream-btn"
               class="px-2 py-1 rounded-md"
+              style={{
+                backgroundColor: theme().surface,
+                borderColor: theme().border,
+                color: theme().foreground,
+              }}
+              hoverStyle={{ backgroundColor: theme().hover }}
               disabled={busy() || entries().length === 0}
               onPress={() => void triggerDream()}
             >
@@ -440,9 +451,10 @@ export default function Memory() {
               </Text>
             </Button>
             <Button
-              variant="ghost"
               testID="memory-refresh-btn"
               class="px-2 py-1 rounded-md"
+              style={{ backgroundColor: "transparent", color: theme().muted }}
+              hoverStyle={{ backgroundColor: theme().hover }}
               onPress={() => void loadScopeMemory(selectedScope())}
             >
               <Text class="text-xs" style={{ color: theme().muted }}>
@@ -457,7 +469,33 @@ export default function Memory() {
           items={scopeOptions()}
           value={selectedScope()}
           placeholder="选择作用域"
-          onChange={(val) => {
+          trigger={
+            <View
+              class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+              style={{ backgroundColor: "transparent" }}
+            >
+              <Text
+                class="text-xs"
+                style={{
+                  color: selectedScope() ? theme().foreground : theme().muted,
+                }}
+              >
+                {scopeOptions().find((item) => item.value === (selectedScope() ?? ""))?.title ||
+                  "选择作用域"}
+              </Text>
+              <Icon name="chevronDown" size={13} color={theme().dim} />
+            </View>
+          }
+          popupClass="rounded-lg border p-1"
+          popupStyle={{
+            width: 240,
+            backgroundColor: theme().popover,
+            borderColor: theme().border,
+          }}
+          itemClass="px-2.5 py-1.5 rounded-md"
+          itemStyle={{ color: theme().foreground, fontSize: 13 }}
+          onChange={(e) => {
+            const val = e.value;
             if (!val) return;
             selectedScope.set(val);
             editorMode.set("closed");
@@ -468,12 +506,13 @@ export default function Memory() {
 
         <View class="flex-row items-center gap-1">
           <Button
-            variant="ghost"
             testID="memory-tab-entries"
             class="px-2 py-1 rounded-md"
             style={{
               backgroundColor: viewMode() === "entries" ? theme().selected : "transparent",
+              color: theme().muted,
             }}
+            hoverStyle={{ backgroundColor: theme().hover }}
             onPress={() => viewMode.set("entries")}
           >
             <Text
@@ -486,7 +525,6 @@ export default function Memory() {
             </Text>
           </Button>
           <Button
-            variant="ghost"
             testID="memory-tab-candidate"
             class="px-2 py-1 rounded-md"
             style={{
@@ -496,7 +534,9 @@ export default function Memory() {
                   : hasCandidate()
                     ? theme().raised
                     : "transparent",
+              color: theme().muted,
             }}
+            hoverStyle={{ backgroundColor: theme().hover }}
             onPress={() => viewMode.set("candidate")}
           >
             <Text
@@ -553,13 +593,46 @@ export default function Memory() {
             value={formSlug()}
             disabled={editorMode() === "edit"}
             placeholder="slug (kebab-case, ≤48)"
-            onChangeText={(v) => formSlug.set(v)}
+            class="px-2.5 py-1.5 rounded-md border text-sm"
+            style={{
+              backgroundColor: theme().input,
+              color: theme().foreground,
+              borderColor: theme().border,
+              placeholderColor: theme().dim,
+            }}
+            onChange={(e) => formSlug.set(e.value)}
           />
           <Select
             testID="memory-input-kind"
             items={KIND_SELECT_ITEMS}
             value={formKind()}
-            onChange={(v) => {
+            trigger={
+              <View
+                class="flex-row items-center gap-1.5 px-2 py-1 rounded-md"
+                style={{ backgroundColor: "transparent" }}
+              >
+                <Text
+                  class="text-xs"
+                  style={{
+                    color: formKind() ? theme().foreground : theme().muted,
+                  }}
+                >
+                  {KIND_SELECT_ITEMS.find((item) => item.value === (formKind() ?? ""))?.title ||
+                    "Select"}
+                </Text>
+                <Icon name="chevronDown" size={13} color={theme().dim} />
+              </View>
+            }
+            popupClass="rounded-lg border p-1"
+            popupStyle={{
+              width: 240,
+              backgroundColor: theme().popover,
+              borderColor: theme().border,
+            }}
+            itemClass="px-2.5 py-1.5 rounded-md"
+            itemStyle={{ color: theme().foreground, fontSize: 13 }}
+            onChange={(e) => {
+              const v = e.value;
               if (v === "decision" || v === "fact" || v === "lesson" || v === "archive") {
                 formKind.set(v);
               }
@@ -569,20 +642,35 @@ export default function Memory() {
             testID="memory-input-line"
             value={formLine()}
             placeholder="单行摘要 (≤120 字符)"
-            onChangeText={(v) => formLine.set(v)}
+            class="px-2.5 py-1.5 rounded-md border text-sm"
+            style={{
+              backgroundColor: theme().input,
+              color: theme().foreground,
+              borderColor: theme().border,
+              placeholderColor: theme().dim,
+            }}
+            onChange={(e) => formLine.set(e.value)}
           />
           <Input
             testID="memory-input-body"
             value={formBody()}
             multiline
             placeholder="详细正文（普通 ≤2000，archive ≤10000）"
-            onChangeText={(v) => formBody.set(v)}
+            class="px-2.5 py-1.5 rounded-md border text-sm"
+            style={{
+              backgroundColor: theme().input,
+              color: theme().foreground,
+              borderColor: theme().border,
+              placeholderColor: theme().dim,
+            }}
+            onChange={(e) => formBody.set(e.value)}
           />
           <View class="flex-row items-center justify-end gap-1.5">
             <Button
-              variant="ghost"
               testID="memory-cancel-btn"
               class="px-2.5 py-1 rounded-md"
+              style={{ backgroundColor: "transparent", color: theme().muted }}
+              hoverStyle={{ backgroundColor: theme().hover }}
               onPress={() => editorMode.set("closed")}
             >
               <Text class="text-xs" style={{ color: theme().muted }}>
@@ -590,9 +678,10 @@ export default function Memory() {
               </Text>
             </Button>
             <Button
-              variant="accent"
               testID="memory-save-btn"
               class="px-2.5 py-1 rounded-md"
+              style={{ backgroundColor: theme().accent, color: theme().accent_foreground }}
+              hoverStyle={{ opacity: 0.9 }}
               disabled={busy()}
               onPress={() => void saveForm()}
             >
@@ -613,12 +702,13 @@ export default function Memory() {
                   const active = () => kindFilter() === f().value;
                   return (
                     <Button
-                      variant="ghost"
                       testID={`memory-filter-${f().value}`}
                       class="px-2 py-0.5 rounded-md"
                       style={{
                         backgroundColor: active() ? theme().selected : "transparent",
+                        color: theme().muted,
                       }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       onPress={() => kindFilter.set(f().value)}
                     >
                       <Text
@@ -666,8 +756,9 @@ export default function Memory() {
                       }}
                     >
                       <Button
-                        variant="ghost"
                         class="w-full flex-col items-stretch gap-1 p-0"
+                        style={{ backgroundColor: "transparent", color: theme().muted }}
+                        hoverStyle={{ backgroundColor: theme().hover }}
                         onPress={() => expandedSlug.set(isOpen() ? null : item().slug)}
                       >
                         <View class="flex-row items-center justify-between gap-2 w-full">
@@ -708,9 +799,14 @@ export default function Memory() {
                           </If>
                           <View class="flex-row items-center gap-1.5 pt-1">
                             <Button
-                              variant="surface"
                               testID={`memory-edit-${item().slug}`}
                               class="px-2 py-0.5 rounded-md"
+                              style={{
+                                backgroundColor: theme().surface,
+                                borderColor: theme().border,
+                                color: theme().foreground,
+                              }}
+                              hoverStyle={{ backgroundColor: theme().hover }}
                               onPress={() => openEditForm(item())}
                             >
                               <Text class="text-xs" style={{ color: theme().foreground }}>
@@ -718,9 +814,10 @@ export default function Memory() {
                               </Text>
                             </Button>
                             <Button
-                              variant="ghost"
                               testID={`memory-delete-${item().slug}`}
                               class="px-2 py-0.5 rounded-md"
+                              style={{ backgroundColor: "transparent", color: theme().muted }}
+                              hoverStyle={{ backgroundColor: theme().hover }}
                               disabled={busy()}
                               onPress={() => void deleteEntry(item().slug)}
                             >
@@ -780,9 +877,13 @@ export default function Memory() {
                   </Text>
                   <View class="flex-row items-center gap-1.5 pt-1">
                     <Button
-                      variant="accent"
                       testID="memory-candidate-apply"
                       class="px-2.5 py-1 rounded-md"
+                      style={{
+                        backgroundColor: theme().accent,
+                        color: theme().accent_foreground,
+                      }}
+                      hoverStyle={{ opacity: 0.9 }}
                       disabled={busy()}
                       onPress={() => void applyCandidate()}
                     >
@@ -794,9 +895,10 @@ export default function Memory() {
                       </Text>
                     </Button>
                     <Button
-                      variant="ghost"
                       testID="memory-candidate-discard"
                       class="px-2.5 py-1 rounded-md"
+                      style={{ backgroundColor: "transparent", color: theme().muted }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       disabled={busy()}
                       onPress={() => void discardCandidate()}
                     >

@@ -1,6 +1,7 @@
-import { computed, Scroll, signal, Text } from "nsh";
+import { computed, Scroll, signal, Text, View } from "nsh";
+import { Button, Input, Popover } from "nsh/base";
 import { agent, theme, usePanelProps, workspace } from "ewe";
-import { Button, Icon, Input, Popover, View, type IconName } from "ewe/ui";
+import { Icon, type IconName } from "ewe/ui";
 import type { ConversationStore } from "./store";
 import { withAlpha } from "./types";
 
@@ -97,12 +98,15 @@ export function FolderPicker({ store: s }: { store: ConversationStore }) {
   });
   const row = (name: string, press: () => void, opts: RowOptions = {}) => (
     <Button
-      variant="ghost"
       testID={opts.id}
       tooltip={opts.path || undefined}
       selected={opts.selected}
       class="w-full h-7 rounded-md flex-row items-center px-2 gap-2"
-      style={{ backgroundColor: opts.submenu && panel() === opts.submenu ? colors.hover : "transparent" }}
+      style={{
+        backgroundColor: opts.submenu && panel() === opts.submenu ? colors.hover : "transparent",
+        color: colors.muted,
+      }}
+      hoverStyle={{ backgroundColor: colors.hover }}
       onMouseEnter={() => { if (opts.submenu && !narrow()) show(opts.submenu); }}
       onPress={press}
     >
@@ -121,14 +125,19 @@ export function FolderPicker({ store: s }: { store: ConversationStore }) {
     <Input
       testID={main ? "folder-search" : "folder-submenu-search"}
       class="w-full px-4 py-2.5 border-b text-sm"
-      style={{ backgroundColor: "transparent", borderColor: border(), placeholderColor: colors.muted }}
+      style={{
+        backgroundColor: "transparent",
+        color: colors.foreground,
+        borderColor: border(),
+        placeholderColor: colors.muted,
+      }}
       autoFocus={main || narrow()}
       value={main ? query() : filter()}
       placeholder={main ? "Search folders and environments"
         : panel() === "environments" ? "Search environments" : "Search folders"}
-      onChangeText={(text) => {
+      onChange={(e) => {
         if (main) show(null);
-        (main ? query : filter).set(text);
+        (main ? query : filter).set(e.value);
       }}
     />
   );
@@ -163,12 +172,12 @@ export function FolderPicker({ store: s }: { store: ConversationStore }) {
   return (
     <Popover
       open={open()}
-      onOpenChange={setOpen}
+      onOpenChange={(e) => setOpen(e.open)}
       placement="bottom"
       align="start"
       offset={5}
       popupClass="flex-row items-end gap-0.5"
-      popupStyle={{ backgroundColor: "transparent" }}
+      popupStyle={{ borderColor: colors.border, backgroundColor: "transparent" }}
       trigger={
         <View
           testID="conversation-folder-select"

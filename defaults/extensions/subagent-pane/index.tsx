@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { effect, Scroll, signal, Text, View } from "nsh";
+import { Button, TextView } from "nsh/base";
 import {
   agent,
   onCleanup,
@@ -9,7 +10,7 @@ import {
   type SubagentRun,
   type SubagentRunSummary,
 } from "ewe";
-import { Button, effect, Icon, TextView, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 function statusLabel(state: AgentTurnState): string {
   switch (state) {
@@ -52,6 +53,40 @@ function canCancelRun(run: SubagentRunSummary): boolean {
     return Boolean(run.carrier.can_cancel);
   }
   return true;
+}
+
+function textViewStyles() {
+  const colors = theme();
+  return {
+    root: { color: colors.foreground, fontSize: 14, lineHeight: 23 },
+    paragraph: { color: colors.foreground },
+    heading1: { color: colors.foreground, fontSize: 17, fontWeight: "600" },
+    heading2: { color: colors.foreground, fontSize: 15.5, fontWeight: "600" },
+    heading3: { color: colors.foreground, fontSize: 14.5, fontWeight: "600" },
+    strong: { color: colors.foreground, fontWeight: "600" },
+    blockquote: { borderColor: colors.input, color: colors.muted },
+    listMarker: { color: colors.dim },
+    link: { color: colors.accent },
+    code: {
+      backgroundColor: colors.raised,
+      color: colors.foreground,
+      borderRadius: 5,
+      paddingHorizontal: 5,
+      fontSize: 12.5,
+    },
+    codeBlock: {
+      backgroundColor: colors.surface,
+      borderColor: colors.border,
+      borderWidth: 1,
+      borderRadius: 10,
+      padding: 12,
+    },
+    codeBlockCode: {
+      color: colors.foreground,
+      fontSize: 12.5,
+      lineHeight: 20,
+    },
+  };
 }
 
 export default function SubagentPane() {
@@ -213,13 +248,14 @@ export default function SubagentPane() {
                   const isHosted = () => run().carrier.kind === "hosted";
                   return (
                     <Button
-                      variant="ghost"
                       testID={`subagent-item-${run().id}`}
                       class="w-full px-2.5 py-1.5 rounded-md flex-row items-center justify-between gap-2 border"
                       style={{
                         backgroundColor: isSel() ? theme().surface : "transparent",
                         borderColor: isSel() ? theme().border : "transparent",
+                        color: theme().muted,
                       }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       onPress={() => selectedRunId.set(run().id)}
                     >
                       <View class="flex-row items-center gap-2 flex-1">
@@ -280,13 +316,14 @@ export default function SubagentPane() {
                     }
                   >
                     <Button
-                      variant="surface"
                       testID="subagent-stop-btn"
                       class="px-2 py-1 rounded-md flex-row items-center gap-1 border"
                       style={{
                         borderColor: theme().border,
                         backgroundColor: theme().surface,
+                        color: theme().foreground,
                       }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       disabled={actionBusy()}
                       onPress={() => {
                         const r = activeRunSummary();
@@ -306,9 +343,13 @@ export default function SubagentPane() {
                     }
                   >
                     <Button
-                      variant="accent"
                       testID="subagent-promote-btn"
                       class="px-2.5 py-1 rounded-md flex-row items-center gap-1"
+                      style={{
+                        backgroundColor: theme().accent,
+                        color: theme().accent_foreground,
+                      }}
+                      hoverStyle={{ opacity: 0.9 }}
                       disabled={actionBusy()}
                       onPress={() => {
                         const r = activeRunSummary();
@@ -323,13 +364,14 @@ export default function SubagentPane() {
                   </If>
                   <If when={Boolean(activeRunSummary()?.promoted_thread_id)}>
                     <Button
-                      variant="surface"
                       testID="subagent-open-promoted-btn"
                       class="px-2.5 py-1 rounded-md flex-row items-center gap-1 border"
                       style={{
                         borderColor: theme().accent,
                         backgroundColor: theme().surface,
+                        color: theme().foreground,
                       }}
+                      hoverStyle={{ backgroundColor: theme().hover }}
                       onPress={() => {
                         const tid = activeRunSummary()?.promoted_thread_id;
                         if (tid) void jumpToPromoted(tid);
@@ -390,9 +432,13 @@ export default function SubagentPane() {
                       </View>
                       <View class="flex-row items-center gap-1">
                         <Button
-                          variant="accent"
                           testID={`subagent-approve-${perm().request_id}`}
                           class="px-2 py-0.5 rounded"
+                          style={{
+                            backgroundColor: theme().accent,
+                            color: theme().accent_foreground,
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
                           disabled={actionBusy()}
                           onPress={() => {
                             const r = activeRunSummary();
@@ -404,9 +450,13 @@ export default function SubagentPane() {
                           </Text>
                         </Button>
                         <Button
-                          variant="ghost"
                           class="px-2 py-0.5 rounded border"
-                          style={{ borderColor: theme().border }}
+                          style={{
+                            backgroundColor: "transparent",
+                            color: theme().muted,
+                            borderColor: theme().border,
+                          }}
+                          hoverStyle={{ backgroundColor: theme().hover }}
                           disabled={actionBusy()}
                           onPress={() => {
                             const r = activeRunSummary();
@@ -457,7 +507,11 @@ export default function SubagentPane() {
                           borderColor: theme().border,
                         }}
                       >
-                        <TextView markdown={activeRunSummary()?.summary ?? ""} selectable />
+                        <TextView
+                          markdown={activeRunSummary()?.summary ?? ""}
+                          selectable
+                          styles={textViewStyles()}
+                        />
                       </View>
                     </If>
                   }
@@ -476,7 +530,11 @@ export default function SubagentPane() {
                           {msg().role === "user" ? "Task" : "Assistant"}
                         </Text>
                         <If when={Boolean(msg().content)}>
-                          <TextView markdown={msg().content} selectable />
+                          <TextView
+                            markdown={msg().content}
+                            selectable
+                            styles={textViewStyles()}
+                          />
                         </If>
                         <If when={(msg().steps?.length ?? 0) > 0}>
                           <View class="flex-col gap-1 mt-1">

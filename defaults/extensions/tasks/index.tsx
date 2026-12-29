@@ -1,4 +1,5 @@
-import { Scroll, signal, Text } from "nsh";
+import { Scroll, signal, Text, View } from "nsh";
+import { Button } from "nsh/base";
 import {
   agent,
   call,
@@ -8,7 +9,7 @@ import {
   usePanelProps,
   type AgentState,
 } from "ewe";
-import { Button, Icon, View } from "ewe/ui";
+import { Icon } from "ewe/ui";
 
 type TaskCheckpointState =
   | "running"
@@ -228,9 +229,10 @@ export default function Tasks() {
           </View>
           <View class="flex-row items-center gap-1.5">
             <Button
-              variant="ghost"
               testID="tasks-refresh"
               class="h-7 px-2 rounded-md"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() => void refresh()}
             >
               <Text class="font-mono text-xs" style={{ color: colors.muted }}>
@@ -238,9 +240,10 @@ export default function Tasks() {
               </Text>
             </Button>
             <Button
-              variant="ghost"
               testID="tasks-back-agent"
               class="h-7 px-2 rounded-md"
+              style={{ backgroundColor: "transparent", color: colors.muted }}
+              hoverStyle={{ backgroundColor: colors.hover }}
               onPress={() =>
                 void call("v1.command.run", {
                   name: "stack.select",
@@ -303,13 +306,14 @@ export default function Tasks() {
                       const isSel = () => selectedEntry()?.checkpoint.taskId === cp().taskId;
                       return (
                         <Button
-                          variant="ghost"
                           testID={`tasks-card-${cp().taskId}`}
                           class="w-full p-2.5 rounded-lg border flex-col items-stretch gap-1"
                           style={{
                             backgroundColor: isSel() ? colors.raised : colors.surface,
                             borderColor: isSel() ? colors.accent : colors.border,
+                            color: colors.muted,
                           }}
+                          hoverStyle={{ backgroundColor: colors.hover }}
                           onPress={() => selectedTaskId.set(cp().taskId)}
                         >
                           <View class="w-full flex-row items-center justify-between gap-2">
@@ -382,8 +386,9 @@ export default function Tasks() {
                               </Text>
                             </View>
                             <Button
-                              variant="ghost"
                               class="px-2 py-1 rounded-md"
+                              style={{ backgroundColor: "transparent", color: colors.muted }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               onPress={() => void openSession(cp.conversationId)}
                             >
                               <Text class="font-mono text-xs" style={{ color: colors.dim }}>
@@ -485,27 +490,58 @@ export default function Tasks() {
                           <View class="flex-row items-center gap-2">
                             <If when={!isWaitingUpgrade}>
                               <Button
-                                variant="accent"
                                 testID={`tasks-resume-${cp.taskId}`}
-                                label={isBusy ? "Working..." : "Resume in new turn"}
+                                class="px-3 py-1.5 rounded-lg flex-row items-center justify-center gap-1.5"
+                                style={{
+                                  backgroundColor: colors.accent,
+                                  color: colors.accent_foreground,
+                                }}
+                                hoverStyle={{ opacity: 0.9 }}
                                 disabled={busyTaskId() !== null}
                                 onPress={() => void resumeTask(sel)}
-                              />
+                              >
+                                <Text
+                                  class="text-xs font-medium"
+                                  style={{ color: colors.accent_foreground }}
+                                >
+                                  {isBusy ? "Working..." : "Resume in new turn"}
+                                </Text>
+                              </Button>
                             </If>
                             <Button
-                              variant="raised"
                               testID={`tasks-audit-${cp.taskId}`}
-                              label="Re-audit Workspace"
+                              class="px-2.5 py-1.5 rounded-lg border flex-row items-center justify-center gap-1.5"
+                              style={{
+                                backgroundColor: colors.raised,
+                                borderColor: colors.border,
+                                color: colors.foreground,
+                              }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               disabled={busyTaskId() !== null}
                               onPress={() => void auditTask(cp.taskId)}
-                            />
+                            >
+                              <Text
+                                class="text-xs font-medium"
+                                style={{ color: colors.foreground }}
+                              >
+                                Re-audit Workspace
+                              </Text>
+                            </Button>
                             <Button
-                              variant="ghost"
                               testID={`tasks-dismiss-${cp.taskId}`}
-                              label="Dismiss"
+                              class="px-2.5 py-1.5 rounded-lg flex-row items-center justify-start gap-2"
+                              style={{
+                                backgroundColor: "transparent",
+                                color: colors.muted,
+                              }}
+                              hoverStyle={{ backgroundColor: colors.hover }}
                               disabled={busyTaskId() !== null}
                               onPress={() => void dismissTask(cp.taskId)}
-                            />
+                            >
+                              <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                                Dismiss
+                              </Text>
+                            </Button>
                           </View>
                         </View>
                       );
@@ -540,9 +576,10 @@ export default function Tasks() {
           </Text>
         </View>
         <Button
-          variant="ghost"
           testID="tasks-refresh"
           class="px-2 py-1 rounded-md"
+          style={{ backgroundColor: "transparent", color: colors.muted }}
+          hoverStyle={{ backgroundColor: colors.hover }}
           onPress={() => void refresh()}
         >
           <Text class="text-xs" style={{ color: colors.muted }}>
@@ -643,30 +680,52 @@ export default function Tasks() {
                     <View class="flex-row items-center gap-1.5 pt-0.5">
                       <If when={!isWaitingUpgrade()}>
                         <Button
-                          variant="accent"
                           testID={`tasks-resume-${cp().taskId}`}
                           class="px-2.5 py-1 rounded-md"
-                          label={isBusy() ? "Working..." : "Resume"}
+                          style={{
+                            backgroundColor: colors.accent,
+                            color: colors.accent_foreground,
+                          }}
+                          hoverStyle={{ opacity: 0.9 }}
                           disabled={busyTaskId() !== null}
                           onPress={() => void resumeTask(item())}
-                        />
+                        >
+                          <Text
+                            class="text-xs font-medium"
+                            style={{ color: colors.accent_foreground }}
+                          >
+                            {isBusy() ? "Working..." : "Resume"}
+                          </Text>
+                        </Button>
                       </If>
                       <Button
-                        variant="raised"
                         testID={`tasks-audit-${cp().taskId}`}
                         class="px-2 py-1 rounded-md border"
-                        label="Audit"
+                        style={{
+                          backgroundColor: colors.raised,
+                          borderColor: colors.border,
+                          color: colors.foreground,
+                        }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         disabled={busyTaskId() !== null}
                         onPress={() => void auditTask(cp().taskId)}
-                      />
+                      >
+                        <Text class="text-xs font-medium" style={{ color: colors.foreground }}>
+                          Audit
+                        </Text>
+                      </Button>
                       <Button
-                        variant="ghost"
                         testID={`tasks-dismiss-${cp().taskId}`}
                         class="px-2 py-1 rounded-md"
-                        label="Dismiss"
+                        style={{ backgroundColor: "transparent", color: colors.muted }}
+                        hoverStyle={{ backgroundColor: colors.hover }}
                         disabled={busyTaskId() !== null}
                         onPress={() => void dismissTask(cp().taskId)}
-                      />
+                      >
+                        <Text class="text-xs font-medium" style={{ color: colors.muted }}>
+                          Dismiss
+                        </Text>
+                      </Button>
                     </View>
                   </View>
                 );

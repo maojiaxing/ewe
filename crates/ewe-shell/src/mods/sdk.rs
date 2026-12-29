@@ -12,7 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
-/// Mod 中 import 的根包名（`import { theme } from "ewe"` / `import { Input } from "ewe/ui"`）。
+/// Mod 中 import 的根包名（`import { theme } from "ewe"` / `import { Icon } from "ewe/ui"`）。
 pub const SDK_PACKAGE_NAME: &str = "ewe";
 
 #[cfg(feature = "bundler")]
@@ -69,36 +69,8 @@ const UI_FILES: &[SdkFile] = &[
         content: include_str!("../../sdk/ui/index.ts"),
     },
     SdkFile {
-        rel_path: "ui/primitives.tsx",
-        content: include_str!("../../sdk/ui/primitives.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/button.tsx",
-        content: include_str!("../../sdk/ui/button.tsx"),
-    },
-    SdkFile {
         rel_path: "ui/icon.tsx",
         content: include_str!("../../sdk/ui/icon.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/input.tsx",
-        content: include_str!("../../sdk/ui/input.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/link.tsx",
-        content: include_str!("../../sdk/ui/link.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/popover.tsx",
-        content: include_str!("../../sdk/ui/popover.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/select.tsx",
-        content: include_str!("../../sdk/ui/select.tsx"),
-    },
-    SdkFile {
-        rel_path: "ui/text-view.tsx",
-        content: include_str!("../../sdk/ui/text-view.tsx"),
     },
 ];
 
@@ -289,7 +261,7 @@ pub fn render_ambient_dts(submodules: &[SdkSubmodule]) -> String {
 }
 
 /// 将 `ewe` SDK 包写入构建暂存目录 `stage_dir/node_modules/ewe/`，
-/// 供 `nsh-bundler` 直接解析 `import { theme } from "ewe"` 与 `import { Input, Link, Select } from "ewe/ui"`。
+/// 供 `nsh-bundler` 直接解析 `import { theme } from "ewe"` 与 `import { Icon } from "ewe/ui"`。
 pub fn write_sdk_package(stage_dir: &Path) -> Result<()> {
     write_sdk_package_with(stage_dir, BUILTIN_SUBMODULES)
 }
@@ -369,12 +341,7 @@ mod tests {
         assert!(pkg_dir.join("agent.d.ts").is_file());
         assert!(pkg_dir.join("ui/index.ts").is_file());
         assert!(pkg_dir.join("ui/index.d.ts").is_file());
-        assert!(pkg_dir.join("ui/primitives.tsx").is_file());
-        assert!(pkg_dir.join("ui/button.tsx").is_file());
         assert!(pkg_dir.join("ui/icon.tsx").is_file());
-        assert!(pkg_dir.join("ui/input.tsx").is_file());
-        assert!(pkg_dir.join("ui/link.tsx").is_file());
-        assert!(pkg_dir.join("ui/select.tsx").is_file());
         assert!(pkg_dir.join("index.ts").is_file());
         assert!(pkg_dir.join("index.d.ts").is_file());
 
@@ -391,9 +358,9 @@ mod tests {
         assert!(index.contains("export * from \"./agent\";"));
         assert!(index.contains("export * from \"./ui/index\";"));
 
-        let input_tsx = fs::read_to_string(pkg_dir.join("ui/input.tsx")).unwrap();
-        assert!(input_tsx.contains("export function Input"));
-        assert!(input_tsx.contains("import { theme } from \"../theme\""));
+        let icon_tsx = fs::read_to_string(pkg_dir.join("ui/icon.tsx")).unwrap();
+        assert!(icon_tsx.contains("export function Icon"));
+        assert!(icon_tsx.contains("import { Image } from \"nsh\""));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -429,7 +396,7 @@ mod tests {
         assert!(dts.contains("declare module \"ewe/ui\""));
         assert!(dts.contains("declare module \"ewe/settings\""));
         assert!(dts.contains("export const agent: AgentClient;"));
-        assert!(dts.contains("export function Input(props: InputProps): any;"));
+        assert!(dts.contains("export function Icon(props: IconProps): any;"));
         assert!(dts.contains("export function settings(): Record<string, unknown>;"));
     }
 
@@ -444,7 +411,7 @@ mod tests {
         assert!(text.contains("declare module \"ewe/ui\""));
         assert!(text.contains("export function theme(): ThemeColors;"));
         assert!(text.contains("export const agent: AgentClient;"));
-        assert!(text.contains("export function Select(props: SelectProps): any;"));
+        assert!(text.contains("export function Icon(props: IconProps): any;"));
 
         let defaults_dts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
