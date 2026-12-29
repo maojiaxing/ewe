@@ -1,5 +1,10 @@
 import { Image } from "nsh";
 import { theme } from "../theme";
+import {
+  COLORED_EXTENSION_ICONS,
+  EXTENSION_ICON_DATA_URIS,
+  type ExtensionIconName,
+} from "./extension-icons";
 
 const SVG_NS = 'xmlns="http://www.w3.org/2000/svg"';
 
@@ -13,7 +18,7 @@ function fillSvg(body: string, viewBox = "0 0 24 24"): string {
   return `data:image/svg+xml,${encodeURIComponent(xml)}`;
 }
 
-export const ICON_DATA_URIS = {
+const UI_ICON_DATA_URIS = {
   menu: strokeSvg(
     '<line x1="4" y1="7" x2="20" y2="7"/><line x1="4" y1="12" x2="20" y2="12"/><line x1="4" y1="17" x2="20" y2="17"/>',
     1.8,
@@ -174,9 +179,26 @@ export const ICON_DATA_URIS = {
     '<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>',
     1.75,
   ),
+  settings: strokeSvg(
+    '<path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 1 1.72v.51a2 2 0 0 1-1 1.74l-.15.09a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l.22-.39a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1-1-1.74v-.5a2 2 0 0 1 1-1.74l.15-.09a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/>',
+    1.75,
+  ),
 } as const;
 
-export type IconName = keyof typeof ICON_DATA_URIS;
+export type UiIconName = keyof typeof UI_ICON_DATA_URIS;
+
+export const ICON_DATA_URIS = {
+  ...UI_ICON_DATA_URIS,
+  ...EXTENSION_ICON_DATA_URIS,
+} as const;
+
+export type IconName = UiIconName | ExtensionIconName;
+
+export type { ExtensionIconName };
+
+export function hasIcon(name: string): name is IconName {
+  return Object.prototype.hasOwnProperty.call(ICON_DATA_URIS, name);
+}
 
 export interface IconProps {
   name: IconName;
@@ -187,10 +209,13 @@ export interface IconProps {
 
 /**
  * 矢量 SVG 图标组件（与 Web 端共享同一套路径），通过 NSH 原生 `<Image>` + `tintColor` 精确按像素尺寸渲染。
+ * 单色图标默认随当前主题色着色；多色品牌图标默认保留原色，显式传入 `color` 时可强制着色。
  */
 export function Icon(props: IconProps) {
   const colors = theme();
   const pxSize = () => props.size ?? 16;
+  const tint = () =>
+    props.color ?? (COLORED_EXTENSION_ICONS.has(props.name) ? undefined : colors.muted);
 
   return (
     <Image
@@ -198,7 +223,7 @@ export function Icon(props: IconProps) {
       style={{
         width: pxSize(),
         height: pxSize(),
-        tintColor: props.color ?? colors.muted,
+        ...(tint() !== undefined ? { tintColor: tint() } : {}),
         ...props.style,
       }}
     />

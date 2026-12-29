@@ -1,1 +1,8 @@
-export { Icon, type IconName, type IconProps } from "./icon";
+export {
+  Icon,
+  hasIcon,
+  type IconName,
+  type UiIconName,
+  type ExtensionIconName,
+  type IconProps,
+} from "./icon";

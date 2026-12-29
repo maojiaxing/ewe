@@ -1,4 +1,4 @@
-export type IconName =
+export type UiIconName =
   | "menu"
   | "sidebar"
   | "panelRight"
@@ -49,7 +49,12 @@ export type IconName =
   | "minimize"
   | "inbox"
   | "chevronLeft"
-  | "gitFork";
+  | "gitFork"
+  | "settings";
+
+// __GENERATED_EXTENSION_ICON_NAME__
+
+export type IconName = UiIconName | ExtensionIconName;
 
 export interface IconProps {
   name: IconName;
@@ -58,5 +63,8 @@ export interface IconProps {
   style?: Record<string, any>;
 }
 
-/** Crisp vector SVG icon tinted with the active theme color. */
+/** Returns whether `name` is a built-in UI or extension icon. */
+export function hasIcon(name: string): name is IconName;
+
+/** Crisp vector SVG icon; monochrome icons tint with the active theme color while brand icons preserve their colors unless `color` is passed. */
 export function Icon(props: IconProps): any;

@@ -72,6 +72,10 @@ const UI_FILES: &[SdkFile] = &[
         rel_path: "ui/icon.tsx",
         content: include_str!("../../sdk/ui/icon.tsx"),
     },
+    SdkFile {
+        rel_path: "ui/extension-icons.ts",
+        content: include_str!(concat!(env!("OUT_DIR"), "/extension-icons.ts")),
+    },
 ];
 
 /// 当前内置注册的全部 SDK 子模块列表。
@@ -103,7 +107,7 @@ pub const BUILTIN_SUBMODULES: &[SdkSubmodule] = &[
         entry: "./ui/index.ts",
         types_path: "./ui/index.d.ts",
         files: UI_FILES,
-        declaration_ts: include_str!("../../sdk/dts/ui.d.ts"),
+        declaration_ts: include_str!(concat!(env!("OUT_DIR"), "/ui.d.ts")),
     },
 ];
 
@@ -342,6 +346,7 @@ mod tests {
         assert!(pkg_dir.join("ui/index.ts").is_file());
         assert!(pkg_dir.join("ui/index.d.ts").is_file());
         assert!(pkg_dir.join("ui/icon.tsx").is_file());
+        assert!(pkg_dir.join("ui/extension-icons.ts").is_file());
         assert!(pkg_dir.join("index.ts").is_file());
         assert!(pkg_dir.join("index.d.ts").is_file());
 
@@ -361,6 +366,17 @@ mod tests {
         let icon_tsx = fs::read_to_string(pkg_dir.join("ui/icon.tsx")).unwrap();
         assert!(icon_tsx.contains("export function Icon"));
         assert!(icon_tsx.contains("import { Image } from \"nsh\""));
+
+        let ext_icons_ts = fs::read_to_string(pkg_dir.join("ui/extension-icons.ts")).unwrap();
+        assert!(ext_icons_ts.contains("\"claude\": \"data:image/svg+xml,"));
+        assert!(ext_icons_ts.contains("\"docker\": \"data:image/svg+xml,"));
+        assert!(ext_icons_ts.contains("\"zig\": \"data:image/svg+xml,"));
+        assert!(ext_icons_ts.contains("\"antigravity\","));
+
+        let ui_dts = fs::read_to_string(pkg_dir.join("ui/index.d.ts")).unwrap();
+        assert!(ui_dts.contains("export type ExtensionIconName ="));
+        assert!(ui_dts.contains("\"claude\""));
+        assert!(ui_dts.contains("export function hasIcon(name: string): name is IconName;"));
 
         let _ = fs::remove_dir_all(&dir);
     }
