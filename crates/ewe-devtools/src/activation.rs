@@ -154,7 +154,7 @@ impl ActivationHub {
             .map(|p| p.code.clone())
     }
 
-    /// 供宿主可信外壳读取当前待确认的启用提案摘要（绝不暴露给普通 Mod 或 `frame/devtools`）。
+    /// 供宿主可信外壳读取当前待确认的启用提案摘要（绝不暴露给普通 Mod 或 `devtools`）。
     pub(super) fn pending_summary(&self) -> Option<Value> {
         let code = self.pending_code()?;
         self.status(&code)
@@ -1512,10 +1512,9 @@ mod tests {
         let data_dir = tmp.path().join("data");
         let state_dir = tmp.path().join("state");
         let cache_dir = tmp.path().join("cache");
-        let frame_dir = config_dir.join("frame");
+        let extensions_dir = config_dir.join("extensions");
         fs::create_dir_all(config_dir.join("layouts")).unwrap();
-        fs::create_dir_all(config_dir.join("extensions")).unwrap();
-        fs::create_dir_all(&frame_dir).unwrap();
+        fs::create_dir_all(&extensions_dir).unwrap();
         fs::create_dir_all(&data_dir).unwrap();
         fs::create_dir_all(&state_dir).unwrap();
         fs::create_dir_all(&cache_dir.join("nsh-web/browser")).unwrap();
@@ -1530,15 +1529,14 @@ mod tests {
         let defaults_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
         ewe_shell::mods::sync::sync_shipped_extensions(
             &defaults_dir.join("extensions"),
-            &config_dir.join("extensions"),
+            &extensions_dir,
         )
         .unwrap();
-        ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
         ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
 
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
         ));
         let agents = Arc::new(Mutex::new(AgentManager::new()));
         let registry = Arc::new(HostRegistry::new());
@@ -1562,8 +1560,7 @@ mod tests {
                 data_dir,
                 state_dir: state_dir.clone(),
                 cache_dir,
-                user_mods_dir: config_dir.join("extensions"),
-                user_frame_dir: frame_dir,
+                user_mods_dir: extensions_dir,
                 state_tx: state_tx.clone(),
             },
             public: Mutex::new(None),

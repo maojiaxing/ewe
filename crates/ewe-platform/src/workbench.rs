@@ -9,7 +9,7 @@ use ewe_shell::{
     layout::{BlockContent, LayoutDocument, LayoutNode, node_id},
     mods::{
         extensions::{
-            AuthorizedExtension, ExtensionSnapshot, ExtensionSource, panel_catalog,
+            AuthorizedExtension, ExtensionSnapshot, ExtensionSource, frame_screens, panel_catalog,
             select_extensions,
         },
         instances::{InstanceRoute, InstanceRouter},
@@ -26,70 +26,37 @@ use std::{
 };
 use tokio::sync::mpsc;
 
-pub const PANELS: &[&str] = &[
-    "activity",
-    "conversation",
-    "details",
-    "library",
-    "memory",
-    "navigator",
-    "review",
-    "subagent-pane",
-    "tasks",
-    "toolbox",
-];
-
-pub const FRAMES: &[&str] = &[
-    "devtools",
-    "ewe-companion",
-    "palette",
-    "panel-launcher",
-    "search",
-    "settings",
-];
-
 pub const ALL_EXTENSIONS: &[&str] = &[
     "activity",
     "conversation",
     "details",
+    "devtools",
+    "ewe-companion",
     "library",
     "memory",
     "navigator",
+    "palette",
+    "panel-launcher",
     "review",
+    "search",
+    "settings",
     "subagent-pane",
     "tasks",
     "toolbox",
-    "frame/devtools",
-    "frame/ewe-companion",
-    "frame/palette",
-    "frame/panel-launcher",
-    "frame/search",
-    "frame/settings",
 ];
 
 pub fn extension_id(key: &str) -> String {
-    if let Some(name) = key.strip_prefix("frame/") {
-        format!("frame.ewe.{name}")
-    } else {
-        format!("mod.local.{key}")
-    }
+    format!("mod.local.{key}")
 }
 
 #[cfg(feature = "desktop")]
 pub fn key_from_extension_id(id: &str) -> Option<String> {
-    if let Some(name) = id.strip_prefix("frame.ewe.") {
-        Some(format!("frame/{name}"))
-    } else {
-        id.strip_prefix("mod.local.").map(str::to_owned)
-    }
+    id.strip_prefix("mod.local.").map(str::to_owned)
 }
 
+#[cfg(feature = "web")]
 pub fn extension_dir(root: &Path, key: &str) -> PathBuf {
-    if let Some(name) = key.strip_prefix("frame/") {
-        root.join("frame").join(name)
-    } else {
-        root.join("extensions").join(key)
-    }
+    root.join("extensions").join(key)
 }
 
 #[cfg(test)]
@@ -98,12 +65,8 @@ pub fn builtin(root: &Path, key: &str) -> Result<AuthorizedExtension> {
         ALL_EXTENSIONS.contains(&key),
         "不是单树内置扩展: {key}"
     );
-    let (dir, source) = if let Some(name) = key.strip_prefix("frame/") {
-        (root.join("frame").join(name), ExtensionSource::Frame)
-    } else {
-        (root.join("extensions").join(key), ExtensionSource::Builtin)
-    };
-    let snapshot = ExtensionSnapshot::read(&dir, source)?;
+    let dir = root.join("extensions").join(key);
+    let snapshot = ExtensionSnapshot::read(&dir, ExtensionSource::Builtin)?;
     let expected_id = extension_id(key);
     ensure!(
         snapshot.directory() == dir && snapshot.manifest().id == expected_id,
@@ -161,7 +124,7 @@ fn scan_dir_snapshots(
     }
 }
 
-/// Resolves all currently authorized workbench extensions across Builtin, Frame, trusted
+/// Resolves all currently authorized workbench extensions across Builtin, trusted
 /// Project (`.ewe/extensions/`), and approved User (`$XDG_CONFIG_HOME/ewe/extensions/`) sources.
 pub fn resolve_authorized_extensions(
     ctx: &PlatformContext,
@@ -176,30 +139,13 @@ pub fn resolve_authorized_extensions(
             &mut candidates,
             Some(&mut approvals),
         );
-        scan_dir_snapshots(
-            &ctx.config_dir.join("frame"),
-            ExtensionSource::Frame,
-            &mut candidates,
-            Some(&mut approvals),
-        );
         return select_extensions(candidates, &approvals);
     }
 
-    // 1. Shipped builtin baseline + rebuilt frame baseline
+    // 1. Shipped builtin baseline
     scan_dir_snapshots(
         &ctx.shipped_dir.join("extensions"),
         ExtensionSource::Builtin,
-        &mut candidates,
-        Some(&mut approvals),
-    );
-    let frame_dir = if ctx.user_frame_dir.is_dir() {
-        ctx.user_frame_dir.clone()
-    } else {
-        ctx.shipped_dir.join("frame")
-    };
-    scan_dir_snapshots(
-        &frame_dir,
-        ExtensionSource::Frame,
         &mut candidates,
         Some(&mut approvals),
     );
@@ -253,17 +199,17 @@ pub fn resolve_single_extension(
     Ok(selected.remove(key))
 }
 
-/// Syncs `WorkspaceState.panel_catalog` from the currently authorized extensions.
+/// Syncs `WorkspaceState.panel_catalog` and `ShellEngine.frame_screens` from the currently
+/// authorized extensions.
 pub fn sync_panel_catalog_for_ctx(ctx: &PlatformContext) {
     if let Ok(selected) = resolve_authorized_extensions(ctx)
         && !selected.is_empty()
     {
         let catalog = panel_catalog(&selected);
-        ctx.shell
-            .lock()
-            .unwrap()
-            .workspace
-            .set_panel_catalog(catalog);
+        let screens = frame_screens(&selected);
+        let mut shell = ctx.shell.lock().unwrap();
+        shell.workspace.set_panel_catalog(catalog);
+        shell.set_frame_screens(screens);
     }
 }
 
@@ -272,18 +218,17 @@ pub fn sync_panel_catalog_for_ctx(ctx: &PlatformContext) {
 #[cfg(test)]
 pub fn sync_panel_catalog(ctx: &PlatformContext, root: &Path) {
     let mut selected = BTreeMap::new();
-    for &key in PANELS {
+    for &key in ALL_EXTENSIONS {
         if let Ok(ext) = builtin(root, key) {
             selected.insert(key.to_owned(), ext);
         }
     }
     if !selected.is_empty() {
         let catalog = panel_catalog(&selected);
-        ctx.shell
-            .lock()
-            .unwrap()
-            .workspace
-            .set_panel_catalog(catalog);
+        let screens = frame_screens(&selected);
+        let mut shell = ctx.shell.lock().unwrap();
+        shell.workspace.set_panel_catalog(catalog);
+        shell.set_frame_screens(screens);
     }
 }
 
@@ -296,10 +241,10 @@ pub enum WatchUpdate {
 
 /// Watches the active configuration root (`defaults/` in `--dev-defaults`, or user `config_dir`
 /// in standard XDG mode). Emits dynamic `WatchUpdate::Extension(name)` for any directory under
-/// `extensions/` (including newly activated user extensions), plus `frame/` & `app/` in dev mode.
+/// `extensions/` (including newly activated user extensions), plus `app/` in dev mode.
 pub fn watch_ctx(ctx: &PlatformContext) -> Result<(impl Sized + use<>, mpsc::Receiver<WatchUpdate>)> {
     let root = ctx.config_dir.clone();
-    let watch_app_and_frame = ctx.dev_defaults;
+    let watch_app = ctx.dev_defaults;
     let (tx, rx) = std::sync::mpsc::channel();
     let guard = start_config_watcher_messages(&root, tx)?;
     let (send, updates) = mpsc::channel(64);
@@ -315,14 +260,13 @@ pub fn watch_ctx(ctx: &PlatformContext) -> Result<(impl Sized + use<>, mpsc::Rec
                 let mut changed = BTreeSet::new();
                 let app_base = root.join("app");
                 let ext_base = root.join("extensions");
-                let frame_base = root.join("frame");
                 let layouts_base = root.join("layouts");
                 let themes_base = root.join("themes");
                 let settings_file = root.join("settings.json");
                 let keys_file = root.join("keys.json");
 
                 for path in paths {
-                    if watch_app_and_frame && path.starts_with(&app_base) {
+                    if watch_app && path.starts_with(&app_base) {
                         changed.insert(WatchUpdate::App);
                     }
                     if let Ok(rel) = path.strip_prefix(&ext_base) {
@@ -332,22 +276,8 @@ pub fn watch_ctx(ctx: &PlatformContext) -> Result<(impl Sized + use<>, mpsc::Rec
                                 changed.insert(WatchUpdate::Extension(name.into_owned()));
                             }
                         } else {
-                            for &key in PANELS {
+                            for &key in ALL_EXTENSIONS {
                                 changed.insert(WatchUpdate::Extension(key.into()));
-                            }
-                        }
-                    }
-                    if watch_app_and_frame
-                        && let Ok(rel) = path.strip_prefix(&frame_base)
-                    {
-                        if let Some(first) = rel.components().next() {
-                            let name = first.as_os_str().to_string_lossy();
-                            if !name.is_empty() && !name.starts_with('.') {
-                                changed.insert(WatchUpdate::Extension(format!("frame/{name}")));
-                            }
-                        } else {
-                            for &name in FRAMES {
-                                changed.insert(WatchUpdate::Extension(format!("frame/{name}")));
                             }
                         }
                     }
@@ -387,7 +317,6 @@ pub fn watch(root: &Path) -> Result<(impl Sized + use<>, mpsc::Receiver<WatchUpd
                 let mut changed = BTreeSet::new();
                 let app_base = root.join("app");
                 let ext_base = root.join("extensions");
-                let frame_base = root.join("frame");
                 let layouts_base = root.join("layouts");
                 let themes_base = root.join("themes");
                 let settings_file = root.join("settings.json");
@@ -397,14 +326,9 @@ pub fn watch(root: &Path) -> Result<(impl Sized + use<>, mpsc::Receiver<WatchUpd
                     if path.starts_with(&app_base) {
                         changed.insert(WatchUpdate::App);
                     }
-                    for &key in PANELS {
+                    for &key in ALL_EXTENSIONS {
                         if path == ext_base || path.starts_with(ext_base.join(key)) {
                             changed.insert(WatchUpdate::Extension(key.into()));
-                        }
-                    }
-                    for &name in FRAMES {
-                        if path == frame_base || path.starts_with(frame_base.join(name)) {
-                            changed.insert(WatchUpdate::Extension(format!("frame/{name}")));
                         }
                     }
                     if path.starts_with(&layouts_base)
@@ -763,7 +687,7 @@ fn collect_desired_slots(
     if let Some(screen) = active_frame {
         out.insert(
             format!("frame:{screen}"),
-            (format!("frame/{screen}"), json!({}), true),
+            (screen.to_string(), json!({}), true),
         );
     }
     out

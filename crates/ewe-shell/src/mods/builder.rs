@@ -480,36 +480,31 @@ mod tests {
         assert!(!app.code.is_empty());
 
         let mut count = 0;
-        for (sub, source) in [
-            ("extensions", ExtensionSource::Builtin),
-            ("frame", ExtensionSource::Frame),
-        ] {
-            for entry in fs::read_dir(defaults_dir.join(sub)).unwrap() {
-                let src = entry.unwrap().path();
-                if !src.join("extension.json").is_file() {
-                    continue;
-                }
-                let name = src.file_name().unwrap().to_str().unwrap();
-                let snap = ExtensionSnapshot::read(&src, source)
-                    .unwrap_or_else(|e| panic!("failed to read {sub}/{name}: {e}"));
-                let grant = snap.approval();
-                let auth = snap.authorize(&[grant]).unwrap();
-                let signed = rt
-                    .block_on(
-                        ExtensionBuilder::default()
-                            .build_extension(&auth, &updates_dir, &signer),
-                    )
-                    .unwrap_or_else(|e| panic!("failed to build {sub}/{name}: {e}"));
-                match signed {
-                    SignedExtension::Candidate { bytes, .. } => {
-                        assert!(!bytes.is_empty(), "empty signed package for {sub}/{name}");
-                    }
-                    SignedExtension::Current { .. } => {}
-                }
-                count += 1;
+        for entry in fs::read_dir(defaults_dir.join("extensions")).unwrap() {
+            let src = entry.unwrap().path();
+            if !src.join("extension.json").is_file() {
+                continue;
             }
+            let name = src.file_name().unwrap().to_str().unwrap();
+            let snap = ExtensionSnapshot::read(&src, ExtensionSource::Builtin)
+                .unwrap_or_else(|e| panic!("failed to read extensions/{name}: {e}"));
+            let grant = snap.approval();
+            let auth = snap.authorize(&[grant]).unwrap();
+            let signed = rt
+                .block_on(
+                    ExtensionBuilder::default()
+                        .build_extension(&auth, &updates_dir, &signer),
+                )
+                .unwrap_or_else(|e| panic!("failed to build extensions/{name}: {e}"));
+            match signed {
+                SignedExtension::Candidate { bytes, .. } => {
+                    assert!(!bytes.is_empty(), "empty signed package for extensions/{name}");
+                }
+                SignedExtension::Current { .. } => {}
+            }
+            count += 1;
         }
-        assert_eq!(count, 14, "expected 9 extensions + 5 frames under defaults/");
+        assert_eq!(count, 16, "expected 16 extensions under defaults/extensions/");
 
         let _ = fs::remove_dir_all(&base);
     }

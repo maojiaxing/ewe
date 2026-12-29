@@ -1182,7 +1182,7 @@ impl Service {
         Ok((url, handle.ticket))
     }
 
-    /// 编译指定 Git worktree 中的单个默认扩展（`defaults/extensions/<modKey>` 或 `defaults/frame/<screen>`），
+    /// 编译指定 Git worktree 中的单个默认扩展（`defaults/extensions/<modKey>`），
     /// 并通过 `_dev-preview` / loopback Web 签发断网隔离的临时审阅链接 `previewUrl`（10 分钟有效，不触碰生产会话）。
     fn preview_worktree(&self, view: &str, token: Option<&str>, p: &Value) -> RpcResult {
         let obj = p.as_object().ok_or("invalid_params")?;
@@ -1241,13 +1241,9 @@ impl Service {
         let mod_dir = resolve_worktree_mod_dir(&worktree_root, mod_key).ok_or("invalid_params")?;
         let fp = ewe_shell::mods::sync::fingerprint_dir(&mod_dir).map_err(|_| "invalid_params")?;
         let revision = format!("wt-{}", &fp[..fp.len().min(12)]);
-        let folder_name = mod_key.strip_prefix("frame/").unwrap_or(mod_key);
+        let folder_name = mod_key;
         let (declared_caps, js_code, harness_code) = if mod_dir.join("extension.json").is_file() {
-            let source = if mod_key.starts_with("frame/") {
-                ewe_shell::mods::extensions::ExtensionSource::Frame
-            } else {
-                ewe_shell::mods::extensions::ExtensionSource::Builtin
-            };
+            let source = ewe_shell::mods::extensions::ExtensionSource::Builtin;
             let (js, harness) = tokio::runtime::Handle::current()
                 .block_on(async {
                     let snapshot =
@@ -1529,23 +1525,16 @@ fn resolve_worktree_mod_dir(
     worktree_root: &std::path::Path,
     mod_key: &str,
 ) -> Option<std::path::PathBuf> {
-    let candidates: Vec<std::path::PathBuf> = if let Some(screen) = mod_key.strip_prefix("frame/") {
-        if !validate_safe_segment(screen) {
-            return None;
-        }
-        vec![worktree_root.join("defaults").join("frame").join(screen)]
-    } else {
-        if !validate_safe_segment(mod_key) {
-            return None;
-        }
-        vec![
-            worktree_root
-                .join("defaults")
-                .join("extensions")
-                .join(mod_key),
-            worktree_root.join("defaults").join("mods").join(mod_key),
-        ]
-    };
+    if !validate_safe_segment(mod_key) {
+        return None;
+    }
+    let candidates = vec![
+        worktree_root
+            .join("defaults")
+            .join("extensions")
+            .join(mod_key),
+        worktree_root.join("defaults").join("mods").join(mod_key),
+    ];
     let canon_root = worktree_root.canonicalize().ok()?;
     for dir in candidates {
         let Ok(meta) = std::fs::symlink_metadata(&dir) else {
@@ -1847,7 +1836,7 @@ mod tests {
             .join("..")
             .join("..");
         assert!(resolve_worktree_mod_dir(&repo_root, "tasks").is_some());
-        assert!(resolve_worktree_mod_dir(&repo_root, "frame/devtools").is_some());
+        assert!(resolve_worktree_mod_dir(&repo_root, "devtools").is_some());
         assert!(resolve_worktree_mod_dir(&repo_root, "../Cargo.toml").is_none());
         assert!(resolve_worktree_mod_dir(&repo_root, "frame/../mods/tasks").is_none());
         assert!(resolve_worktree_mod_dir(&repo_root, "nonexistent-mod").is_none());
@@ -1913,7 +1902,7 @@ mod tests {
             ShellEngine::load_from_paths(
                 &defaults_dir,
                 &state_dir,
-                &defaults_dir.join("frame"),
+                &defaults_dir.join("extensions"),
                 snapshots,
             )
             .unwrap(),
@@ -1940,7 +1929,6 @@ mod tests {
                 state_dir,
                 cache_dir,
                 user_mods_dir: defaults_dir.join("extensions"),
-                user_frame_dir: defaults_dir.join("frame"),
                 state_tx,
             },
             public: Mutex::new(None),

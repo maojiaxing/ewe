@@ -599,12 +599,12 @@ impl ModSessionGateway {
             return (Err(msg), HostCallOutcome::Denied);
         }
 
-        // 2. 只读 DevTools Frame 专用面板总览（仅限内置 `frame/devtools`）
+        // 2. 只读 DevTools 专用面板总览（仅限内置 `devtools`）
         if req.method == "v1.devtools.panel.get" {
-            if req.mod_key != Some("frame/devtools") {
+            if req.mod_key != Some("devtools") {
                 return (
                     Err(
-                        "ERR_ACCESS_DENIED: `v1.devtools.panel.get` is restricted to built-in frame/devtools"
+                        "ERR_ACCESS_DENIED: `v1.devtools.panel.get` is restricted to built-in devtools"
                             .to_string(),
                     ),
                     HostCallOutcome::Denied,
@@ -779,7 +779,7 @@ mod tests {
             ShellEngine::load_from_paths(
                 &config_dir,
                 &state_dir,
-                &defaults_dir.join("frame"),
+                &defaults_dir.join("extensions"),
                 Arc::clone(&snapshots),
             )
             .unwrap(),
@@ -972,7 +972,7 @@ mod tests {
         assert_eq!(outcome_no_key, HostCallOutcome::Denied);
         assert!(res_no_key.unwrap_err().contains("requires a valid modKey"));
 
-        // 2. v1.devtools.panel.get 即使放进 allowed_methods，非内置 frame/devtools 也必须拒绝
+        // 2. v1.devtools.panel.get 即使放进 allowed_methods，非内置 devtools 也必须拒绝
         let allowed_devtools = vec!["v1.devtools.panel.get".to_string()];
         let (res_other, outcome_other) = h
             .gw
@@ -987,15 +987,15 @@ mod tests {
             })
             .await;
         assert_eq!(outcome_other, HostCallOutcome::Denied);
-        assert!(res_other.unwrap_err().contains("frame/devtools"));
+        assert!(res_other.unwrap_err().contains("devtools"));
 
-        // 3. 内置 frame/devtools 放行并调用 provider
+        // 3. 内置 devtools 放行并调用 provider
         let (res_ok, outcome_ok) = h
             .gw
             .dispatch_call(GatewayCallRequest {
                 method: "v1.devtools.panel.get",
                 data: json!({}),
-                mod_key: Some("frame/devtools"),
+                mod_key: Some("devtools"),
                 copy_id: CopyId(3),
                 copy_key: "copy-3",
                 allowed_methods: &allowed_devtools,
@@ -1012,7 +1012,7 @@ mod tests {
             .dispatch_call(GatewayCallRequest {
                 method: "v1.devtools.panel.get",
                 data: json!({}),
-                mod_key: Some("frame/devtools"),
+                mod_key: Some("devtools"),
                 copy_id: CopyId(4),
                 copy_key: "copy-4",
                 allowed_methods: &allowed_devtools,

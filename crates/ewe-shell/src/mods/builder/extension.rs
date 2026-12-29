@@ -220,15 +220,7 @@ mount(PreviewRoot);
         let stage = new_stage()?;
         let dir = stage.path();
         let src = dir.join("src");
-        let parallel_frame = ext.is_some_and(|e| {
-            e.source() == crate::mods::extensions::ExtensionSource::Frame
-                && entry != "index.tsx"
-                && files.contains_key("mod.json")
-        });
         for (name, data) in files {
-            if parallel_frame && (name == "mod.json" || name == "index.tsx") {
-                continue;
-            }
             if ext.is_some() {
                 check_module(name, data, name == entry)?;
             }

@@ -1,5 +1,5 @@
 //! 桌面端与 Web 端共享的宿主启动引导上下文：
-//! - 执行 `ewe-shell` 的 `installed.json` 指纹同步与 `frame/` 强制重建
+//! - 执行 `ewe-shell` 的 `installed.json` 指纹同步
 //! - 初始化唯一共享的 `ShellEngine`、`LiveSnapshotStore` 与 `ewe-core` 业务域（Projects / Bots / Agent / Terminal）
 //! - 装配统一的 `HostRegistry`（注册 `ShellModule`、业务域模块与可选的 `ewe-bridges` 适配器）
 
@@ -40,7 +40,7 @@ use ewe_shell::{
     mods::{
         extensions::ExtensionApprovalStore,
         sdk::sync_sdk_declarations,
-        sync::{inspect_legacy_mods_dir, rebuild_frame_dir, sync_shipped_extensions},
+        sync::{inspect_legacy_mods_dir, sync_shipped_extensions},
     },
     module::ShellModule,
     paths::{EwePaths, seed_config_from_defaults},
@@ -116,7 +116,6 @@ pub struct AppContext {
     pub cache_dir: PathBuf,
     pub user_mods_dir: PathBuf,
     pub user_extensions_dir: PathBuf,
-    pub user_frame_dir: PathBuf,
     pub extension_approvals: Arc<Mutex<ExtensionApprovalStore>>,
     /// 桌面端与 Web 端共享的状态变更通知广播
     pub state_tx: broadcast::Sender<()>,
@@ -195,9 +194,8 @@ impl AppContext {
         let root = shipped.canonicalize()?;
         anyhow::ensure!(
             root.join("layouts/main.json").is_file()
-                && (root.join("extensions").is_dir() || root.join("mods").is_dir())
-                && root.join("frame").is_dir(),
-            "请用 --defaults-dir 指定包含 layouts/main.json、extensions/（或 mods/）和 frame/ 的仓库 defaults 目录"
+                && (root.join("extensions").is_dir() || root.join("mods").is_dir()),
+            "请用 --defaults-dir 指定包含 layouts/main.json 和 extensions/（或 mods/）的仓库 defaults 目录"
         );
         // 避免 data / state / cache 或其父级链接把运行时产物写入源码树。
         ensure_outside_defaults_root(&root, &paths.data_dir, "数据目录")?;
@@ -259,7 +257,7 @@ impl AppContext {
             }
         }
 
-        let user_frame_dir = if dev_defaults {
+        if dev_defaults {
             log::info!(
                 "[dev-defaults] 直接监听 {}（配置只读，{}）",
                 shipped_dir.display(),
@@ -269,7 +267,6 @@ impl AppContext {
                     "已接入真实 Sheepcote Bridge"
                 }
             );
-            shipped_dir.join("frame")
         } else {
             seed_config_from_defaults(&shipped_dir, &config_dir)?;
             let shipped_ext = shipped_dir.join("extensions");
@@ -282,16 +279,12 @@ impl AppContext {
                     log::info!("[legacy-mods] {note}");
                 }
             }
-            let frame_dir = paths.frame_dir();
-            let rebuilt_frames = rebuild_frame_dir(&shipped_dir.join("frame"), &frame_dir)?;
-            log::info!("[frame-sync] 已重建跨布局壳层界面: {:?}", rebuilt_frames);
             let sdk_dts_path = sync_sdk_declarations(&config_dir)?;
             log::info!(
                 "[sdk-sync] 已同步 Extension SDK 类型声明: {}",
                 sdk_dts_path.display()
             );
-            frame_dir
-        };
+        }
 
         let extension_approvals = Arc::new(Mutex::new(ExtensionApprovalStore::load_or_new(
             state_dir.join("extension_approvals.json"),
@@ -304,7 +297,7 @@ impl AppContext {
         let shell = Arc::new(Mutex::new(ShellEngine::load_from_paths(
             &config_dir,
             &state_dir,
-            &user_frame_dir,
+            &user_extensions_dir,
             Arc::clone(&snapshots),
         )?));
         {
@@ -1010,7 +1003,6 @@ impl AppContext {
             cache_dir,
             user_mods_dir,
             user_extensions_dir,
-            user_frame_dir,
             extension_approvals,
             state_tx,
         })
@@ -1059,7 +1051,6 @@ impl AppContext {
             cache_dir: self.cache_dir.clone(),
             user_mods_dir: self.user_mods_dir.clone(),
             user_extensions_dir: self.user_extensions_dir.clone(),
-            user_frame_dir: self.user_frame_dir.clone(),
             extension_approvals: Arc::clone(&self.extension_approvals),
             state_tx: self.state_tx.clone(),
         }

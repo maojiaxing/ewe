@@ -1,0 +1,7 @@
+{
+  "id": "mod.local.search",
+  "name": "Search",
+  "version": "0.2.0",
+  "entry": "index.tsx",
+  "frameOverlay": true
+}

@@ -317,7 +317,7 @@ impl SharedDevTools {
     }
 
     /// 仅由受信任宿主外壳（Web 顶层页经 nonce 鉴权 / 桌面原生壳）调用：返回待确认项与当前会话授权状态。
-    /// 绝不注册进 `HostRegistry` 或暴露给普通 Mod / `frame/devtools`。
+    /// 绝不注册进 `HostRegistry` 或暴露给普通 Mod / `devtools`。
     pub fn pending_approvals_for_host_shell(&self) -> Value {
         let now = Instant::now();
         let (pending_pair, agent_grants) = {
@@ -418,7 +418,7 @@ impl SharedDevTools {
         self.service.ctx.notify_state_changed();
     }
 
-    /// 供内置只读 `frame/devtools` 面板读取的脱敏状态总览（不暴露任何凭据、配对码、启用码或业务正文）。
+    /// 供内置只读 `devtools` 面板读取的脱敏状态总览（不暴露任何凭据、配对码、启用码或业务正文）。
     pub fn panel_snapshot(&self) -> Value {
         let mut obs_summary = self.obs.lock().unwrap().panel_summary(60);
         let ctx = &self.service.ctx;
@@ -470,8 +470,7 @@ impl SharedDevTools {
                 "registeredHostMethodsCount": ctx.registry.method_names().len(),
                 "paths": {
                     "config": absolute(&ctx.config_dir),
-                    "mods": absolute(&ctx.user_mods_dir),
-                    "frame": absolute(&ctx.user_frame_dir),
+                    "extensions": absolute(&ctx.user_mods_dir),
                     "sdk": sdk,
                 },
             },
@@ -1240,10 +1239,7 @@ impl Service {
         let ctx = &self.ctx;
         let absolute = |path: &std::path::Path| std::path::absolute(path).ok();
         let sdk = absolute(&ctx.config_dir.join("ewe.d.ts"));
-        let (source, dir) = match key.strip_prefix("frame/") {
-            Some(screen) => ("frame", ctx.user_frame_dir.join(screen)),
-            None => ("user", ctx.user_mods_dir.join(&key)),
-        };
+        let (source, dir) = ("user", ctx.user_mods_dir.join(&key));
         item["source"] = json!(if ctx.dev_defaults { "defaults" } else { source });
         item["path"] = json!(absolute(&dir));
         let layout = json!({"name":name,"authored":authored,"effective":effective,"rendered":item["instance"],"hasError":layout_error});
@@ -1357,7 +1353,7 @@ impl Service {
             _ => {
                 json!({"instanceId":self.id,"viewId":view,"platform":view_platform,"version":env!("CARGO_PKG_VERSION"),
                 "paths":{"config":absolute(&ctx.config_dir),"data":absolute(&ctx.data_dir),"state":absolute(&ctx.state_dir),
-                    "cache":absolute(&ctx.cache_dir),"mods":absolute(&ctx.user_mods_dir),"frame":absolute(&ctx.user_frame_dir),"sdk":sdk},
+                    "cache":absolute(&ctx.cache_dir),"mods":absolute(&ctx.user_mods_dir),"sdk":sdk},
                 "layout":layout,"blockId":block,"mod":item})
             }
         })
@@ -1732,10 +1728,9 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
@@ -1747,7 +1742,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let (state_tx, _) = tokio::sync::broadcast::channel(8);
     let ctx = DevContext {
@@ -1759,8 +1754,7 @@ fn shared_service_reports_platform_capabilities_and_degrades_desktop_views() {
         data_dir,
         state_dir,
         cache_dir,
-        user_mods_dir: config_dir.join("extensions"),
-        user_frame_dir: frame_dir,
+        user_mods_dir: extensions_dir,
         state_tx,
     };
 
@@ -1888,11 +1882,10 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
@@ -1904,10 +1897,9 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
     .unwrap();
     ewe_shell::mods::sync::sync_shipped_extensions(
         &defaults_dir.join("extensions"),
-        &config_dir.join("extensions"),
+        &extensions_dir,
     )
     .unwrap();
-    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), "export function createPlayer(){}").unwrap();
     for f in TestWebRuntime.browser_js_files() {
@@ -1917,7 +1909,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let (state_tx, _) = tokio::sync::broadcast::channel(8);
     let ctx = DevContext {
@@ -1929,8 +1921,7 @@ async fn capture_enforces_scope_writes_clipped_artifact_reads_chunks_and_cleans_
         data_dir,
         state_dir,
         cache_dir: cache_dir.clone(),
-        user_mods_dir: config_dir.join("extensions"),
-        user_frame_dir: frame_dir,
+        user_mods_dir: extensions_dir,
         state_tx,
     };
 
@@ -2324,11 +2315,10 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
@@ -2340,10 +2330,9 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
     .unwrap();
     ewe_shell::mods::sync::sync_shipped_extensions(
         &defaults_dir.join("extensions"),
-        &config_dir.join("extensions"),
+        &extensions_dir,
     )
     .unwrap();
-    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), "export function createPlayer(){}").unwrap();
     for f in TestWebRuntime.browser_js_files() {
@@ -2354,7 +2343,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
     let make_ctx = || {
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
         ));
         let (state_tx, _) = tokio::sync::broadcast::channel(8);
         DevContext {
@@ -2366,8 +2355,7 @@ async fn verify_run_prefers_headless_cdp_browser_evidence_catches_errors_and_deg
             data_dir: data_dir.clone(),
             state_dir: state_dir.clone(),
             cache_dir: cache_dir.clone(),
-            user_mods_dir: config_dir.join("extensions"),
-            user_frame_dir: frame_dir.clone(),
+            user_mods_dir: extensions_dir.clone(),
             state_tx,
         }
     };
@@ -3016,10 +3004,9 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
     let run_dir = root.join("run");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
@@ -3032,7 +3019,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let agents = Arc::new(Mutex::new(AgentManager::new()));
     let registry = Arc::new(HostRegistry::new());
@@ -3056,8 +3043,7 @@ fn agent_session_grant_is_isolated_from_human_cli_and_syncs_prompt_context() {
             data_dir,
             state_dir: state_dir.clone(),
             cache_dir,
-            user_mods_dir: config_dir.join("extensions"),
-            user_frame_dir: frame_dir,
+            user_mods_dir: extensions_dir,
             state_tx,
         },
         public: Mutex::new(None),
@@ -3171,11 +3157,10 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
@@ -3190,15 +3175,14 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
     let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
     ewe_shell::mods::sync::sync_shipped_extensions(
         &defaults_dir.join("extensions"),
-        &config_dir.join("extensions"),
+        &extensions_dir,
     )
     .unwrap();
-    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let agents = Arc::new(Mutex::new(AgentManager::new()));
     let registry = Arc::new(HostRegistry::new());
@@ -3222,8 +3206,7 @@ async fn desktop_review_window_issues_loopback_ticket_and_cleans_up_on_close() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("extensions"),
-            user_frame_dir: frame_dir,
+            user_mods_dir: extensions_dir,
             state_tx,
         },
         public: Mutex::new(None),
@@ -3373,10 +3356,9 @@ async fn pair_allows_trusted_host_ui_without_tty_and_cleans_up_on_cancel() {
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = data_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("mods")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(&cache_dir).unwrap();
     std::fs::write(
@@ -3387,7 +3369,7 @@ async fn pair_allows_trusted_host_ui_without_tty_and_cleans_up_on_cancel() {
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let (state_tx, _) = tokio::sync::broadcast::channel(8);
     let obs = Arc::new(Mutex::new(Observations::new(
@@ -3408,8 +3390,7 @@ async fn pair_allows_trusted_host_ui_without_tty_and_cleans_up_on_cancel() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("extensions"),
-            user_frame_dir: frame_dir,
+            user_mods_dir: extensions_dir,
             state_tx,
         },
         public: Mutex::new(None),
@@ -3521,11 +3502,10 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
@@ -3540,15 +3520,14 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
     let defaults_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
     ewe_shell::mods::sync::sync_shipped_extensions(
         &defaults_dir.join("extensions"),
-        &config_dir.join("extensions"),
+        &extensions_dir,
     )
     .unwrap();
-    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     ewe_shell::mods::sdk::sync_sdk_declarations(&config_dir).unwrap();
 
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots).unwrap(),
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots).unwrap(),
     ));
     let (state_tx, _) = tokio::sync::broadcast::channel(8);
     let obs = Arc::new(Mutex::new(Observations::new(
@@ -3571,8 +3550,7 @@ async fn cancelled_ui_or_verify_clears_operation_slot_for_retry() {
             data_dir,
             state_dir,
             cache_dir,
-            user_mods_dir: config_dir.join("extensions"),
-            user_frame_dir: frame_dir,
+            user_mods_dir: extensions_dir,
             state_tx,
         },
         public: Mutex::new(None),

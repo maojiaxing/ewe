@@ -140,7 +140,6 @@ pub struct PlatformContext {
     pub cache_dir: PathBuf,
     pub user_mods_dir: PathBuf,
     pub user_extensions_dir: PathBuf,
-    pub user_frame_dir: PathBuf,
     pub extension_approvals: Arc<Mutex<ExtensionApprovalStore>>,
     /// 桌面端与 Web 端共享的状态变更通知广播
     pub state_tx: broadcast::Sender<()>,
@@ -183,7 +182,6 @@ impl PlatformContext {
             state_dir: self.state_dir.clone(),
             cache_dir: self.cache_dir.clone(),
             user_mods_dir: self.user_extensions_dir.clone(),
-            user_frame_dir: self.user_frame_dir.clone(),
             state_tx: self.state_tx.clone(),
         }
     }
@@ -205,17 +203,15 @@ impl PlatformContext {
             root,
             config_dir,
             defaults_dir.join("extensions"),
-            defaults_dir.join("frame"),
             false,
         )
     }
 
-    /// 构造自定义配置/Mod/Frame 目录的测试 `PlatformContext` 夹具（如 `--dev-defaults` 热重载测试）。
+    /// 构造自定义配置/扩展目录的测试 `PlatformContext` 夹具（如 `--dev-defaults` 热重载测试）。
     pub(crate) fn test_fixture_with_dirs(
         root: &std::path::Path,
         config_dir: PathBuf,
         user_mods_dir: PathBuf,
-        user_frame_dir: PathBuf,
         dev_defaults: bool,
     ) -> Self {
         let data_dir = root.join("data");
@@ -232,7 +228,7 @@ impl PlatformContext {
         };
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let shell = Arc::new(Mutex::new(
-            ShellEngine::load_from_paths(&config_dir, &state_dir, &user_frame_dir, snapshots.clone())
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &user_mods_dir, snapshots.clone())
                 .unwrap(),
         ));
         if dev_defaults {
@@ -283,7 +279,6 @@ impl PlatformContext {
             cache_dir,
             user_mods_dir,
             user_extensions_dir,
-            user_frame_dir,
             extension_approvals,
             state_tx,
         }

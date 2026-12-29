@@ -1,6 +1,0 @@
-{
-  "id": "frame.ewe.settings",
-  "name": "Settings",
-  "version": "0.2.0",
-  "entry": "index.tsx"
-}

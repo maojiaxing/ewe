@@ -46,7 +46,6 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 
 fn is_valid_defaults_tree(dir: &Path) -> bool {
     dir.join("layouts/main.json").is_file()
-        && dir.join("frame").is_dir()
         && (dir.join("extensions").is_dir() || dir.join("mods").is_dir())
 }
 
@@ -692,7 +691,6 @@ mod tests {
         let d = root.join("defaults");
         std::fs::create_dir_all(d.join("layouts")).unwrap();
         std::fs::create_dir_all(d.join("extensions")).unwrap();
-        std::fs::create_dir_all(d.join("frame")).unwrap();
         std::fs::write(d.join("layouts/main.json"), "{}").unwrap();
         d
     }

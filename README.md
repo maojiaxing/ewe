@@ -12,7 +12,7 @@ ewe 是基于 `longbridge/nsh 0.11.1` 的跨平台个人工作台与单树扩展
 2. **`crates/ewe-shell`（跨端统一 UI 壳层，Desktop & Web 复用）**
    - `paths.rs`：遵循 XDG Base Directory 规范的目录体系（`$XDG_CONFIG_HOME/ewe`、`$XDG_DATA_HOME/ewe`、`$XDG_STATE_HOME/ewe`、`$XDG_CACHE_HOME/ewe`）与默认配置种子初始化。
    - `layout.rs` / `theme.rs` / `keys.rs`：声明式布局树（`PaneFrame`、XDG state 调和、`options/set`、`last_good` 回滚，兼容 `"extension"` 与历史 `"mod"` 字段）、`light` / `night` 双主题与 23 个语义 Token 自动推导、统一 `keys.json` 快捷键绑定。
-   - `mods/`：`ExtensionBuilder` 共享运行时构建与 `SdkMode::Runtime` / `SdkMode::Shim` SDK、`.installed-extensions.json` 指纹同步、`ExtensionApprovalStore` 批准记录、`frame/` 强制重建、桌面 `.nshpkg` 签包与版本防回滚。
+   - `mods/`：`ExtensionBuilder` 共享运行时构建与 `SdkMode::Runtime` / `SdkMode::Shim` SDK、`extensions/installed.json` 指纹同步、`ExtensionApprovalStore` 批准记录、桌面 `.nshpkg` 签包与版本防回滚。
    - `engine.rs` & `module.rs`：`ShellEngine` 与 `ShellModule`（将全部 UI 壳层能力注册到 `HostRegistry`）。
 3. **`crates/ewe-bridges`（可插拔外部系统桥接层）**
    - `feature = "sheepcote"`：`sheepcote` OpenRPC（Channel 0 + 15s 心跳）与 `Ch >= 1` 帧化二进制流桥接，实现 `ewe_core::bridge::Bridge` 与 `SheepcoteModule`。
@@ -20,7 +20,7 @@ ewe 是基于 `longbridge/nsh 0.11.1` 的跨平台个人工作台与单树扩展
    - `src/bootstrap.rs`：统一装配 `ewe-core`、`ewe-shell`、`ewe-bridges` 与 `HostRegistry`，优先执行崩溃事务恢复再同步 `defaults/extensions/`。
    - `crates/ewe-platform/src/desktop/host.rs`（`feature = "desktop"`）：桌面工作台宿主（单顶层 NSH Surface、单 QuickJS VM + 单 `HostChannel`），由 NSH 原生 `Extensions` 运行已签 `.nshpkg`；审批与隔离审阅窗口由按需拉起的 `ewe _trusted-ui` 子进程承载。
    - `crates/ewe-platform/src/web/host.rs`（`feature = "web"`）：Web 工作台宿主（薄顶层同源 `index.html`，持有 WS、`shell_nonce`、`#trusted-approval-bar` 与隔离预览停靠区 + 唯一全屏 `<iframe sandbox="allow-scripts" src="/app-frame.html">` 运行单 WASM `defaults/app` 与 Blob 扩展，无分槽 `iframe`）。
-   - `defaults/app/`（单树主应用与统一顶栏）、`defaults/extensions/*`（9 个内置面板扩展）与 `defaults/frame/*`（5 个跨布局框架扩展：`devtools`、`palette`、`panel-launcher`、`search`、`settings`）。
+   - `defaults/app/`（单树主应用与统一顶栏）与 `defaults/extensions/*`（16 个内置扩展，含面板扩展及声明 `"frameOverlay": true` 的跨布局覆盖层扩展 `devtools`、`palette`、`search`、`settings`）。
 
 ## Sheepcote 本机节点
 
@@ -66,7 +66,7 @@ target/debug/ewe dev workbench check --json
 # target/debug/ewe dev artifact read --artifact <ARTIFACT_ID> --json
 ```
 
-`--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/app/`、`defaults/extensions/`、`defaults/frame/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。
+`--dev-defaults` 已开启 DevTools（桌面未指定 `--web-addr` 时不常驻 Web 服务，仅在无头预览/验收时按需拉起独立 `_dev-preview` 子进程）。确认 `instances` 的 `mode` 和 `inspect` 的 `mod.source` 是 `defaults`。直接编辑当前 Git 工作区的 `defaults/app/`、`defaults/extensions/`、`defaults/layouts/`、主题或快捷键；保存后检查新版本、页面表现和 `git diff -- defaults`。其他工作树可通过 `--defaults-dir /path/to/defaults` 指定。
 
 非 Release 构建默认把配置/数据/状态隔离在 `target/ewe-dev/`（复用 XDG `cache_dir` 以保留 `nsh-web` 运行时缓存），并保持 Sheepcote Bridge 可用；追加 `--mock` 可切换为离线临时目录与示例会话；追加 `--no-dev-defaults` 可测试用户配置同步或独立扩展草稿（追加 `--xdg` 使用真实 XDG 目录）。宿主不向 `defaults/` 源码目录同步文件或保存设置，拒绝布局写入和独立草稿授权。源码编辑本身会保留并热加载，**只用于可信源码，不是执行陌生代码的沙箱**。Release 构建仍默认使用用户 XDG 配置且关闭 DevTools。
 

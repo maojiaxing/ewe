@@ -151,7 +151,7 @@ async function sync() {
     }
     if (!started) return;
     if (manifest.appFallback || manifest.companionFallback) {
-      const target = manifest.appFallback ? 'app' : 'frame/ewe-companion';
+      const target = manifest.appFallback ? 'app' : 'ewe-companion';
       setStatusBanner(`已自动回退至 Last Known Good (${target})：${manifest.error || '编译失败'}`, true);
     } else {
       setStatusBanner(manifest.error || '', Boolean(manifest.error));
@@ -160,7 +160,7 @@ async function sync() {
     for (const item of manifest.extensions) {
       activeKeys.add(item.key);
       idsByKey.set(item.key, item.id);
-      if (item.error) setStatusBanner(`${item.key}: ${item.error}`, item.key === 'frame/ewe-companion');
+      if (item.error) setStatusBanner(`${item.key}: ${item.error}`, item.key === 'ewe-companion');
       if (revisions.get(item.key) === item.rev) continue;
       const code = item.rev ? await (await get(`/api/extensions?key=${encodeURIComponent(item.key)}&rev=${encodeURIComponent(item.rev)}`)).text() : null;
       if (serial !== request) return;

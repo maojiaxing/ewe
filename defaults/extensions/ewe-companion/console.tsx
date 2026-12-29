@@ -1074,9 +1074,9 @@ export function EweConsole(props: {
           </View>
         }
       >
-        {/* Full-width embedded frame/devtools view inside L2 (does not touch main workbench) */}
+        {/* Full-width embedded devtools view inside L2 (does not touch main workbench) */}
         <View testID="pixel-ewe-l2-system-view" class="flex-1 flex-col min-w-0 min-h-0">
-          {renderEmbeddedExtension("frame/devtools", {
+          {renderEmbeddedExtension("devtools", {
             embedded: true,
             surface: true,
           })}

@@ -119,11 +119,10 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
     let data_dir = root.join("data");
     let state_dir = root.join("state");
     let cache_dir = root.join("cache");
-    let frame_dir = config_dir.join("frame");
+    let extensions_dir = config_dir.join("extensions");
     let nsh_dir = cache_dir.join("nsh-web");
     std::fs::create_dir_all(config_dir.join("layouts")).unwrap();
-    std::fs::create_dir_all(config_dir.join("extensions")).unwrap();
-    std::fs::create_dir_all(&frame_dir).unwrap();
+    std::fs::create_dir_all(&extensions_dir).unwrap();
     std::fs::create_dir_all(&data_dir).unwrap();
     std::fs::create_dir_all(&state_dir).unwrap();
     std::fs::create_dir_all(nsh_dir.join("browser")).unwrap();
@@ -136,10 +135,9 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
     .unwrap();
     ewe_shell::mods::sync::sync_shipped_extensions(
         &defaults_dir.join("extensions"),
-        &config_dir.join("extensions"),
+        &extensions_dir,
     )
     .unwrap();
-    ewe_shell::mods::sync::rebuild_frame_dir(&defaults_dir.join("frame"), &frame_dir).unwrap();
     std::fs::write(nsh_dir.join("nsh.wasm"), b"\0asm\x01\0\0\0").unwrap();
     std::fs::write(nsh_dir.join("nsh.js"), mock_nsh_js).unwrap();
     for f in runtime_builder::OFFICIAL_BROWSER_JS_FILES {
@@ -155,7 +153,7 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
     };
     let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
     let shell = Arc::new(Mutex::new(
-        ShellEngine::load_from_paths(&config_dir, &state_dir, &frame_dir, snapshots.clone())
+        ShellEngine::load_from_paths(&config_dir, &state_dir, &extensions_dir, snapshots.clone())
             .unwrap(),
     ));
     let (state_tx, _) = tokio::sync::broadcast::channel(16);
@@ -187,8 +185,7 @@ fn setup_test_env(prefix: &str, mock_nsh_js: &str) -> (std::path::PathBuf, Platf
         state_dir: state_dir.clone(),
         cache_dir,
         user_mods_dir: config_dir.join("mods"),
-        user_extensions_dir: config_dir.join("extensions"),
-        user_frame_dir: frame_dir,
+        user_extensions_dir: extensions_dir,
         extension_approvals: Arc::new(Mutex::new(
             ewe_shell::mods::extensions::ExtensionApprovalStore::load_or_new(
                 state_dir.join("extension_approvals.json"),

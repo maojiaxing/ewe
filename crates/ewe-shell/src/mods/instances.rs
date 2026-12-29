@@ -75,7 +75,7 @@ impl InstanceRouter {
         layout_props: &Value,
         shown: bool,
     ) -> Result<InstanceRoute> {
-        let name = ext_key.strip_prefix("frame/").unwrap_or(ext_key);
+        let name = ext_key;
         ensure!(
             !view_id.trim().is_empty()
                 && !copy_key.trim().is_empty()
@@ -292,12 +292,12 @@ mod tests {
     fn failed_replacement_keeps_the_old_frame_mounted() -> Result<()> {
         let paths = paths();
         let mut r = router(&paths, InstancePlatform::Desktop);
-        let frame = r.mount("a", "frame/settings", "frame:settings", &Value::Null, true)?;
+        let frame = r.mount("a", "settings", "frame:settings", &Value::Null, true)?;
         assert_eq!(
             r.storage("a", &frame)?.path(),
             paths
                 .data_dir
-                .join("mods-data/mods-data/frame-settings/store.json")
+                .join("mods-data/mods-data/settings/store.json")
         );
         let blocked = copy_store_path(&paths.mods_data_dir(), "other", &Value::Null);
         std::fs::create_dir_all(&blocked)?;

@@ -4,7 +4,7 @@
 //    cannot access parent DOM/nonce or `/__dev/shell/*`).
 // 2. Scoped `dev.ui.{tree,query,interact}` strictly inside visible `[data-testid="ewe-slot:<blockId>"]`
 //    (cross-slot queries return matchCount: 0, never degrade to whole-page search).
-// 3. `frame/devtools` shows live DevTools panel telemetry (`enabled: true`).
+// 3. `devtools` shows live DevTools panel telemetry (`enabled: true`).
 // 4. Isolated `/__dev/preview.html` runs a `SdkMode::Shim` extension bundle via Preview Harness
 //    (`/__dev/preview.harness.js`) under fixture data and rejects production host RPCs.
 
@@ -159,7 +159,7 @@ async function main() {
     await frame.locator('[data-testid="system-surface"]').waitFor({ timeout: 15000 });
     await page.waitForTimeout(500);
     const dtText = await frame.locator('[data-testid="system-surface"]').innerText();
-    assert(dtText.length > 0, 'frame/devtools should render telemetry');
+    assert(dtText.length > 0, 'devtools should render telemetry');
     assert(!dtText.includes('DevTools observation is disabled'), `expected live DevTools telemetry, got:\n${dtText}`);
 
     const unexpectedErrors = errors.filter(

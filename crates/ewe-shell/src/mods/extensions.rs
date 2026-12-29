@@ -16,7 +16,6 @@ pub const PERMISSION_VERSION: &str = "ewe.extension.full-business.v1";
 #[serde(rename_all = "camelCase")]
 pub enum ExtensionSource {
     Builtin,
-    Frame,
     Project,
     User,
 }
@@ -64,7 +63,7 @@ pub struct ExtensionSnapshot {
 }
 
 impl ExtensionSnapshot {
-    /// `dir` 是单个扩展的目录，不是扩展列表根目录。仅 Frame 来源可取得 `frame/` 键。
+    /// `dir` 是单个扩展的目录，不是扩展列表根目录。
     pub fn read(dir: &Path, source: ExtensionSource) -> Result<Self> {
         ensure!(dir.symlink_metadata()?.is_dir(), "扩展目录不能是符号链接");
         let directory = dir.canonicalize()?;
@@ -73,12 +72,7 @@ impl ExtensionSnapshot {
             .and_then(|s| s.to_str())
             .context("扩展目录名无效")?;
         crate::draft::validate_name(name)?;
-        let (key, prefix) = if source == ExtensionSource::Frame {
-            (format!("frame/{name}"), "frame.ewe.")
-        } else {
-            ensure!(!name.eq_ignore_ascii_case("frame"), "frame/ 是保留命名空间");
-            (name.to_owned(), "mod.local.")
-        };
+        let (key, prefix) = (name.to_owned(), "mod.local.");
 
         let files = read_files(&directory)?;
         let bytes = files.get("extension.json").context("缺少 extension.json")?;
@@ -115,10 +109,6 @@ impl ExtensionSnapshot {
         ensure!(
             !manifest.name.trim().is_empty() && !manifest.version.trim().is_empty(),
             "扩展 name 和 version 不能为空"
-        );
-        ensure!(
-            source == ExtensionSource::Frame || manifest.frame_overlay.is_none(),
-            "仅 Frame 清单支持 frameOverlay"
         );
         let entry = match manifest.entry.as_deref() {
             Some(path) => path.strip_prefix("./").unwrap_or(path),
@@ -404,6 +394,16 @@ pub fn panel_catalog(
         .collect()
 }
 
+pub fn frame_screens(selected: &BTreeMap<String, AuthorizedExtension>) -> Vec<String> {
+    let mut screens: Vec<String> = selected
+        .values()
+        .filter(|ext| ext.manifest().frame_overlay == Some(true))
+        .map(|ext| ext.key().to_owned())
+        .collect();
+    screens.sort();
+    screens
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,12 +554,22 @@ mod tests {
     }
 
     #[test]
-    fn reserved_frames_and_conflicts_are_not_resolved_by_scan_order() -> Result<()> {
+    fn frame_overlay_and_conflicts_are_not_resolved_by_scan_order() -> Result<()> {
         let tmp = tempdir()?;
-        let frame = fixture(tmp.path(), "settings", "frame.ewe.settings", Frame)?;
-        assert_eq!(frame.key(), "frame/settings");
-        assert!(ExtensionSnapshot::read(frame.directory(), User).is_err());
-        assert!(fixture(tmp.path(), "Frame", "mod.local.Frame", Project).is_err());
+        let settings = fixture(tmp.path(), "settings", "mod.local.settings", Builtin)?;
+        assert_eq!(settings.key(), "settings");
+        let mut manifest: serde_json::Value =
+            serde_json::from_slice(&settings.files()["extension.json"])?;
+        manifest["frameOverlay"] = json!(true);
+        fs::write(
+            settings.directory().join("extension.json"),
+            manifest.to_string(),
+        )?;
+        let overlay = ExtensionSnapshot::read(settings.directory(), Builtin)?;
+        assert_eq!(overlay.manifest().frame_overlay, Some(true));
+        let overlay_grant = overlay.approval();
+        let selected = select_extensions([overlay], &[overlay_grant])?;
+        assert_eq!(frame_screens(&selected), vec!["settings".to_string()]);
         let a = fixture(tmp.path(), "a", "mod.local.a", Project)?;
         for (key, id, source) in [
             ("a", "mod.local.b", Project),

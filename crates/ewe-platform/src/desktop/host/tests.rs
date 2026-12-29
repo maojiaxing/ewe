@@ -78,7 +78,7 @@ async fn exercise() -> Result<()> {
     let shell_ref = Arc::clone(&ctx.shell);
     let ctx_notify = ctx.clone();
     let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-    for folder in ["app", "extensions", "frame"] {
+    for folder in ["app", "extensions"] {
         copy_dir_recursive(&defaults.join(folder), &ctx.config_dir.join(folder))?;
     }
     let dir = ctx.config_dir.join("extensions/navigator");
@@ -353,7 +353,7 @@ async fn macos_titlebar_omits_hamburger_menu_and_keeps_controls_in_navigator() -
         let mut ctx = PlatformContext::test_fixture(&root);
         ctx.dev_defaults = true;
         let defaults = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../defaults");
-        for folder in ["app", "extensions", "frame"] {
+        for folder in ["app", "extensions"] {
             copy_dir_recursive(&defaults.join(folder), &ctx.config_dir.join(folder))?;
         }
         let sets = vec![nsh_base::registry()];

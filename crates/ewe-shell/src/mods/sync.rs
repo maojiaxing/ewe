@@ -3,8 +3,7 @@
 //! - 宿主升级时对比本地目录指纹与 `installed.json` 中记录的上次官方下发指纹（`as_shipped`）：
 //!   1. 未被用户修改 -> 静默升级为官方新版；
 //!   2. 已被用户/Agent 修改 -> 先重命名为 `<name>-edited` 保留用户改动，再写入官方新版；
-//!   3. 官方已废弃且用户未修改 -> 自动清理目录；
-//! - `frame/` 跨布局壳层目录每次启动强制重建，保证命令面板与设置页永不损坏。
+//!   3. 官方已废弃且用户未修改 -> 自动清理目录。
 
 use anyhow::{Context, Result};
 use ewe_core::copy_store::write_atomic;
@@ -303,7 +302,6 @@ pub fn sync_shipped_extensions(
                 && let Some(name) = path.file_name().and_then(|s| s.to_str())
                 && !name.starts_with('.')
                 && name != "app"
-                && !name.eq_ignore_ascii_case("frame")
             {
                 shipped_names.insert(name.to_string(), path);
             }
@@ -473,29 +471,6 @@ pub fn inspect_legacy_mods_dir(legacy_mods_dir: &Path) -> Vec<String> {
         ));
     }
     notes
-}
-
-pub fn rebuild_frame_dir(shipped_frame_dir: &Path, user_frame_dir: &Path) -> Result<Vec<String>> {
-    if user_frame_dir.exists() {
-        fs::remove_dir_all(user_frame_dir)?;
-    }
-    fs::create_dir_all(user_frame_dir)?;
-    let mut rebuilt = Vec::new();
-    if shipped_frame_dir.is_dir() {
-        for entry in fs::read_dir(shipped_frame_dir)? {
-            let path = entry?.path();
-            if path.is_dir() {
-                if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
-                    if !name.starts_with('.') {
-                        copy_dir_recursive(&path, &user_frame_dir.join(name))?;
-                        rebuilt.push(name.to_string());
-                    }
-                }
-            }
-        }
-    }
-    rebuilt.sort();
-    Ok(rebuilt)
 }
 
 #[cfg(test)]

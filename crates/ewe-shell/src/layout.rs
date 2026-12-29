@@ -390,6 +390,10 @@ impl<'de> Deserialize<'de> for BlockContent {
 
         let fields = Fields::deserialize(deserializer)?;
         if let Some(mod_name) = fields.mod_name {
+            let mod_name = mod_name
+                .strip_prefix("frame/")
+                .unwrap_or(&mod_name)
+                .to_string();
             return Ok(Self::Mod {
                 mod_name,
                 props: fields.props,

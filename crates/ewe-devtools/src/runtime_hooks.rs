@@ -19,7 +19,6 @@ pub struct DevContext {
     pub state_dir: PathBuf,
     pub cache_dir: PathBuf,
     pub user_mods_dir: PathBuf,
-    pub user_frame_dir: PathBuf,
     pub state_tx: broadcast::Sender<()>,
 }
 

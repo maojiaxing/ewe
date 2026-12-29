@@ -151,9 +151,9 @@ async function pair(view, action = 'allow', scope = 'inspect', retries = 10) {
       await runCommand(page, 'frame.open', { screen: 'settings' });
       const frameSlot = appFrame.locator('[data-testid="ewe-slot:frame:settings"]');
       await frameSlot.waitFor({ state: 'visible', timeout: 10000 });
-      const settingsEntry = fs.existsSync(`${source}/frame/settings/extension.tsx`)
-        ? `${source}/frame/settings/extension.tsx`
-        : `${source}/frame/settings/index.tsx`;
+      const settingsEntry = fs.existsSync(`${source}/extensions/settings/extension.tsx`)
+        ? `${source}/extensions/settings/extension.tsx`
+        : `${source}/extensions/settings/index.tsx`;
       fs.writeFileSync(settingsEntry, good.replace('会话 2','设置预览'));
       await frameSlot.getByTestId('session-count').waitFor({ state: 'visible', timeout: 10000 });
       assert.equal(await frameSlot.getByTestId('session-count').innerText(), '设置预览');

@@ -8,7 +8,7 @@ async fn defaults_are_live_sources_not_an_install_target() {
     use ewe::bootstrap::AppContext;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("defaults");
-    for dir in ["mods", "frame/settings", "layouts"] {
+    for dir in ["extensions/settings", "layouts"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let layout = root.join("layouts/main.json");
@@ -17,12 +17,11 @@ async fn defaults_are_live_sources_not_an_install_target() {
     assert!(AppContext::init_defaults(&root, tmp.path(), root.join("cache")).is_err());
     let ctx = AppContext::init_defaults(&root, tmp.path(), tmp.path().join("cache")).unwrap();
     assert!(ctx.bridge.is_none());
-    assert_eq!(ctx.user_mods_dir, root.canonicalize().unwrap().join("mods"));
     assert_eq!(
-        ctx.user_frame_dir,
-        root.canonicalize().unwrap().join("frame")
+        ctx.user_extensions_dir,
+        root.canonicalize().unwrap().join("extensions")
     );
-    assert!(!root.join("mods/installed.json").exists());
+    assert!(!root.join("extensions/installed.json").exists());
     assert!(!root.join("ewe.d.ts").exists());
     let mut shell = ctx.shell.lock().unwrap();
     assert!(shell.apply_layout_json(original).is_err());
@@ -41,7 +40,7 @@ async fn dev_defaults_without_mock_enables_bridge_while_keeping_defaults_read_on
 
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("defaults");
-    for dir in ["mods", "frame/settings", "layouts"] {
+    for dir in ["extensions/settings", "layouts"] {
         std::fs::create_dir_all(root.join(dir)).unwrap();
     }
     let original = include_str!("../defaults/layouts/main.json");

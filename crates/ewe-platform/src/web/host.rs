@@ -281,8 +281,8 @@ impl Catalog {
             })
             .collect();
         let app_fallback = self.errors.contains_key("app") && self.modules.contains_key("app");
-        let companion_fallback = self.errors.contains_key("frame/ewe-companion")
-            && self.modules.contains_key("frame/ewe-companion");
+        let companion_fallback = self.errors.contains_key("ewe-companion")
+            && self.modules.contains_key("ewe-companion");
         json!({
             "app": self.modules.get("app").map(|m| &m.revision),
             "error": self.errors.get("app"),

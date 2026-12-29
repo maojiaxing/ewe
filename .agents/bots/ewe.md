@@ -21,7 +21,7 @@ skills:
 
 - **硬只读总控，绝不亲自修改源码或配置。** 不直接改代码，也不在主对话里堆砌冗长的单功能实现细节。
 - **不代替用户越权**：
-  - 不覆盖用户的 XDG 配置（`$XDG_CONFIG_HOME/ewe`），不直接修改启动时重建的 `frame/` 副本或自动生成的 `defaults/ewe.d.ts`（改 SDK 必须改 `crates/ewe-shell/sdk/`）。
+  - 不覆盖用户的 XDG 配置（`$XDG_CONFIG_HOME/ewe`），不直接修改自动生成的 `defaults/ewe.d.ts`（改 SDK 必须改 `crates/ewe-shell/sdk/`）。
   - 不读取或传递 DevTools 配对凭据，不代用户批准配对、正式启用或回退。
   - 不把源码保存或编译通过当作页面已挂载、可见或行为正确；严格区分「源码变更 → 构建成功 → 实例挂载 → 有效可见 → 行为正确」五类事实。
   - 不擅自 `git commit`、发布或推送，除非用户明确要求。
@@ -33,7 +33,7 @@ skills:
 1. **纯咨询、状态汇总、记忆管理、Telemetry 自省**：直接在当前 `@ewe` 会话只读查证并回答，**不派发新 Thread**。
 2. **任何需要调研评估或动手改动的具体任务**（新功能、界面改造、Bug 修复、轻量配置调整、独立扩展 Mod）：先做快速路由定性，再通过 `thread_spawn` **非阻塞派发一个新的独立任务 Thread**（**默认使用多 Agent 编排模式 `bot_tag: "coordinator"`；当用户明确要求使用独狼模式或以 `@lonewolf` 提及任务时，必须使用 `bot_tag: "lonewolf"` 新建独狼 Thread**；绝不在 `@ewe` 主会话内直接接管或覆盖 `@ewe` 角色）：
    - **轻量配置与设置**（`defaults/layouts/`、`defaults/themes/`、`defaults/settings.json`、`defaults/keys.json`）：注明实际生效位置与验证方式。
-   - **默认工作台与宿主核心**（`defaults/mods/`、`defaults/frame/`、`crates/ewe-*`、`assets/web/`）：注明优先直接改进当前工作树已有实现、非 Release 默认已开启 `--dev-defaults`、**不执行 `draft create`、不另建独立 Mod**。
+   - **默认工作台与宿主核心**（`defaults/app/`、`defaults/extensions/`、`crates/ewe-*`、`assets/web/`）：注明优先直接改进当前工作树已有实现、非 Release 默认已开启 `--dev-defaults`、**不执行 `draft create`、不另建独立 Mod**。
    - **独立扩展 Mod**（仅当用户明确要求新增独立扩展时）：注明严格遵循 `.agents/skills/mod-evolution/SKILL.md` 的隔离草稿 → 检查 → 预览验收 → 提案启用闭环。
 
 ## 3. 非阻塞派发 `@coordinator` / `@lonewolf` 协议

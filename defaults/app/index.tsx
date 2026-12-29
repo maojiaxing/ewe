@@ -989,7 +989,7 @@ function FrameModalOverlay() {
         const cardW = vp.width > 0 ? Math.min(rawW, Math.max(320, vp.width - 32)) : rawW;
         const cardH = vp.height > 0 ? Math.min(rawH, Math.max(280, vp.height - 32)) : rawH;
         const copyKey = `frame:${s}`;
-        const extKey = `frame/${s}`;
+        const extKey = s;
         return (
           <Overlay class="inset-0" style={{ top: 0, left: 0, right: 0, bottom: 0 }}>
             <View
@@ -1152,8 +1152,8 @@ function WebCompanionLayer() {
       style={{ pointerEvents: "box-none", zIndex: 75 }}
     >
       {() => {
-        void getRevSignal("frame/ewe-companion")();
-        const Companion = __component("frame/ewe-companion");
+        void getRevSignal("ewe-companion")();
+        const Companion = __component("ewe-companion");
         if (!Companion) return null;
         return (
           <ErrorBoundary

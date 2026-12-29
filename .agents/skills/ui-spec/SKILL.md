@@ -1,6 +1,6 @@
 ---
 name: ui-spec
-description: 在 ewe 中编写或评审单树 NSH + ewe SDK 界面代码（defaults/app、defaults/extensions、defaults/frame 或草稿 workDir/index.tsx）。修改任何 TSX 界面文件前读取；纯 Rust 或仅改布局 JSON 时不用读。
+description: 在 ewe 中编写或评审单树 NSH + ewe SDK 界面代码（defaults/app、defaults/extensions 或草稿 workDir/index.tsx）。修改任何 TSX 界面文件前读取；纯 Rust 或仅改布局 JSON 时不用读。
 ---
 
 # ewe 单树 UI 编写规范
@@ -8,7 +8,7 @@ description: 在 ewe 中编写或评审单树 NSH + ewe SDK 界面代码（defau
 ## 1. 动手前先读声明
 
 - 先读只读 `ewe.d.ts`（工作树 `defaults/ewe.d.ts`、宿主注入的 `sdk_path` 或草稿目录中的 `ewe.d.ts`），不要凭印象猜测 API 或字段名。
-- 复用已有模式：先看同类默认组件（`defaults/extensions/`、`defaults/frame/`、`defaults/app/`），不要另造一套控件或状态管理。
+- 复用已有模式：先看同类默认组件（`defaults/extensions/`、`defaults/app/`），不要另造一套控件或状态管理。
 
 ## 2. 组件契约与模块导入边界
 

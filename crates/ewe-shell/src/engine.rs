@@ -1,7 +1,7 @@
 //! 跨端 UI 壳层核心状态机（`ShellEngine`）：
 //! - 管理布局声明文件（`$XDG_CONFIG_HOME/ewe/layouts/*.json`，热重载 + `last_good` 回滚 + 编辑器保存）
 //! - 独立持久化用户交互状态（`$XDG_STATE_HOME/ewe/layouts/<name>.json`）
-//! - 独立托管跨布局框架级界面（`$XDG_DATA_HOME/ewe/frame/*`，如 palette 命令面板与 settings 设置页）
+//! - 托管跨布局覆盖层界面（在 `extensions/*` 中声明 `"frameOverlay": true` 的扩展，如 palette 与 settings）
 //! - 统一管理主题（三级优先级解析 + 23 语义 Token 自动推导）、`settings.json` 与 `keys.json`
 //! - 变更后自动同步到共享 `LiveSnapshotStore`
 
@@ -59,7 +59,7 @@ pub struct ShellEngine {
     pub state_dir: PathBuf,
     pub layouts: HashMap<String, LayoutDocument>,
     pub click_states: HashMap<String, LayoutClickState>,
-    /// 独立于 layout 的框架级界面清单（对应 `frame/*`，已过滤 `frameOverlay == false` 的内嵌帧）
+    /// 独立于 layout 的框架级覆盖层界面清单（对应 `extensions/*` 中声明 `"frameOverlay": true` 的扩展）
     pub frame_screens: Vec<String>,
     pub active_frame_screen: Option<String>,
     pub active_frame_params: Option<Value>,
@@ -91,7 +91,7 @@ impl ShellEngine {
     pub fn load_from_paths(
         config_dir: &Path,
         state_dir: &Path,
-        frame_dir: &Path,
+        extensions_dir: &Path,
         snapshots: Arc<Mutex<LiveSnapshotStore>>,
     ) -> Result<Self> {
         let mut layouts = HashMap::new();
@@ -113,20 +113,19 @@ impl ShellEngine {
         }
 
         let mut frame_screens = Vec::new();
-        let effective_frame_dir = if frame_dir.is_dir() {
-            frame_dir.to_path_buf()
+        let effective_ext_dir = if extensions_dir.is_dir() {
+            extensions_dir.to_path_buf()
         } else {
-            config_dir.join("frame")
+            config_dir.join("extensions")
         };
-        if effective_frame_dir.is_dir() {
-            for entry in fs::read_dir(&effective_frame_dir)? {
+        if effective_ext_dir.is_dir() {
+            for entry in fs::read_dir(&effective_ext_dir)? {
                 let path = entry?.path();
                 if path.is_dir() {
                     if let Some(name) = path.file_name().and_then(|s| s.to_str()) {
                         if name.starts_with('.') {
                             continue;
                         }
-                        // 过滤声明 `"frameOverlay": false` 的内嵌帧（如 `frame/panel-launcher`）
                         let manifest_path = if path.join("extension.json").is_file() {
                             path.join("extension.json")
                         } else {
@@ -136,7 +135,7 @@ impl ShellEngine {
                             .ok()
                             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
                             .and_then(|v| v.get("frameOverlay").and_then(Value::as_bool))
-                            .unwrap_or(true);
+                            .unwrap_or(false);
                         if is_overlay {
                             frame_screens.push(name.to_string());
                         }
@@ -206,18 +205,11 @@ impl ShellEngine {
             .unwrap_or_else(|| layouts.keys().next().cloned().unwrap());
 
         let mut mods_scan_dirs: Vec<PathBuf> = vec![config_dir.join("mods")];
-        if let Some(frame_parent) = effective_frame_dir.parent() {
-            let sibling_mods = frame_parent.join("mods");
-            if sibling_mods != mods_scan_dirs[0] && sibling_mods.is_dir() {
-                mods_scan_dirs.push(sibling_mods);
-            }
-            let sibling_ext = frame_parent.join("extensions");
-            if sibling_ext.is_dir() {
-                mods_scan_dirs.push(sibling_ext);
-            }
+        if effective_ext_dir.is_dir() {
+            mods_scan_dirs.push(effective_ext_dir);
         }
         let user_ext = config_dir.join("extensions");
-        if user_ext.is_dir() {
+        if user_ext.is_dir() && !mods_scan_dirs.contains(&user_ext) {
             mods_scan_dirs.push(user_ext);
         }
         let scan_refs: Vec<&Path> = mods_scan_dirs.iter().map(PathBuf::as_path).collect();
@@ -246,6 +238,14 @@ impl ShellEngine {
         };
         engine.sync_live_snapshot();
         Ok(engine)
+    }
+
+    pub fn set_frame_screens(&mut self, mut screens: Vec<String>) {
+        screens.sort();
+        if self.frame_screens != screens {
+            self.frame_screens = screens;
+            self.sync_live_snapshot();
+        }
     }
 
     pub fn reload_layout_file(&mut self, path: &Path) {
@@ -1176,7 +1176,7 @@ mod tests {
         let mut engine = ShellEngine::load_from_paths(
             &config_dir,
             &state_dir,
-            &defaults_dir.join("frame"),
+            &defaults_dir.join("extensions"),
             snapshots,
         )
         .unwrap();
@@ -1442,7 +1442,7 @@ mod tests {
         let mut engine = ShellEngine::load_from_paths(
             &config_dir,
             &state_dir,
-            &defaults_dir.join("frame"),
+            &defaults_dir.join("extensions"),
             snapshots,
         )
         .unwrap();
@@ -1509,7 +1509,7 @@ mod tests {
         .unwrap();
         let snapshots = Arc::new(Mutex::new(LiveSnapshotStore::new()));
         let mut engine =
-            ShellEngine::load_from_paths(&config_dir, &state_dir, &config_dir.join("frame"), snapshots.clone())
+            ShellEngine::load_from_paths(&config_dir, &state_dir, &config_dir.join("extensions"), snapshots.clone())
                 .unwrap();
 
         let view = engine.compute_view();

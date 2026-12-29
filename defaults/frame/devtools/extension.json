@@ -1,6 +1,0 @@
-{
-  "id": "frame.ewe.devtools",
-  "name": "DevTools",
-  "version": "0.1.0",
-  "entry": "index.tsx"
-}

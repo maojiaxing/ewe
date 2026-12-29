@@ -1,0 +1,7 @@
+{
+  "id": "mod.local.devtools",
+  "name": "DevTools",
+  "version": "0.1.0",
+  "entry": "index.tsx",
+  "frameOverlay": true
+}

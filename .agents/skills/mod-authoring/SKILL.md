@@ -10,14 +10,13 @@ description: 在 ewe 中选路并编写单树 Extension、Frame、主应用或�
 | 场景 | 正确做法 | 禁止事项 |
 |---|---|---|
 | 改进默认工作台（顶栏、聊天、会话列表、左右侧栏、设置、搜索、命令面板、布局、主题、快捷键） | 直接修改当前 Git 工作树的 `defaults/`；非 Release 构建启动桌面（`cargo run`）或 Web（`cargo run --no-default-features --features web -- web`）默认已开启 `--dev-defaults`（数据/状态隔离在 `target/ewe-dev/`、默认接入真实 Sheepcote Bridge，离线示例会话追加 `--mock`）观察热加载 | 不要执行 `draft create`、不要另建独立扩展、不要覆盖用户 XDG 配置 |
-| 用户明确要求新增独立扩展 | 按 [mod-evolution](../mod-evolution/SKILL.md) 走隔离草稿闭环（非 Release 构建需加 `--no-dev-defaults --devtools`，默认隔离在 `target/ewe-dev/config`，加 `--xdg` 回退真实 XDG），只编辑宿主返回的 `workDir` | 不要改 `defaults/`、用户 `extensions/`、`layouts/`、`frame/` 或自动生成的 `ewe.d.ts` |
+| 用户明确要求新增独立扩展 | 按 [mod-evolution](../mod-evolution/SKILL.md) 走隔离草稿闭环（非 Release 构建需加 `--no-dev-defaults --devtools`，默认隔离在 `target/ewe-dev/config`，加 `--xdg` 回退真实 XDG），只编辑宿主返回的 `workDir` | 不要改 `defaults/`、用户 `extensions/`、`layouts/` 或自动生成的 `ewe.d.ts` |
 
 ## 2. 仓库目录映射
 
 - `defaults/app/`：单树主应用与统一融合顶栏（`index.tsx`、`chrome.tsx`、`web.tsx`、`desktop.tsx`），随二进制分发，不复制到用户配置目录。
 - `defaults/layouts/main.json`：窗口树结构（`row`、`column`、`stack`、`panel_slot`、`block`）与槽位映射（槽位使用 `"extension": "<key>"`，兼容历史 `"mod"` 字段）；动界面前先确认目标槽位。
-- `defaults/extensions/<name>/`：每个 UI 面板扩展一个目录，包含 `extension.json` 与入口 `index.tsx`（`export default` 响应式组件，禁止调用 `mount()`）。
-- `defaults/frame/<screen>/`：跨布局框架扩展（`search`、`palette`、`settings`、`devtools`、`panel-launcher`），包含 `extension.json` 与 `index.tsx`，由宿主启动同步，不要直接改运行时重建的副本。
+- `defaults/extensions/<name>/`：每个 UI 扩展一个目录，包含 `extension.json` 与入口 `index.tsx`（`export default` 响应式组件，禁止调用 `mount()`）；跨布局覆盖层扩展（`search`、`palette`、`settings`、`devtools`）在 `extension.json` 中声明 `"frameOverlay": true`。
 - `defaults/themes/`、`defaults/settings.json`、`defaults/keys.json`：主题、默认设置与快捷键映射。
 - `defaults/ewe.d.ts`：宿主生成的 SDK 类型声明，请勿手动编辑（修改 SDK 请改 `crates/ewe-shell/sdk/` 与 `crates/ewe-shell/src/mods/sdk/runtime.rs`）。
 

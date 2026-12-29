@@ -9,7 +9,7 @@
 | 主应用壳层、融合顶栏、布局槽位、热更新框架 | `app/index.tsx`、`app/chrome.tsx`、`app/web.tsx`、`app/desktop.tsx` |
 | 聊天消息、工具活动、输入框 | `extensions/conversation/message-row.tsx`、`activity.tsx`、`composer.tsx`；状态见同目录 `store.ts` |
 | 会话列表、左栏、右栏与面板扩展 | `extensions/navigator/session-rail.tsx`、`extensions/navigator/index.tsx`、`extensions/toolbox/index.tsx`、`extensions/tasks/index.tsx`、`extensions/review/index.tsx`、`extensions/details/index.tsx`、`extensions/activity/index.tsx`、`extensions/memory/index.tsx`、`extensions/subagent-pane/index.tsx` |
-| 设置、搜索、命令面板、开发者工具、面板启动器 | `frame/settings/`、`frame/search/`、`frame/palette/`、`frame/devtools/`、`frame/panel-launcher/` 的 `index.tsx` |
+| 设置、搜索、命令面板、开发者工具、面板启动器、小羊伴侣 | `extensions/settings/`、`extensions/search/`、`extensions/palette/`、`extensions/devtools/`、`extensions/panel-launcher/`、`extensions/ewe-companion/` 的 `index.tsx` |
 | 布局、主题、默认设置、快捷键 | `layouts/main.json`、`themes/`、`settings.json`、`keys.json` |
 
 ## 按需读取 Skill
@@ -23,15 +23,14 @@
 
 ## 确认目标与验证界面
 
-- 随应用提供的默认文件不一定是正在使用的副本。不要覆盖用户定制，也不要直接修改启动时重建的 Frame 副本或自动生成的 SDK 声明。
+- 随应用提供的默认文件不一定是正在使用的副本。不要覆盖用户定制，也不要直接修改自动生成的 SDK 声明。
 - 若已启用 DevTools，已授权 Agent 会话使用 MCP 会话句柄（`ewe_dev_*`），人类终端按本机配对提供检查结果；多实例或多页面明确选择目标，不读取或传递配对凭据。
 - 具体观测与验收纪律（五类事实、三层布局、隔离预览夹具与 `unverified` 汇报）见 [ui-inspect](../.agents/skills/ui-inspect/SKILL.md)；独立扩展只在获准的 `workDir` 编辑，不得自动写入正式配置，见 [mod-evolution](../.agents/skills/mod-evolution/SKILL.md)。
 
 ## 目录规范
 - `app/`：单树主应用源码（`index.tsx`、`chrome.tsx`、`web.tsx`、`desktop.tsx`），内置随二进制分发，不复制到用户配置目录。
 - `layouts/<name>.json`：声明窗口树结构（`row`、`column`、`stack`、`panel_slot`、`block`），槽位使用 `"extension": "<key>"`（同时兼容历史 `"mod"` 字段）。
-- `extensions/<name>/`：每个 UI 面板扩展一个目录，包含 `extension.json` 与入口 `index.tsx`（`export default` 组件，可选 `export function setup()`，禁止调用 `mount()`）。
-- `frame/<screen>/`：跨布局框架扩展，包含 `extension.json` 与 `index.tsx`，由宿主启动时重建。
+- `extensions/<name>/`：每个 UI 扩展一个目录，包含 `extension.json` 与入口 `index.tsx`（`export default` 组件，可选 `export function setup()`，禁止调用 `mount()`）；跨布局覆盖层扩展（`search`、`palette`、`settings`、`devtools`）在 `extension.json` 中声明 `"frameOverlay": true`。
 - `keys.json`：将快捷键映射到命名命令。
 - `ewe.d.ts`：宿主内置 `ewe` SDK 模块的类型声明（自动同步，请勿手动编辑）。
 

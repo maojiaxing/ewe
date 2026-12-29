@@ -4,7 +4,7 @@
 //! - **Config** (`$XDG_CONFIG_HOME/ewe`，默认 `~/.config/ewe`)：
 //!   用户可编辑配置（`settings.json`、`keys.json`、`layouts/`、`themes/`、`mods/`、`ewe.d.ts`）。
 //! - **Data** (`$XDG_DATA_HOME/ewe`，默认 `~/.local/share/ewe`)：
-//!   持久化应用数据（`frame/`、`mods-data/` CopyStore、`keys/` 本机签名密钥）。
+//!   持久化应用数据（`mods-data/` CopyStore、`keys/` 本机签名密钥）。
 //! - **State** (`$XDG_STATE_HOME/ewe`，默认 `~/.local/state/ewe`)：
 //!   跨会话保留的运行状态（`layouts/<name>.json` 交互点击状态）。
 //! - **Cache** (`$XDG_CACHE_HOME/ewe`，默认 `~/.cache/ewe`)：
@@ -92,10 +92,6 @@ impl EwePaths {
 
     pub fn keys_path(&self) -> PathBuf {
         self.config_dir.join("keys.json")
-    }
-
-    pub fn frame_dir(&self) -> PathBuf {
-        self.data_dir.join("frame")
     }
 
     pub fn mods_data_dir(&self) -> PathBuf {

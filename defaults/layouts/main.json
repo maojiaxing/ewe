@@ -108,7 +108,7 @@
                 "flex": 1,
                 "background": "background",
                 "content": {
-                  "extension": "frame/devtools",
+                  "extension": "devtools",
                   "props": {
                     "embedded": false,
                     "surface": true,

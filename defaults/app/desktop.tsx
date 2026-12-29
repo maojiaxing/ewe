@@ -46,7 +46,6 @@ let l0Ref: WindowRef | null = null;
 let l1Ref: WindowRef | null = null;
 
 function keyOf(id: string): string {
-  if (id.startsWith("frame.ewe.")) return "frame/" + id.slice("frame.ewe.".length);
   if (id.startsWith("mod.local.")) return id.slice("mod.local.".length);
   return id;
 }
@@ -288,7 +287,7 @@ function renderCompanionContent(mode: "l0-pet" | "l1-bubble") {
     <View class="flex-1 flex-col min-w-0 min-h-0">
       {() => {
         void companionRev();
-        const Companion = __component("frame/ewe-companion");
+        const Companion = __component("ewe-companion");
         if (!Companion) {
           return (
             <View class="flex-1 items-center justify-center p-2">
@@ -756,7 +755,7 @@ async function update({ key, id, rev }: { key: string; id: string; rev: number }
       } else {
         clearError(key);
         setRevision(key, String(rev));
-        if (key === "frame/ewe-companion") companionRev.update((n) => n + 1);
+        if (key === "ewe-companion") companionRev.update((n) => n + 1);
       }
     }
   } catch (error) {
@@ -778,7 +777,7 @@ async function boot() {
     else {
       clearError(key);
       setRevision(key, "boot");
-      if (key === "frame/ewe-companion") companionRev.update((n) => n + 1);
+      if (key === "ewe-companion") companionRev.update((n) => n + 1);
     }
   }
   applied(0);

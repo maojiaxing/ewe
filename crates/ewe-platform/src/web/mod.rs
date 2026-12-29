@@ -918,29 +918,24 @@ mod tests {
         assert!(!app.code.is_empty());
 
         let mut count = 0usize;
-        for (sub, source) in [
-            ("extensions", ExtensionSource::Builtin),
-            ("frame", ExtensionSource::Frame),
-        ] {
-            for entry in fs::read_dir(defaults_dir.join(sub)).unwrap() {
-                let path = entry.unwrap().path();
-                if !path.join("extension.json").is_file() {
-                    continue;
-                }
-                let name = path.file_name().unwrap().to_str().unwrap();
-                let snap = ExtensionSnapshot::read(&path, source)
-                    .unwrap_or_else(|e| panic!("failed to read {sub}/{name}: {e}"));
-                let grant = snap.approval();
-                let auth = snap.authorize(&[grant]).unwrap();
-                let built = ExtensionBuilder::default()
-                    .extension(&auth, Target::Web)
-                    .await
-                    .unwrap_or_else(|e| panic!("failed to compile {sub}/{name} for web: {e}"));
-                assert!(!built.code.is_empty(), "{sub}/{name} produced empty JS");
-                count += 1;
+        for entry in fs::read_dir(defaults_dir.join("extensions")).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.join("extension.json").is_file() {
+                continue;
             }
+            let name = path.file_name().unwrap().to_str().unwrap();
+            let snap = ExtensionSnapshot::read(&path, ExtensionSource::Builtin)
+                .unwrap_or_else(|e| panic!("failed to read extensions/{name}: {e}"));
+            let grant = snap.approval();
+            let auth = snap.authorize(&[grant]).unwrap();
+            let built = ExtensionBuilder::default()
+                .extension(&auth, Target::Web)
+                .await
+                .unwrap_or_else(|e| panic!("failed to compile extensions/{name} for web: {e}"));
+            assert!(!built.code.is_empty(), "extensions/{name} produced empty JS");
+            count += 1;
         }
-        assert_eq!(count, 16, "expected 10 extensions + 6 frames under defaults/");
+        assert_eq!(count, 16, "expected 16 extensions under defaults/extensions/");
     }
 
     #[test]

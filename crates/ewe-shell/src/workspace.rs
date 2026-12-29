@@ -18,7 +18,7 @@ pub const DEFAULT_SIDE_SLOT_ID: &str = "workspace-side";
 pub const PRIMARY_STACK_ID: &str = "workspace-primary";
 pub const DETAILS_BLOCK_ID: &str = "pane-details";
 pub const LAUNCHER_BLOCK_ID: &str = "panel-launcher";
-pub const LAUNCHER_MOD_KEY: &str = "frame/panel-launcher";
+pub const LAUNCHER_MOD_KEY: &str = "panel-launcher";
 const MAX_HISTORY_ENTRIES: usize = 50;
 
 fn default_true() -> bool {

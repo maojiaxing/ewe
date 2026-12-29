@@ -384,10 +384,9 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     let layout = draft::derive_layout(&authored, &effective, name, SLOT)?;
     let config = ctx.config_dir.canonicalize()?;
     let mods = ctx.user_mods_dir.canonicalize()?;
-    let frame = ctx.user_frame_dir.canonicalize()?;
     let state = ctx.state_dir.canonicalize()?;
     let cache = ctx.cache_dir.canonicalize()?;
-    let mut protected = vec![config.clone(), mods.clone(), frame.clone()];
+    let mut protected = vec![config.clone(), mods.clone()];
     if let Some(dir) = public {
         protected.push(dir.canonicalize()?);
     }
@@ -416,7 +415,7 @@ fn baseline(ctx: &DevContext, name: &str, public: Option<&Path>) -> Result<Basel
     let mut installed = HashSet::from([name.to_owned()]);
     let expected_id = format!("mod.local.{name}");
     let uses_extensions = ctx.uses_extensions();
-    for (root, prefix) in [(&mods, ""), (&frame, "frame/")] {
+    for (root, prefix) in [(&mods, "")] {
         for entry in fs::read_dir(root)? {
             let entry = entry?;
             let key = entry
