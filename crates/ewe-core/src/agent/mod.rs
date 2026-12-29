@@ -13,18 +13,22 @@ mod thumbnail;
 
 pub use lonewolf::{
     AgentExecutionMode, DEFAULT_LONEWOLF_CONCLUDED_RETENTION_DAYS,
-    DEFAULT_LONEWOLF_MAX_AUTO_HANDOFFS_PER_RUN, DEFAULT_LONEWOLF_MAX_CONTEXT_TOKENS,
-    DEFAULT_LONEWOLF_MAX_RETAINED_EPOCHS, DEFAULT_LONEWOLF_MAX_TURNS_PER_EPOCH,
-    DEFAULT_LONEWOLF_STEER_GRACE_STEPS, HandoffRecord, HandoffTaskStatus, HandoffTrigger,
-    LoneWolfHandoffPhase, LoneWolfPolicy, LoneWolfState, build_emergency_fallback_handoff,
-    build_handoff_writing_prompt, build_resume_handoff_section, build_steer_handoff_prompt,
+    DEFAULT_LONEWOLF_HARD_MAX_TURNS_PER_EPOCH, DEFAULT_LONEWOLF_MAX_AUTO_HANDOFFS_PER_RUN,
+    DEFAULT_LONEWOLF_MAX_CONTEXT_TOKENS, DEFAULT_LONEWOLF_MAX_RETAINED_EPOCHS,
+    DEFAULT_LONEWOLF_MAX_TURNS_PER_EPOCH, DEFAULT_LONEWOLF_MIN_CONTEXT_TOKENS_FOR_TURN_HANDOFF,
+    DEFAULT_LONEWOLF_STEER_GRACE_STEPS, GitGroundTruth, HandoffRecord, HandoffTaskStatus,
+    HandoffTrigger, LoneWolfHandoffPhase, LoneWolfPolicy, LoneWolfState, StructuredHandoffInput,
+    build_emergency_fallback_handoff, build_handoff_writing_prompt, build_resume_handoff_section,
+    build_resume_handoff_section_with_history, build_steer_handoff_prompt,
     check_lonewolf_threshold, cleanup_active_handoff_pointer, cleanup_conversation_handoffs,
-    cleanup_workspace_fallback_handoff, compute_workspace_diff_hash, effective_context_tokens,
-    estimate_epoch_tokens, extract_first_next_step, gc_stale_handoffs, handoff_dir,
+    cleanup_workspace_fallback_handoff, collect_git_ground_truth, compute_workspace_diff_hash,
+    detect_handoff_stagnation, effective_context_tokens, estimate_epoch_tokens,
+    extract_first_next_step, format_utc_timestamp, gc_stale_handoffs, handoff_dir,
     handoff_epoch_file_name, is_stagnant_handoff, message_contains_decision_card,
-    normalize_handoff_markdown, now_epoch_ms, parse_fallback_handoff_file,
-    prepare_workspace_fallback_handoff_path, read_handoff_file, validate_handoff_payload,
-    write_handoff_files,
+    normalize_handoff_markdown, normalize_handoff_markdown_with_ground_truth, now_epoch_ms,
+    parse_fallback_handoff_file, prepare_workspace_fallback_handoff_path, read_handoff_file,
+    redact_sensitive_content, step_similarity, validate_and_render_structured_handoff,
+    validate_handoff_payload, write_handoff_files,
 };
 pub use module::AgentModule;
 pub use streams::{
@@ -1393,6 +1397,7 @@ pub struct AgentManager {
     persist_queue: Arc<ConversationPersistQueue>,
     backend_routes: HashMap<String, BackendSessionRoute>,
     dev_sessions: HashMap<String, DevSessionPromptContext>,
+    session_l1_skills_catalog: HashMap<String, String>,
     session_access: HashMap<String, String>,
     session_mcp_handle: HashMap<String, Option<PathBuf>>,
     session_orchestrator_mcp: HashMap<String, Option<PathBuf>>,
@@ -1418,6 +1423,7 @@ impl Default for AgentManager {
             persist_queue: Arc::new(ConversationPersistQueue::default()),
             backend_routes: HashMap::new(),
             dev_sessions: HashMap::new(),
+            session_l1_skills_catalog: HashMap::new(),
             session_access: HashMap::new(),
             session_mcp_handle: HashMap::new(),
             session_orchestrator_mcp: HashMap::new(),
@@ -1760,6 +1766,28 @@ impl AgentManager {
 
     pub fn clear_all_dev_session_contexts(&mut self) {
         self.dev_sessions.clear();
+    }
+
+    pub fn session_l1_skills_catalog(&self, conversation_id: &str) -> Option<&str> {
+        self.session_l1_skills_catalog
+            .get(conversation_id)
+            .map(String::as_str)
+    }
+
+    pub fn set_session_l1_skills_catalog(
+        &mut self,
+        conversation_id: impl Into<String>,
+        catalog: Option<String>,
+    ) {
+        let key = conversation_id.into();
+        match catalog.filter(|s| !s.trim().is_empty()) {
+            Some(block) => {
+                self.session_l1_skills_catalog.insert(key, block);
+            }
+            None => {
+                self.session_l1_skills_catalog.remove(&key);
+            }
+        }
     }
 
     pub fn session_access(&self, conversation_id: &str) -> Option<&str> {
@@ -3600,6 +3628,7 @@ impl AgentManager {
             }
         }
         self.dev_sessions.remove(conversation_id);
+        self.session_l1_skills_catalog.remove(conversation_id);
         self.disallowed_tools.remove(conversation_id);
         self.session_access.remove(conversation_id);
         self.session_mcp_handle.remove(conversation_id);

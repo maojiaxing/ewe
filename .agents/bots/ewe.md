@@ -41,7 +41,7 @@ skills:
 派发具体任务时，**必须且只能**调用 `ewe-orchestrator` MCP 的 `thread_spawn` 新建独立子 Thread（严禁回退调用底层运行时自带的 `Agent` / `Task` / 内生 subagent 工具；如果当前会话未注入 `ewe-orchestrator` MCP 或 `thread_spawn` 不可用，立即直接向用户报告缺少 `ewe-orchestrator` MCP，绝不私自派发内生 subagent）：
 - `bot_tag`: 白名单任务 Bot 标签（必填，禁止省略）：
   - `"coordinator"`：**默认派发模式**（多 Agent 编排模式 / Orchestrator 模式：硬只读协调者，按职责派发 `Explorer` / `Planner` / `Designer` / `Developer` / `Reviewer`）；只要用户未明确要求独狼模式，一律传 `"coordinator"`；
-  - `"lonewolf"`：与 `@coordinator` 平级的独狼全栈模式（不派发 Subagent、本人亲自完成全部调研/开发/验收，达到 200k tokens 或 50 轮自动写 `handoff.md` 换底续跑）。**当且仅当用户明确要求使用独狼模式（如提及「独狼模式」「独狼」「lonewolf」或以 `@lonewolf` 发起任务）时，必须传 `"lonewolf"` 新建独立的 `@lonewolf` Thread**。
+  - `"lonewolf"`：与 `@coordinator` 平级的独狼全栈模式（不派发 Subagent、本人亲自完成全部调研/开发/验收，达到上下文硬上限 200k、或上下文满 100k 且达 50 轮、或 150 轮硬兜底时自动写结构化 `handoff.md` 换底续跑）。**当且仅当用户明确要求使用独狼模式（如提及「独狼模式」「独狼」「lonewolf」或以 `@lonewolf` 发起任务）时，必须传 `"lonewolf"` 新建独立的 `@lonewolf` Thread**。
 - `title`: 简短清晰的任务标题（将直接显示在侧栏 `IN FLIGHT` 卡片上，如 `"搜索筛选栏改造"`）
 - `prompt`: 完整自包含的任务交接（子 Thread 没有本对话历史），必须写清：
   1. **用户原始目标与预期体验**；

@@ -8,11 +8,12 @@
 use crate::{
     agent::{
         ActiveStreamMap, AgentManager, Conversation, HandoffRecord, HandoffTrigger,
-        MAX_ORCHESTRATION_DEPTH, SessionScope, StepLink, SubagentCarrier, THREAD_TYPE_CHAT,
-        THREAD_TYPE_PROJECT, ThreadOrigin, cleanup_conversation_handoffs,
-        compute_workspace_diff_hash, effective_context_tokens, extract_first_next_step,
-        next_session_id, next_update_seq, normalize_handoff_markdown, now_epoch_ms,
-        spawn_subagent_stream_consumer, spawn_turn_stream_consumer_with_session_streams,
+        MAX_ORCHESTRATION_DEPTH, SessionScope, StepLink, StructuredHandoffInput, SubagentCarrier,
+        THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ThreadOrigin, cleanup_conversation_handoffs,
+        collect_git_ground_truth, effective_context_tokens, extract_first_next_step,
+        next_session_id, next_update_seq, normalize_handoff_markdown_with_ground_truth,
+        now_epoch_ms, spawn_subagent_stream_consumer,
+        spawn_turn_stream_consumer_with_session_streams, validate_and_render_structured_handoff,
         validate_handoff_payload, write_handoff_files,
     },
     bot::{BotStore, bot_can_spawn_subagents, bot_handoff_policy, bot_is_lonewolf},
@@ -1769,13 +1770,64 @@ impl OrchestratorEndpoint {
         let summary_raw = params["summary"]
             .as_str()
             .ok_or(("invalid_params", "缺少 summary".into()))?;
-        let markdown_raw = params["markdown"]
-            .as_str()
-            .ok_or(("invalid_params", "缺少 markdown".into()))?;
 
-        let (status, summary, validated_md) =
-            validate_handoff_payload(status_raw, summary_raw, markdown_raw)
+        let read_str_list = |key: &str| -> Vec<String> {
+            params
+                .get(key)
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        let has_structured = params.get("next_steps").is_some()
+            || params.get("completed_items").is_some()
+            || params.get("failed_or_ruled_out").is_some()
+            || params.get("done_criteria").is_some()
+            || params.get("objective_and_constraints").is_some()
+            || params.get("suggested_skills").is_some()
+            || params.get("reference_paths").is_some();
+
+        let (status, summary, validated_md, structured_first_step) = if has_structured {
+            let input = StructuredHandoffInput {
+                objective_and_constraints: params
+                    .get("objective_and_constraints")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                done_criteria: params
+                    .get("done_criteria")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                completed_items: read_str_list("completed_items"),
+                failed_or_ruled_out: read_str_list("failed_or_ruled_out"),
+                next_steps: read_str_list("next_steps"),
+                suggested_skills: read_str_list("suggested_skills"),
+                reference_paths: read_str_list("reference_paths"),
+                risks_and_notes: params
+                    .get("risks_and_notes")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+                extra_markdown: params
+                    .get("markdown")
+                    .and_then(Value::as_str)
+                    .map(str::to_string),
+            };
+            validate_and_render_structured_handoff(status_raw, summary_raw, input)
+                .map_err(|e| ("invalid_params", e.to_string()))?
+        } else {
+            let markdown_raw = params["markdown"]
+                .as_str()
+                .ok_or((
+                    "invalid_params",
+                    "缺少结构化字段（next_steps / completed_items / done_criteria）或 markdown".into(),
+                ))?;
+            let (st, sum, md) = validate_handoff_payload(status_raw, summary_raw, markdown_raw)
                 .map_err(|e| ("invalid_params", e.to_string()))?;
+            (st, sum, md, None)
+        };
 
         let (epoch, trigger, ctx_tokens, steps, cwd, max_retained) = {
             let mut guard = self.manager.lock().unwrap();
@@ -1798,7 +1850,8 @@ impl OrchestratorEndpoint {
         };
 
         let created_at_ms = now_epoch_ms();
-        let full_md = normalize_handoff_markdown(
+        let gt = collect_git_ground_truth(cwd.as_deref());
+        let full_md = normalize_handoff_markdown_with_ground_truth(
             epoch,
             status,
             trigger,
@@ -1806,9 +1859,9 @@ impl OrchestratorEndpoint {
             steps,
             created_at_ms,
             &validated_md,
+            Some(&gt),
         );
-        let diff_hash = compute_workspace_diff_hash(cwd.as_deref());
-        let first_next_step = extract_first_next_step(&full_md);
+        let first_next_step = structured_first_step.or_else(|| extract_first_next_step(&full_md));
         let file_name = write_handoff_files(
             &self.state_dir,
             &spec.parent_conversation_id,
@@ -1828,7 +1881,8 @@ impl OrchestratorEndpoint {
             file_name: file_name.clone(),
             fallback_generated: false,
             created_at_ms,
-            workspace_diff_hash: diff_hash,
+            workspace_diff_hash: gt.diff_hash,
+            git_head_sha: gt.head_sha,
             first_next_step,
         };
 
@@ -1939,25 +1993,62 @@ fn build_tools_list(spec: &TurnTokenSpec) -> Value {
     if spec.allow_handoff_tools {
         tools.push(json!({
             "name": "handoff_commit",
-            "description": "Persist a structured handoff.md before rotating to a clean context window in @lonewolf mode. Call this once work is cleanly paused, then end the current turn immediately.",
+            "description": "Persist a structured anti-loop handoff.md before rotating to a clean context window in @lonewolf mode. Host automatically appends UTC timestamp, staleness notice, secret redaction, and live Git ground truth snapshot. Call this once work is cleanly paused, then end the current turn immediately.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "status": {
                         "type": "string",
                         "enum": ["in_progress", "waiting_user", "completed"],
-                        "description": "in_progress: auto-resume in a fresh context; waiting_user: pause for user input or decision card; completed: all tasks finished."
+                        "description": "in_progress: auto-resume in a fresh context (requires non-empty next_steps); waiting_user: pause for user input, decision card, or blocker; completed: all tasks finished and verified."
                     },
                     "summary": {
                         "type": "string",
-                        "description": "1-3 sentence human-readable summary shown on the Handoff divider card."
+                        "description": "1-3 sentence human-readable summary shown on the Handoff divider card and Epoch trajectory."
+                    },
+                    "objective_and_constraints": {
+                        "type": "string",
+                        "description": "Original user goal, confirmed architectural decisions, and non-negotiable constraints."
+                    },
+                    "done_criteria": {
+                        "type": "string",
+                        "description": "Explicit Definition of Done / exit criteria so the next epoch knows exactly when to stop and mark completed."
+                    },
+                    "completed_items": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Verified completed items with concrete file:line or command+exit-code evidence (DO NOT REDO in next epoch)."
+                    },
+                    "failed_or_ruled_out": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Dead ends, failed approaches/hypotheses with root causes, and ruled-out files/directories (DO NOT REPEAT in next epoch)."
+                    },
+                    "next_steps": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Priority-ordered atomic remaining actions. Item 0 MUST be the exact immediate next action with target file/symbol/command. Required non-empty when status=in_progress."
+                    },
+                    "suggested_skills": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Skill names or repo guide paths the next epoch should load/read before acting (e.g. ui-spec, defaults/AGENTS.md)."
+                    },
+                    "reference_paths": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Pointer-only references to specs, plans, ADRs, issues, commits, or key file:line anchors (do NOT paste full files or raw logs)."
+                    },
+                    "risks_and_notes": {
+                        "type": "string",
+                        "description": "Known pitfalls, unverified items, or caveats. Never include secrets, API keys, tokens, or PII."
                     },
                     "markdown": {
                         "type": "string",
-                        "description": "Full structured 5-section handoff.md body (recommended 1.5k-4k tokens, max 64 KiB)."
+                        "description": "Optional extra markdown notes (or legacy full body fallback; max 64 KiB, no raw logs or secrets)."
                     }
                 },
-                "required": ["status", "summary", "markdown"],
+                "required": ["status", "summary", "done_criteria", "completed_items", "failed_or_ruled_out", "next_steps"],
                 "additionalProperties": false
             }
         }));
@@ -4507,7 +4598,26 @@ mod tests {
             .unwrap_err();
         assert_eq!(err_thr.0, "access_denied");
 
-        // 4. 调用 handoff_commit 校验落盘并写入 HandoffRecord
+        // 4. 调用结构化 handoff_commit 校验落盘并写入 HandoffRecord（同时验证空 next_steps 被拒）
+        let err_empty_next = ep
+            .clone()
+            .dispatch_rpc(
+                &lw_spec,
+                "handoff_commit",
+                json!({
+                    "status": "in_progress",
+                    "summary": "Still working",
+                    "done_criteria": "Tests pass",
+                    "completed_items": [],
+                    "failed_or_ruled_out": [],
+                    "next_steps": [],
+                }),
+                hb_tx.clone(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err_empty_next.0, "invalid_params");
+
         let commit_res = ep
             .clone()
             .dispatch_rpc(
@@ -4516,7 +4626,12 @@ mod tests {
                 json!({
                     "status": "in_progress",
                     "summary": "Completed parser changes; tests remain",
-                    "markdown": "## 1. 目标\n完成重构\n\n## 4. 未完成任务清单\n- [ ] 补齐边界测试\n",
+                    "objective_and_constraints": "完成重构",
+                    "done_criteria": "边界测试全绿",
+                    "completed_items": ["重构解析器核心逻辑"],
+                    "failed_or_ruled_out": ["排除正则表达式硬拆方案"],
+                    "next_steps": ["补齐边界测试"],
+                    "suggested_skills": ["ui-spec"],
                 }),
                 hb_tx,
             )
@@ -4529,6 +4644,10 @@ mod tests {
         let hdir = base.join("handoffs").join(&child_id);
         assert!(hdir.join("handoff.md").is_file());
         assert!(hdir.join("handoff-epoch-001.md").is_file());
+        let saved_md = std::fs::read_to_string(hdir.join("handoff.md")).unwrap();
+        assert!(saved_md.contains("created_at_utc:"));
+        assert!(saved_md.contains("排除正则表达式硬拆方案"));
+        assert!(saved_md.contains("## 7. 宿主实时采集的工作区现场"));
         {
             let guard = mgr.lock().unwrap();
             let lw = guard.get(&child_id).unwrap().lone_wolf_state.unwrap();

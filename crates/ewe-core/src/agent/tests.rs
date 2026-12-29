@@ -1752,12 +1752,18 @@ async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_
         conv.model = Some("claude-opus".into());
         conv.ensure_lone_wolf_mode(Some(LoneWolfPolicy {
             max_context_tokens: 200_000,
+            min_context_tokens_for_turn_handoff: 0,
             max_turns_per_epoch: 3,
+            hard_max_turns_per_epoch: 10,
             steer_grace_steps: 2,
             max_auto_handoffs_per_run: 5,
             max_retained_epochs: 10,
         }));
         guard.conversations.insert(conv_id.clone(), conv);
+        guard.set_session_l1_skills_catalog(
+            &conv_id,
+            Some("[Available Skills]\n- ui-spec: UI 编写规范".into()),
+        );
         guard.set_backend_binding(
             &conv_id,
             "bs-epoch-1".into(),
@@ -1918,13 +1924,21 @@ async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_
         Arc::new(|| {}),
     );
 
-    // 1. 发送多个 text_delta 分片（仅计 1 轮）+ 同一 tool_call_id 的 running/done（仅计 1 轮）+ 第二个工具（计第 3 轮 -> 命中阈值！）
+    // 1. 验证批次合并计数：
+    //    - 轮次 1：多个 text_delta 分片 + 两个并行运行中的 tool_call（tc-1a / tc-1b）仅计 1 轮！
+    //    - 轮次 2：并行批次全部结束后，下一个工具调用（tc-2）计第 2 轮
+    //    - 轮次 3：tc-2 结束后，新一段文本 + tc-3 合并计第 3 轮 -> 命中软轮次阈值！
     let frames = [
         json!({ "seq": 1, "event": { "type": "text_delta", "text": "Part 1 " } }),
         json!({ "seq": 2, "event": { "type": "text_delta", "text": "Part 2" } }),
-        json!({ "seq": 3, "event": { "type": "tool_call", "tool_call_id": "tc-1", "kind": "read", "title": "read_file", "status": "running" } }),
-        json!({ "seq": 4, "event": { "type": "tool_call", "tool_call_id": "tc-1", "kind": "read", "title": "read_file", "status": "completed" } }),
-        json!({ "seq": 5, "event": { "type": "tool_call", "tool_call_id": "tc-2", "kind": "edit", "title": "edit_file", "status": "running" } }),
+        json!({ "seq": 3, "event": { "type": "tool_call", "tool_call_id": "tc-1a", "kind": "read", "title": "read_file", "status": "running" } }),
+        json!({ "seq": 4, "event": { "type": "tool_call", "tool_call_id": "tc-1b", "kind": "read", "title": "read_file", "status": "running" } }),
+        json!({ "seq": 5, "event": { "type": "tool_call", "tool_call_id": "tc-1a", "kind": "read", "title": "read_file", "status": "completed" } }),
+        json!({ "seq": 6, "event": { "type": "tool_call", "tool_call_id": "tc-1b", "kind": "read", "title": "read_file", "status": "completed" } }),
+        json!({ "seq": 7, "event": { "type": "tool_call", "tool_call_id": "tc-2", "kind": "edit", "title": "edit_file", "status": "running" } }),
+        json!({ "seq": 8, "event": { "type": "tool_call", "tool_call_id": "tc-2", "kind": "edit", "title": "edit_file", "status": "completed" } }),
+        json!({ "seq": 9, "event": { "type": "text_delta", "text": "Applying next edit" } }),
+        json!({ "seq": 10, "event": { "type": "tool_call", "tool_call_id": "tc-3", "kind": "edit", "title": "edit_file", "status": "running" } }),
     ];
     for f in frames {
         in_tx
@@ -1958,7 +1972,13 @@ async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_
         "params": {
             "status": "in_progress",
             "summary": "Finished step 1, ready for step 2",
-            "markdown": "## 1. 目标\n完成端到端重构\n\n## 4. 未完成任务清单\n- [ ] 实现第二阶段校验\n",
+            "objective_and_constraints": "完成端到端重构",
+            "done_criteria": "全部测试通过",
+            "completed_items": ["完成第一阶段数据结构修改"],
+            "failed_or_ruled_out": ["排除方案 A（会破坏旧格式兼容）"],
+            "next_steps": ["实现第二阶段校验"],
+            "suggested_skills": ["ui-spec"],
+            "reference_paths": ["crates/ewe-core/src/agent/lonewolf.rs:1"],
         }
     }))
     .unwrap();
@@ -1980,7 +2000,7 @@ async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_
     // 3. 发送 turn_completed，触发同 Thread 换底 + 自动续跑！
     in_tx
         .send(crate::bridge::BridgeStreamFrame::Data(
-            serde_json::to_vec(&json!({ "seq": 6, "event": { "type": "turn_completed" } }))
+            serde_json::to_vec(&json!({ "seq": 11, "event": { "type": "turn_completed" } }))
                 .unwrap(),
         ))
         .await
@@ -2024,7 +2044,11 @@ async fn lonewolf_midturn_turn_limit_steers_rotates_preserves_devtools_and_auto_
     assert_eq!(start_call.1["session_id"], "bs-epoch-2");
     let prompt_txt = start_call.1["prompt"][0]["text"].as_str().unwrap();
     assert!(prompt_txt.contains("[Handoff Context · Epoch #1 -> #2]"));
+    assert!(prompt_txt.contains("前序 Epoch 轨迹"));
     assert!(prompt_txt.contains("实现第二阶段校验"));
+    assert!(prompt_txt.contains("排除方案 A"));
+    assert!(prompt_txt.contains("Suggested Skills"));
+    assert!(prompt_txt.contains("[Available Skills]"));
     assert!(prompt_txt.contains("[DevTools Session]"));
 
     {
@@ -2077,6 +2101,7 @@ async fn lonewolf_circuit_breaker_stagnation_emergency_fallback_and_crash_recove
         fallback_generated: false,
         created_at_ms: now_epoch_ms(),
         workspace_diff_hash: Some("hash-5".into()),
+        git_head_sha: Some("sha-5".into()),
         first_next_step: Some("step 6".into()),
     };
     write_handoff_files(
@@ -2172,6 +2197,7 @@ async fn lonewolf_circuit_breaker_stagnation_emergency_fallback_and_crash_recove
         fallback_generated: false,
         created_at_ms: 1,
         workspace_diff_hash: Some("same-diff".into()),
+        git_head_sha: Some("sha-same".into()),
         first_next_step: Some("fix flaky test".into()),
     };
     let cur_rec = HandoffRecord {

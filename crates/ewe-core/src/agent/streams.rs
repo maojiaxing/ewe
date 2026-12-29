@@ -10,12 +10,13 @@ use super::{
     ConversationDiskSnapshot, HandoffRecord, HandoffTaskStatus, HandoffTrigger,
     IdleParentResumePlan, LoneWolfHandoffPhase, MessageRole, PendingPermission, StepLink,
     SubagentCarrier, SystemNoticeLevel, ToolStep, build_emergency_fallback_handoff,
-    build_handoff_writing_prompt, build_resume_handoff_section, build_steer_handoff_prompt,
-    check_lonewolf_threshold, cleanup_active_handoff_pointer, cleanup_workspace_fallback_handoff,
-    compute_workspace_diff_hash, effective_context_tokens, extract_first_next_step,
-    is_stagnant_handoff, message_contains_decision_card, module, normalize_handoff_markdown,
-    now_epoch_ms, parse_fallback_handoff_file, prepare_workspace_fallback_handoff_path,
-    read_handoff_file, turn_state_to_step_status, write_handoff_files,
+    build_handoff_writing_prompt, build_resume_handoff_section_with_history,
+    build_steer_handoff_prompt, check_lonewolf_threshold, cleanup_active_handoff_pointer,
+    cleanup_workspace_fallback_handoff, collect_git_ground_truth, detect_handoff_stagnation,
+    effective_context_tokens, extract_first_next_step, message_contains_decision_card, module,
+    normalize_handoff_markdown_with_ground_truth, now_epoch_ms, parse_fallback_handoff_file,
+    prepare_workspace_fallback_handoff_path, read_handoff_file, turn_state_to_step_status,
+    write_handoff_files,
 };
 use crate::{
     bridge::{
@@ -1080,6 +1081,7 @@ fn project_stream_envelope(
                         {
                             lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
                             lw.assistant_segment_counted = true;
+                            lw.tool_batch_counted = false;
                         }
                         if outcome.lonewolf_action.is_none() {
                             outcome.lonewolf_action =
@@ -1107,6 +1109,7 @@ fn project_stream_envelope(
                         {
                             lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
                             lw.assistant_segment_counted = true;
+                            lw.tool_batch_counted = false;
                         }
                         if outcome.lonewolf_action.is_none() {
                             outcome.lonewolf_action =
@@ -1287,16 +1290,29 @@ fn project_stream_envelope(
                 && conv.execution_mode.is_lonewolf()
                 && let Some(ref mut lw) = conv.lone_wolf_state
             {
-                let is_new_call = match tool_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
-                {
+                let clean_tool_id = tool_id.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let is_terminal_status = matches!(
+                    status.as_str(),
+                    "completed" | "done" | "failed" | "error" | "cancelled"
+                );
+                let is_new_call = match clean_tool_id {
                     Some(id) => lw.seen_tool_call_ids.insert(id.to_string()),
                     None => status == "running",
                 };
                 if is_new_call {
                     match lw.phase {
                         LoneWolfHandoffPhase::Working => {
-                            lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                            // 同一推理轮次的「文本 + 并行工具批次」合并为 1 轮，仅在无前导文本且无活跃批次时 +1
+                            if !lw.assistant_segment_counted && !lw.tool_batch_counted {
+                                lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
+                            }
                             lw.assistant_segment_counted = false;
+                            if !is_terminal_status {
+                                lw.tool_batch_counted = true;
+                                if let Some(id) = clean_tool_id {
+                                    lw.active_tool_call_ids.insert(id.to_string());
+                                }
+                            }
                         }
                         LoneWolfHandoffPhase::HandoffRequested
                             if !is_handoff_commit_tool(&title) =>
@@ -1305,6 +1321,14 @@ fn project_stream_envelope(
                                 lw.steps_since_handoff_req.saturating_add(1);
                         }
                         _ => {}
+                    }
+                }
+                if is_terminal_status {
+                    if let Some(id) = clean_tool_id {
+                        lw.active_tool_call_ids.remove(id);
+                    }
+                    if lw.active_tool_call_ids.is_empty() {
+                        lw.tool_batch_counted = false;
                     }
                 }
             }
@@ -1518,6 +1542,8 @@ fn project_stream_envelope(
                     lw.steps_in_epoch = lw.steps_in_epoch.saturating_add(1);
                 }
                 lw.assistant_segment_counted = false;
+                lw.tool_batch_counted = false;
+                lw.active_tool_call_ids.clear();
             }
             guard.set_turn_state(root_conv_id, AgentTurnState::Completed);
             outcome.changed = true;
@@ -2842,7 +2868,8 @@ fn try_ingest_workspace_fallback_handoff(
 
     let (status, summary) = parse_fallback_handoff_file(&raw);
     let created_at_ms = now_epoch_ms();
-    let full_md = normalize_handoff_markdown(
+    let gt = collect_git_ground_truth(cwd.as_deref());
+    let full_md = normalize_handoff_markdown_with_ground_truth(
         epoch,
         status,
         trigger,
@@ -2850,6 +2877,7 @@ fn try_ingest_workspace_fallback_handoff(
         steps,
         created_at_ms,
         &raw,
+        Some(&gt),
     );
     let file_name =
         write_handoff_files(&state_dir, conversation_id, epoch, &full_md, max_retained).ok()?;
@@ -2863,7 +2891,8 @@ fn try_ingest_workspace_fallback_handoff(
         file_name,
         fallback_generated: false,
         created_at_ms,
-        workspace_diff_hash: compute_workspace_diff_hash(cwd.as_deref()),
+        workspace_diff_hash: gt.diff_hash,
+        git_head_sha: gt.head_sha,
         first_next_step: extract_first_next_step(&full_md),
     };
     if let Some(conv) = guard.conversations.get_mut(conversation_id)
@@ -3423,15 +3452,19 @@ pub(crate) async fn execute_lonewolf_rotation(
         let permission_mode = conv.permission_mode.clone();
         let active_bot_tag = conv.active_bot_tag.clone();
         let policy = conv.effective_lone_wolf_policy();
-        let prev_record = conv
+        let history_snapshot: Vec<HandoffRecord> = conv
             .lone_wolf_state
             .as_ref()
-            .and_then(|lw| lw.history.iter().rev().find(|r| r.epoch < record.epoch).cloned());
+            .map(|lw| lw.history.clone())
+            .unwrap_or_default();
         let chain_count = conv
             .lone_wolf_state
             .as_ref()
             .map_or(0, |lw| lw.auto_handoff_chain_count);
         let dev_ctx = guard.dev_session_context(&conversation_id).cloned();
+        let skills_catalog = guard
+            .session_l1_skills_catalog(&conversation_id)
+            .map(str::to_string);
         let state_dir = resolve_lonewolf_state_dir(&guard, orchestrator.as_deref());
         let bot_prompt = active_bot_tag
             .as_deref()
@@ -3451,7 +3484,8 @@ pub(crate) async fn execute_lonewolf_rotation(
             active_bot_tag,
             policy,
             dev_ctx,
-            prev_record,
+            skills_catalog,
+            history_snapshot,
             chain_count,
             state_dir,
             bot_prompt,
@@ -3471,7 +3505,8 @@ pub(crate) async fn execute_lonewolf_rotation(
         active_bot_tag,
         policy,
         dev_ctx,
-        prev_record,
+        skills_catalog,
+        history_snapshot,
         chain_count,
         state_dir,
         bot_prompt,
@@ -3601,9 +3636,8 @@ pub(crate) async fn execute_lonewolf_rotation(
 
     // 5. 原子更新 Conversation：切换 backend_session_id、归零计数器、递增 Epoch、写入分割线消息
     let next_epoch = record.epoch.saturating_add(1);
-    let stagnant = prev_record
-        .as_ref()
-        .is_some_and(|prev| is_stagnant_handoff(prev, &record));
+    let stagnation_reason = detect_handoff_stagnation(&history_snapshot, &record);
+    let stagnant = stagnation_reason.is_some();
     let pause_reason_opt: Option<String> = if record.fallback_generated {
         Some(record.summary.clone())
     } else if record.status == HandoffTaskStatus::Completed {
@@ -3615,11 +3649,8 @@ pub(crate) async fn execute_lonewolf_rotation(
             "已达到连续自动交接上限（{} 次），已暂停等待你确认后继续。",
             policy.max_auto_handoffs_per_run
         ))
-    } else if stagnant {
-        Some(
-            "检测到连续两次交接工作区改动与首条待办均无进展，已触发防死循环熔断暂停，请人工检查后决定是否继续。"
-                .to_string(),
-        )
+    } else if let Some(reason) = stagnation_reason {
+        Some(reason)
     } else {
         None
     };
@@ -3665,7 +3696,9 @@ pub(crate) async fn execute_lonewolf_rotation(
                 lw.pending_trigger = None;
                 lw.handoff_started_at_ms = None;
                 lw.seen_tool_call_ids.clear();
+                lw.active_tool_call_ids.clear();
                 lw.assistant_segment_counted = false;
+                lw.tool_batch_counted = false;
                 lw.epoch_start_message_idx = msg_len;
                 if record.status == HandoffTaskStatus::Completed {
                     lw.pending_handoff_epoch = None;
@@ -3735,10 +3768,14 @@ pub(crate) async fn execute_lonewolf_rotation(
     if let Some(ref dctx) = dev_ctx {
         sections.push(dctx.format_prompt_section());
     }
-    sections.push(build_resume_handoff_section(
+    if let Some(ref catalog) = skills_catalog {
+        sections.push(catalog.clone());
+    }
+    sections.push(build_resume_handoff_section_with_history(
         record.epoch,
         next_epoch,
         Some(&record),
+        &history_snapshot,
         file_path_opt.as_deref(),
         &handoff_md,
     ));
@@ -3880,6 +3917,8 @@ pub(crate) async fn execute_lonewolf_manual_resume(
         permission_mode,
         active_bot_tag,
         dev_ctx,
+        skills_catalog,
+        history_snapshot,
         state_dir,
         bot_prompt,
         pending_epoch,
@@ -3906,6 +3945,7 @@ pub(crate) async fn execute_lonewolf_manual_resume(
             .ok_or_else(|| anyhow::anyhow!("当前会话没有可恢复的 handoff.md"))?;
         let cur_ep = lw.epoch;
         let rec = lw.record_for_epoch(pending_ep).cloned();
+        let hist = lw.history.clone();
         let bsid = conv.backend_session_id.clone();
         let pid = conv.profile_id.clone();
         let mid = conv.machine_id.clone();
@@ -3916,12 +3956,18 @@ pub(crate) async fn execute_lonewolf_manual_resume(
         let pm = conv.permission_mode.clone();
         let tag = conv.active_bot_tag.clone();
         let dctx = guard.dev_session_context(&conversation_id).cloned();
+        let sk_cat = guard
+            .session_l1_skills_catalog(&conversation_id)
+            .map(str::to_string);
         let sd = resolve_lonewolf_state_dir(&guard, orchestrator.as_deref());
         let bp = tag
             .as_deref()
             .and_then(|t| guard.cached_bot_prompt(t))
             .map(str::to_string);
-        (bsid, pid, mid, c, m, e, sc, pm, tag, dctx, sd, bp, pending_ep, cur_ep, rec)
+        (
+            bsid, pid, mid, c, m, e, sc, pm, tag, dctx, sk_cat, hist, sd, bp, pending_ep, cur_ep,
+            rec,
+        )
     };
 
     let perm_tier = module::PermissionTier::resolve(scope, &permission_mode);
@@ -4013,10 +4059,14 @@ pub(crate) async fn execute_lonewolf_manual_resume(
     if let Some(ref dctx) = dev_ctx {
         sections.push(dctx.format_prompt_section());
     }
-    sections.push(build_resume_handoff_section(
+    if let Some(ref catalog) = skills_catalog {
+        sections.push(catalog.clone());
+    }
+    sections.push(build_resume_handoff_section_with_history(
         pending_epoch,
         current_epoch,
         record_opt.as_ref(),
+        &history_snapshot,
         file_path_opt.as_deref(),
         &handoff_md,
     ));

@@ -5,7 +5,7 @@ use super::{
     LoneWolfHandoffPhase, LoneWolfPolicy, MAX_ATTACHMENT_BYTES, MAX_ATTACHMENTS_PER_MESSAGE,
     MAX_ORCHESTRATION_DEPTH, MAX_TOTAL_ATTACHMENT_BYTES, SessionScope, SubagentCarrier,
     SystemNoticeLevel, THREAD_TYPE_CHAT, THREAD_TYPE_PROJECT, ToolStep,
-    build_resume_handoff_section, build_steer_handoff_prompt, decode_attachment_data,
+    build_resume_handoff_section_with_history, build_steer_handoff_prompt, decode_attachment_data,
     describe_attachments, effective_context_tokens, encoded_base64_exceeds_limit, is_ewe_bot_tag,
     is_strict_ewe_bot_tag, mime_ext, now_epoch_ms, prepare_workspace_fallback_handoff_path,
     read_handoff_file,
@@ -3170,6 +3170,10 @@ fn build_turn_prompt_blocks(
         prompt_sections.push(dev_ctx.format_prompt_section());
     }
     if let Some(ref catalog_block) = slash.l1_skills_catalog {
+        manager
+            .lock()
+            .unwrap()
+            .set_session_l1_skills_catalog(conversation_id, Some(catalog_block.clone()));
         prompt_sections.push(catalog_block.clone());
     }
     for skill_block in &slash.skill_blocks {
@@ -3193,10 +3197,11 @@ fn build_turn_prompt_blocks(
                 let ep = lw.pending_handoff_epoch?;
                 let sd = state_dir.as_deref()?;
                 let (_, _, path, content) = read_handoff_file(sd, conversation_id, Some(ep)).ok()?;
-                Some(build_resume_handoff_section(
+                Some(build_resume_handoff_section_with_history(
                     ep,
                     lw.epoch,
                     lw.record_for_epoch(ep),
+                    &lw.history,
                     Some(&path),
                     &content,
                 ))
