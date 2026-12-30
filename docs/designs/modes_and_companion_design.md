@@ -67,7 +67,7 @@ pub enum SessionScope {
 }
 ```
 
-* **`orchestrator.rs` 归属调整**：`@ewe` 主会话及 `@ewe` 通过 `thread_spawn(bot_tag: "coordinator")` 派发的子 Thread，默认写入 `SessionScope::Ewe`；用户在 `Code` 模式下触发的普通编排会话仍归属 `SessionScope::Code`。
+* **Thread 归属（基线实现：`orchestrator.rs`）**：`@ewe` 主会话及 `@ewe` 通过 `thread_spawn(bot_tag: "coordinator")` 派发的子 Thread，默认写入 `SessionScope::Ewe`；用户在 `Code` 模式下触发的普通编排会话仍归属 `SessionScope::Code`。
 * **干净升级策略（不背历史会话兼容包袱）**：
   * 不保留旧 `"studio"` 历史会话迁移分支，直接将 `CONVERSATIONS_SCHEMA_VERSION` 与 `src/handoff.rs::DATA_SCHEMA_VERSION` 同步递增为 `3`；
   * 启动时沿用 `AgentManager::load_or_new` 现有行为：检测到旧版 v2 `conversations.json` 自动备份（如 `conversations.v2.bak.json`）并干净初始化；
@@ -290,7 +290,7 @@ pub struct ActiveConversationsByScope {
 
 | 挡位 | 底层映射与宿主策略 | 读文件 / 搜索 | 编辑仓库文件 | 普通 Shell（测试/构建） | 破坏性 Shell / 外部网络 / MCP 写操作 | 适用场景 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **`Plan`** | `access: "read_only"` + 强制 `OrchestratorEndpoint` 的 **`child_max_access = "read_only"`**（防派生写型子代理绕过） | 自动放行 | **禁止** | 仅只读命令或拦截 | **禁止** | 先调研代码、输出实施方案与决策卡 |
+| **`Plan`** | `access: "read_only"` + [本轮工具授权](run_capabilities_and_execution_modes_design.md)的委派上限也须只读（旧 `OrchestratorEndpoint` 的 `child_max_access = "read_only"`），防止借子任务绕过 | 自动放行 | **禁止** | 仅只读命令或拦截 | **禁止** | 先调研代码、输出实施方案与决策卡 |
 | **`Ask`** | `access: "workspace"` + `approval_mode: "hybrid"` | 自动放行 | 每次询问 | 每次询问 | 每次询问 | 陌生仓库、敏感修改；**也是 Chat 模式隐藏权限时的安全默认值**（无 `cwd` 时不挂载本地写工具，MCP 写工具每次弹窗确认） |
 | **`Accept Edits`** | `access: "workspace"` + `approval_mode: "hybrid"`；宿主收到 `PendingPermission` 时仅对**校验通过的工作区/worktree 内文件编辑与白名单只读/测试 Shell** 自动回复 `allow: true`；参数不可解析或进程离线时 fail-closed 保留待审批 | 自动放行 | **自动放行**（限工作区内） | 询问（白名单可放行） | 每次询问 | 日常高频迭代的默认推荐挡位 |
 | **`Auto`** | `access: "workspace"` + `approval_mode: "policy"`（或宿主规则表自动放行 + 不可绕过的硬 `deny` 黑名单拦截高危命令） | 自动放行 | 自动放行 | 按规则表放行 | 命中 `deny` 拦截，高危项仍确认 | 受信任工作区 / 隔离 Worktree 长任务 |

@@ -2,6 +2,8 @@
 
 **状态**：Final（已按代码库审校与架构拍板修订定稿）  
 > **调度约定已更新**：新架构以 [TurnScheduler](turn_scheduler_design.md) 和 [Turn Execution v1](sheepcote_turn_execution_v1.md) 为准。本文旧的 `cascade_cancel`、`session_detach_parent`、整线程等待与隐式级联方案仅作历史说明，不是 Sheepcote 新增需求。
+>
+> **工具约定已更新**：本文各节及实施清单中的 `Orchestrator Endpoint`、`ewe-orchestrator`、`ewe orchestrator mcp`、会话句柄复用和按角色下发工具的描述仅记录旧方案。目标 `ewe-tools` 由 ToolServer 转发，ToolBroker 按本轮授权鉴权分发；`thread_*`、`subagent_*` 也按操作装入 Toolbox。以[执行模式与 Run 通用工具设计](run_capabilities_and_execution_modes_design.md) §4、§6、§11 为准。
 
 **前置约束**：
 - **零历史兼容包袱**：不为了兼容旧版 `conversations.json`、旧 `SubagentOrigin` 字段或旧 MCP 工具别名而妥协架构设计；启动检测到旧 schema 版本时自动备份旧文件并干净初始化，同时同步升级 `src/handoff.rs::DATA_SCHEMA_VERSION = 2` 阻止不兼容回退。
@@ -298,7 +300,7 @@ enum BackendSessionRoute {
 
 ---
 
-## 5. 编排控制面与 MCP 协议设计（Sheepcote 零 ewe 语义）
+## 5. 编排控制面与 MCP 协议设计（历史方案，Sheepcote 零 ewe 语义）
 
 ### 5.1 架构分层、`Orchestrator Endpoint` 与安全边界
 
