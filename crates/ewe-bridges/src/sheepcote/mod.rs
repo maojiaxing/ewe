@@ -2,6 +2,7 @@
 
 pub mod client;
 pub mod daemon;
+pub mod exec_v1;
 pub mod module;
 pub mod protocol;
 pub mod transport;

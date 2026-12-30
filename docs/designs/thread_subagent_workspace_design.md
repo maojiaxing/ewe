@@ -1,6 +1,8 @@
 # ewe `Thread` / `Subagent` 语义拆分与 Workspace 布局改造设计文档
 
 **状态**：Final（已按代码库审校与架构拍板修订定稿）  
+> **调度约定已更新**：新架构以 [TurnScheduler](turn_scheduler_design.md) 和 [Turn Execution v1](sheepcote_turn_execution_v1.md) 为准。本文旧的 `cascade_cancel`、`session_detach_parent`、整线程等待与隐式级联方案仅作历史说明，不是 Sheepcote 新增需求。
+
 **前置约束**：
 - **零历史兼容包袱**：不为了兼容旧版 `conversations.json`、旧 `SubagentOrigin` 字段或旧 MCP 工具别名而妥协架构设计；启动检测到旧 schema 版本时自动备份旧文件并干净初始化，同时同步升级 `src/handoff.rs::DATA_SCHEMA_VERSION = 2` 阻止不兼容回退。
 - **Sheepcote 零 ewe 产品语义**：Sheepcote 是下层通用 Agent Session / Turn 运行时与传输层，**绝不向 Sheepcote 透传任何 ewe 产品语义**（`Thread` / `Subagent` / `bot_tag` / `title` / `parent_tool_call_id` 等全部由 ewe 宿主自管）；仅向 Sheepcote 补充 2 项通用底层会话生命周期原语（`session_open.cascade_cancel: Option<bool>` 与 `agent.session_detach_parent`），继续利用其独立并发槽隔离。
@@ -277,7 +279,7 @@ enum BackendSessionRoute {
 }
 ```
 
-> 下表描述目标行为。父回合停止、后台任务隔离和自动唤醒的调度约束见[会话级回合调度、取消与恢复设计](conversation_scheduler_design.md)。`cascade_cancel` 的实际支持需在目标 Worker 上验证，不能仅凭 ewe 发出了该字段判定后台任务会保留。
+> 下表为原方案。父任务停止、后台隔离、等待批次与 Promote 的新裁决见 [TurnScheduler §6.1](turn_scheduler_design.md#61-coordinator父子并行与验收)。Worker 只定向取消，不按父 Session 传播。
 
 | 触发事件 | 确定性行为 |
 |---|---|

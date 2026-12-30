@@ -17,7 +17,7 @@ use crate::{
         validate_handoff_payload, write_handoff_files,
     },
     bot::{BotStore, bot_can_spawn_subagents, bot_handoff_policy, bot_is_lonewolf},
-    bridge::{AgentTurnState, Bridge, BridgeStreamOutgoing, TurnControlDecision},
+    bridge::{AgentTurnState, Bridge, BridgeBusy, BridgeStreamOutgoing, TurnControlDecision},
     model_families::{ModelCatalogStore, ModelFamilyStore, ResolvedModelProvenance},
     snapshot::LiveSnapshotStore,
     trust::ProjectTrustStore,
@@ -41,6 +41,16 @@ pub const MAX_SUBAGENT_WAIT_TIMEOUT_MS: u64 = 600_000;
 const HEARTBEAT_INTERVAL_SECS: u64 = 10;
 const ACCEPT_ERROR_INITIAL_BACKOFF: Duration = Duration::from_millis(50);
 const ACCEPT_ERROR_MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+fn agent_rpc_error(err: &anyhow::Error, fallback: &'static str) -> (&'static str, String) {
+    if let Some(busy) = err.downcast_ref::<BridgeBusy>() {
+        return (
+            busy.kind(),
+            format!("{busy} 不要让父任务持有资源等待子任务，请先返回父任务。"),
+        );
+    }
+    (fallback, err.to_string())
+}
 
 trait AcceptSource {
     type Item: Send + 'static;
@@ -781,7 +791,10 @@ impl OrchestratorEndpoint {
         let sess_val = br
             .rpc("agent.session_open", open_params)
             .await
-            .map_err(|e| ("session_open_failed", e.to_string()))?;
+            .map_err(|e| {
+                self.revoke_turn_token(&new_thread_id, Some("pending"));
+                agent_rpc_error(&e, "session_open_failed")
+            })?;
         let backend_sid = sess_val["session_id"]
             .as_str()
             .ok_or(("session_open_failed", "响应缺少 session_id".into()))?
@@ -916,7 +929,7 @@ impl OrchestratorEndpoint {
                     drop(guard);
                     (self.on_changed)();
                 }
-                return Err(("turn_start_failed", e.to_string()));
+                return Err(agent_rpc_error(&e, "turn_start_failed"));
             }
         };
         let turn_id = start_val["turn_id"]
@@ -1032,7 +1045,7 @@ impl OrchestratorEndpoint {
                 if issued_resume_token {
                     self.revoke_turn_token(thread_id, Some("thread-message"));
                 }
-                return Err(("rpc_failed", e.to_string()));
+                return Err(agent_rpc_error(&e, "rpc_failed"));
             }
         };
         let steer_mode = res.get("mode").and_then(Value::as_str);
@@ -1267,7 +1280,7 @@ impl OrchestratorEndpoint {
         let sess_val = br
             .rpc("agent.session_open", open_params)
             .await
-            .map_err(|e| ("session_open_failed", e.to_string()))?;
+            .map_err(|e| agent_rpc_error(&e, "session_open_failed"))?;
         let sub_backend_sid = sess_val["session_id"]
             .as_str()
             .ok_or(("session_open_failed", "响应缺少 session_id".into()))?
@@ -1319,7 +1332,7 @@ impl OrchestratorEndpoint {
         let start_val = match br.rpc("agent.turn_start", start_params).await {
             Ok(v) => v,
             Err(e) => {
-                let error = e.to_string();
+                let (kind, error) = agent_rpc_error(&e, "turn_start_failed");
                 {
                     let mut guard = self.manager.lock().unwrap();
                     guard.set_subagent_state(
@@ -1339,7 +1352,7 @@ impl OrchestratorEndpoint {
                     },
                 );
                 (self.on_changed)();
-                return Err(("turn_start_failed", error));
+                return Err((kind, error));
             }
         };
         let sub_turn_id = start_val["turn_id"]
@@ -1616,7 +1629,7 @@ impl OrchestratorEndpoint {
         let res = br
             .rpc(method, rpc_params)
             .await
-            .map_err(|e| ("rpc_failed", e.to_string()))?;
+            .map_err(|e| agent_rpc_error(&e, "rpc_failed"))?;
         let sub_turn_id = res["turn_id"].as_str().unwrap_or("turn-sub-2").to_string();
 
         // 后端接受消息后才清除上轮终态，避免投递失败时丢失历史错误。
@@ -4314,8 +4327,15 @@ mod tests {
 
     type TurnCalls = Arc<Mutex<Vec<(String, Value)>>>;
 
+    #[derive(Clone, Copy)]
+    enum StartReply {
+        Ok,
+        Failed,
+        WorkspaceBusy,
+    }
+
     async fn thread_spawn_fixture(
-        fail_start: bool,
+        reply: StartReply,
     ) -> (Arc<OrchestratorEndpoint>, TurnTokenSpec, TurnCalls) {
         let base = std::env::temp_dir().join(format!(
             "ewe-orch-spawn-{}-{}",
@@ -4335,7 +4355,7 @@ mod tests {
 
         struct SpawnMockBridge {
             turns: TurnCalls,
-            fail_start: bool,
+            reply: StartReply,
         }
         impl Bridge for SpawnMockBridge {
             fn name(&self) -> &'static str {
@@ -4352,12 +4372,22 @@ mod tests {
                 if matches!(method, "agent.turn_start" | "agent.turn_steer") {
                     self.turns.lock().unwrap().push((method.into(), params));
                 }
-                let fail = self.fail_start;
+                let reply = self.reply;
                 let m = method.to_string();
                 Box::pin(async move {
                     match m.as_str() {
                         "agent.session_open" => Ok(json!({ "session_id": "bs-lw-child" })),
-                        "agent.turn_start" if fail => bail!("simulated turn_start error"),
+                        "agent.turn_start" if matches!(reply, StartReply::Failed) => {
+                            bail!("simulated turn_start error")
+                        }
+                        "agent.turn_start" if matches!(reply, StartReply::WorkspaceBusy) => {
+                            Err(BridgeBusy {
+                                workspace: true,
+                                retry_after_ms: Some(500),
+                                message: "reserved".into(),
+                            }
+                            .into())
+                        }
                         "agent.turn_steer" => Ok(json!({ "mode": "queued" })),
                         "agent.turn_start" => Ok(json!({ "turn_id": "bt-lw-child-1" })),
                         _ => Ok(json!({ "ok": true })),
@@ -4401,7 +4431,7 @@ mod tests {
             Arc::clone(&active_streams),
             Some(Arc::new(SpawnMockBridge {
                 turns: Arc::clone(&turns),
-                fail_start,
+                reply,
             })),
             None,
             None,
@@ -4435,7 +4465,7 @@ mod tests {
     #[tokio::test]
     async fn thread_spawn_and_message_send_full_prompt_blocks_to_bridge() {
         for (tag, access) in [("coordinator", "read_only"), ("lonewolf", "workspace")] {
-            let (ep, mut spec, turns) = thread_spawn_fixture(false).await;
+            let (ep, mut spec, turns) = thread_spawn_fixture(StartReply::Ok).await;
             spec.dev_prompt_section = Some("dev context".into());
             let bot = ep.bots.lock().unwrap().resolve_tag(tag).unwrap();
             let spawned = ep
@@ -4475,9 +4505,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workspace_busy_subagent_returns_to_parent_without_waiting_or_retrying() {
+        let (ep, mut spec, turns) = thread_spawn_fixture(StartReply::WorkspaceBusy).await;
+        spec.allow_subagent_tools = true;
+        spec.default_cwd = Some(ep.state_dir().display().to_string());
+        let parent = &spec.parent_conversation_id;
+        ep.manager
+            .lock()
+            .unwrap()
+            .record_user_turn(parent, None, None, "parent".into());
+        ep.issue_turn_token(spec.clone()).unwrap();
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let call = ep.clone().handle_subagent_run(
+            &spec,
+            json!({"prompt": "inspect", "role_label": "Worker"}),
+            tx,
+        );
+        let err = tokio::time::timeout(Duration::from_secs(1), call)
+            .await
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(err.0, "workspace_busy");
+        assert!(err.1.contains("500 ms") && err.1.contains("返回父任务"));
+        assert_eq!(turns.lock().unwrap().len(), 1);
+        assert!(ep.waiters.lock().unwrap().is_empty());
+        assert!(
+            ep.manager
+                .lock()
+                .unwrap()
+                .active_hosted_subagent_runs(parent)
+                .is_empty()
+        );
+        assert!(ep.has_active_token_for_turn(parent, &spec.turn_id));
+        let _ = std::fs::remove_dir_all(ep.state_dir());
+    }
+
+    #[tokio::test]
     async fn thread_spawn_failed_first_turn_ends_only_new_thread_and_revokes_pending_token() {
-        for tag in ["coordinator", "lonewolf"] {
-            let (ep, spec, _) = thread_spawn_fixture(true).await;
+        for (tag, reply) in [
+            ("coordinator", StartReply::Failed),
+            ("lonewolf", StartReply::Failed),
+            ("coordinator", StartReply::WorkspaceBusy),
+            ("lonewolf", StartReply::WorkspaceBusy),
+        ] {
+            let (ep, spec, turns) = thread_spawn_fixture(reply).await;
             let parent = &spec.parent_conversation_id;
             ep.manager
                 .lock()
@@ -4492,8 +4563,14 @@ mod tests {
                 )
                 .await
                 .unwrap_err();
-            assert_eq!(err.0, "turn_start_failed");
-            assert_eq!(err.1, "simulated turn_start error");
+            assert_eq!(turns.lock().unwrap().len(), 1);
+            if matches!(reply, StartReply::WorkspaceBusy) {
+                assert_eq!(err.0, "workspace_busy");
+                assert!(err.1.contains("500 ms"));
+            } else {
+                assert_eq!(err.0, "turn_start_failed");
+                assert_eq!(err.1, "simulated turn_start error");
+            }
             let manager = ep.manager.lock().unwrap();
             let child = manager
                 .sessions()
@@ -4527,7 +4604,7 @@ mod tests {
 
     #[tokio::test]
     async fn lonewolf_thread_spawn_exposes_only_handoff_commit_blocks_subagents_and_cleans_up() {
-        let (ep, ewe_spec, _) = thread_spawn_fixture(false).await;
+        let (ep, ewe_spec, _) = thread_spawn_fixture(StartReply::Ok).await;
         let base = ep.state_dir().to_owned();
         let mgr = &ep.manager;
         let spawned = ep

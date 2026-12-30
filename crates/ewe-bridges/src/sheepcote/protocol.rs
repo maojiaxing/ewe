@@ -6,6 +6,7 @@ pub use sheepcote_proto::methods::{
     AgentTurnClientFrame, EventCursor, EventEnvelope, EventPayload, EventScope, FeatureFlag,
     HelloParams, HelloResult,
 };
+pub use sheepcote_proto::rpc::RpcError;
 
 fn map_terminal_status(st: sheepcote_proto::methods::TerminalStatus) -> TerminalStatus {
     match st {

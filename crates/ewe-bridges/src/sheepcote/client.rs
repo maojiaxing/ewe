@@ -17,8 +17,8 @@ use super::transport::{
 };
 use anyhow::{Context, Result, bail};
 use ewe_core::bridge::{
-    BoxFuture, Bridge, BridgeMode, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing,
-    DomainEvent, ResolvedConnectionMode, TurnControlDecision,
+    BoxFuture, Bridge, BridgeBusy, BridgeMode, BridgeStream, BridgeStreamFrame,
+    BridgeStreamOutgoing, DomainEvent, ResolvedConnectionMode, TurnControlDecision,
 };
 use serde_json::{Value, json};
 use sheepcote_core::ports::{PrincipalRecord, SessionTransport};
@@ -69,7 +69,7 @@ impl Drop for ChannelCleanupGuard {
     }
 }
 
-async fn call_rpc_with_timeout(
+pub(super) async fn call_rpc_with_timeout(
     sess: &SessionHandle,
     method: &str,
     params: Value,
@@ -79,6 +79,39 @@ async fn call_rpc_with_timeout(
         Ok(res) => res.map_err(Into::into),
         Err(_) => bail!("RPC `{method}` 超时（{}s）", timeout.as_secs()),
     }
+}
+
+fn rpc_error(method: &str, err: sheepcote_proto::rpc::RpcError) -> anyhow::Error {
+    if matches!(
+        method,
+        "agent.session_open" | "agent.turn_start" | "agent.turn_steer"
+    ) && err.kind() == sheepcote_proto::rpc::ErrorKind::Busy
+    {
+        let data = err.data.as_deref();
+        // Legacy ACP shares Busy with capacity/session limits and supplies only a hint.
+        let workspace = match data
+            .and_then(|d| d.details.as_ref())
+            .and_then(|v| v["reason"].as_str())
+        {
+            Some(reason) => reason == "workspace_busy",
+            None => matches!(
+                err.message.as_str(),
+                "workspace reserved by another execution"
+                    | "workspace reserved by managed execution"
+            ),
+        };
+        return BridgeBusy {
+            workspace,
+            retry_after_ms: data
+                .filter(|d| d.retryable)
+                .and_then(|d| d.retry_after_ms)
+                .filter(|ms| *ms > 0),
+            message: err.message,
+        }
+        .into();
+    }
+    let message = format!("RPC 错误 {}: {}", err.code, err.message);
+    anyhow::Error::new(err).context(message)
 }
 
 async fn wait_cancelled(cancel_rx: &mut watch::Receiver<bool>) {
@@ -939,11 +972,33 @@ impl Sheepcote {
         Ok((local, false))
     }
 
+    /// Managed execution stays on the authenticated local connection that
+    /// acquired its lease. Cloud promotion/reconnect must not reroute it.
+    pub async fn acquire_local_execution(
+        &self,
+        machine_id: &str,
+        profile_id: &str,
+        domain_id: ewe_core::turn_scheduler::Uuid,
+        runtime_id: ewe_core::turn_scheduler::Uuid,
+    ) -> Result<super::exec_v1::control::Control, super::exec_v1::Reason> {
+        let session = self
+            .local_session
+            .lock()
+            .unwrap()
+            .clone()
+            .filter(|session| !session.is_closed())
+            .ok_or(super::exec_v1::Reason::ExecutionUnknown)?;
+        super::exec_v1::control::Control::acquire(
+            session, machine_id, profile_id, domain_id, runtime_id,
+        )
+        .await
+    }
+
     pub async fn rpc_call(&self, method: &str, params: Value) -> Result<Value> {
         let (sess, _) = self.active_session_for_request(&params).await?;
         let resp = call_rpc_with_timeout(&sess, method, params, BUSINESS_RPC_TIMEOUT).await?;
         if let Some(err) = resp.error {
-            bail!("RPC 错误 {}: {}", err.code, err.message);
+            return Err(rpc_error(method, err));
         }
         Ok(resp.result.unwrap_or(Value::Null))
     }
@@ -1255,6 +1310,38 @@ mod tests {
     use ewe_core::host::{HostRegistry, host_methods};
     use sheepcote_core::{config::WorkerConfig, local_transport::LocalEndpointKind};
     use sheepcote_runtime::{SupervisorClient, WorkerRuntime};
+
+    #[test]
+    fn workspace_busy_keeps_only_actionable_backoff_and_distinguishes_capacity() {
+        use sheepcote_proto::rpc::{ErrorKind, RpcError};
+        let busy = |hint| RpcError::from_kind(ErrorKind::Busy, hint).with_retry_after(500);
+        for err in [
+            busy("workspace reserved by managed execution"),
+            busy("workspace reserved by another execution"),
+            busy("reserved").with_details(json!({"reason": "workspace_busy"})),
+        ] {
+            let refusal = rpc_error("agent.turn_start", err)
+                .downcast::<BridgeBusy>()
+                .unwrap();
+            assert_eq!(refusal.kind(), "workspace_busy");
+            assert_eq!(refusal.retry_after_ms, Some(500));
+        }
+        let mut capacity = busy("workspace reserved by another execution")
+            .with_details(json!({"reason": "capacity"}));
+        capacity.data.as_mut().unwrap().retryable = false;
+        for err in [capacity, busy("session busy").with_retry_after(0)] {
+            let refusal = rpc_error("agent.turn_steer", err)
+                .downcast::<BridgeBusy>()
+                .unwrap();
+            assert_eq!(refusal.kind(), "busy");
+            assert_eq!(refusal.retry_after_ms, None);
+        }
+        let denied = RpcError::from_kind(
+            ErrorKind::Forbidden,
+            "workspace reserved by another execution",
+        );
+        assert!(!rpc_error("agent.session_open", denied).is::<BridgeBusy>());
+    }
 
     #[tokio::test]
     async fn managed_worker_survives_client_reconnect_and_serves_local_rpc() {

@@ -20,8 +20,8 @@ use super::{
 };
 use crate::{
     bridge::{
-        AgentTurnState, Bridge, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing, DomainEvent,
-        TurnControlDecision,
+        AgentTurnState, Bridge, BridgeBusy, BridgeStream, BridgeStreamFrame, BridgeStreamOutgoing,
+        DomainEvent, TurnControlDecision,
     },
     commands::AgentCommandOption,
     orchestrator::{
@@ -1520,9 +1520,18 @@ fn project_stream_envelope(
                 outcome.should_notify_now = true;
             }
         }
-        "replay_truncated" if scoped_run_id.is_none() => {
-            guard.mark_history_incomplete(root_conv_id, true);
-            outcome.changed = true;
+        "events_truncated" | "replay_truncated" if scoped_run_id.is_none() => {
+            if guard.get(root_conv_id).is_some_and(|c| !c.history_incomplete) {
+                guard.mark_history_incomplete(root_conv_id, true);
+                guard.push_system_notice(
+                    root_conv_id,
+                    Some(turn_id),
+                    SystemNoticeLevel::Warning,
+                    "部分历史已过期，仅恢复仍可回放的输出。",
+                );
+                outcome.changed = true;
+                outcome.should_notify_now = true;
+            }
         }
         "turn_completed" | "completed" if scoped_run_id.is_none() => {
             guard.converge_embedded_subagents(root_conv_id, turn_id, AgentTurnState::Completed);
@@ -3253,6 +3262,28 @@ pub(crate) async fn execute_lonewolf_handoff_writing(
             if issued_token && let Some(ref orch) = orchestrator {
                 orch.revoke_turn_token(&conversation_id, Some("handoff-write"));
             }
+            // Busy is not a failed handoff: rotation would close the occupied Session.
+            if err.is::<BridgeBusy>() {
+                let mut guard = manager.lock().unwrap();
+                let notice = format!("交接轮未启动，已暂停自动换底。{err}");
+                if let Some(conv) = guard.conversations.get_mut(&conversation_id)
+                    && let Some(lw) = &mut conv.lone_wolf_state
+                {
+                    lw.phase = LoneWolfHandoffPhase::PausedForUser;
+                    lw.pause_reason = Some(notice.clone());
+                }
+                guard.push_system_notice(
+                    &conversation_id,
+                    None,
+                    SystemNoticeLevel::Warning,
+                    &notice,
+                );
+                guard.save_to_disk();
+                guard.sync_snapshot(&mut snapshots.lock().unwrap());
+                drop(guard);
+                on_changed();
+                return;
+            }
             execute_lonewolf_emergency_fallback_and_rotate(
                 conversation_id,
                 trigger,
@@ -3586,7 +3617,7 @@ pub(crate) async fn execute_lonewolf_rotation(
     };
     let (open_res, mcp_fallback) = match bridge.rpc("agent.session_open", open_with_mcp).await {
         Ok(val) => (Ok(val), false),
-        Err(err) if attached_mcp => {
+        Err(err) if attached_mcp && !err.is::<BridgeBusy>() => {
             log::warn!(
                 "[lonewolf] conv={} 换底重开 session 附带 MCP 失败，降级无 MCP 重试: {err}",
                 conversation_id
@@ -4088,7 +4119,16 @@ pub(crate) async fn execute_lonewolf_manual_resume(
         start_params["effort"] = json!(e);
     }
 
-    let val = bridge.rpc("agent.turn_start", start_params).await?;
+    let val = bridge
+        .rpc("agent.turn_start", start_params)
+        .await
+        .inspect_err(|_| {
+            if orch_handle.is_some()
+                && let Some(orch) = &orchestrator
+            {
+                orch.revoke_turn_token(&conversation_id, Some("handoff-manual-resume"));
+            }
+        })?;
     let turn_id = val
         .get("turn_id")
         .and_then(Value::as_str)

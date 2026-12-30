@@ -1447,10 +1447,13 @@ dependencies = [
  "image",
  "log",
  "regex",
+ "rusqlite",
  "serde",
  "serde-saphyr",
  "serde_json",
+ "tempfile",
  "tokio",
+ "uuid",
  "zip",
 ]
 
@@ -1521,6 +1524,18 @@ dependencies = [
  "tempfile",
  "tokio",
 ]
+
+[[package]]
+name = "fallible-iterator"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2acce4a10f12dc2fb14a218589d4f1f62ef011b2d0cc4b3cb1bba8e94da14649"
+
+[[package]]
+name = "fallible-streaming-iterator"
+version = "0.1.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "fancy-regex"
@@ -2928,6 +2943,17 @@ name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
+
+[[package]]
+name = "libsqlite3-sys"
+version = "0.41.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7afda52a0fe64b054cb7027592478e1121f85e3a81cb767e9920eeb4578572aa"
+dependencies = [
+ "cc",
+ "pkg-config",
+ "vcpkg",
+]
 
 [[package]]
 name = "libyaml-rs"
@@ -5893,6 +5919,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "rusqlite"
+version = "0.44.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "18c59678a9392184cbb205d0b162dd5a96950101ed44679c7afbe676dd6e2cb9"
+dependencies = [
+ "bitflags 2.13.2",
+ "fallible-iterator",
+ "fallible-streaming-iterator",
+ "libsqlite3-sys",
+ "smallvec",
+ "uuid",
+]
+
+[[package]]
 name = "rust-i18n"
 version = "4.2.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6424,8 +6464,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-core"
-version = "0.2.3"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e3270b57fef318cef40050261a29b205766d5c94"
+version = "0.2.4"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#beaa1ec82dc3b528295a932540d1b405e0c53d44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6441,8 +6481,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-proto"
-version = "0.2.3"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e3270b57fef318cef40050261a29b205766d5c94"
+version = "0.2.4"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#beaa1ec82dc3b528295a932540d1b405e0c53d44"
 dependencies = [
  "bytes",
  "schemars",
@@ -6454,8 +6494,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-runtime"
-version = "0.2.3"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e3270b57fef318cef40050261a29b205766d5c94"
+version = "0.2.4"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#beaa1ec82dc3b528295a932540d1b405e0c53d44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6486,8 +6526,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-supervisor"
-version = "0.2.3"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e3270b57fef318cef40050261a29b205766d5c94"
+version = "0.2.4"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#beaa1ec82dc3b528295a932540d1b405e0c53d44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -6512,8 +6552,8 @@ dependencies = [
 
 [[package]]
 name = "sheepcote-transport"
-version = "0.2.3"
-source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#e3270b57fef318cef40050261a29b205766d5c94"
+version = "0.2.4"
+source = "git+https://github.com/maojiaxing/sheepcote.git?branch=main#beaa1ec82dc3b528295a932540d1b405e0c53d44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -7652,7 +7692,18 @@ checksum = "22fba122fa19a06b197404c06a270ca3f71336b6be37e3caacbb1f8060bd844b"
 dependencies = [
  "getrandom 0.4.4",
  "js-sys",
+ "serde_core",
+ "uuid-rng-internal",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "uuid-rng-internal"
+version = "1.30.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d90d96a7f8195eef73b28dbfe2934da0b4c8b605407bf8c6abd58d7e00ed68cb"
+dependencies = [
+ "getrandom 0.4.4",
 ]
 
 [[package]]
@@ -7672,6 +7723,12 @@ dependencies = [
  "itoa",
  "ryu",
 ]
+
+[[package]]
+name = "vcpkg"
+version = "0.2.15"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "accd4ea62f7bb7a82fe23066fb0957d48ef677f6eeb8215f372f52e48bb32426"
 
 [[package]]
 name = "version_check"

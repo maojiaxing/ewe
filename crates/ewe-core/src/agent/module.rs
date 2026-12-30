@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
     bot::BotStore,
-    bridge::{AgentTurnState, Bridge, BridgeStreamOutgoing, TurnControlDecision},
+    bridge::{AgentTurnState, Bridge, BridgeBusy, BridgeStreamOutgoing, TurnControlDecision},
     commands::{
         InvokedCommand, InvokedSkill, SlashCommandKind, check_workspace_skills_trust,
         expand_prompt_command_template, format_skill_injection_block, read_local_command_body,
@@ -2788,7 +2788,7 @@ async fn ensure_backend_session(
     };
     let (open_res, mcp_fallback_err) = match br.rpc("agent.session_open", open_with_mcp).await {
         Ok(val) => (Ok(val), None),
-        Err(err) if attached_mcp => {
+        Err(err) if attached_mcp && !err.is::<BridgeBusy>() => {
             let reason = err.to_string();
             log::warn!("[agent] session_open 附带 mcp_servers 失败，降级无 MCP 重试: {reason}");
             (
@@ -2850,6 +2850,9 @@ async fn ensure_backend_session(
                 && let Some(ref orch) = ctx.orchestrator
             {
                 orch.revoke_turn_token(open.conversation_id, Some(open.turn_id));
+            }
+            if err.is::<BridgeBusy>() {
+                return Err(err);
             }
             *conv = finish_turn_with_notice(
                 &ctx.manager,
@@ -3232,6 +3235,37 @@ fn build_turn_prompt_blocks(
     prompt_blocks
 }
 
+fn busy_response(
+    ctx: &AgentSendContext,
+    conversation_id: &str,
+    turn_id: &str,
+    busy: &BridgeBusy,
+) -> Value {
+    let mut guard = ctx.manager.lock().unwrap();
+    guard.push_system_notice(
+        conversation_id,
+        Some(turn_id),
+        SystemNoticeLevel::Warning,
+        &format!("本条消息未投递。{busy}"),
+    );
+    // A refused message must not tear down a live reader or its approvals.
+    let current = guard.get_or_create(conversation_id);
+    if current.active_channel.is_none() && current.pending_permissions.is_empty() {
+        current.turn_state = Some(AgentTurnState::Failed);
+    } else if !current.pending_permissions.is_empty() {
+        current.turn_state = Some(AgentTurnState::WaitingPermission);
+    }
+    let conversation = current.to_broadcast_json();
+    guard.save_to_disk();
+    guard.sync_snapshot(&mut ctx.snapshots.lock().unwrap());
+    drop(guard);
+    (ctx.on_changed)();
+    json!({
+        "turnId": null, "mode": busy.kind(),
+        "retryAfterMs": busy.retry_after_ms, "conversation": conversation,
+    })
+}
+
 async fn handle_agent_send(
     ctx: AgentSendContext,
     payload: Value,
@@ -3464,7 +3498,7 @@ async fn handle_agent_send(
         None
     };
 
-    let Some(backend_session_id) = ensure_backend_session(
+    let backend_session_id = match ensure_backend_session(
         &br,
         &ctx,
         &mut conv,
@@ -3487,12 +3521,19 @@ async fn handle_agent_send(
             steer_active_session,
         },
     )
-    .await?
-    else {
-        return Ok(json!({
-            "turnId": turn_id,
-            "conversation": conv.to_broadcast_json(),
-        }));
+    .await
+    {
+        Ok(Some(sid)) => sid,
+        Ok(None) => {
+            return Ok(json!({
+                "turnId": turn_id,
+                "conversation": conv.to_broadcast_json(),
+            }));
+        }
+        Err(err) => {
+            let busy = err.downcast::<BridgeBusy>()?;
+            return Ok(busy_response(&ctx, &req.conversation_id, &turn_id, &busy));
+        }
     };
 
     let slash_dispatch = resolve_command_and_skills_for_turn(
@@ -3623,6 +3664,9 @@ async fn handle_agent_send(
                 && let Some(ref orch) = ctx.orchestrator
             {
                 orch.revoke_turn_token(&req.conversation_id, Some(&turn_id));
+            }
+            if let Some(busy) = err.downcast_ref::<BridgeBusy>() {
+                return Ok(busy_response(&ctx, &req.conversation_id, &turn_id, busy));
             }
             conv = finish_turn_with_notice(
                 &ctx.manager,
@@ -3765,6 +3809,7 @@ mod tests {
     use tokio::sync::{broadcast, mpsc};
 
     struct RecordingBridge {
+        refuse: Option<&'static str>,
         rpc_calls: Arc<Mutex<Vec<(String, Value)>>>,
         events_tx: broadcast::Sender<DomainEvent>,
     }
@@ -3773,6 +3818,7 @@ mod tests {
         fn new() -> Self {
             let (events_tx, _) = broadcast::channel(16);
             Self {
+                refuse: None,
                 rpc_calls: Arc::new(Mutex::new(Vec::new())),
                 events_tx,
             }
@@ -3791,9 +3837,16 @@ mod tests {
         fn rpc(&self, method: &str, params: Value) -> crate::bridge::BoxFuture<'_, Result<Value>> {
             let m = method.to_string();
             let calls = Arc::clone(&self.rpc_calls);
+            let refuse = self.refuse;
             Box::pin(async move {
                 calls.lock().unwrap().push((m.clone(), params));
                 match m.as_str() {
+                    method if refuse == Some(method) => Err(BridgeBusy {
+                        workspace: true,
+                        retry_after_ms: Some(500),
+                        message: "reserved".into(),
+                    }
+                    .into()),
                     "agent.session_open" => Ok(json!({ "session_id": "bs-rec-1" })),
                     "agent.turn_start" => Ok(json!({ "turn_id": "bt-rec-1" })),
                     _ => Ok(json!({ "ok": true })),
@@ -4005,6 +4058,57 @@ mod tests {
                 .pending_permissions
                 .is_empty()
         );
+    }
+
+    #[tokio::test]
+    async fn workspace_busy_returns_undelivered_notice_without_restarting_chat() {
+        for method in ["agent.session_open", "agent.turn_start"] {
+            let bridge = Arc::new(RecordingBridge {
+                refuse: Some(method),
+                ..RecordingBridge::new()
+            });
+            let mut reg = HostRegistry::new();
+            reg.register_module(&AgentModule::new_with_streams(
+                Arc::new(Mutex::new(AgentManager::new())),
+                Arc::new(Mutex::new(ProjectStore::new())),
+                Arc::new(Mutex::new(BotStore::new())),
+                Arc::new(Mutex::new(LiveSnapshotStore::new())),
+                Some(bridge.clone()),
+                Arc::new(Mutex::new(HashMap::new())),
+                Arc::new(|| {}),
+            ));
+            let response = reg
+                .call(
+                    host_methods::AGENT_SEND,
+                    json!({
+                        "conversationId": "busy-chat", "profileId": "fixture", "text": "hello"
+                    }),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response["mode"], "workspace_busy");
+            assert!(response["turnId"].is_null());
+            assert_eq!(response["retryAfterMs"], 500);
+            assert!(
+                response["conversation"]
+                    .to_string()
+                    .contains("本条消息未投递")
+            );
+            let calls = bridge.rpc_calls.lock().unwrap();
+            let actions: Vec<_> = calls
+                .iter()
+                .map(|(m, _)| m.as_str())
+                .filter(|m| {
+                    matches!(
+                        *m,
+                        "agent.session_open" | "agent.turn_start" | "agent.session_close"
+                    )
+                })
+                .collect();
+            let expected = ["agent.session_open", "agent.turn_start"];
+            let count = if method == "agent.session_open" { 1 } else { 2 };
+            assert_eq!(actions, &expected[..count]);
+        }
     }
 
     #[tokio::test]

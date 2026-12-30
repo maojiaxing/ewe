@@ -12,6 +12,47 @@ use tokio::sync::{broadcast, mpsc};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
+/// An admission refusal, not evidence that an existing Turn has stopped.
+#[derive(Debug)]
+pub struct BridgeBusy {
+    pub workspace: bool,
+    pub retry_after_ms: Option<u64>,
+    pub message: String,
+}
+
+impl BridgeBusy {
+    pub fn kind(&self) -> &'static str {
+        if self.workspace {
+            "workspace_busy"
+        } else {
+            "busy"
+        }
+    }
+}
+
+impl std::fmt::Display for BridgeBusy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.workspace {
+            write!(
+                f,
+                "工作区被占用（包括只读会话或共享 Git 元数据的 worktree）。请继续原会话，或确认后台任务结束后关闭旧会话、等待热连接释放。并发须使用已授权且写入范围和 Git 元数据均独立的目录。"
+            )?;
+        } else {
+            write!(
+                f,
+                "会话或执行资源正忙，请先检查正在运行的任务（{}）。",
+                self.message
+            )?;
+        }
+        if let Some(ms) = self.retry_after_ms {
+            write!(f, "建议至少等待 {ms} ms 后再核对占用。")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BridgeBusy {}
+
 /// 终端状态枚举（与主题语义 Token 一一对应）
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

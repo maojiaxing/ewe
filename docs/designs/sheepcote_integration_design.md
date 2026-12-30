@@ -2,6 +2,8 @@
 
 > 对应后端总架构设计：`../sheepcote/docs/designs/cloud_worker_ewe_architecture_design.md`
 
+> **新执行协议（定稿，分阶段验证）**：受管 Agent 的协议、两仓分工与联调门槛以 [Turn Execution v1](sheepcote_turn_execution_v1.md) 为准，调度语义见 [TurnScheduler](turn_scheduler_design.md)。以下现状与历史 RPC 不能用作新接口契约。
+
 ## 当前实现：Supervisor + Embedded Detached Worker（Sheepcote `e8af789`）
 
 **下方第 1–7 节为历史设计，不再作为启动、安装或配置说明。** 参考[上游 Supervisor 设计](https://github.com/maojiaxing/sheepcote/blob/e8af7898f9f4c1cb22f90f27532886a840577266/crates/sheepcote-supervisor/README.md)与 [ewe 自进化总设计 P0](rsi_design.md#p0独立后台与可靠重接)。
@@ -13,9 +15,9 @@
 - 生命周期：ewe 退出只关闭客户端连接，不停止独立 Worker / Holder；重启后 `EmbeddedSupervisor` 优先 `adopt` 原进程（保持 PID、PTY 与会话不中断）。断线重连不隐式重启服务或重发有副作用请求；显式停机通过校验后的 OS 优雅信号关闭。
 - 首次迁移：先完成或取消在途任务，等待旧 PTY 退出，停止旧节点；备份原 Worker 数据、配置及凭据。在 Sheepcote 统一配置中核对 `[worker].state_dir`（使用绝对路径）、`allowed_exec_prefixes`、`machine_allowed_roots` 和节点身份。不要把 UI 状态目录当作 IPC 目录。若旧位置仍有 `worker_sessions.redb`、`node_token.json` 或 `worker.toml`，ewe 不执行隐式冷启动。请手动运行 `sheepcote supervisor start`，使用 `sheepcote supervisor status`、`sheepcote worker status` 并核对历史会话后再使用。系统托管时由 OS 启动。不要启动新旧两套 Worker。
 
-### Linux 真实进程回归
+### Linux 真实进程回归（历史示例）
 
-测试使用两个真实二进制和临时 HOME，在独立测试安装中启动/重启/停止服务；不使用当前用户的运行目录。默认工作区测试跳过此用例。
+以下命令对应 `6d447de:tests/worker_lifecycle.rs` 中默认忽略的 `supervisor_lifecycle`，使用两个真实二进制和临时 HOME 测试服务启停。当前工作树没有该测试目标；[本机受管回归](turn_scheduler_design.md#81-版本配对与本轮证据) 不替代 Supervisor 验证。
 
 ```bash
 cargo build --manifest-path ../sheepcote/Cargo.toml --locked -p sheepcote --bins
@@ -212,7 +214,7 @@ sheepcote-transport = { git = "https://github.com/maojiaxing/sheepcote.git", bra
 
 ### 5.2 Agent 对话主链路对齐（`crates/ewe-core/src/agent/`）
 
-> 取消后在原会话续发、队列所有权、Busy 处理与重连核对的目标行为见[会话级回合调度、取消与恢复设计](conversation_scheduler_design.md)。取消 RPC 返回不代表 Worker 已释放会话锁。
+> 取消后在原会话续发、队列所有权、Busy 处理与重连核对的目标行为见[TurnScheduler 运行时设计](turn_scheduler_design.md)。取消 RPC 返回不代表 Worker 已释放会话锁。
 
 解决当前 `v1.agent.send` 直接发送非标准参数导致 `InvalidParams` 且无流式输出的问题：
 1. **会话模型扩展**：在 `Conversation` 增加 `backend_session_id: Option<String>`、`machine_id: Option<String>`、`profile_id: Option<String>`；离线模式下由 `ewe-core` 将对话历史轻量持久化到 `paths.data_dir/conversations/`（因 Worker 不含 `redb`）。

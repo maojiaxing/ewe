@@ -23,6 +23,7 @@ pub mod snapshot;
 pub mod task;
 pub mod terminal;
 pub mod trust;
+pub mod turn_scheduler;
 
 /// 校验用于路径拼接的安全标识符：仅允许 ASCII 字母、数字、`-`、`_`，长度 1..=96，
 /// 禁止 `/`, `\`, `..` 等路径穿越或绝对路径字符。

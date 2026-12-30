@@ -1282,6 +1282,7 @@ impl AppContext {
 
                     // turn_attach 是单订阅者接管，只恢复本客户端已知的会话，不抢其他客户端的流。
                     let mut cursor = None::<String>;
+                    let mut seen_cursors = HashSet::new();
                     let mut seen_backend_sessions: HashSet<String> = HashSet::new();
                     let mut session_list_complete = true;
                     loop {
@@ -1297,10 +1298,12 @@ impl AppContext {
                             }
                         };
                         let Some(items) = page["items"].as_array() else {
+                            session_list_complete = false;
                             break;
                         };
                         for item in items {
                             let Some(sid) = item["session_id"].as_str() else {
+                                session_list_complete = false;
                                 continue;
                             };
                             seen_backend_sessions.insert(sid.to_owned());
@@ -1436,24 +1439,36 @@ impl AppContext {
                                         }
                                         Err(err) => {
                                             log::warn!("[bridge] 无法续接 Turn {tid}: {err}");
+                                            let interrupted = sc
+                                                .rpc_call("agent.turn_get", json!({"session_id": sid, "turn_id": tid}))
+                                                .await
+                                                .is_ok_and(|turn| {
+                                                    turn["session_id"] == sid && turn["turn_id"] == tid
+                                                        && turn["interrupted"] == true
+                                                });
                                             let mut manager = agents.lock().unwrap();
                                             if manager.get(&conv_id).is_some_and(|c| {
-                                                c.active_turn_id.as_deref() == Some(&tid)
+                                                c.backend_session_id.as_deref() == Some(sid)
+                                                    && c.active_turn_id.as_deref() == Some(&tid)
                                                     && c.active_channel.is_none()
+                                                    && matches!(c.turn_state, Some(AgentTurnState::Running | AgentTurnState::WaitingPermission))
                                             }) {
-                                                manager.converge_all_embedded_subagents(
-                                                    &conv_id,
-                                                    AgentTurnState::Interrupted,
-                                                );
+                                                // Losing an output stream alone does not end a Turn.
+                                                let notice = if interrupted {
+                                                    manager.converge_all_embedded_subagents(
+                                                        &conv_id,
+                                                        AgentTurnState::Unknown,
+                                                    );
+                                                    manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
+                                                    "Worker 报告上次回合中断，结果待核对，请确认实际文件后再继续。"
+                                                } else {
+                                                    "无法续接上次回合的输出，执行状态尚未核实。"
+                                                };
                                                 manager.push_system_notice(
                                                     &conv_id,
                                                     Some(&tid),
                                                     SystemNoticeLevel::Warning,
-                                                    "无法恢复上次回合的输出，已标记为中断。",
-                                                );
-                                                manager.set_turn_state(
-                                                    &conv_id,
-                                                    AgentTurnState::Interrupted,
+                                                    notice,
                                                 );
                                                 manager
                                                     .sync_snapshot(&mut snapshots.lock().unwrap());
@@ -1465,9 +1480,11 @@ impl AppContext {
                             }
                         }
                         let Some(next) = page["next_cursor"].as_str() else {
+                            session_list_complete &= page["next_cursor"].is_null();
                             break;
                         };
-                        if cursor.as_deref() == Some(next) {
+                        if next.is_empty() || !seen_cursors.insert(next.to_owned()) {
+                            session_list_complete = false;
                             break;
                         }
                         cursor = Some(next.to_owned());
@@ -1495,15 +1512,15 @@ impl AppContext {
                         for (conv_id, tid) in orphaned {
                             manager.converge_all_embedded_subagents(
                                 &conv_id,
-                                AgentTurnState::Interrupted,
+                                AgentTurnState::Unknown,
                             );
                             manager.push_system_notice(
                                 &conv_id,
                                 tid.as_deref(),
                                 SystemNoticeLevel::Warning,
-                                "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合已中断，请核对实际文件后再继续。",
+                                "后台 Worker 会话已失效（可能发生崩溃或重启），上次回合结果待核对，请确认实际文件后再继续。",
                             );
-                            manager.set_turn_state(&conv_id, AgentTurnState::Interrupted);
+                            manager.set_turn_state(&conv_id, AgentTurnState::Unknown);
                         }
                         if manager.reconcile_orphaned_subagents_after_bridge(&seen_backend_sessions)
                         {

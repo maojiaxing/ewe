@@ -11,6 +11,8 @@ serde.workspace = true
 serde_json.workspace = true
 serde-saphyr = "1"
 getrandom = "0.3"
+uuid = { version = "1", features = ["serde"] }
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "uuid"] }
 tokio.workspace = true
 log.workspace = true
 blake3.workspace = true
@@ -19,3 +21,7 @@ base64 = "0.22"
 cap-primitives = "4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[dev-dependencies]
+rusqlite = { version = "0.44", default-features = false, features = ["hooks"] }
+tempfile = "3.27"
